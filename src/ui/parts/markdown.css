@@ -1,0 +1,258 @@
+/* Claude-Style Editorial GFM Markdown Rendering */
+.braid-md {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  font-family: var(--braid-font-prose);
+  font-size: 13.5px;
+  line-height: 1.68;
+  color: var(--braid-ink);
+  word-break: break-word;
+}
+
+.braid-ins-md .braid-md {
+  font-size: 15.5px;
+  line-height: 1.74;
+  gap: 13px;
+}
+
+.braid-md-h {
+  font-family: var(--braid-font-prose);
+  font-weight: 700;
+  color: var(--braid-ink);
+  letter-spacing: -0.012em;
+  line-height: 1.38;
+  margin: 8px 0 0;
+}
+
+.braid-md-h[data-level='1'] {
+  font-size: 1.25em;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--braid-divider);
+}
+
+.braid-md-h[data-level='2'] {
+  font-size: 1.14em;
+}
+
+.braid-md-h[data-level='3'],
+.braid-md-h[data-level='4'] {
+  font-size: 1.03em;
+}
+
+.braid-md-p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.braid-md-list {
+  margin: 0;
+  padding-left: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.braid-md-list.is-ordered {
+  list-style: decimal;
+}
+
+.braid-md-list.is-task {
+  list-style: none;
+  padding-left: 2px;
+}
+
+.braid-md-task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.braid-md-task-box {
+  width: 14px;
+  height: 14px;
+  margin-top: 4px;
+  border-radius: 4px;
+  border: 1px solid var(--braid-border-strong);
+  background: var(--braid-surface-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  font-size: 10px;
+  line-height: 1;
+  color: transparent;
+}
+
+.braid-md-task-box[data-checked='true'] {
+  border-color: var(--braid-accent);
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+}
+
+.braid-md-quote {
+  margin: 4px 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--braid-border-strong);
+  border-radius: 0 10px 10px 0;
+  background: var(--braid-surface-subtle);
+  color: var(--braid-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.braid-md-hr {
+  border: none;
+  border-top: 1px solid var(--braid-divider);
+  margin: 6px 0;
+}
+
+.braid-md-code-inline {
+  font-family: var(--braid-font-code);
+  font-size: 0.86em;
+  padding: 1.5px 5.5px;
+  border-radius: 5px;
+  background: var(--braid-surface-subtle);
+  border: 1px solid var(--braid-border);
+  color: var(--braid-ink);
+}
+
+.braid-md-link {
+  color: var(--braid-link);
+  text-decoration: underline;
+  text-decoration-color: var(--braid-link-underline);
+  text-underline-offset: 2.5px;
+  cursor: pointer;
+  transition: opacity 0.12s ease;
+}
+
+.braid-md-link:hover {
+  text-decoration-color: currentColor;
+}
+
+.braid-md-link .braid-md-code-inline {
+  color: inherit;
+  border-color: var(--braid-link-underline);
+}
+
+.braid-md-del {
+  color: var(--braid-muted);
+  text-decoration: line-through;
+}
+
+/* Calm Claude-style Fenced Code Block */
+.braid-md-codeblock {
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 10px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-code-bg);
+  overflow: hidden;
+  margin: 4px 0;
+}
+
+.braid-md-codebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--braid-divider);
+  background: transparent;
+  font-family: var(--braid-font-ui);
+  font-size: 11.5px;
+  color: var(--braid-muted);
+}
+
+.braid-md-codelang {
+  text-transform: lowercase;
+  font-weight: 500;
+}
+
+.braid-md-code-copy {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--braid-muted);
+  font-family: var(--braid-font-ui);
+  font-size: 11px;
+  cursor: pointer;
+  transition:
+    color 0.12s ease,
+    background 0.12s ease;
+}
+
+.braid-md-code-copy:hover {
+  color: var(--braid-ink);
+  background: var(--braid-surface-hover);
+}
+
+.braid-md-code-copy[data-copied='true'] {
+  color: var(--braid-green-ink);
+  background: var(--braid-green-tint);
+}
+
+.braid-md-pre {
+  margin: 0;
+  padding: 12px 14px;
+  font-family: var(--braid-font-code);
+  font-size: 12.5px;
+  line-height: 1.58;
+  overflow-x: auto;
+  white-space: pre;
+  tab-size: 2;
+}
+
+/* Calm Claude-style Rounded GFM Table (horizontal hairlines only) */
+.braid-md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  border-radius: 10px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  margin: 4px 0;
+}
+
+.braid-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--braid-font-ui);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.braid-md-table th,
+.braid-md-table td {
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--braid-border);
+  vertical-align: top;
+  text-align: left;
+  min-width: 78px;
+}
+
+.braid-md-table tr:last-child td {
+  border-bottom: none;
+}
+
+.braid-md-table th {
+  font-weight: 600;
+  background: var(--braid-table-head);
+  color: var(--braid-ink);
+  white-space: nowrap;
+}
+
+.braid-md-raw {
+  margin: 0;
+  font-family: var(--braid-font-code);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--braid-ink);
+}

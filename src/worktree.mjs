@@ -1,0 +1,244 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { braidHomeDir, realpathNative } from './config.mjs';
+import { sh } from './envelope.mjs';
+import { repoRoot } from './job-store.mjs';
+
+const SAFE_WT_NAME_RE = /[^a-zA-Z0-9._-]+/gu;
+const MAX_ENV_MIRROR_BYTES = 256 * 1024;
+const ENV_MIRROR_NAMES = new Set(['.env', '.env.local', '.env.development', '.env.test']);
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+function gitExec(args, cwd) {
+  const fullArgs =
+    process.platform === 'win32'
+      ? ['-c', 'core.longpaths=true', '--no-optional-locks', ...args]
+      : ['--no-optional-locks', ...args];
+  return sh('git', fullArgs, { cwd });
+}
+
+function repoWorktreeBucket(workspaceRoot) {
+  const root = repoRoot(workspaceRoot);
+  let canonical = root;
+  try {
+    canonical = realpathNative(root);
+  } catch {}
+  const slug =
+    (path.basename(canonical) || 'repo').replace(SAFE_WT_NAME_RE, '-').replace(/^-+|-+$/gu, '') ||
+    'repo';
+  const hash = createHash('sha256').update(canonical).digest('hex').slice(0, 10);
+  return { root, dir: path.join(braidHomeDir(), 'worktrees', `${slug}-${hash}`) };
+}
+
+function sanitizeWorktreeName(rawName) {
+  const cleaned = String(rawName || '')
+    .trim()
+    .replace(SAFE_WT_NAME_RE, '-')
+    .replace(/^-+|-+$/gu, '')
+    .slice(0, 48);
+  return cleaned || `wt-${randomBytes(3).toString('hex')}`;
+}
+
+function mirrorEnvFiles(srcRoot, dstRoot) {
+  const copied = [];
+  let entries;
+  try {
+    entries = fs.readdirSync(srcRoot, { withFileTypes: true });
+  } catch {
+    return copied;
+  }
+  for (const ent of entries) {
+    if (!ENV_MIRROR_NAMES.has(ent.name)) continue;
+    const src = path.join(srcRoot, ent.name);
+    const dst = path.join(dstRoot, ent.name);
+    try {
+      if (fs.existsSync(dst)) continue;
+      const st = fs.lstatSync(src);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_ENV_MIRROR_BYTES) continue;
+      fs.copyFileSync(src, dst);
+      copied.push(ent.name);
+    } catch {}
+  }
+  return copied;
+}
+
+function parseWorktreeListPorcelain(raw) {
+  const list = [];
+  let cur = null;
+  for (const line of String(raw || '').split(/\r?\n/u)) {
+    if (line.startsWith('worktree ')) {
+      if (cur) list.push(cur);
+      cur = { path: line.slice('worktree '.length).trim(), branch: null, head: null };
+    } else if (cur && line.startsWith('HEAD ')) {
+      cur.head = line.slice('HEAD '.length).trim();
+    } else if (cur && line.startsWith('branch ')) {
+      const ref = line.slice('branch '.length).trim();
+      cur.branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
+    }
+  }
+  if (cur) list.push(cur);
+  return list;
+}
+
+function normalizePathKey(p) {
+  try {
+    const rp = realpathNative(p);
+    return process.platform === 'win32' ? rp.toLowerCase() : rp;
+  } catch {
+    const abs = path.resolve(p);
+    return process.platform === 'win32' ? abs.toLowerCase() : abs;
+  }
+}
+
+function inspectDirtyState(wtPath) {
+  if (!fs.existsSync(wtPath)) return { dirty: false, count: 0 };
+  const st = gitExec(['status', '--porcelain'], wtPath);
+  if (st.code !== 0) return { dirty: false, count: 0 };
+  const lines = st.out
+    .split(/\r?\n/u)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return { dirty: lines.length > 0, count: lines.length };
+}
+
+export function createManagedWorktree(workspaceRoot, { name = null, mirrorEnv = false } = {}) {
+  const { root, dir: bucketDir } = repoWorktreeBucket(workspaceRoot);
+  const head = gitExec(['rev-parse', '--verify', 'HEAD'], root);
+  if (head.code !== 0) {
+    throw new Error('`--worktree` requires a Git repository with at least one commit (HEAD).');
+  }
+  fs.mkdirSync(bucketDir, { recursive: true });
+  const baseName = sanitizeWorktreeName(name);
+  let finalName = baseName;
+  let wtPath = path.join(bucketDir, finalName);
+  let branch = `braid/${finalName}`;
+  if (fs.existsSync(wtPath)) {
+    finalName = `${baseName}-${randomBytes(2).toString('hex')}`;
+    wtPath = path.join(bucketDir, finalName);
+    branch = `braid/${finalName}`;
+  }
+  const add = gitExec(['worktree', 'add', '-b', branch, wtPath, 'HEAD'], root);
+  if (add.code !== 0) {
+    throw new Error(`Failed to create git worktree "${finalName}": ${add.err || add.out}`.trim());
+  }
+  const mirrored = mirrorEnv ? mirrorEnvFiles(root, wtPath) : [];
+  return {
+    name: finalName,
+    path: wtPath,
+    branch,
+    repo_root: root,
+    mirrored_env: mirrored,
+  };
+}
+
+export function listManagedWorktrees(workspaceRoot) {
+  const { root, dir: bucketDir } = repoWorktreeBucket(workspaceRoot);
+  const rawList = gitExec(['worktree', 'list', '--porcelain'], root);
+  const registered = rawList.code === 0 ? parseWorktreeListPorcelain(rawList.out) : [];
+  const regByKey = new Map(registered.map((r) => [normalizePathKey(r.path), r]));
+
+  const names = new Set();
+  if (fs.existsSync(bucketDir)) {
+    for (const ent of fs.readdirSync(bucketDir, { withFileTypes: true })) {
+      if (ent.isDirectory()) names.add(ent.name);
+    }
+  }
+  const bucketKey = normalizePathKey(bucketDir);
+  for (const r of registered) {
+    const key = normalizePathKey(r.path);
+    if (key.startsWith(`${bucketKey}${path.sep}`)) {
+      names.add(path.basename(r.path));
+    }
+  }
+
+  const items = [];
+  for (const wtName of [...names].sort()) {
+    const wtPath = path.join(bucketDir, wtName);
+    const exists = fs.existsSync(wtPath);
+    const reg = regByKey.get(normalizePathKey(wtPath)) || null;
+    const dirtyInfo = exists ? inspectDirtyState(wtPath) : { dirty: false, count: 0 };
+    items.push({
+      name: wtName,
+      path: wtPath,
+      branch: reg?.branch || `braid/${wtName}`,
+      exists,
+      registered: Boolean(reg),
+      dirty: dirtyInfo.dirty,
+      dirty_count: dirtyInfo.count,
+    });
+  }
+  return { ok: true, repo_root: root, bucket_dir: bucketDir, worktrees: items };
+}
+
+function isInsideBucket(bucketDir, candidatePath) {
+  const rel = path.relative(path.resolve(bucketDir), path.resolve(candidatePath));
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function removeWorktreeDirectory(root, candidate, force) {
+  let removed = false;
+  let lastErr = '';
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const rmArgs = ['worktree', 'remove', ...(force ? ['--force'] : []), candidate];
+    const res = gitExec(rmArgs, root);
+    if (res.code === 0) {
+      removed = true;
+      break;
+    }
+    lastErr = (res.err || res.out || '').trim();
+    pause(120);
+  }
+  gitExec(['worktree', 'prune'], root);
+  if (!removed && fs.existsSync(candidate)) {
+    try {
+      fs.rmSync(candidate, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      removed = !fs.existsSync(candidate);
+    } catch (err) {
+      lastErr = err?.message || lastErr;
+    }
+  }
+  return { removed: removed || !fs.existsSync(candidate), lastErr };
+}
+
+export function cleanupManagedWorktree(workspaceRoot, nameOrPath, { force = false } = {}) {
+  const target = String(nameOrPath || '').trim();
+  if (!target) return { ok: false, error: 'Worktree name or path is required.' };
+  const { root, dir: bucketDir } = repoWorktreeBucket(workspaceRoot);
+  const candidate = path.isAbsolute(target)
+    ? path.resolve(target)
+    : path.resolve(bucketDir, target);
+  if (!isInsideBucket(bucketDir, candidate)) {
+    return {
+      ok: false,
+      error: `Refusing to remove path outside managed worktree directory: ${target}`,
+    };
+  }
+  const wtName = path.basename(candidate);
+  if (fs.existsSync(candidate) && !force) {
+    const dirtyInfo = inspectDirtyState(candidate);
+    if (dirtyInfo.dirty) {
+      return {
+        ok: false,
+        dirty: true,
+        dirty_count: dirtyInfo.count,
+        error:
+          `Worktree "${wtName}" has ${dirtyInfo.count} uncommitted change(s); ` +
+          'commit/stash them or pass --force to remove.',
+      };
+    }
+  }
+  const rm = removeWorktreeDirectory(root, candidate, force);
+  if (!rm.removed) {
+    return { ok: false, error: `Failed to remove worktree "${wtName}": ${rm.lastErr}` };
+  }
+  const branch = `braid/${wtName}`;
+  const brRes = gitExec(['branch', force ? '-D' : '-d', branch], root);
+  return {
+    ok: true,
+    name: wtName,
+    path: candidate,
+    branch,
+    branch_deleted: brRes.code === 0,
+  };
+}

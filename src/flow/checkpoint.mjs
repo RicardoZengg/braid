@@ -1,0 +1,233 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  liveJobStatus,
+  loadState,
+  lookupJob,
+  makeJobId,
+  updateState,
+  workspaceStateDir,
+} from '../job-store.mjs';
+import { atomicJSON } from '../stream-worker.mjs';
+import { taskSlotKey } from './staged.mjs';
+
+export function buildInitialWorkflowState(def) {
+  const stages = def.stages.map((s) => ({
+    key: s.key,
+    title: s.title,
+    requires_approval: Boolean(s.requiresApproval),
+    phase: 'pending',
+    approved_at: null,
+    approved_via: null,
+    error: null,
+  }));
+  const tasks = {};
+  for (const s of def.stages) {
+    for (const t of s.tasks) {
+      tasks[taskSlotKey(s.key, t.key)] = {
+        stage_key: s.key,
+        task_key: t.key,
+        target: t.target,
+        pool: t.pool,
+        phase: 'pending',
+        job_id: null,
+        result_ref: null,
+        error: null,
+      };
+    }
+  }
+  return {
+    version: 1,
+    definition_hash: def.definitionHash,
+    phase: 'running',
+    waiting_stage: null,
+    execution_seq: 1,
+    pools: { ...(def.pools || {}) },
+    stages,
+    tasks,
+    error: null,
+  };
+}
+
+export function persistFrozenWorkflowSpec(specFile, def) {
+  if (!specFile || !fs.existsSync(specFile)) return;
+  const spec = JSON.parse(fs.readFileSync(specFile, 'utf8'));
+  if (spec.workflow_definition) return;
+  spec.workflow_definition = {
+    stages: def.stages,
+    pools: def.pools,
+    definitionHash: def.definitionHash,
+  };
+  atomicJSON(specFile, spec);
+}
+
+export function ensureWorkflowCheckpoint(flowId, def, specFile, root) {
+  persistFrozenWorkflowSpec(specFile, def);
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    if (!job) throw new Error(`Flow job "${flowId}" not found in state.json.`);
+    if (job.workflow) {
+      if (job.workflow.definition_hash !== def.definitionHash) {
+        throw new Error(
+          `Workflow definition drifted on disk (expected hash ${job.workflow.definition_hash}, ` +
+            `got ${def.definitionHash}); refusing to resume under modified stages.`
+        );
+      }
+      return job.workflow;
+    }
+    job.workflow = buildInitialWorkflowState(def);
+    return job.workflow;
+  }, root);
+}
+
+export function saveWorkflowCheckpoint(flowId, workflow, root) {
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    if (!job) return null;
+    job.workflow = workflow;
+    return job.workflow;
+  }, root);
+}
+
+/**
+ * CAS-claim a pending stage task BEFORE spawning a detached worker.
+ * Pre-allocates the child job ID atomically so duplicate resume/approval can never double-dispatch.
+ */
+export function claimStagedTaskIntent(flowId, stageKey, taskKey, target, root) {
+  const slot = taskSlotKey(stageKey, taskKey);
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    const tState = job?.workflow?.tasks?.[slot];
+    if (!tState || tState.phase !== 'pending') return { claimed: false, jobId: tState?.job_id };
+    const jobId = makeJobId(target);
+    tState.phase = 'claimed';
+    tState.job_id = jobId;
+    tState.claimed_at = new Date().toISOString();
+    return { claimed: true, jobId };
+  }, root);
+}
+
+export function markStagedTaskRunning(flowId, stageKey, taskKey, jobId, root) {
+  const slot = taskSlotKey(stageKey, taskKey);
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    const tState = job?.workflow?.tasks?.[slot];
+    if (!tState) return null;
+    tState.phase = 'running';
+    tState.job_id = jobId;
+    return tState;
+  }, root);
+}
+
+/**
+ * Reconcile claimed/running tasks on startup or resume before dispatching any new work:
+ * - claimed + child row exists => adopt as running (never re-dispatch)
+ * - claimed + no child row + no spec file => crash before spawn; reset to pending
+ * - claimed + no child row + spec file exists => uncertain launch; mark attention (no re-dispatch)
+ */
+export function reconcileStagedWorkflow(flowId, root) {
+  const jobsDir = path.join(workspaceStateDir(root), 'jobs');
+  return updateState((state) => {
+    const flowJob = (state.jobs || []).find((j) => j.id === flowId);
+    if (!flowJob?.workflow?.tasks) return null;
+    const byId = new Map((state.jobs || []).map((j) => [j.id, j]));
+    for (const tState of Object.values(flowJob.workflow.tasks)) {
+      if (tState.phase !== 'claimed') continue;
+      const child = tState.job_id ? byId.get(tState.job_id) : null;
+      if (child) {
+        tState.phase = 'running';
+        continue;
+      }
+      const specPath = tState.job_id ? path.join(jobsDir, `${tState.job_id}.spec.json`) : null;
+      if (specPath && fs.existsSync(specPath)) {
+        tState.phase = 'attention';
+        tState.error = 'interrupted during launch; refusing blind re-dispatch';
+      } else {
+        tState.phase = 'pending';
+        tState.job_id = null;
+        delete tState.claimed_at;
+      }
+    }
+    return flowJob.workflow;
+  }, root);
+}
+
+export function writeVerifiedStageResult(flowId, stageKey, taskKey, data, root) {
+  const jobsDir = path.join(workspaceStateDir(root), 'jobs');
+  const file = path.join(jobsDir, `${flowId}.${stageKey}.${taskKey}.result.json`);
+  atomicJSON(file, data);
+  return file;
+}
+
+export function readVerifiedStageResult(resultRef) {
+  if (!resultRef || !fs.existsSync(resultRef)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(resultRef, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function approveStagedWorkflow(flowId, stageKey, { approvedVia = 'cli', root } = {}) {
+  const found = lookupJob(flowId, root);
+  if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };
+  const targetRoot = found.root;
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    if (!job?.workflow) {
+      return { ok: false, error: `Job "${flowId}" is not a staged checkpointed workflow.` };
+    }
+    const wf = job.workflow;
+    const key = stageKey || wf.waiting_stage;
+    const stage = (wf.stages || []).find((s) => s.key === key);
+    if (!stage) return { ok: false, error: `Stage "${key || ''}" not found in workflow.` };
+    if (stage.approved_at) {
+      return {
+        ok: true,
+        already_approved: true,
+        flow_id: flowId,
+        stage_key: stage.key,
+        root: targetRoot,
+      };
+    }
+    if (wf.phase !== 'waiting_approval' || wf.waiting_stage !== stage.key) {
+      return {
+        ok: false,
+        error: `Stage "${stage.key}" is not waiting for approval (workflow phase: ${wf.phase}).`,
+      };
+    }
+    stage.approved_at = new Date().toISOString();
+    stage.approved_via = approvedVia;
+    stage.phase = 'pending';
+    wf.phase = 'running';
+    wf.waiting_stage = null;
+    wf.execution_seq = (Number(wf.execution_seq) || 1) + 1;
+    return {
+      ok: true,
+      already_approved: false,
+      flow_id: flowId,
+      stage_key: stage.key,
+      root: targetRoot,
+    };
+  }, targetRoot);
+}
+
+export function collectChildObservations(flowId, root) {
+  const state = loadState(root);
+  const flowJob = (state.jobs || []).find((j) => j.id === flowId);
+  if (!flowJob?.workflow?.tasks) return {};
+  const byId = new Map((state.jobs || []).map((j) => [j.id, j]));
+  const obs = {};
+  for (const [slot, tState] of Object.entries(flowJob.workflow.tasks)) {
+    if (!tState.job_id) continue;
+    const child = byId.get(tState.job_id);
+    if (!child) continue;
+    obs[slot] = {
+      status: liveJobStatus(child),
+      job: child,
+      error: child.reason || null,
+      result_ref: tState.result_ref || null,
+    };
+  }
+  return obs;
+}

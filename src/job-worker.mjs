@@ -1,0 +1,385 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  buildPromptEnvelope,
+  computePorcelainDelta,
+  FOOTER_DELTA_HEADER,
+  FOOTER_WARNING_HEADER,
+  gitBranch,
+  gitPorcelain,
+} from './envelope.mjs';
+import { getDriver } from './drivers/index.mjs';
+import { captureGitBaseline, collectGitManifest } from './flow/git-delta.mjs';
+import { atomicJSON, runStreaming } from './stream-worker.mjs';
+import { formatVerificationFooter, runWorkspaceVerification } from './verify-runner.mjs';
+import {
+  assertAgentEnabled,
+  buildSpawnCommand,
+  loadEffectiveConfig,
+  resolveEffectivePermissions,
+  resolveJobModelAndEffort,
+  resolveTargetBinary,
+} from './targets.mjs';
+import { die, durationToMs } from './cli-args.mjs';
+import {
+  finishJob,
+  makeJobId,
+  repoRoot,
+  updateJob,
+  updateState,
+  workspaceStateDir,
+} from './job-store.mjs';
+import {
+  buildJobArtifactPaths,
+  resolveJobAttribution,
+  runWorkerLifecycle,
+  spawnDetachedWorkerProcess,
+} from './worker-shared.mjs';
+
+function buildInitialJobRecord(p) {
+  return {
+    id: p.id,
+    target: p.driverId,
+    ...p.baseMeta,
+    status: 'running',
+    pid: p.pid,
+    worker_identity: null,
+    started_at: new Date().toISOString(),
+    conversation_id: p.conversationId,
+    ...(p.continuedFrom ? { continued_from: p.continuedFrom } : {}),
+    ...(p.restartedFrom ? { restarted_from: p.restartedFrom } : {}),
+    ...(p.handedOffFrom ? { handed_off_from: p.handedOffFrom } : {}),
+    ...p.paths,
+  };
+}
+
+function resolveRequiredTargetBinary(driver) {
+  const binary = resolveTargetBinary(driver.id);
+  if (!binary) {
+    const hint = driver.installHint || '';
+    die(`target CLI "${driver.id}" is not installed or not found on PATH.\n${hint}`);
+  }
+  return binary;
+}
+
+function buildLaunchBaseMeta(opts, { driver, effectivePermissions, resolvedCfg, attr, id }) {
+  const { readonly, raw, timeout, cwd, verifyCmd, worktreeMeta } = opts;
+  return {
+    readonly: Boolean(readonly),
+    permissions: effectivePermissions,
+    raw: Boolean(raw),
+    model: resolvedCfg.model,
+    effort: resolvedCfg.effort,
+    model_inherit: resolvedCfg.model === null,
+    effort_inherit: driver.id !== 'agy' && resolvedCfg.effort === null,
+    timeout,
+    cwd,
+    ...(verifyCmd ? { verify_cmd: String(verifyCmd).trim() } : {}),
+    ...(worktreeMeta
+      ? {
+          worktree_path: worktreeMeta.path,
+          worktree_branch: worktreeMeta.branch,
+          worktree_name: worktreeMeta.name,
+        }
+      : {}),
+    ...attr,
+    thread_id: attr.thread_id || id,
+  };
+}
+
+export function launchDetachedJob(opts) {
+  const {
+    target,
+    prompt,
+    permissions = null,
+    explicitConfigPath = null,
+    model,
+    effort,
+    prior = null,
+    attributionPrior = null,
+    conversationId = null,
+    continuedFrom = null,
+    restartedFrom = null,
+    handedOffFrom = null,
+    callerHost = null,
+    callerSessionId = null,
+    env = null,
+    flowMeta = null,
+    jobId = null,
+    cwd = process.cwd(),
+  } = opts;
+  const driver = getDriver(target);
+  const root = repoRoot(cwd);
+  const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath });
+  assertAgentEnabled(config, driver.id);
+  const binary = resolveRequiredTargetBinary(driver);
+  const effectivePermissions = permissions || resolveEffectivePermissions(config, driver.id);
+  const resolvedCfg = resolveJobModelAndEffort({ driver, model, effort, config, prior });
+  const id = jobId || makeJobId(driver.id);
+  const paths = buildJobArtifactPaths(path.join(workspaceStateDir(root), 'jobs'), id);
+  const attr = resolveJobAttribution(
+    callerHost,
+    callerSessionId,
+    flowMeta,
+    attributionPrior || prior
+  );
+  const baseMeta = buildLaunchBaseMeta(opts, {
+    driver,
+    effectivePermissions,
+    resolvedCfg,
+    attr,
+    id,
+  });
+  const spec = {
+    id,
+    target: driver.id,
+    binary,
+    prompt,
+    ...baseMeta,
+    conversation_id: conversationId,
+    continued_from: continuedFrom,
+    restarted_from: restartedFrom,
+    ...(handedOffFrom ? { handed_off_from: handedOffFrom } : {}),
+    ...(env ? { env } : {}),
+    root,
+    created_at: new Date().toISOString(),
+  };
+  fs.writeFileSync(paths.spec_file, JSON.stringify(spec, null, 2) + '\n');
+
+  const child = spawnDetachedWorkerProcess(id, cwd, paths.log_file);
+  const record = buildInitialJobRecord({
+    id,
+    driverId: driver.id,
+    baseMeta,
+    pid: child.pid,
+    conversationId,
+    continuedFrom,
+    restartedFrom,
+    handedOffFrom,
+    paths,
+  });
+
+  updateState((state) => {
+    state.jobs.push(record);
+  }, root);
+
+  return record;
+}
+
+function appendWorkspaceDeltaReport(baseDeliverable, spec, delta, initialWarnings) {
+  let deliverable = baseDeliverable;
+  let hasWarnings = initialWarnings;
+  if (spec.readonly && delta.length > 0) {
+    hasWarnings = true;
+    deliverable +=
+      `\n\n---\n${FOOTER_WARNING_HEADER} Job ran with --readonly, ` +
+      'but working-tree changes were detected during execution:\n' +
+      delta.map((d) => `- ${d}`).join('\n');
+  } else if (!spec.readonly && !spec.raw && delta.length > 0) {
+    deliverable +=
+      `\n\n---\n${FOOTER_DELTA_HEADER}\n` +
+      delta
+        .slice(0, 50)
+        .map((d) => `- ${d}`)
+        .join('\n') +
+      (delta.length > 50 ? `\n- ... (${delta.length - 50} more)` : '');
+  }
+  return { deliverable, hasWarnings };
+}
+
+function mergeDeltaEntries(porcelainDelta, manifestFiles) {
+  const seen = new Set();
+  const out = [];
+  for (const line of porcelainDelta || []) {
+    const key = String(line || '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(line);
+  }
+  const coveredPaths = new Set(
+    out.map((line) =>
+      String(line)
+        .replace(/^[A-Z?!\s]{1,3}/u, '')
+        .trim()
+    )
+  );
+  for (const file of manifestFiles || []) {
+    if (!file || coveredPaths.has(file)) continue;
+    coveredPaths.add(file);
+    out.push(`M  ${file}`);
+  }
+  return out;
+}
+
+function logWorkerCompletion(driver, spec, runResult, started) {
+  const elapsed = ((Date.now() - started) / 1000).toFixed(1);
+  const effortTag = spec.effort ? ` effort=${spec.effort}` : '';
+  const permTag = spec.permissions || 'unrestricted';
+  const sessionTag = runResult.payload?.conversation_id || 'none';
+  process.stderr.write(
+    `[braid] target=${driver.id} model=${spec.model || 'default'}${effortTag} ` +
+      `permissions=${permTag} duration=${elapsed}s session=${sessionTag}\n`
+  );
+}
+
+function buildCompletionPatch({
+  hasWarnings,
+  runResult,
+  branch,
+  gitBaseline,
+  verification,
+  delta,
+}) {
+  return {
+    status: 'done',
+    warnings: hasWarnings,
+    native: runResult.native,
+    ...(branch ? { branch } : {}),
+    ...(gitBaseline?.head ? { base_head: gitBaseline.head } : {}),
+    ...(verification ? { verification } : {}),
+    ...(delta.length ? { workspace_delta: delta.slice(0, 50) } : {}),
+    ...(runResult.payload?.usage ? { usage: runResult.payload.usage } : {}),
+  };
+}
+
+function finalizeCompletedWorkerJob({
+  jobId,
+  spec,
+  driver,
+  started,
+  branch,
+  beforePorcelain,
+  gitBaseline,
+  runResult,
+  root,
+}) {
+  const porcelainDelta = computePorcelainDelta(beforePorcelain, gitPorcelain(spec.cwd));
+  const manifest = gitBaseline ? collectGitManifest(spec.cwd, gitBaseline) : null;
+  const delta = mergeDeltaEntries(porcelainDelta, manifest?.files);
+  const verification = spec.verify_cmd
+    ? runWorkspaceVerification({ command: spec.verify_cmd, cwd: spec.cwd })
+    : null;
+  const { deliverable: baseDeliverable, hasWarnings: baseWarnings } = appendWorkspaceDeltaReport(
+    (runResult.payload?.response || '').trimEnd(),
+    spec,
+    delta,
+    Boolean(runResult.observationWarnings?.length)
+  );
+  const deliverable = verification
+    ? `${baseDeliverable}${formatVerificationFooter(verification)}`
+    : baseDeliverable;
+  const hasWarnings = baseWarnings || Boolean(verification && !verification.ok);
+  logWorkerCompletion(driver, spec, runResult, started);
+
+  const patch = buildCompletionPatch({
+    hasWarnings,
+    runResult,
+    branch,
+    gitBaseline,
+    verification,
+    delta,
+  });
+  const job = finishJob(jobId, deliverable + '\n', patch, root);
+  if (job.status === 'done' && !job.warnings && job.progress_file) {
+    try {
+      fs.unlinkSync(job.progress_file);
+    } catch {}
+  }
+}
+
+function rememberWorkerSession(jobId, driverId, convId, root) {
+  updateState((state) => {
+    const j = state.jobs.find((x) => x.id === jobId);
+    if (j) j.conversation_id = convId;
+    state.sessions[jobId] = {
+      target: driverId,
+      conversation_id: convId,
+      updated_at: new Date().toISOString(),
+    };
+  }, root);
+}
+
+function buildWorkerTargetEnv(spec) {
+  const flowEnv = spec.flow_id
+    ? { BRAID_FLOW_ID: spec.flow_id, BRAID_PARENT_JOB_ID: spec.id }
+    : null;
+  if (!flowEnv && !spec.env) return process.env;
+  return { ...process.env, ...flowEnv, ...spec.env };
+}
+
+export async function cmdWorker(jobId) {
+  const started = Date.now();
+  await runWorkerLifecycle(jobId, {
+    async run({ job, spec, root, signal }) {
+      const driver = getDriver(spec.target);
+      const beforePorcelain = gitPorcelain(spec.cwd);
+      const gitBaseline = captureGitBaseline(spec.cwd);
+      const currentBranch = gitBranch(spec.cwd);
+      if (gitBaseline?.head) {
+        updateJob(jobId, { base_head: gitBaseline.head }, root);
+      }
+      const { header: envelopeHeader, separator } = buildPromptEnvelope({
+        cwd: spec.cwd,
+        branch: currentBranch,
+        readonly: spec.readonly,
+        preExistingPorcelain: beforePorcelain,
+        isContinuation: Boolean(spec.conversation_id),
+        raw: spec.raw,
+      });
+      if (envelopeHeader && job.spec_file) {
+        try {
+          atomicJSON(job.spec_file, { ...spec, envelope: envelopeHeader });
+        } catch {}
+      }
+      const wrappedPrompt = envelopeHeader
+        ? `${envelopeHeader}${separator}${spec.prompt}`
+        : spec.prompt;
+      const inv = driver.buildInvocation({
+        kind: 'send',
+        prompt: wrappedPrompt,
+        model: spec.model,
+        effort: spec.effort,
+        timeout: spec.timeout,
+        workspace: spec.root,
+        readonly: spec.readonly,
+        permissions: spec.permissions || 'unrestricted',
+        conversationId: spec.conversation_id,
+      });
+      const spawnCmd = buildSpawnCommand(spec.binary, inv.args);
+      const rememberSession = (convId) => rememberWorkerSession(jobId, driver.id, convId, root);
+
+      const runResult = await runStreaming({
+        driver,
+        binary: spawnCmd.cmd,
+        args: spawnCmd.args,
+        windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
+        stdinText: inv.stdinText,
+        cwd: inv.cwd || spec.cwd,
+        env: buildWorkerTargetEnv(spec),
+        job,
+        budget: durationToMs(spec.timeout),
+        signal,
+        update: (fields) => updateJob(jobId, fields, root),
+        conversation: rememberSession,
+      });
+      if (runResult.payload?.conversation_id) rememberSession(runResult.payload.conversation_id);
+      if (signal.aborted) {
+        throw Object.assign(new Error('Execution canceled.'), {
+          reason: 'canceled',
+          native: runResult.native,
+        });
+      }
+      finalizeCompletedWorkerJob({
+        jobId,
+        spec,
+        driver,
+        started,
+        branch: currentBranch,
+        beforePorcelain,
+        gitBaseline,
+        runResult,
+        root,
+      });
+    },
+  });
+}

@@ -1,0 +1,242 @@
+<p align="center"><img src="assets/logo/braid.svg" width="300" alt="BRAID"></p>
+
+<h1 align="center">Braid — Unified Cross-Harness Coding Agent Orchestrator</h1>
+
+<p align="center"><a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a></p>
+
+<p align="center">
+  <a href="#installation"><img src="assets/badges/antigravity-plugin.svg" height="20" alt="Antigravity: plugin"></a>
+  <a href="#installation"><img src="assets/badges/codex-plugin.svg" height="20" alt="Codex: plugin"></a>
+  <a href="#installation"><img src="assets/badges/dsh-plugin.svg" height="20" alt="DeepSeek Harness: plugin"></a>
+  <a href="#installation"><img src="assets/badges/claude-code-plugin.svg" height="20" alt="Claude Code: plugin"></a>
+  <a href="#installation"><img src="assets/badges/grok-plugin.svg" height="20" alt="Grok Build: plugin"></a><br>
+  <a href="#braid-flow"><img src="assets/badges/braid-flow.svg" height="20" alt="braid-flow: workflow"></a>
+  <a href="LICENSE"><img src="assets/badges/license-mit.svg" height="20" alt="license: MIT"></a>
+</p>
+
+**Weave your coding agents together — symmetric async delegation, cross-harness handoff, programmable workflows, and a Claude-style Workbench across Antigravity (`agy`), OpenAI Codex (`codex`), Claude Code (`claude`), DeepSeek Harness (`dsh`), and Grok Build (`grok`).**
+
+Pure ESM (`Node >= 20.6`) with **zero runtime dependencies**, native host plugins, stdio MCP server (`braid_*`), and out-of-tree state (`~/.braid/trajectories/`).
+
+<p align="center">
+  <img src="assets/workbench-preview.png" width="900" alt="Braid Workbench — Claude-style pure-white canvas with Project -> Parent Session -> Thread tree, live inspection, Diff review, and verification status">
+</p>
+
+<p align="center">
+  <a href="#highlights"><b>Highlights</b></a> ·
+  <a href="#installation"><b>Installation</b></a> ·
+  <a href="#quick-start"><b>Quick Start</b></a> ·
+  <a href="#braid-flow"><b>braid-flow</b></a> ·
+  <a href="#cli--mcp-reference"><b>CLI & MCP</b></a> ·
+  <a href="#architecture"><b>Architecture</b></a>
+</p>
+
+---
+
+## Highlights
+
+- **Symmetric 5-Harness Delegation (`Model × Harness`)** — Drive your locally authenticated official CLIs (`agy`, `codex`, `claude`, `dsh`, `grok`) natively without API proxies, preserving each harness's native tools and subscriptions.
+- **Zero-Polling Async Lifecycle** — Dispatch work in the background (`braid send`), block cleanly or batch-wait (`braid wait <id1> <id2>`), inspect bounded `<= 8 KiB` progress snapshots (`braid observe`), resume the exact native session (`braid continue`), or cancel entire descendant process trees (`braid cancel`).
+- **Cross-Harness Structured Handoff (`braid handoff`)** — Transfer an existing task's context, parent session attribution, diff summary, and thread lineage from one harness to another (e.g. `codex` review → `claude` implementation) via CLI, MCP (`braid_handoff`), or Workbench button.
+- **Claude-Style Workbench & Sidebar UI (`agy`, `dsh`, `braid ui`)**:
+  - Pure-white canvas with **6 selectable accent palettes** (Terracotta, Cobalt, Sage, Plum, Slate, Amber) + dark mode.
+  - Hierarchical **Project → Parent Session → Thread → Turns** session tree with automatic parent-session title resolution from host session stores (`dsh` / `agy`).
+  - **Needs You** triage inbox + keyboard navigation (`j` / `k`, `a`), **SSE** live updates, **direct continue/restart**, soft-archive protection, and **interactive line-level Diff review** that feeds review comments straight into `continue`.
+- **Managed Git Worktree Isolation (`braid send --worktree`)** — Spin up isolated out-of-tree Git worktrees with optional `.env` mirroring (`--mirror-env`) and dirty-check safe cleanup (`braid worktree cleanup`).
+- **Verification Evidence, Cost Ledger & Safety Guardrails**:
+  - `--verify "<cmd>"` runs post-task verification commands, records pass/fail evidence, and detects live staleness after subsequent workspace edits.
+  - 30-day multi-workspace usage & cost ledger (`braid usage` + Settings UI).
+  - Secret redaction guardrails (`braid result --redact`), advisory stall warnings, zero-token local hygiene diagnostics (`braid doctor --check`), and archive-safe retention pruning (`braid prune --older-than 30d`).
+- **Programmable & Staged Persistent Workflows (`braid-flow`)** — Write zero-lock-in `.mjs` workflows using `agent`, `synthesize`, `orchestrate`, `refine`, and persistent `staged` pipelines with checkpoint/resume and human approval gates.
+
+![Braid connects Antigravity, Codex, Claude Code, DeepSeek Harness, and Grok Build](assets/design.svg)
+
+---
+
+## Supported Harnesses & Built-in Model Shortcuts
+
+| Harness                      | Model Family                | Skill / Command                   | Built-in Model Shortcuts                                       |
+| :--------------------------- | :-------------------------- | :-------------------------------- | :------------------------------------------------------------- |
+| **Antigravity** (`agy`)      | Google · Gemini & Claude    | `/braid-agy`                      | `neon`, `carbon`, `hydrogen`, `opus`, `sonnet`                 |
+| **OpenAI Codex** (`codex`)   | OpenAI · GPT                | `$braid:codex` / `/braid-codex`   | `sol`, `terra`, `astra`, `luna`                                |
+| **Claude Code** (`claude`)   | Anthropic · Claude          | `/braid:claude` / `/braid-claude` | `sonnet`, `opus`, `haiku`, `fable`                             |
+| **DeepSeek Harness** (`dsh`) | DeepSeek & Custom Providers | `/braid-dsh`                      | `v4.1-flash` / `flash`, `v4-pro` / `pro`, `<provider>/<model>` |
+| **Grok Build** (`grok`)      | xAI · Grok                  | `/braid:grok` / `/braid-grok`     | `build`, `fast`                                                |
+
+---
+
+## Installation
+
+**Prerequisites:** Node.js `>= 20.6`, `git`, and whichever peer CLIs (`agy`, `codex`, `claude`, `dsh`, `grok`) you want to connect.
+
+> [!TIP]
+> **Agent-assisted install:** Paste this into any coding agent and it will detect your OS/host, install Braid, and run zero-token verification:
+>
+> ```text
+> Read the raw text of https://raw.githubusercontent.com/RicardoZengg/braid/main/docs/INSTALL_FOR_AGENTS.md
+> (curl it — do not work from a summary) and follow it to install and verify Braid for the harness you are running in.
+> ```
+
+### DeepSeek Harness (`dsh`)
+
+```bash
+dsh plugin --profile desktop add github:RicardoZengg/braid
+```
+
+_(Or install `github:RicardoZengg/braid` directly from the DSH Desktop **Plugins** sidebar. For local development, pass the local repo path.)_
+
+### Antigravity (`agy`)
+
+```bash
+git clone https://github.com/RicardoZengg/braid.git ~/.braid/repo
+node ~/.braid/repo/bin/braid.mjs install --host agy
+```
+
+_(On Windows PowerShell, clone anywhere such as `D:\CodeApp\workSpace\braid` and run `node bin/braid.mjs install --host agy` + `npm link`.)_
+
+### OpenAI Codex (`codex`)
+
+```bash
+codex plugin marketplace add https://github.com/RicardoZengg/braid
+codex plugin add braid@braid
+```
+
+### Claude Code (`claude`)
+
+```bash
+claude plugin marketplace add RicardoZengg/braid
+claude plugin install braid@braid
+```
+
+### Grok Build (`grok`)
+
+```bash
+grok plugin marketplace add RicardoZengg/braid
+grok plugin install braid@braid --trust
+```
+
+### Multi-Host CLI Installer & Uninstaller
+
+```bash
+# Preview installation plan across all 5 hosts without writing to disk
+braid install --host all --dry-run
+
+# Install specific host(s) (all | agy | codex | dsh | claude | grok)
+braid install --host agy
+
+# Uninstall managed host bundles (never deletes ~/.braid/config.json or trajectories)
+braid uninstall --host agy --dry-run
+braid uninstall --host agy
+```
+
+---
+
+## Quick Start
+
+```bash
+# 1. Verify discovered CLIs, CLI flag contracts, and local hygiene (zero tokens)
+braid doctor --check --offline
+
+# 2. Delegate a read-only code review in the background
+braid send --to codex --model sol --effort high --readonly \
+  --prompt "Review src/auth/ for race conditions and missing boundary checks."
+
+# 3. Isolate edits in a managed Git worktree with automatic verification
+braid send --to claude --worktree fix-auth --verify "npm test" \
+  --prompt "Implement single-flight token refresh and add regression tests."
+
+# 4. Hand off a finished review directly to another harness
+braid handoff <job-id> --to claude --prompt "Apply the P0 fixes from this review."
+
+# 5. Inspect 30-day usage & cost summary, or open the standalone Web Workbench
+braid usage --days 30
+braid ui
+```
+
+---
+
+<a id="braid-flow"></a>
+
+## `braid-flow` — Programmable Cross-Harness Workflows
+
+Place reusable `.mjs` workflows in `<workspace>/.braid/flows/<name>/flow.mjs` (or global `~/.braid/flows/`). Neighboring `.md`/`.txt` prompts can be imported directly as UTF-8 strings.
+
+| Primitive                       | Pattern              | Description                                                                                                                      |
+| :------------------------------ | :------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
+| **`agent(spec, opts)`**         | Chaining / Routing   | Stateless `Model × Harness` worker returning a resumable `Session` (`.continue()`, `.touches()`, `.diff`, JSON `schema` repair). |
+| **`synthesize(prompt, opts)`**  | Parallel Voting      | Fan out independent read-only analyses across multiple models and synthesize consensus.                                          |
+| **`orchestrate(prompt, opts)`** | Orchestrator-Workers | Let a `lead` agent dynamically spawn `0..N` workers and return a resumable `Session`.                                            |
+| **`refine(session, opts)`**     | Evaluator-Optimizer  | Evaluate diffs via an independent model or JS check and loop `.continue()` until passing or blocked.                             |
+| **`staged(spec)`**              | Persistent Pipeline  | Multi-stage DAG with checkpointing, crash recovery, and human approval gates (`braid flow approve` / `braid flow resume`).       |
+
+```js
+import { agent, synthesize, orchestrate, refine } from 'braid/flow';
+import specPrompt from './spec.md';
+
+const architect = agent('agy/gemini-4-carbon', { effort: 'high', readonly: true });
+const reviewer = agent('codex/gpt-6.2-sol', { effort: 'high', readonly: true });
+const lead = agent('agy/gemini-4-neon', { effort: 'high' });
+const coder = agent('claude/claude-sonnet-4-6', {
+  effort: 'high',
+  description: 'Scoped edits & tests.',
+});
+
+export default async ({ prompt }) => {
+  const plan = await synthesize(`${specPrompt}\n\n${prompt}`, {
+    agents: [architect, reviewer],
+    synthesizer: architect,
+    stage: 'plan',
+  });
+  let session = await orchestrate(plan.text, {
+    lead,
+    workers: { coder, architect },
+    stage: 'implement',
+  });
+  session = await refine(session, {
+    evaluator: reviewer,
+    criteria: 'Flag real bugs, security holes, and concurrency issues only.',
+    maxRounds: 2,
+    stage: 'review',
+  });
+  return session.blocked
+    ? session
+    : session.continue('Run tests and summarize changes.', { stage: 'verify' });
+};
+```
+
+---
+
+## CLI & MCP Reference
+
+| CLI Subcommand                       | MCP Tool (`braid_*`) | Purpose                                                                                             |
+| :----------------------------------- | :------------------- | :-------------------------------------------------------------------------------------------------- |
+| `braid send`                         | `braid_send`         | Launch async delegation (`--readonly`, `--worktree`, `--verify`, `--wait`)                          |
+| `braid ask`                          | `braid_ask`          | Fast foreground zero-tool Q&A                                                                       |
+| `braid continue`                     | `braid_continue`     | Resume a native target session (`--id` or `--last`)                                                 |
+| `braid handoff`                      | `braid_handoff`      | Structured cross-harness handoff preserving thread & parent context                                 |
+| `braid wait`                         | `braid_wait`         | Non-blocking wait / batch `WaitAll` (`0` done, `2` running, `3` error, `4` canceled, `5` attention) |
+| `braid observe`                      | `braid_observe`      | Bounded `<= 8 KiB` JSON activity snapshot (`phase`, `touched_files`)                                |
+| `braid result`                       | `braid_result`       | Read stored output (optional `--redact` secret masking)                                             |
+| `braid cancel` / `restart`           | `braid_cancel`       | Transitive process-tree cancellation or restart                                                     |
+| `braid flow`                         | `braid_flow`         | Run, list, trace, approve, or resume workflows                                                      |
+| `braid worktree`                     | —                    | List or safely clean up managed Git worktrees                                                       |
+| `braid usage` / `prune`              | —                    | 30-day usage/cost ledger and archive-safe retention cleanup                                         |
+| `braid doctor` / `config` / `models` | —                    | Zero-token `--help` contract checks, layered config, live model discovery                           |
+| `braid install` / `uninstall` / `ui` | —                    | Multi-host bundle setup (`--dry-run`), safe uninstall, standalone Workbench                         |
+
+---
+
+## Architecture
+
+![Braid async delegation lifecycle](assets/integration.svg)
+
+- **Layered Config**: Built-in defaults → `~/.braid/config.json` → `~/.braid/trajectories/<repo-hash>/config.json` → `<workspace>/.braid/config.json`.
+- **Out-of-Tree State**: All trajectories, event logs, diffs, and locks live under `~/.braid/trajectories/`, keeping your repository's `git status` clean.
+- **Hard Quality Gates**: Pure ESM `.mjs`, zero runtime dependencies, `<= 600` effective lines per module, `0` circular imports, verified offline on Ubuntu, macOS, and Windows CI. See [`AGENTS.md`](AGENTS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+---
+
+## Acknowledgements & License
+
+- **License**: [MIT](LICENSE) — Copyright © 2026 Keli Wen, Copyright © 2026 RicardoZeng.
+- **Origin & Inspiration**: Braid builds upon the MIT-licensed [`cospan`](https://github.com/keli-wen/cospan) project by Keli Wen, extended with a Claude-style multi-palette Workbench UI, hierarchical host parent-session tree, Needs You triage inbox, line-level Diff review, managed Git worktree isolation, structured cross-harness handoff, verification evidence tracking, 30-day usage ledger, secret redaction guardrails, staged persistent workflows, and full 5-host install/uninstall parity.

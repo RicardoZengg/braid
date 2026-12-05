@@ -1,0 +1,313 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { buildSpawnCommand, braidHomeDir } from './targets.mjs';
+import { PACKAGE_ROOT } from './installer-templates.mjs';
+import { syncDshClient } from './ui/sync-dsh-client.mjs';
+import { PACKAGE_VERSION } from './update-check.mjs';
+
+export const INSTALLABLE_HOSTS = ['agy', 'codex', 'dsh', 'claude', 'grok'];
+const REPO_URL = 'https://github.com/RicardoZengg/braid';
+const AUTHOR_URL = 'https://github.com/RicardoZengg';
+const KEYWORDS = (
+  'braid braid-flow workflows orchestration multi-agent coding-agent subagents code-review ' +
+  'mcp mcp-server agent-skills antigravity codex claude-code deepseek-harness grok ' +
+  'grok-build delegation'
+).split(' ');
+
+function writeJsonFile(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+}
+
+function runHostCli(binary, args, timeout = 20000) {
+  const spawnCmd = buildSpawnCommand(binary, args);
+  return spawnSync(spawnCmd.cmd, spawnCmd.args, {
+    encoding: 'utf8',
+    timeout,
+    windowsHide: true,
+    windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
+  });
+}
+
+export function installManifestPath() {
+  return path.join(braidHomeDir(), 'install-manifest.json');
+}
+
+export function readInstallManifest(manifestPath = installManifestPath()) {
+  try {
+    if (!fs.existsSync(manifestPath)) return { version: PACKAGE_VERSION, hosts: {} };
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.hosts) return parsed;
+  } catch {}
+  return { version: PACKAGE_VERSION, hosts: {} };
+}
+
+export function writeInstallManifest(manifest, manifestPath = installManifestPath()) {
+  const payload = {
+    version: PACKAGE_VERSION,
+    updatedAt: new Date().toISOString(),
+    hosts: manifest.hosts || {},
+  };
+  writeJsonFile(manifestPath, payload);
+  return manifestPath;
+}
+
+export function installForDshHost({
+  discovered = {},
+  dryRun = false,
+  registerWithDshCli = false,
+  packageRoot = PACKAGE_ROOT,
+} = {}) {
+  const dshDir = path.join(packageRoot, 'dsh');
+  const patchPath = path.join(dshDir, 'cordis.patch.yml');
+  const pkgPath = path.join(dshDir, 'package.json');
+  const clientPath = path.join(dshDir, 'client.js');
+  let synced = false;
+  if (!dryRun && path.resolve(packageRoot) === path.resolve(PACKAGE_ROOT)) {
+    try {
+      synced = Boolean(syncDshClient().changed);
+    } catch {}
+  }
+
+  const dshBin = discovered.dsh?.binary;
+  const registration = { attempted: false, ok: false, details: [] };
+  if (registerWithDshCli && dshBin && !dryRun) {
+    registration.attempted = true;
+    const res = runHostCli(dshBin, ['plugin', '--profile', 'desktop', 'add', packageRoot], 60000);
+    registration.ok = res.status === 0;
+    registration.details.push({
+      step: 'dsh_plugin_add',
+      status: res.status,
+      stdout: (res.stdout || '').trim(),
+      stderr: (res.stderr || '').trim(),
+    });
+  }
+
+  return {
+    host: 'dsh',
+    dryRun,
+    packageRoot,
+    files: [patchPath, pkgPath, clientPath],
+    synced,
+    registration,
+    installCommands: [
+      `dsh plugin --profile desktop add "${packageRoot}"`,
+      'dsh plugin --profile desktop add github:RicardoZengg/braid',
+    ],
+  };
+}
+
+export function installForClaudeHost({ dryRun = false, packageRoot = PACKAGE_ROOT } = {}) {
+  const dir = path.join(packageRoot, '.claude-plugin');
+  const pluginPath = path.join(dir, 'plugin.json');
+  const marketPath = path.join(dir, 'marketplace.json');
+  const desc =
+    'Unified orchestration across coding agents — connect Antigravity, OpenAI Codex, ' +
+    'Claude Code, DeepSeek Harness, and Grok Build via async delegation and programmable ' +
+    'cross-harness workflows (braid-flow).';
+  const plugin = {
+    name: 'braid',
+    version: PACKAGE_VERSION,
+    description: desc,
+    icon: 'assets/icon-512.png',
+    author: { name: 'RicardoZeng', url: AUTHOR_URL },
+    repository: REPO_URL,
+    license: 'MIT',
+    keywords: KEYWORDS,
+    mcpServers: {
+      braid: { command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/src/mcp/braid-mcp.mjs'] },
+    },
+  };
+  const market = {
+    name: 'braid',
+    owner: { name: 'RicardoZeng', url: AUTHOR_URL },
+    description: desc,
+    plugins: [
+      {
+        name: 'braid',
+        source: './',
+        description:
+          'Cross-harness async delegation and programmable workflows (braid-flow) connecting ' +
+          'Antigravity (agy), OpenAI Codex (codex), Claude Code (claude), DeepSeek Harness ' +
+          '(dsh), and Grok Build (grok).',
+        tags: KEYWORDS,
+      },
+    ],
+  };
+  if (!dryRun) {
+    writeJsonFile(pluginPath, plugin);
+    writeJsonFile(marketPath, market);
+  }
+  return {
+    host: 'claude',
+    dryRun,
+    pluginRoot: dir,
+    files: [pluginPath, marketPath],
+    installCommands: [
+      'claude plugin marketplace add RicardoZengg/braid',
+      'claude plugin install braid@braid',
+    ],
+  };
+}
+
+export function installForGrokHost({ dryRun = false, packageRoot = PACKAGE_ROOT } = {}) {
+  const dir = path.join(packageRoot, '.grok-plugin');
+  const pluginPath = path.join(dir, 'plugin.json');
+  const marketPath = path.join(dir, 'marketplace.json');
+  const desc =
+    'Unified orchestration across coding agents — connect Antigravity, OpenAI Codex, ' +
+    'Claude Code, DeepSeek Harness, and Grok Build via async delegation and programmable ' +
+    'cross-harness workflows (braid-flow).';
+  const plugin = {
+    name: 'braid',
+    version: PACKAGE_VERSION,
+    description: desc,
+    author: { name: 'RicardoZeng', url: AUTHOR_URL },
+    homepage: REPO_URL,
+    repository: REPO_URL,
+    license: 'MIT',
+    keywords: KEYWORDS,
+    mcpServers: {
+      braid: { command: 'node', args: ['${GROK_PLUGIN_ROOT}/src/mcp/braid-mcp.mjs'] },
+    },
+  };
+  const market = {
+    name: 'braid',
+    description: desc,
+    owner: { name: 'RicardoZeng', url: AUTHOR_URL },
+    plugins: [
+      {
+        name: 'braid',
+        source: { source: 'url', url: `${REPO_URL}.git` },
+        category: 'development',
+        description:
+          'Cross-harness async delegation and programmable workflows (braid-flow) connecting ' +
+          'Antigravity (agy), OpenAI Codex (codex), Claude Code (claude), DeepSeek Harness ' +
+          '(dsh), and Grok Build (grok).',
+        homepage: REPO_URL,
+        keywords: KEYWORDS,
+      },
+    ],
+  };
+  if (!dryRun) {
+    writeJsonFile(pluginPath, plugin);
+    writeJsonFile(marketPath, market);
+  }
+  return {
+    host: 'grok',
+    dryRun,
+    pluginRoot: dir,
+    files: [pluginPath, marketPath],
+    installCommands: [
+      'grok plugin marketplace add RicardoZengg/braid',
+      'grok plugin install braid@braid --trust',
+    ],
+  };
+}
+
+function uninstallAgy({ manifest, dryRun, agyPluginsRoot }) {
+  const defaultRoot =
+    agyPluginsRoot ||
+    process.env.BRAID_AGY_PLUGINS_DIR ||
+    path.join(os.homedir(), '.gemini', 'config', 'plugins');
+  const pluginDir = manifest.hosts?.agy?.pluginDir || path.join(defaultRoot, 'braid');
+  const existed = fs.existsSync(pluginDir);
+  if (existed && !dryRun) fs.rmSync(pluginDir, { recursive: true, force: true });
+  return { host: 'agy', dryRun, path: pluginDir, removed: existed };
+}
+
+function uninstallCodex({ manifest, dryRun, codexMarketplaceRoot, discovered, registerWithCli }) {
+  const defaultRoot =
+    codexMarketplaceRoot ||
+    process.env.BRAID_CODEX_MARKETPLACE_DIR ||
+    path.join(braidHomeDir(), 'codex-marketplace');
+  const marketRoot = manifest.hosts?.codex?.marketplaceRoot || defaultRoot;
+  const existed = fs.existsSync(marketRoot);
+  const cli = { attempted: false, ok: false };
+  const codexBin = discovered?.codex?.binary;
+  if (registerWithCli && codexBin && !dryRun) {
+    cli.attempted = true;
+    const pRm = runHostCli(codexBin, [
+      '--enable',
+      'plugins',
+      'plugin',
+      'remove',
+      'braid@braid-local',
+    ]);
+    const mRm = runHostCli(codexBin, [
+      '--enable',
+      'plugins',
+      'plugin',
+      'marketplace',
+      'remove',
+      'braid-local',
+    ]);
+    cli.ok = pRm.status === 0 || mRm.status === 0;
+  }
+  if (existed && !dryRun) fs.rmSync(marketRoot, { recursive: true, force: true });
+  return { host: 'codex', dryRun, path: marketRoot, removed: existed, cli };
+}
+
+function uninstallDsh({ dryRun, discovered, registerWithCli }) {
+  const dshBin = discovered?.dsh?.binary;
+  const cli = { attempted: false, ok: false };
+  if (registerWithCli && dshBin && !dryRun) {
+    cli.attempted = true;
+    const res = runHostCli(dshBin, ['plugin', '--profile', 'desktop', 'remove', 'braid'], 45000);
+    cli.ok = res.status === 0;
+  }
+  return {
+    host: 'dsh',
+    dryRun,
+    removed: cli.ok,
+    cli,
+    manualCommand: 'dsh plugin --profile desktop remove braid',
+  };
+}
+
+export function runUninstall({
+  host = 'all',
+  dryRun = false,
+  registerWithCli = true,
+  discovered = {},
+  agyPluginsRoot,
+  codexMarketplaceRoot,
+} = {}) {
+  const targetHosts = host === 'all' ? INSTALLABLE_HOSTS : [host];
+  const manifestPath = installManifestPath();
+  const manifest = readInstallManifest(manifestPath);
+  const results = [];
+
+  for (const h of targetHosts) {
+    if (h === 'agy') results.push(uninstallAgy({ manifest, dryRun, agyPluginsRoot }));
+    else if (h === 'codex') {
+      results.push(
+        uninstallCodex({ manifest, dryRun, codexMarketplaceRoot, discovered, registerWithCli })
+      );
+    } else if (h === 'dsh') {
+      results.push(uninstallDsh({ dryRun, discovered, registerWithCli }));
+    } else if (h === 'claude') {
+      results.push({
+        host: 'claude',
+        dryRun,
+        removed: false,
+        manualCommand: 'claude plugin uninstall braid@braid',
+      });
+    } else if (h === 'grok') {
+      results.push({
+        host: 'grok',
+        dryRun,
+        removed: false,
+        manualCommand: 'grok plugin remove braid',
+      });
+    }
+    if (!dryRun && manifest.hosts && manifest.hosts[h]) delete manifest.hosts[h];
+  }
+
+  if (!dryRun && fs.existsSync(manifestPath)) {
+    writeInstallManifest(manifest, manifestPath);
+  }
+  return { ok: true, host, dryRun, manifestPath, results };
+}

@@ -1,0 +1,624 @@
+function isNeedsYouThread(thread) {
+  if (!thread || thread.archived) return false;
+  const s = String(thread.status || '');
+  return Boolean(
+    thread.waiting_approval ||
+    thread.needs_attention ||
+    s === 'error' ||
+    s === 'crashed' ||
+    s === 'attention'
+  );
+}
+
+function threadMatchesFilter(thread, filter, query, sessionTitle) {
+  const status = String(thread.status || '');
+  if (
+    filter === 'running' &&
+    status !== 'running' &&
+    status !== 'queued' &&
+    !thread.waiting_approval
+  ) {
+    return false;
+  }
+  if (
+    filter === 'attention' &&
+    !thread.needs_attention &&
+    status !== 'error' &&
+    status !== 'crashed' &&
+    status !== 'attention'
+  ) {
+    return false;
+  }
+  if (filter === 'done' && status !== 'done' && status !== 'canceled') return false;
+  const q = String(query || '')
+    .trim()
+    .toLowerCase();
+  if (!q) return true;
+  const hay =
+    `${thread.head_job_id} ${thread.target} ${thread.model || ''} ${thread.prompt_preview || ''} ${sessionTitle || ''}`.toLowerCase();
+  return hay.includes(q);
+}
+
+function mountWorkbench(container, adapter) {
+  if (!container) throw new Error('BraidBoard.mountWorkbench requires a container element');
+  const host = adapter && adapter.host === 'dsh' ? 'dsh' : 'agy';
+  const initial = (adapter && adapter.getInitialState && adapter.getInitialState()) || {};
+
+  const st = {
+    destroyed: false,
+    lang: readSavedLang(),
+    palette: readSavedPalette(),
+    themeMode: readSavedThemeMode(),
+    nav: 'tasks',
+    sidebarCollapsed: false,
+    workspace: initial.workspaceLabel || '',
+    projectName: '',
+    jobs: [],
+    sessionTree: {
+      sessions: [],
+      stats: { total: 0, active: 0, archived: 0, running: 0, attention: 0 },
+    },
+    collapsedSessions: new Set(),
+    enabledAgents: defaultEnabledAgents(),
+    uiPrefs: { groupThreads: true, notifyOnFinish: false, soundOnFinish: 'off' },
+    selectedId: null,
+    filter: 'all',
+    query: '',
+    pollTimer: null,
+    inFlight: false,
+    queuedRefresh: false,
+  };
+
+  const t = () => I18N[st.lang] || I18N.en;
+
+  const root = el('div', 'braid-wb');
+  root.setAttribute('data-braid-host', host);
+  applyBraidAppearance(st.palette, st.themeMode, root);
+
+  const sidebar = el('aside', 'braid-wb-sidebar');
+  const stage = el('main', 'braid-wb-stage');
+  root.appendChild(sidebar);
+  root.appendChild(stage);
+
+  container.textContent = '';
+  container.appendChild(root);
+
+  let inspectorCtrl = null;
+  let settingsCtrl = null;
+  let searchInputRef = null;
+
+  function isVisible() {
+    if (st.destroyed) return false;
+    if (typeof document !== 'undefined' && document.hidden === true) return false;
+    return true;
+  }
+
+  function stopPoll() {
+    if (st.pollTimer) {
+      clearTimeout(st.pollTimer);
+      st.pollTimer = null;
+    }
+  }
+
+  function schedulePoll() {
+    stopPoll();
+    if (!isVisible()) return;
+    const hasRunning = st.jobs.some((j) => j.status === 'running');
+    st.pollTimer = setTimeout(
+      () => void refreshBoard(),
+      hasRunning ? RUNNING_POLL_MS : IDLE_POLL_MS
+    );
+  }
+
+  function toggleSidebar() {
+    st.sidebarCollapsed = !st.sidebarCollapsed;
+    if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
+    else sidebar.classList.remove('is-collapsed');
+    if (inspectorCtrl) inspectorCtrl.refresh();
+  }
+
+  function toggleQuickTheme() {
+    const next = st.themeMode === 'dark' ? 'light' : 'dark';
+    st.themeMode = next;
+    applyBraidAppearance(st.palette, st.themeMode, root);
+    if (adapter && adapter.patchSettings) void adapter.patchSettings({ ui: { theme: next } });
+    renderSidebar();
+  }
+
+  function selectJob(jobId) {
+    st.selectedId = jobId || null;
+    if (st.nav === 'settings') {
+      switchNav('tasks');
+      return;
+    }
+    renderSidebar();
+    if (inspectorCtrl) {
+      const job = st.jobs.find((j) => j.id === st.selectedId) || null;
+      inspectorCtrl.setJob(job);
+    }
+  }
+
+  function collectNeedsYouThreads() {
+    const out = [];
+    for (const sess of (st.sessionTree && st.sessionTree.sessions) || []) {
+      for (const th of sess.threads || []) {
+        if (isNeedsYouThread(th)) out.push(th);
+      }
+    }
+    out.sort((a, b) => String(b.latest_at || '').localeCompare(String(a.latest_at || '')));
+    return out;
+  }
+
+  function collectVisibleThreads() {
+    const isLedger = st.nav === 'ledger';
+    const isNeedsYou = st.nav === 'needs_you';
+    const tr = t();
+    const groups = [];
+    for (const sess of (st.sessionTree && st.sessionTree.sessions) || []) {
+      const sTitle = formatParentSessionTitle(sess, tr);
+      const threads = (sess.threads || []).filter((th) => {
+        if (isNeedsYou) {
+          if (!isNeedsYouThread(th)) return false;
+          return threadMatchesFilter(th, 'all', st.query, sTitle);
+        }
+        if (isLedger ? !th.archived : th.archived) return false;
+        return threadMatchesFilter(th, st.filter, st.query, sTitle);
+      });
+      if (threads.length > 0) groups.push({ sess, title: sTitle, threads });
+    }
+    return groups;
+  }
+
+  function renderSidebar() {
+    const tr = t();
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const keepFocus = Boolean(searchInputRef && activeEl === searchInputRef);
+    const stats = (st.sessionTree && st.sessionTree.stats) || { active: 0, archived: 0 };
+
+    if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
+    else sidebar.classList.remove('is-collapsed');
+    sidebar.textContent = '';
+
+    // 1. Brand header + sidebar collapse toggle
+    const head = el('div', 'braid-wb-sb-head');
+    const brand = el('div', 'braid-wb-brand');
+    brand.appendChild(svgNode(PIXEL_BRAID_SVG));
+    brand.appendChild(el('span', 'braid-wb-brand-word', 'Braid'));
+    head.appendChild(brand);
+
+    const colBtn = el('button', 'braid-ins-icon-btn');
+    colBtn.type = 'button';
+    colBtn.title = tr.wbToggleSidebarTip;
+    colBtn.appendChild(svgNode(SIDEBAR_LEFT_GLYPH_SVG));
+    colBtn.addEventListener('click', toggleSidebar);
+    head.appendChild(colBtn);
+    sidebar.appendChild(head);
+
+    // 2. Primary Claude-style nav list (Active / Needs You / Archive Ledger / Settings)
+    const needsYouCount = collectNeedsYouThreads().length;
+    const nav = el('nav', 'braid-wb-sb-nav');
+    const navDefs = [
+      { id: 'tasks', label: tr.wbNavActive, icon: WB_TASKS_GLYPH_SVG, count: stats.active },
+      {
+        id: 'needs_you',
+        label: tr.wbNavNeedsYou,
+        icon: WB_TASKS_GLYPH_SVG,
+        count: needsYouCount,
+        urgent: needsYouCount > 0,
+      },
+      { id: 'ledger', label: tr.wbNavLedger, icon: ARCHIVE_GLYPH_SVG, count: stats.archived },
+      { id: 'settings', label: tr.wbNavSettings, icon: SLIDERS_GLYPH_SVG, count: null },
+    ];
+    for (const item of navDefs) {
+      const btn = el(
+        'button',
+        `braid-wb-nav-item${st.nav === item.id ? ' is-active' : ''}${item.urgent ? ' is-urgent' : ''}`
+      );
+      btn.type = 'button';
+      btn.setAttribute('data-wb-nav', item.id);
+      const left = el('span', 'braid-wb-nav-left');
+      left.appendChild(svgNode(item.icon));
+      left.appendChild(el('span', '', item.label));
+      btn.appendChild(left);
+      if (item.count !== null && item.count > 0) {
+        btn.appendChild(
+          el('span', `braid-wb-nav-badge${item.urgent ? ' is-urgent' : ''}`, String(item.count))
+        );
+      }
+      btn.addEventListener('click', () => switchNav(item.id));
+      nav.appendChild(btn);
+    }
+    sidebar.appendChild(nav);
+
+    // 3. Search + filters + Parent Session Tree (visible in tasks & ledger)
+    if (st.nav !== 'settings') {
+      const searchWrap = el('div', 'braid-wb-search-wrap');
+      searchWrap.appendChild(svgNode(SEARCH_GLYPH_SVG));
+      const inp = el('input', 'braid-wb-search');
+      inp.type = 'search';
+      inp.value = st.query;
+      inp.placeholder = tr.wbSearchPlaceholder;
+      inp.addEventListener('input', (ev) => {
+        st.query = (ev && ev.target && ev.target.value) || '';
+        renderSidebar();
+      });
+      searchInputRef = inp;
+      searchWrap.appendChild(inp);
+      sidebar.appendChild(searchWrap);
+
+      const filters = el('div', 'braid-wb-filters');
+      const filterDefs = [
+        { id: 'all', label: tr.wbFilterAll },
+        { id: 'running', label: tr.wbFilterRunning },
+        { id: 'attention', label: tr.wbFilterAttention },
+        { id: 'done', label: tr.wbFilterDone },
+      ];
+      for (const f of filterDefs) {
+        const b = el(
+          'button',
+          `braid-wb-filter-pill${st.filter === f.id ? ' is-active' : ''}`,
+          f.label
+        );
+        b.type = 'button';
+        b.setAttribute('data-wb-filter', f.id);
+        b.addEventListener('click', () => {
+          st.filter = f.id;
+          renderSidebar();
+        });
+        filters.appendChild(b);
+      }
+      sidebar.appendChild(filters);
+
+      const treeHdr = el('div', 'braid-wb-tree-hdr');
+      const projLabel = st.projectName || projectShortName(st.workspace, tr.setProjShortFallback);
+      treeHdr.appendChild(el('span', 'braid-wb-tree-ws', `${tr.scopeWorkspace} · ${projLabel}`));
+      const refBtn = el('button', 'braid-ins-icon-btn', '↻');
+      refBtn.type = 'button';
+      refBtn.title = tr.refreshTip;
+      refBtn.addEventListener('click', () => void refreshBoard());
+      treeHdr.appendChild(refBtn);
+      sidebar.appendChild(treeHdr);
+
+      const scroll = el('div', 'braid-wb-list-scroll');
+      const groups = collectVisibleThreads();
+      if (groups.length === 0) {
+        scroll.appendChild(
+          el(
+            'div',
+            'braid-ins-muted',
+            st.nav === 'needs_you' ? tr.wbNeedsYouEmpty : tr.emptyWorkspaceTitle
+          )
+        );
+      } else {
+        for (const { sess, title, threads } of groups) {
+          const isOpen = !st.collapsedSessions.has(sess.key) || Boolean(st.query);
+          const sBox = el('div', `braid-tree-sess${sess.is_current ? ' is-current' : ''}`);
+          sBox.setAttribute('data-parent-session', sess.key);
+
+          const sHdr = el('button', 'braid-tree-sess-hdr');
+          sHdr.type = 'button';
+          sHdr.appendChild(el('span', 'braid-tree-chev', isOpen ? '▾' : '▸'));
+          const tSpan = el('span', 'braid-tree-sess-title', title);
+          tSpan.title = title;
+          sHdr.appendChild(tSpan);
+          if (sess.host && sess.host !== 'cli') {
+            sHdr.appendChild(
+              el('span', 'braid-tree-host-tag braid-mono', String(sess.host).toUpperCase())
+            );
+          }
+          sHdr.appendChild(el('span', 'braid-tree-sess-count', String(threads.length)));
+          sHdr.addEventListener('click', () => {
+            if (st.collapsedSessions.has(sess.key)) st.collapsedSessions.delete(sess.key);
+            else st.collapsedSessions.add(sess.key);
+            renderSidebar();
+          });
+          sBox.appendChild(sHdr);
+
+          if (isOpen) {
+            const kids = el('div', 'braid-tree-children');
+            for (const th of threads) {
+              const isSelected =
+                st.selectedId === th.head_job_id ||
+                (Array.isArray(th.turn_ids) && th.turn_ids.includes(st.selectedId));
+              const card = el('button', `braid-wb-card${isSelected ? ' is-selected' : ''}`);
+              card.type = 'button';
+              card.setAttribute('data-job-id', th.head_job_id);
+              const top = el('div', 'braid-wb-card-top');
+              const dotCls = th.waiting_approval
+                ? 'is-waiting'
+                : th.status === 'running' || th.status === 'queued'
+                  ? 'is-running'
+                  : th.status === 'done'
+                    ? 'is-done'
+                    : th.status === 'canceled'
+                      ? 'is-canceled'
+                      : 'is-error';
+              top.appendChild(el('span', `braid-wb-dot ${dotCls}`));
+              top.appendChild(
+                el('span', 'braid-wb-card-title', th.prompt_preview || th.head_job_id)
+              );
+              card.appendChild(top);
+
+              const meta = el('div', 'braid-wb-card-meta');
+              const mLeft = el('span', 'braid-wb-card-meta-left');
+              mLeft.appendChild(
+                el('span', '', `${th.target} · ${shortModelLabel(th.model, th.effort)}`)
+              );
+              if (th.turn_count > 1) {
+                mLeft.appendChild(el('span', 'braid-pill-tag', tr.threadBadge(th.turn_count)));
+              }
+              if (th.worktree_name) {
+                mLeft.appendChild(el('span', 'braid-pill-tag', `wt:${th.worktree_name}`));
+              }
+              if (th.worktree_status === 'missing') {
+                mLeft.appendChild(el('span', 'braid-pill-tag', tr.wtMissingBadge));
+              } else if (th.needs_cleanup) {
+                mLeft.appendChild(el('span', 'braid-pill-tag', tr.wtNeedsCleanup));
+              }
+              meta.appendChild(mLeft);
+              meta.appendChild(el('span', '', formatTimeTag(th.latest_at, tr)));
+              card.appendChild(meta);
+              card.addEventListener('click', () => selectJob(th.head_job_id));
+              kids.appendChild(card);
+            }
+            sBox.appendChild(kids);
+          }
+          scroll.appendChild(sBox);
+        }
+      }
+      sidebar.appendChild(scroll);
+      if (keepFocus) focusSafe(inp);
+    } else {
+      sidebar.appendChild(el('div', 'braid-wb-list-scroll'));
+    }
+
+    // 4. Quiet footer: Theme quick toggle + Language toggle
+    const foot = el('div', 'braid-wb-sb-foot');
+    const leftGroup = el('div', 'braid-wb-foot-group');
+    const themeBtn = el('button', 'braid-ins-icon-btn');
+    themeBtn.type = 'button';
+    themeBtn.title = st.themeMode === 'dark' ? tr.setThemeLight : tr.setThemeDark;
+    themeBtn.setAttribute('data-action', 'toggle-theme');
+    themeBtn.appendChild(svgNode(st.themeMode === 'dark' ? SUN_GLYPH_SVG : MOON_GLYPH_SVG));
+    themeBtn.addEventListener('click', toggleQuickTheme);
+    leftGroup.appendChild(themeBtn);
+    foot.appendChild(leftGroup);
+
+    const langBtn = el('button', 'braid-wb-lang-btn', st.lang === 'zh' ? '中/EN' : 'EN/中');
+    langBtn.type = 'button';
+    langBtn.addEventListener('click', () => {
+      st.lang = st.lang === 'zh' ? 'en' : 'zh';
+      try {
+        localStorage.setItem(LANG_STORAGE_KEY, st.lang);
+      } catch {}
+      renderSidebar();
+      if (inspectorCtrl) inspectorCtrl.refresh();
+      if (settingsCtrl) switchNav('settings');
+    });
+    foot.appendChild(langBtn);
+    sidebar.appendChild(foot);
+  }
+
+  function switchNav(next) {
+    st.nav =
+      next === 'settings'
+        ? 'settings'
+        : next === 'ledger'
+          ? 'ledger'
+          : next === 'needs_you'
+            ? 'needs_you'
+            : 'tasks';
+    if (inspectorCtrl) {
+      inspectorCtrl.destroy();
+      inspectorCtrl = null;
+    }
+    if (settingsCtrl) {
+      settingsCtrl.destroy();
+      settingsCtrl = null;
+    }
+    stage.textContent = '';
+    if (st.nav === 'settings') stage.classList.add('is-scroll');
+    else stage.classList.remove('is-scroll');
+    renderSidebar();
+    if (st.nav !== 'settings') {
+      inspectorCtrl = createInspectorController(stage, {
+        adapter,
+        getLang: () => st.lang,
+        getEnabledAgents: () => st.enabledAgents,
+        getParentTitle: (job) => findParentSessionTitleForJob(st.sessionTree, job, t()),
+        getSidebarCollapsed: () => st.sidebarCollapsed,
+        onToggleSidebar: toggleSidebar,
+        onSelectJobId: (id) => selectJob(id),
+        onDeleted: () => {
+          st.selectedId = null;
+          void refreshBoard();
+        },
+        onChanged: (nextJobId) => {
+          if (typeof nextJobId === 'string' && nextJobId) st.selectedId = nextJobId;
+          void refreshBoard();
+        },
+      });
+      const visible = collectVisibleThreads();
+      const firstId =
+        visible[0] && visible[0].threads[0] ? visible[0].threads[0].head_job_id : null;
+      const selectedJob =
+        st.jobs.find(
+          (j) =>
+            j.id === st.selectedId &&
+            (st.nav === 'ledger' ? Boolean(j.archived_at) : !j.archived_at)
+        ) ||
+        (firstId ? st.jobs.find((j) => j.id === firstId) : null) ||
+        null;
+      st.selectedId = selectedJob ? selectedJob.id : null;
+      renderSidebar();
+      inspectorCtrl.setJob(selectedJob);
+    } else {
+      settingsCtrl = mountSettings(stage, adapter, {
+        initialEnabledAgents: st.enabledAgents,
+        onSettingsChanged: (res) => {
+          if (res && res.enabled_agents) {
+            st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);
+          }
+          if (res && res.config && res.config.ui) {
+            st.uiPrefs = Object.assign({}, st.uiPrefs, res.config.ui);
+            if (res.config.ui.palette) st.palette = res.config.ui.palette;
+            if (res.config.ui.theme) st.themeMode = res.config.ui.theme;
+            applyBraidAppearance(st.palette, st.themeMode, root);
+          }
+          void refreshBoard();
+        },
+      });
+    }
+  }
+
+  async function refreshBoard() {
+    if (st.destroyed || !adapter || !adapter.fetchBoard) return;
+    if (st.inFlight) {
+      st.queuedRefresh = true;
+      return;
+    }
+    st.inFlight = true;
+    try {
+      const prevStatuses = new Map(st.jobs.map((j) => [j.id, j.status]));
+      const board = await adapter.fetchBoard({ scope: 'workspace' });
+      if (st.destroyed) return;
+      st.jobs = Array.isArray(board && board.jobs) ? board.jobs : [];
+      st.workspace = (board && board.workspace) || st.workspace;
+      if (board && board.project && board.project.name) st.projectName = board.project.name;
+      st.sessionTree = resolveSessionTree(board, st.jobs);
+      if (board && board.enabled_agents && typeof board.enabled_agents === 'object') {
+        st.enabledAgents = Object.assign(defaultEnabledAgents(), board.enabled_agents);
+      }
+      const trNow = t();
+      for (const job of st.jobs) {
+        if (prevStatuses.get(job.id) === 'running' && job.status !== 'running') {
+          notifyBraidJobFinished(job, st.uiPrefs, trNow);
+        }
+      }
+      if (!st.selectedId || !st.jobs.some((j) => j.id === st.selectedId)) {
+        const vis = collectVisibleThreads();
+        st.selectedId =
+          vis[0] && vis[0].threads[0]
+            ? vis[0].threads[0].head_job_id
+            : st.jobs[0]
+              ? st.jobs[0].id
+              : null;
+      }
+      renderSidebar();
+      if (st.nav !== 'settings' && inspectorCtrl) {
+        const cur = st.jobs.find((j) => j.id === st.selectedId) || null;
+        inspectorCtrl.setJob(cur);
+      }
+    } finally {
+      st.inFlight = false;
+      if (!st.destroyed && st.queuedRefresh) {
+        st.queuedRefresh = false;
+        void refreshBoard();
+      } else {
+        st.queuedRefresh = false;
+        schedulePoll();
+      }
+    }
+  }
+
+  function onKeyDown(ev) {
+    if (st.destroyed || !ev) return;
+    if (ev.key === 'Escape' && inspectorCtrl) {
+      inspectorCtrl.closeAside();
+      return;
+    }
+    if (st.nav === 'settings') return;
+    const tag = ev.target && ev.target.tagName ? String(ev.target.tagName).toLowerCase() : '';
+    const typing = tag === 'input' || tag === 'textarea';
+    if (ev.key === '/' && !typing && searchInputRef) {
+      ev.preventDefault?.();
+      focusSafe(searchInputRef);
+      return;
+    }
+    if (ev.key === 'a' && !typing && !ev.ctrlKey && !ev.metaKey) {
+      const waiting = collectNeedsYouThreads();
+      if (waiting.length > 0) {
+        ev.preventDefault?.();
+        const curIdx = waiting.findIndex((th) => th.head_job_id === st.selectedId);
+        const target = waiting[(curIdx + 1) % waiting.length];
+        if (st.nav !== 'needs_you') switchNav('needs_you');
+        selectJob(target.head_job_id);
+      }
+      return;
+    }
+    if (
+      (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'j' || ev.key === 'k') &&
+      !typing
+    ) {
+      const flat = [];
+      for (const g of collectVisibleThreads())
+        for (const th of g.threads) flat.push(th.head_job_id);
+      if (flat.length === 0) return;
+      const idx = flat.indexOf(st.selectedId);
+      const isDown = ev.key === 'ArrowDown' || ev.key === 'j';
+      const nextIdx = isDown
+        ? Math.min(flat.length - 1, idx + 1)
+        : Math.max(0, idx <= 0 ? 0 : idx - 1);
+      selectJob(flat[nextIdx]);
+    }
+  }
+
+  function onVis() {
+    if (!isVisible()) stopPoll();
+    else void refreshBoard();
+  }
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVis);
+    document.addEventListener('keydown', onKeyDown);
+  }
+
+  const unsub =
+    adapter && typeof adapter.subscribe === 'function'
+      ? adapter.subscribe((patch) => {
+          if (patch && patch.workspaceLabel) st.workspace = patch.workspaceLabel;
+          void refreshBoard();
+        })
+      : null;
+
+  const unsubEvents =
+    adapter && typeof adapter.subscribeEvents === 'function'
+      ? adapter.subscribeEvents(() => {
+          if (!st.destroyed && isVisible()) void refreshBoard();
+        })
+      : null;
+
+  switchNav('tasks');
+  if (adapter && typeof adapter.getSettings === 'function') {
+    void adapter
+      .getSettings({ includeTargets: false })
+      .then((res) => {
+        if (!st.destroyed && res && res.ok && res.config && res.config.ui) {
+          st.uiPrefs = Object.assign({}, st.uiPrefs, res.config.ui);
+          if (res.config.ui.palette) st.palette = res.config.ui.palette;
+          if (res.config.ui.theme) st.themeMode = res.config.ui.theme;
+          applyBraidAppearance(st.palette, st.themeMode, root);
+        }
+      })
+      .catch(() => {});
+  }
+  void refreshBoard();
+
+  return {
+    refresh: () => void refreshBoard(),
+    setNav: (navName) => switchNav(navName),
+    destroy() {
+      st.destroyed = true;
+      stopPoll();
+      if (unsub) unsub();
+      if (unsubEvents) unsubEvents();
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVis);
+        document.removeEventListener('keydown', onKeyDown);
+      }
+      if (inspectorCtrl) inspectorCtrl.destroy();
+      if (settingsCtrl) settingsCtrl.destroy();
+      container.textContent = '';
+    },
+  };
+}

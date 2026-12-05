@@ -1,0 +1,32 @@
+name: Target Harness or Model Mapping (Add / Update / Retire)
+description: Request support for a new CLI harness, or add/repoint/retire a model shortcut or default.
+title: 'drivers(<target>): '
+labels: ['feature', 'drivers']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template to request a new target CLI driver (e.g. Gemini CLI, OpenCode, Pi) or to add, repoint, or retire a model shortcut / default for an existing driver (`agy`, `codex`, `claude`, `dsh`). When implementing a model change, follow [`CONTRIBUTING.md` (§5 Model Update & Retire Checklist)](../../CONTRIBUTING.md#5-model-update--retire-checklist).
+
+  - type: input
+    id: target
+    attributes:
+      label: Target CLI or Model Name
+      placeholder: e.g. `opencode` CLI, or `gemini-4.1-neon` / `gpt-6.0-astra`
+    validations:
+      required: true
+
+  - type: textarea
+    id: cli_contract
+    attributes:
+      label: Upstream CLI Invocation & Headless Contract
+      description: For new harnesses, share `--help` output or exact flags for non-interactive prompt input, JSON/NDJSON streaming, session resume, and read-only/sandbox mode. For new models, share the exact upstream `--model` and effort flag/suffix format.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Expected shortcuts, defaults, or edge cases
+      description: Desired shortcut alias (if any), effort tiers (`low`/`medium`/`high`/`xhigh`/`max`), and any platform quirks (macOS/Linux/Windows).

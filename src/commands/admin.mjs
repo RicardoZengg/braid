@@ -1,0 +1,449 @@
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { checkAllInstalledContracts } from '../contract-check.mjs';
+import { inspectLocalHygiene } from '../doctor-hygiene.mjs';
+import { getDriver, listActiveTargetIds } from '../drivers/index.mjs';
+import { INSTALLABLE_HOSTS, runInstall, runUninstall } from '../installer.mjs';
+import { excerpt } from '../observation.mjs';
+import {
+  buildSpawnCommand,
+  braidHomeDir,
+  discoverAllTargets,
+  globalConfigFilePath,
+  loadEffectiveConfig,
+  resolveEffectivePermissions,
+  setGlobalConfigValue,
+  trajectoryConfigFilePath,
+  workspaceTrajectoryDir,
+  writeConfigTemplate,
+} from '../targets.mjs';
+import { discoverAllModels, MODEL_TARGETS } from '../model-catalog.mjs';
+import { die } from '../cli-args.mjs';
+import { repoRoot } from '../job-store.mjs';
+import {
+  checkForUpdate,
+  detectStaleConfigOverrides,
+  formatUpdateStatusLine,
+} from '../update-check.mjs';
+
+function pingTarget(targetId, binary, config) {
+  const driver = getDriver(targetId);
+  const resolvedCfg = driver.resolveConfig({ kind: 'ask', config });
+  const workspace = repoRoot();
+  const permissions = resolveEffectivePermissions(config, targetId);
+  const inv = driver.buildInvocation({
+    kind: 'ask',
+    prompt: 'Reply with the exact word OK and nothing else.',
+    model: resolvedCfg.model,
+    effort: resolvedCfg.effort,
+    timeout: '45s',
+    workspace,
+    readonly: true,
+    permissions,
+  });
+  const spawnCmd = buildSpawnCommand(binary, inv.args);
+  const t0 = Date.now();
+  return new Promise((resolve) => {
+    const child = spawn(spawnCmd.cmd, spawnCmd.args, {
+      cwd: inv.cwd || workspace,
+      windowsHide: true,
+      windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
+      stdio: [inv.stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+      resolve({ ok: false, latency_ms: Date.now() - t0, error: 'ping timed out after 45s' });
+    }, 45000);
+    if (inv.stdinText !== null && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(inv.stdinText, 'utf8');
+    }
+    child.stdout.on('data', (c) => {
+      stdout += c.toString('utf8');
+    });
+    child.stderr.on('data', (c) => {
+      stderr += c.toString('utf8');
+    });
+    child.once('error', (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, latency_ms: Date.now() - t0, error: err.message });
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      try {
+        const out = driver.parseForegroundOutput({ stdout, stderr, exitCode: code ?? 1 });
+        resolve({
+          ok: true,
+          latency_ms: Date.now() - t0,
+          model: resolvedCfg.model,
+          reply: excerpt((out.response || '').trim(), 80).text,
+        });
+      } catch (err) {
+        resolve({ ok: false, latency_ms: Date.now() - t0, error: excerpt(err.message, 240).text });
+      }
+    });
+  });
+}
+
+function formatTargetStatusLabel(info) {
+  if (!info.installed) return 'NOT FOUND';
+  return info.driverReady ? 'READY' : 'DETECTED (Phase 2)';
+}
+
+function formatContractLine(c) {
+  if (c.ok) return `OK (${c.verified_flags} flags across ${c.probes_checked} --help probe(s))`;
+  return c.error ? `FAILED (${c.error})` : `DRIFT (missing: ${c.missing_flags.join(', ')})`;
+}
+
+function printDoctorTargetBlock(id, info, contractReport, pingReport) {
+  const statusLabel = formatTargetStatusLabel(info);
+  const versionSuffix = info.version ? ` (${info.version})` : '';
+  process.stdout.write(
+    `  ${id.padEnd(8)} ${statusLabel.padEnd(20)} ${info.binary || '-'}${versionSuffix}\n`
+  );
+  if (contractReport)
+    process.stdout.write(`           contract: ${formatContractLine(contractReport)}\n`);
+  if (pingReport) {
+    const model = pingReport.model || 'default';
+    const msg = pingReport.ok
+      ? `OK in ${pingReport.latency_ms}ms [${model}] -> "${pingReport.reply}"`
+      : `FAILED (${pingReport.error})`;
+    process.stdout.write(`           ping: ${msg}\n`);
+  }
+}
+
+function printStaleOverridesWarning(staleOverrides) {
+  if (!staleOverrides?.length) return;
+  process.stdout.write(
+    '\nWarning: global/repo config pins legacy model defaults that override newer built-ins:\n'
+  );
+  for (const item of staleOverrides) {
+    process.stdout.write(
+      `  - ${item.key} = ${JSON.stringify(item.current_value)} ` +
+        `(builtin: ${JSON.stringify(item.builtin_value)}; from ${item.source})\n`
+    );
+  }
+  process.stdout.write(
+    '  Reset global config to sparse `{}` with: braid config --init --global --force\n'
+  );
+}
+
+export async function cmdDoctor(opts) {
+  const discovered = discoverAllTargets();
+  const { config, overrides } = loadEffectiveConfig({
+    workspaceRoot: repoRoot(),
+    explicitConfigPath: opts.config,
+  });
+  const staleOverrides = detectStaleConfigOverrides(overrides);
+  const contractCheck = opts.check ? checkAllInstalledContracts(discovered) : null;
+  if (contractCheck && !contractCheck.allOk) process.exitCode = 1;
+
+  const updateInfo = await checkForUpdate({ offline: Boolean(opts.offline), config });
+  const hygiene = inspectLocalHygiene(repoRoot());
+  const pings = {};
+  if (opts.ping) {
+    const active = listActiveTargetIds().filter((id) => discovered[id]?.installed);
+    await Promise.all(
+      active.map(async (id) => {
+        pings[id] = await pingTarget(id, discovered[id].binary, config);
+      })
+    );
+  }
+  if (opts.json) {
+    const out = {
+      targets: discovered,
+      update: updateInfo,
+      hygiene,
+      stale_overrides: staleOverrides,
+      ...(contractCheck
+        ? { contracts_ok: contractCheck.allOk, contracts: contractCheck.contracts }
+        : {}),
+      ...(opts.ping ? { pings } : {}),
+    };
+    process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+    return;
+  }
+
+  process.stdout.write('braid doctor — Target Harness Inventory\n\n');
+  for (const [id, info] of Object.entries(discovered)) {
+    printDoctorTargetBlock(id, info, contractCheck?.contracts?.[id], pings[id]);
+  }
+  process.stdout.write(`\n  update   ${formatUpdateStatusLine(updateInfo)}\n`);
+  const kb = (hygiene.trajectory_bytes / 1024).toFixed(1);
+  process.stdout.write(
+    `  hygiene  jobs=${hygiene.jobs.total} (running=${hygiene.jobs.running}, ` +
+      `crashed=${hygiene.jobs.crashed}, archived=${hygiene.jobs.archived}) ` +
+      `worktrees=${hygiene.managed_worktrees.total} ` +
+      `lock=${hygiene.state_lock.stale ? 'STALE' : 'ok'} storage=${kb}KB\n`
+  );
+  printStaleOverridesWarning(staleOverrides);
+}
+
+function resolveInitConfigPath(opts, root) {
+  const scopes = [opts.global, opts.workspace, opts.trajectory].filter(Boolean);
+  if (scopes.length > 1) {
+    die('cannot combine `--global`, `--workspace`, and `--trajectory` in `braid config --init`');
+  }
+  if (opts.workspace) return path.join(root, '.braid', 'config.json');
+  if (opts.trajectory) return trajectoryConfigFilePath(root);
+  return globalConfigFilePath();
+}
+
+function printConfigOverridesSummary(overrides) {
+  const entries = Object.entries(overrides || {});
+  if (!entries.length) {
+    process.stdout.write('active overrides:  none (all effective values from builtin)\n');
+    return;
+  }
+  process.stdout.write('active overrides:\n');
+  for (const [key, info] of entries) {
+    process.stdout.write(
+      `  - ${key} = ${JSON.stringify(info.value)} (${info.scope}: ${info.source})\n`
+    );
+  }
+}
+
+export function cmdModels(opts) {
+  const requested = opts.to ? [String(opts.to).trim().toLowerCase()] : undefined;
+  if (requested && !MODEL_TARGETS.includes(requested[0])) {
+    die(`unknown target "${opts.to}"; expected ${MODEL_TARGETS.join(', ')}`);
+  }
+  const result = discoverAllModels({ targets: requested, refresh: Boolean(opts.refresh) });
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    return;
+  }
+  for (const targetId of requested || MODEL_TARGETS) {
+    const info = result.targets[targetId];
+    if (!info) continue;
+    if (!info.models.length) {
+      const why = info.error || info.warning || 'no models discovered';
+      process.stdout.write(`${targetId}: unavailable (${why})\n`);
+      continue;
+    }
+    const cached = info.cached ? ', cached' : '';
+    process.stdout.write(`${targetId} (${info.source}${cached})\n`);
+    for (const model of info.models) {
+      const label = model.label && model.label !== model.id ? `  ${model.label}` : '';
+      const efforts = model.efforts.length ? `  [${model.efforts.join('|')}]` : '';
+      process.stdout.write(`  - ${model.id}${label}${efforts}\n`);
+    }
+  }
+}
+
+export function cmdConfig(opts) {
+  const root = repoRoot();
+  if (opts._[0] === 'set') {
+    const assignments = opts._.slice(1);
+    if (!assignments.length) {
+      die('config set needs <group>.<target>.<key>=<value>');
+    }
+    const applied = [];
+    for (const assignment of assignments) {
+      try {
+        applied.push(setGlobalConfigValue(assignment));
+      } catch (err) {
+        die(err.message);
+      }
+    }
+    if (opts.json) {
+      process.stdout.write(JSON.stringify({ ok: true, applied }, null, 2) + '\n');
+      return;
+    }
+    for (const entry of applied) {
+      const shown = entry.value === null ? '(deleted)' : entry.value;
+      process.stdout.write(
+        `${entry.group}.${entry.target}.${entry.key} = ${shown}  -> ${entry.path}\n`
+      );
+    }
+    return;
+  }
+  if (opts.init) {
+    const targetFile = resolveInitConfigPath(opts, root);
+    if (fs.existsSync(targetFile) && !opts.force) {
+      die(`config file already exists at ${targetFile} (pass --force to overwrite)`);
+    }
+    writeConfigTemplate(targetFile);
+    if (opts.json) {
+      process.stdout.write(JSON.stringify({ initialized: targetFile }, null, 2) + '\n');
+    } else {
+      process.stdout.write(`Initialized sparse braid config -> ${targetFile}\n`);
+    }
+    return;
+  }
+
+  const { config, loadedFiles, sources, overrides } = loadEffectiveConfig({
+    workspaceRoot: root,
+    explicitConfigPath: opts.config,
+  });
+  const staleOverrides = detectStaleConfigOverrides(overrides);
+  const payload = {
+    home_dir: braidHomeDir(),
+    trajectory_dir: workspaceTrajectoryDir(root),
+    loaded_files: loadedFiles,
+    sources,
+    overrides,
+    stale_overrides: staleOverrides,
+    effective_config: config,
+  };
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
+    return;
+  }
+  process.stdout.write(`braid home:       ${payload.home_dir}\n`);
+  process.stdout.write(`trajectory dir:    ${payload.trajectory_dir}\n`);
+  const loadedLabel = loadedFiles.length ? loadedFiles.join(' -> ') : '(built-in defaults only)';
+  process.stdout.write(`loaded configs:    ${loadedLabel}\n`);
+  printConfigOverridesSummary(overrides);
+  printStaleOverridesWarning(staleOverrides);
+  process.stdout.write(
+    'init / reset:      braid config --init [--global | --workspace | --trajectory] --force\n\n'
+  );
+  process.stdout.write(JSON.stringify(config, null, 2) + '\n');
+}
+
+function formatCodexRegistrationStatus(reg) {
+  if (!reg.attempted) return 'skipped';
+  return reg.ok ? 'OK' : 'WARN (see --json)';
+}
+
+function printInstallHostResult(r, prefix) {
+  if (r.host === 'agy') {
+    process.stdout.write(
+      `${prefix}Antigravity host bundle -> ${r.pluginDir}\n` + `  skills: ${r.skills.join(', ')}\n`
+    );
+  } else if (r.host === 'codex') {
+    const regStatus = formatCodexRegistrationStatus(r.registration);
+    process.stdout.write(
+      `${prefix}Codex host bundle -> ${r.packageRoot} (marketplace: ${r.marketplaceRoot})\n` +
+        `  skills: ${r.skills.join(', ')}\n` +
+        `  codex plugin registration: ${regStatus}\n`
+    );
+  } else if (r.host === 'dsh') {
+    const regStatus = formatCodexRegistrationStatus(r.registration);
+    process.stdout.write(
+      `${prefix}DeepSeek Harness bundle -> ${r.packageRoot}\n` +
+        `  dsh plugin registration: ${regStatus}\n` +
+        `  install command: ${r.installCommands[1]}\n`
+    );
+  } else if (r.host === 'claude' || r.host === 'grok') {
+    process.stdout.write(
+      `${prefix}${r.host} plugin manifests -> ${r.pluginRoot}\n` +
+        `  install: ${r.installCommands.join(' && ')}\n`
+    );
+  }
+}
+
+export function cmdInstall(opts) {
+  const host = (opts.host || 'all').toLowerCase();
+  const valid = ['all', ...INSTALLABLE_HOSTS];
+  if (!valid.includes(host)) {
+    die(`invalid --host "${opts.host}" (expected ${valid.join('|')})`);
+  }
+  const dryRun = Boolean(opts.dryRun);
+  const outcome = runInstall({
+    host,
+    force: Boolean(opts.force),
+    dryRun,
+    registerWithCodexCli: !opts.noCodexCli,
+  });
+
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(outcome, null, 2) + '\n');
+    return;
+  }
+
+  const prefix = dryRun ? '[dry-run] Would install ' : 'Installed ';
+  if (outcome.configFile) {
+    const verb = dryRun ? '[dry-run] Config' : outcome.configFile.created ? 'Created' : 'Verified';
+    process.stdout.write(`${verb} global config -> ${outcome.configFile.path}\n`);
+  }
+  process.stdout.write(
+    `${dryRun ? '[dry-run] Would pin' : 'Pinned'} discovered target binaries -> ` +
+      `${outcome.targetsPath}\n`
+  );
+  for (const r of outcome.results) printInstallHostResult(r, prefix);
+  if (!dryRun) {
+    const { overrides } = loadEffectiveConfig({ workspaceRoot: repoRoot() });
+    printStaleOverridesWarning(detectStaleConfigOverrides(overrides));
+  }
+}
+
+export function cmdUninstall(opts) {
+  const host = (opts.host || 'all').toLowerCase();
+  const valid = ['all', ...INSTALLABLE_HOSTS];
+  if (!valid.includes(host)) {
+    die(`invalid --host "${opts.host}" (expected ${valid.join('|')})`);
+  }
+  const dryRun = Boolean(opts.dryRun);
+  const outcome = runUninstall({
+    host,
+    dryRun,
+    registerWithCli: !opts.noCodexCli,
+    discovered: discoverAllTargets(),
+  });
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(outcome, null, 2) + '\n');
+    return;
+  }
+  const tag = dryRun ? '[dry-run] ' : '';
+  for (const r of outcome.results) {
+    if (r.path) {
+      const state = r.removed ? (dryRun ? 'would remove' : 'removed') : 'not installed';
+      process.stdout.write(`${tag}${r.host}: ${state} (${r.path})\n`);
+    } else if (r.manualCommand) {
+      const state = r.removed ? 'removed via CLI' : `run \`${r.manualCommand}\``;
+      process.stdout.write(`${tag}${r.host}: ${state}\n`);
+    }
+  }
+}
+
+function openBrowserUrl(targetUrl) {
+  try {
+    const cmd =
+      process.platform === 'win32'
+        ? 'explorer.exe'
+        : process.platform === 'darwin'
+          ? 'open'
+          : 'xdg-open';
+    const child = spawn(cmd, [targetUrl], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', () => {});
+    child.unref();
+  } catch {}
+}
+
+export async function cmdUi(opts) {
+  const { startSidecarServer } = await import('../sidecar/server.mjs');
+  const rawPort = opts.port !== undefined ? Number(opts.port) : 0;
+  if (!Number.isInteger(rawPort) || rawPort < 0 || rawPort > 65535) {
+    die(`invalid --port "${opts.port}" (expected 0..65535)`);
+  }
+  const workspace = repoRoot();
+  const token = randomBytes(16).toString('hex');
+  const started = await startSidecarServer({
+    port: rawPort,
+    token,
+    workspaceFallback: workspace,
+    quiet: true,
+    strictReadAuth: true,
+  });
+  const q = new URLSearchParams({ view: 'sidebar', token, workspace });
+  const uiUrl = `${started.url}/?${q.toString()}`;
+  if (opts.json) {
+    process.stdout.write(JSON.stringify({ ok: true, url: uiUrl, port: started.port }) + '\n');
+  } else {
+    process.stdout.write(`Braid workbench running -> ${uiUrl}\nPress Ctrl+C to stop.\n`);
+  }
+  if (!opts.noOpen) openBrowserUrl(uiUrl);
+  await new Promise((resolve) => {
+    const stop = () => void started.close().finally(resolve);
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+  });
+}

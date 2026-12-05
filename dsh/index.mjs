@@ -1,0 +1,373 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { callTool, TOOLS } from '../src/mcp/tools.mjs';
+import { CONFIGURABLE_AGENT_IDS, isAgentEnabled, loadEffectiveConfig } from '../src/config.mjs';
+import { executeControlAction, GLOBAL_CONTROL_ACTIONS } from '../src/control-actions.mjs';
+import { hasTrajectoryById, resolveTrajectoryWorkspaceById } from '../src/job-manage.mjs';
+
+const DSH_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(DSH_DIR, '..');
+const BRAID_BIN = path.join(REPO_ROOT, 'bin', 'braid.mjs');
+const SKILLS_ROOT = path.join(REPO_ROOT, 'skills');
+const PROVIDER_NAME = 'braid';
+const BUNDLED_SKILL_RANK = 600;
+
+export const name = 'braid';
+
+function parseSkillMarkdown(raw, fallbackName) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/u.exec(raw);
+  if (!match) {
+    return { name: fallbackName, description: `Braid skill (${fallbackName})`, body: raw };
+  }
+  const [, frontmatter, body] = match;
+  const descMatch = /^description:\s*(.+)$/mu.exec(frontmatter);
+  const userInvocable = !/^user-invocable:\s*false\s*$/mu.test(frontmatter);
+  return {
+    name: fallbackName,
+    description: descMatch
+      ? descMatch[1].trim().replace(/^["']|["']$/gu, '')
+      : `Braid skill (${fallbackName})`,
+    userInvocable,
+    body,
+  };
+}
+
+function normalizeSkillPath(p) {
+  return String(p || '').replaceAll('\\', '/');
+}
+
+function hydrateSkillBody(body, skillDir) {
+  return body
+    .replaceAll('<skill-dir>', normalizeSkillPath(skillDir))
+    .replaceAll('<plugin-root>', normalizeSkillPath(REPO_ROOT));
+}
+
+const AGENT_ID_SET = new Set(CONFIGURABLE_AGENT_IDS);
+
+function readGlobalConfigSafe() {
+  try {
+    return loadEffectiveConfig().config;
+  } catch {
+    return null;
+  }
+}
+
+function skillTargetId(entryName) {
+  const bare = entryName.startsWith('braid-') ? entryName.slice('braid-'.length) : entryName;
+  return AGENT_ID_SET.has(bare) ? bare : null;
+}
+
+function loadSkillCandidates() {
+  if (!fs.existsSync(SKILLS_ROOT)) return [];
+  const cfg = readGlobalConfigSafe();
+  const candidates = [];
+  for (const entry of fs.readdirSync(SKILLS_ROOT, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const targetId = skillTargetId(entry.name);
+    if (targetId && !isAgentEnabled(cfg, targetId)) continue;
+    const skillDir = path.join(SKILLS_ROOT, entry.name);
+    const skillFile = path.join(skillDir, 'SKILL.md');
+    if (!fs.existsSync(skillFile)) continue;
+    try {
+      const raw = fs.readFileSync(skillFile, 'utf8');
+      const exposedName = entry.name.startsWith('braid-') ? entry.name : `braid-${entry.name}`;
+      const parsed = parseSkillMarkdown(raw, exposedName);
+      candidates.push({
+        name: parsed.name,
+        description: parsed.description,
+        invocation: {
+          modelInvocable: true,
+          userInvocable: parsed.userInvocable !== false,
+        },
+        provider: PROVIDER_NAME,
+        source: 'bundled',
+        resourceBase: { kind: 'directory', path: skillDir },
+        rank: BUNDLED_SKILL_RANK,
+        locator: pathToFileURL(skillFile),
+        _skillFile: skillFile,
+      });
+    } catch {}
+  }
+  return candidates;
+}
+
+function resolveSessionCwd(ctx, agent) {
+  const fromHeader = agent?.session?.header?.cwd;
+  if (typeof fromHeader === 'string' && fromHeader.trim()) return fromHeader;
+  const fromPolicy = ctx.get?.('sandboxPolicy')?.workspaceRoot;
+  if (typeof fromPolicy === 'string' && fromPolicy.trim()) return fromPolicy;
+  return null;
+}
+
+function resolveSessionId(agent) {
+  const direct = agent?.session?.id || agent?.session?.header?.id || null;
+  return typeof direct === 'string' && direct.trim() ? direct.trim() : null;
+}
+
+function buildDshToolParameters(inputSchema) {
+  const required = (inputSchema.required || []).filter((key) => key !== 'cwd');
+  return {
+    type: 'object',
+    additionalProperties: false,
+    properties: inputSchema.properties || {},
+    ...(required.length ? { required } : {}),
+  };
+}
+
+function registerBraidTool(toolCtx, toolDef) {
+  toolCtx.tools.register({
+    name: toolDef.name,
+    description: toolDef.description,
+    parameters: buildDshToolParameters(toolDef.inputSchema),
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          output: { type: 'string' },
+        },
+        required: ['ok', 'output'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.output }],
+    },
+    async execute(args, exec) {
+      const cwd = args?.cwd || resolveSessionCwd(toolCtx, exec?.agent);
+      if (!cwd) {
+        return {
+          ok: false,
+          output: 'Error: Could not resolve workspace cwd from active DSH session.',
+        };
+      }
+      const sessionId = resolveSessionId(exec?.agent);
+      const sessionTitle = extractDshSessionTitle(
+        exec?.agent?.session || (sessionId ? toolCtx.get?.('sessions')?.get?.(sessionId) : null)
+      );
+      const env = {
+        BRAID_CALLER_HOST: 'dsh',
+        ...(sessionId ? { BRAID_CALLER_SESSION_ID: sessionId } : {}),
+        ...(sessionTitle ? { BRAID_CALLER_SESSION_TITLE: sessionTitle } : {}),
+      };
+      const res = await callTool(BRAID_BIN, toolDef.name, { ...args, cwd }, { env });
+      const text = res.content?.map((c) => c.text).join('\n') || '';
+      return { ok: !res.isError, output: text };
+    },
+  });
+}
+
+function parseCtlInput(rawInput) {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return { ok: true, payload: { action: 'list' } };
+  if (trimmed.startsWith('{')) {
+    try {
+      return { ok: true, payload: JSON.parse(trimmed) };
+    } catch (err) {
+      return { ok: false, error: `Invalid JSON payload for /braid-ctl: ${err.message}` };
+    }
+  }
+  const [action = 'list', ...rest] = trimmed.split(/\s+/u);
+  return { ok: true, payload: { action, id: rest.join(' ') } };
+}
+
+function ctlJsonResponse(kind, body) {
+  return { kind, text: JSON.stringify(body) };
+}
+
+async function runCtlAction(cwd, sessionId, payload, liveTitles = {}) {
+  const action = String(payload?.action || 'list').trim();
+  return executeControlAction({
+    action,
+    workspace: cwd,
+    sessionId,
+    payload: payload || {},
+    liveTitles,
+    currentHost: 'dsh',
+  });
+}
+
+async function dispatchCtlAction(cwd, sessionId, payload) {
+  const res = await runCtlAction(cwd, sessionId, payload);
+  return ctlJsonResponse(res.ok ? 'success' : 'error', res.body);
+}
+
+function normalizeAbsoluteCwd(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed && path.isAbsolute(trimmed) ? trimmed : null;
+}
+
+function extractDshSessionTitle(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  const raw =
+    obj.header?.title ||
+    obj.header?.customTitle ||
+    obj.header?.name ||
+    obj.title ||
+    obj.name ||
+    obj.header?.summary ||
+    '';
+  const clean = String(raw).trim();
+  return clean ? clean.slice(0, 120) : null;
+}
+
+function collectLiveDshTitles(ctx) {
+  const map = {};
+  const liveMap = ctx?.get?.('sessions');
+  if (!liveMap || typeof liveMap.entries !== 'function') return map;
+  for (const [id, sess] of liveMap.entries()) {
+    const title = extractDshSessionTitle(sess);
+    if (id && title) map[`dsh:${id}`] = title;
+  }
+  return map;
+}
+
+async function resolveRecordedSessionCwd(ctx, sessionId) {
+  const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!id) return null;
+  const live = ctx.get?.('sessions')?.get?.(id);
+  const liveCwd = normalizeAbsoluteCwd(live?.header?.cwd);
+  if (liveCwd) return liveCwd;
+  const persistence = ctx.get?.('sessionPersistence');
+  if (typeof persistence?.stat !== 'function') return null;
+  try {
+    const stored = await persistence.stat(id);
+    return normalizeAbsoluteCwd(stored?.header?.cwd);
+  } catch {
+    return null;
+  }
+}
+
+function ctlHttpJson(body, status = 200) {
+  return Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
+}
+
+async function handleBraidCtlFetch(connCtx, req) {
+  let payload;
+  try {
+    payload = await req.json();
+  } catch {
+    return ctlHttpJson({ ok: false, error: 'Invalid JSON request body.' }, 400);
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return ctlHttpJson({ ok: false, error: 'Request body must be a JSON object.' }, 400);
+  }
+  const action = String(payload.action || 'list').trim();
+  const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
+  if (GLOBAL_CONTROL_ACTIONS.has(action)) {
+    const cwd = sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null;
+    const res = await runCtlAction(cwd, sessionId || null, payload);
+    return ctlHttpJson(res.body, res.status);
+  }
+  const liveTitles = collectLiveDshTitles(connCtx);
+  if (typeof payload.trajectoryId === 'string' && payload.trajectoryId.trim()) {
+    const trajCwd = resolveTrajectoryWorkspaceById(payload.trajectoryId);
+    if (!trajCwd) {
+      if (action === 'trajectory:jobs' && hasTrajectoryById(payload.trajectoryId)) {
+        return ctlHttpJson({ ok: true, workspace: '', jobs: [], session_titles: {} }, 200);
+      }
+      return ctlHttpJson({ ok: false, error: 'Unknown or invalid trajectoryId.' }, 404);
+    }
+    const res = await runCtlAction(trajCwd, sessionId || null, payload, liveTitles);
+    return ctlHttpJson(res.body, res.status);
+  }
+  if (!sessionId) {
+    return ctlHttpJson({ ok: false, error: 'Missing sessionId.' }, 400);
+  }
+  const cwd = await resolveRecordedSessionCwd(connCtx, sessionId);
+  if (!cwd) {
+    return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
+  }
+  const res = await runCtlAction(cwd, sessionId, payload, liveTitles);
+  return ctlHttpJson(res.body, res.status);
+}
+
+function registerBraidCtlApi(connCtx) {
+  if (typeof connCtx.connection?.fetch?.register !== 'function') return;
+  connCtx.effect(
+    () =>
+      connCtx.connection.fetch.register({
+        path: '/api/braid/ctl',
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: (req) => handleBraidCtlFetch(connCtx, req),
+      }),
+    'braid: sidebar control API'
+  );
+}
+
+function registerBraidCtlCommand(cmdCtx) {
+  cmdCtx.commands.register({
+    name: 'braid-ctl',
+    description: 'Query or cancel Braid workspace delegation jobs for the sidebar UI',
+    input: {
+      hint: '{"action":"list"}',
+    },
+    recordInput: false,
+    async handler({ agent, rawInput }) {
+      const cwd = resolveSessionCwd(cmdCtx, agent);
+      if (!cwd) {
+        return {
+          kind: 'error',
+          text: JSON.stringify({
+            ok: false,
+            error: 'Could not resolve workspace cwd from active DSH session.',
+          }),
+        };
+      }
+      const parsed = parseCtlInput(rawInput);
+      if (!parsed.ok) {
+        return {
+          kind: 'error',
+          text: JSON.stringify({ ok: false, error: parsed.error }),
+        };
+      }
+      const sessionId = resolveSessionId(agent);
+      return dispatchCtlAction(cwd, sessionId, parsed.payload);
+    },
+  });
+}
+
+export function apply(ctx) {
+  ctx.inject(['skills'], (skillCtx) => {
+    const provider = {
+      name: PROVIDER_NAME,
+      list: async () => loadSkillCandidates(),
+      async get(candidate) {
+        const skillFile = candidate._skillFile;
+        const raw = fs.readFileSync(skillFile, 'utf8');
+        const parsed = parseSkillMarkdown(raw, candidate.name);
+        const skillDir = candidate.resourceBase?.path || path.dirname(skillFile);
+        return {
+          name: parsed.name,
+          description: parsed.description,
+          invocation: candidate.invocation,
+          provider: PROVIDER_NAME,
+          source: 'bundled',
+          resourceBase: candidate.resourceBase,
+          content: hydrateSkillBody(parsed.body, skillDir),
+        };
+      },
+    };
+    skillCtx.effect(
+      () => skillCtx.skills.registerProvider(() => provider),
+      'braid: skills provider'
+    );
+  });
+
+  ctx.inject(['tools'], (toolCtx) => {
+    for (const toolDef of TOOLS) {
+      registerBraidTool(toolCtx, toolDef);
+    }
+  });
+
+  ctx.inject(['commands'], (cmdCtx) => {
+    registerBraidCtlCommand(cmdCtx);
+  });
+
+  ctx.inject(['connection'], (connCtx) => {
+    registerBraidCtlApi(connCtx);
+  });
+}
+
+export default { name, apply };

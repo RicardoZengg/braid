@@ -1,0 +1,40 @@
+{
+  "name": "braid",
+  "version": "1.0.0",
+  "description": "Unified orchestration across coding agents — connect Antigravity, OpenAI Codex, Claude Code, DeepSeek Harness, and Grok Build via async delegation and programmable cross-harness workflows (braid-flow).",
+  "author": {
+    "name": "RicardoZeng",
+    "url": "https://github.com/RicardoZengg"
+  },
+  "homepage": "https://github.com/RicardoZengg/braid",
+  "repository": "https://github.com/RicardoZengg/braid",
+  "license": "MIT",
+  "keywords": [
+    "braid",
+    "braid-flow",
+    "workflows",
+    "orchestration",
+    "multi-agent",
+    "coding-agent",
+    "subagents",
+    "code-review",
+    "mcp",
+    "mcp-server",
+    "agent-skills",
+    "antigravity",
+    "codex",
+    "claude-code",
+    "deepseek-harness",
+    "grok",
+    "grok-build",
+    "delegation"
+  ],
+  "mcpServers": {
+    "braid": {
+      "command": "node",
+      "args": [
+        "${GROK_PLUGIN_ROOT}/src/mcp/braid-mcp.mjs"
+      ]
+    }
+  }
+}

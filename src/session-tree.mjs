@@ -1,0 +1,368 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { makeParentSessionKey, normalizeHostId } from './host-sessions.mjs';
+import { gitCommonDir } from './repo-family.mjs';
+
+export function classifyWorktreePath(rawPath) {
+  const p = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (!p) return 'unknown';
+  if (p.startsWith('\\\\') || p.startsWith('//')) return 'unknown';
+  try {
+    return fs.existsSync(p) ? 'exists' : 'missing';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export function deriveProjectKey(workspaceRoot) {
+  const p = typeof workspaceRoot === 'string' ? workspaceRoot.trim() : '';
+  if (!p) return { key: '__unknown_project__', name: 'Workspace', root: null };
+  const common = classifyWorktreePath(p) === 'exists' ? gitCommonDir(p) : null;
+  const anchor = common ? path.dirname(common) : path.resolve(p);
+  const key = process.platform === 'win32' ? anchor.toLowerCase() : anchor;
+  const parts = anchor
+    .replace(/[/\\]+$/u, '')
+    .split(/[/\\]/u)
+    .filter(Boolean);
+  let name = parts.at(-1) || anchor;
+  if (name === 'repo' && parts.length >= 2) {
+    name = parts[parts.length - 2].replace(/^\./u, '') || name;
+  }
+  return { key, name, root: anchor };
+}
+
+export function resolveJobRootCaller(job) {
+  const rc = job?.root_caller && typeof job.root_caller === 'object' ? job.root_caller : null;
+  const host = normalizeHostId(rc?.host || job?.caller_host || null);
+  const sessionId = String(rc?.session_id || job?.caller_session_id || '').trim() || null;
+  const titleSnapshot =
+    String(rc?.title_snapshot || job?.caller_session_title || '').trim() || null;
+  return { host, sessionId, titleSnapshot };
+}
+
+function classifyParentSession(job, hostSessionsByKey, currentSessionId, currentHost) {
+  const { host, sessionId, titleSnapshot } = resolveJobRootCaller(job);
+  const key = makeParentSessionKey(host, sessionId);
+  const curNormHost = normalizeHostId(currentHost);
+  if (host && sessionId) {
+    const hit = hostSessionsByKey?.[key] || null;
+    const title = hit?.title || titleSnapshot || null;
+    const isCurrent = Boolean(
+      job.caller_match ||
+      (currentSessionId && sessionId === currentSessionId && (!curNormHost || curNormHost === host))
+    );
+    return {
+      key,
+      kind: 'session',
+      host,
+      session_id: sessionId,
+      title,
+      title_source: hit?.source || (titleSnapshot ? 'snapshot' : 'none'),
+      is_current: isCurrent,
+    };
+  }
+  if (host === 'cli') {
+    return {
+      key: '__cli__',
+      kind: 'cli',
+      host: 'cli',
+      session_id: null,
+      title: null,
+      title_source: 'builtin',
+      is_current: false,
+    };
+  }
+  if (host) {
+    return {
+      key: `__unidentified:${host}__`,
+      kind: 'unidentified',
+      host,
+      session_id: null,
+      title: null,
+      title_source: 'none',
+      is_current: false,
+    };
+  }
+  return {
+    key: '__legacy__',
+    kind: 'legacy',
+    host: null,
+    session_id: null,
+    title: null,
+    title_source: 'none',
+    is_current: false,
+  };
+}
+
+function resolveStableThreadKey(job, jobsById) {
+  if (job.thread_id) return `tid:${job.thread_id}`;
+  let cur = job;
+  const seen = new Set();
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    const prevId = cur.continued_from || cur.restarted_from || cur.handed_off_from;
+    if (prevId && jobsById.has(prevId)) {
+      cur = jobsById.get(prevId);
+      if (cur.thread_id) return `tid:${cur.thread_id}`;
+      continue;
+    }
+    break;
+  }
+  if (cur.conversation_id && cur.target) {
+    return `conv:${cur.target}:${cur.conversation_id}`;
+  }
+  return `job:${cur.id}`;
+}
+
+function buildThreadRecord(threadKey, turns) {
+  const ordered = [...turns].sort((a, b) =>
+    String(a.started_at || '').localeCompare(String(b.started_at || ''))
+  );
+  const head = ordered[ordered.length - 1];
+  const anyRunning = ordered.some((j) => j.status === 'running' || j.status === 'queued');
+  const anyAttention = ordered.some(
+    (j) => j.status === 'error' || j.status === 'crashed' || j.status === 'attention'
+  );
+  const allArchived = ordered.every((j) => Boolean(j.archived_at));
+  const latestAt = head.finished_at || head.started_at || '';
+  const wtStatus = head.worktree_name ? classifyWorktreePath(head.workspace_root) : null;
+  return {
+    thread_key: threadKey,
+    thread_id: head.thread_id || ordered[0].id,
+    head_job_id: head.id,
+    target: head.target,
+    model: head.model || null,
+    effort: head.effort || null,
+    status: anyRunning ? 'running' : head.status,
+    needs_attention: anyAttention,
+    archived: allArchived,
+    archived_at: allArchived ? head.archived_at : null,
+    readonly: Boolean(head.readonly),
+    worktree_name: head.worktree_name || null,
+    worktree_status: wtStatus,
+    needs_cleanup: Boolean(
+      head.worktree_name && wtStatus === 'exists' && !anyRunning && !allArchived
+    ),
+    prompt_preview: head.prompt_preview || ordered[0].prompt_preview || '',
+    latest_at: latestAt,
+    turn_count: ordered.length,
+    turn_ids: ordered.map((j) => j.id),
+    flow_id: head.flow_id || null,
+    flow_child_count: head.flow_child_count || 0,
+    workflow_phase: head.workflow_phase || null,
+    waiting_approval: Boolean(head.workflow_phase === 'waiting_approval'),
+  };
+}
+
+function compareThreads(a, b) {
+  const aRun = a.status === 'running' || a.waiting_approval ? 0 : 1;
+  const bRun = b.status === 'running' || b.waiting_approval ? 0 : 1;
+  if (aRun !== bRun) return aRun - bRun;
+  return String(b.latest_at || '').localeCompare(String(a.latest_at || ''));
+}
+
+function compareSessions(a, b) {
+  if (a.is_current !== b.is_current) return a.is_current ? -1 : 1;
+  const aNamed = a.kind === 'session' ? 0 : a.kind === 'unidentified' ? 1 : 2;
+  const bNamed = b.kind === 'session' ? 0 : b.kind === 'unidentified' ? 1 : 2;
+  if (aNamed !== bNamed) return aNamed - bNamed;
+  if (a.running_count > 0 !== b.running_count > 0) return a.running_count > 0 ? -1 : 1;
+  return String(b.latest_at || '').localeCompare(String(a.latest_at || ''));
+}
+
+function summarizeSessionNode(node, stats) {
+  const threads = [];
+  let runningCount = 0;
+  let activeCount = 0;
+  let archivedCount = 0;
+  for (const [tKey, turns] of node.threadBuckets.entries()) {
+    const th = buildThreadRecord(tKey, turns);
+    threads.push(th);
+    if (th.status === 'running' || th.waiting_approval) runningCount += 1;
+    if (th.archived) archivedCount += 1;
+    else activeCount += 1;
+    if (th.needs_attention && !th.archived) stats.attention += 1;
+  }
+  threads.sort(compareThreads);
+  stats.running += runningCount;
+  stats.active += activeCount;
+  stats.archived += archivedCount;
+  return {
+    key: node.key,
+    kind: node.kind,
+    host: node.host,
+    session_id: node.session_id,
+    title: node.title,
+    title_source: node.title_source,
+    is_current: node.is_current,
+    latest_at: node.latest_at,
+    running_count: runningCount,
+    active_count: activeCount,
+    archived_count: archivedCount,
+    total_count: threads.length,
+    threads,
+  };
+}
+
+export function buildSessionTree(
+  jobs,
+  { hostSessionsByKey = {}, currentSessionId = null, currentHost = null } = {}
+) {
+  const list = Array.isArray(jobs) ? jobs : [];
+  const jobsById = new Map(list.map((j) => [j.id, j]));
+  const sessionMap = new Map();
+
+  for (const job of list) {
+    const parent = classifyParentSession(job, hostSessionsByKey, currentSessionId, currentHost);
+    let sNode = sessionMap.get(parent.key);
+    if (!sNode) {
+      sNode = { ...parent, latest_at: '', threadBuckets: new Map() };
+      sessionMap.set(parent.key, sNode);
+    }
+    if (parent.is_current) sNode.is_current = true;
+    if (!sNode.title && parent.title) {
+      sNode.title = parent.title;
+      sNode.title_source = parent.title_source;
+    }
+    const stamp = job.finished_at || job.started_at || '';
+    if (stamp > sNode.latest_at) sNode.latest_at = stamp;
+
+    const tKey = resolveStableThreadKey(job, jobsById);
+    if (!sNode.threadBuckets.has(tKey)) sNode.threadBuckets.set(tKey, []);
+    sNode.threadBuckets.get(tKey).push(job);
+  }
+
+  const stats = { total: list.length, active: 0, archived: 0, running: 0, attention: 0 };
+  const sessions = [...sessionMap.values()].map((node) => summarizeSessionNode(node, stats));
+  sessions.sort(compareSessions);
+  return { sessions, stats };
+}
+
+export function collectThreadJobIds(allJobs, seedJob) {
+  if (!seedJob?.id) return [];
+  const byId = new Map(allJobs.map((j) => [j.id, j]));
+  const visited = new Set([seedJob.id]);
+  const queue = [seedJob];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    for (const j of allJobs) {
+      if (visited.has(j.id)) continue;
+      const sameConv = Boolean(
+        cur.conversation_id && j.conversation_id && cur.conversation_id === j.conversation_id
+      );
+      const linked =
+        j.continued_from === cur.id ||
+        cur.continued_from === j.id ||
+        j.handed_off_from === cur.id ||
+        cur.handed_off_from === j.id;
+      if (sameConv || linked) {
+        visited.add(j.id);
+        queue.push(byId.get(j.id) || j);
+      }
+    }
+  }
+  return [...visited];
+}
+
+export function collectFlowChildIds(allJobs, seedJob) {
+  if (!seedJob?.id) return [];
+  const visited = new Set([seedJob.id]);
+  const queue = [seedJob.id];
+  const children = [];
+  while (queue.length > 0) {
+    const parentId = queue.shift();
+    for (const j of allJobs) {
+      if (visited.has(j.id)) continue;
+      if (j.parent_job_id === parentId || (seedJob.target === 'flow' && j.flow_id === seedJob.id)) {
+        visited.add(j.id);
+        children.push(j.id);
+        queue.push(j.id);
+      }
+    }
+  }
+  return children;
+}
+
+export function buildThreadSizeIndex(allJobs) {
+  const parent = new Map();
+  const find = (x) => {
+    let r = x;
+    while (parent.get(r) !== r) r = parent.get(r);
+    let cur = x;
+    while (cur !== r) {
+      const next = parent.get(cur);
+      parent.set(cur, r);
+      cur = next;
+    }
+    return r;
+  };
+  const union = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+  const byId = new Set();
+  const convLeader = new Map();
+  for (const j of allJobs) {
+    if (!j?.id) continue;
+    parent.set(j.id, j.id);
+    byId.add(j.id);
+  }
+  for (const j of allJobs) {
+    if (!j?.id) continue;
+    if (j.continued_from && byId.has(j.continued_from)) union(j.id, j.continued_from);
+    if (j.handed_off_from && byId.has(j.handed_off_from)) union(j.id, j.handed_off_from);
+    if (j.conversation_id) {
+      const prev = convLeader.get(j.conversation_id);
+      if (prev) union(j.id, prev);
+      else convLeader.set(j.conversation_id, j.id);
+    }
+  }
+  const counts = new Map();
+  for (const id of byId) {
+    const r = find(id);
+    counts.set(r, (counts.get(r) || 0) + 1);
+  }
+  const out = new Map();
+  for (const id of byId) out.set(id, counts.get(find(id)) || 1);
+  return out;
+}
+
+export function buildFlowChildCountIndex(allJobs) {
+  const byParent = new Map();
+  const byFlow = new Map();
+  for (const j of allJobs) {
+    if (!j?.id) continue;
+    if (j.parent_job_id) {
+      if (!byParent.has(j.parent_job_id)) byParent.set(j.parent_job_id, []);
+      byParent.get(j.parent_job_id).push(j.id);
+    }
+    if (j.flow_id) {
+      if (!byFlow.has(j.flow_id)) byFlow.set(j.flow_id, []);
+      byFlow.get(j.flow_id).push(j.id);
+    }
+  }
+  const counts = new Map();
+  for (const j of allJobs) {
+    if (!j?.id || j.target !== 'flow') continue;
+    const seen = new Set([j.id]);
+    const queue = [j.id];
+    for (const fid of byFlow.get(j.id) || []) {
+      if (!seen.has(fid)) {
+        seen.add(fid);
+        queue.push(fid);
+      }
+    }
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      for (const kid of byParent.get(cur) || []) {
+        if (!seen.has(kid)) {
+          seen.add(kid);
+          queue.push(kid);
+        }
+      }
+    }
+    counts.set(j.id, seen.size - 1);
+  }
+  return counts;
+}

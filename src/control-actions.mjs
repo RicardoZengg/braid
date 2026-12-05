@@ -1,0 +1,322 @@
+import {
+  enabledAgentsMap,
+  globalConfigFilePath,
+  loadEffectiveConfig,
+  patchGlobalConfig,
+  setGlobalConfigValue,
+} from './config.mjs';
+import { resumeStagedFlowWorker } from './flow/staged-runner.mjs';
+import {
+  archiveWorkspaceJobs,
+  deleteWorkspaceJobs,
+  hasTrajectoryById,
+  listAllTrajectories,
+  openGlobalConfigFile,
+  readJobWorkspaceDiff,
+  resolveTrajectoryDirById,
+  resolveTrajectoryWorkspaceById,
+  runEnvironmentDoctor,
+} from './job-manage.mjs';
+import { discoverAllModels } from './model-catalog.mjs';
+import {
+  cancelBoardJob,
+  listWorkspaceBoard,
+  readBoardJobDetail,
+  resolveBoardWorkspace,
+} from './sidebar-state.mjs';
+import { launchHandoffJob } from './handoff.mjs';
+import { collectUsageLedger } from './usage-ledger.mjs';
+import { discoverAllTargets } from './targets.mjs';
+import { continueJobFromControl, restartJobFromControl } from './sidecar/exec-actions.mjs';
+import { cleanupManagedWorktree, listManagedWorktrees } from './worktree.mjs';
+
+export const GLOBAL_CONTROL_ACTIONS = new Set([
+  'settings:get',
+  'settings:patch',
+  'models',
+  'config',
+  'trajectories:list',
+  'doctor',
+  'usage',
+  'open-config',
+]);
+
+function extractJobId(payload) {
+  return String(payload?.id || payload?.jobId || '').trim();
+}
+
+function readEffectiveDefaults(workspace) {
+  try {
+    const opts = workspace ? { workspaceRoot: resolveBoardWorkspace(workspace) } : {};
+    return loadEffectiveConfig(opts).config.defaults || {};
+  } catch {
+    return {};
+  }
+}
+
+export function resolveControlWorkspace({ workspace, trajectoryId, fallback = null } = {}) {
+  const traj = typeof trajectoryId === 'string' ? trajectoryId.trim() : '';
+  if (traj) {
+    const trajCwd = resolveTrajectoryWorkspaceById(traj);
+    if (!trajCwd) {
+      return {
+        ok: false,
+        existsEmpty: hasTrajectoryById(traj),
+        error: 'Unknown or invalid trajectoryId.',
+      };
+    }
+    return { ok: true, workspace: trajCwd, trajectoryDir: resolveTrajectoryDirById(traj) };
+  }
+  const ws = workspace || fallback || process.cwd();
+  return { ok: true, workspace: ws, trajectoryDir: null };
+}
+
+function handleSettingsGet(workspace, payload) {
+  const opts = workspace ? { workspaceRoot: resolveBoardWorkspace(workspace) } : {};
+  const loaded = loadEffectiveConfig(opts);
+  const body = {
+    ok: true,
+    config: loaded.config,
+    overrides: loaded.overrides,
+    enabled_agents: enabledAgentsMap(loaded.config),
+    config_path: globalConfigFilePath(),
+  };
+  if (payload?.includeTargets) body.targets = discoverAllTargets();
+  return { ok: true, status: 200, body };
+}
+
+function handleSettingsPatch(workspace, payload) {
+  const patch = payload?.patch && typeof payload.patch === 'object' ? payload.patch : payload;
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return {
+      ok: false,
+      status: 400,
+      body: { ok: false, error: 'settings:patch requires a patch object.' },
+    };
+  }
+  try {
+    const applied = patchGlobalConfig(patch);
+    const opts = workspace ? { workspaceRoot: resolveBoardWorkspace(workspace) } : {};
+    const loaded = loadEffectiveConfig(opts);
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        path: applied.path,
+        config: loaded.config,
+        enabled_agents: enabledAgentsMap(loaded.config),
+      },
+    };
+  } catch (err) {
+    return { ok: false, status: 400, body: { ok: false, error: err.message } };
+  }
+}
+
+function handleConfigSet(payload) {
+  const target = String(payload?.target || '').trim();
+  const key = String(payload?.key || '').trim();
+  const value = payload?.value;
+  if (!target || !key) {
+    return {
+      ok: false,
+      status: 400,
+      body: { ok: false, error: 'Config requires both target and key.' },
+    };
+  }
+  try {
+    const applied = setGlobalConfigValue(
+      `defaults.${target}.${key}=${value === null ? 'null' : value}`
+    );
+    return { ok: true, status: 200, body: { ok: true, ...applied } };
+  } catch (err) {
+    return { ok: false, status: 400, body: { ok: false, error: err.message } };
+  }
+}
+
+function handleModels(workspace, payload) {
+  const target = typeof payload?.target === 'string' ? payload.target.trim() : '';
+  const result = discoverAllModels({
+    targets: target ? [target] : undefined,
+    refresh: Boolean(payload?.refresh),
+  });
+  return {
+    ok: true,
+    status: 200,
+    body: { ok: true, ...result, defaults: readEffectiveDefaults(workspace) },
+  };
+}
+
+async function handleDelete(workspace, payload) {
+  const ids = Array.isArray(payload?.ids) ? payload.ids : payload?.id ? [payload.id] : [];
+  const res = await deleteWorkspaceJobs(workspace, {
+    ids,
+    includeThread: Boolean(payload?.includeThread),
+    includeFlowChildren: Boolean(payload?.includeFlowChildren),
+    cancelRunning: Boolean(payload?.cancelRunning),
+  });
+  const status = res.ok ? 200 : res.not_found?.length ? 404 : 400;
+  return { ok: res.ok, status, body: res };
+}
+
+function handleArchive(workspace, payload) {
+  const ids = Array.isArray(payload?.ids) ? payload.ids : payload?.id ? [payload.id] : [];
+  const res = archiveWorkspaceJobs(workspace, {
+    ids,
+    includeThread: payload?.includeThread !== false,
+    includeFlowChildren: Boolean(payload?.includeFlowChildren),
+    archived: payload?.archived !== false,
+  });
+  return { ok: res.ok, status: res.ok ? 200 : 400, body: res };
+}
+
+function handleWorkflowApprove(workspace, payload, host) {
+  const flowId = String(payload?.flowId || payload?.id || '').trim();
+  if (!flowId) {
+    return { ok: false, status: 400, body: { ok: false, error: 'Missing flowId.' } };
+  }
+  const res = resumeStagedFlowWorker(flowId, resolveBoardWorkspace(workspace), {
+    approveStageKey: payload?.stageKey || null,
+    approvedVia: host === 'dsh' ? 'dsh' : 'ui',
+  });
+  return { ok: res.ok, status: res.ok ? 200 : 400, body: res };
+}
+
+function handleListAction({
+  workspace,
+  trajectoryDir,
+  sessionId,
+  payload,
+  liveTitles,
+  currentHost,
+}) {
+  const singleDir =
+    trajectoryDir ||
+    (payload?.trajectoryId ? resolveTrajectoryDirById(payload.trajectoryId) : null);
+  return {
+    ok: true,
+    status: 200,
+    body: {
+      ok: true,
+      ...listWorkspaceBoard(workspace, {
+        callerSessionId: sessionId,
+        currentHost,
+        trajectoryDir: singleDir,
+        liveTitles,
+      }),
+    },
+  };
+}
+
+function handleJobLookupAction(workspace, payload, reader) {
+  const id = extractJobId(payload);
+  if (!id) return { ok: false, status: 400, body: { ok: false, error: 'Missing job id' } };
+  const result = reader(workspace, id, payload);
+  return { ok: result.ok, status: result.ok ? 200 : 404, body: result };
+}
+
+async function handleCancelAction({ workspace, payload, currentHost }) {
+  const id = extractJobId(payload);
+  if (!id) return { ok: false, status: 400, body: { ok: false, error: 'Missing job id' } };
+  const res = await cancelBoardJob(workspace, id);
+  const status = currentHost === 'dsh' && !res.ok ? (res.status === null ? 404 : 400) : 200;
+  return { ok: res.ok, status, body: res };
+}
+
+function handleHandoffAction({ workspace, payload }) {
+  const res = launchHandoffJob({
+    workspace,
+    jobId: payload?.id || payload?.jobId,
+    to: payload?.to,
+    prompt: payload?.prompt || '',
+    model: payload?.model,
+    effort: payload?.effort,
+    timeout: payload?.timeout,
+    readonly: payload?.readonly,
+  });
+  return { ok: res.ok, status: res.status, body: res.body };
+}
+
+function handleWorktreeCleanup({ workspace, payload }) {
+  const res = cleanupManagedWorktree(
+    resolveBoardWorkspace(workspace),
+    payload?.name || payload?.path || '',
+    { force: Boolean(payload?.force) }
+  );
+  return { ok: res.ok, status: res.ok ? 200 : res.dirty ? 409 : 400, body: res };
+}
+
+function handleTrajectoriesList({ workspace, liveTitles }) {
+  const trajectories = listAllTrajectories({ activeWorkspace: workspace || null });
+  const hasTitles = Object.keys(liveTitles).length > 0;
+  return {
+    ok: true,
+    status: 200,
+    body: { ok: true, trajectories, ...(hasTitles ? { session_titles: liveTitles } : {}) },
+  };
+}
+
+const CONTROL_ACTION_HANDLERS = {
+  list: handleListAction,
+  'trajectory:jobs': handleListAction,
+  detail: ({ workspace, payload }) =>
+    handleJobLookupAction(workspace, payload, (ws, id, p) =>
+      readBoardJobDetail(ws, id, { full: Boolean(p?.full) })
+    ),
+  diff: ({ workspace, payload }) => handleJobLookupAction(workspace, payload, readJobWorkspaceDiff),
+  cancel: handleCancelAction,
+  delete: ({ workspace, payload }) => handleDelete(workspace, payload),
+  archive: ({ workspace, payload }) => handleArchive(workspace, payload),
+  continue: ({ workspace, payload }) => continueJobFromControl({ workspace, payload }),
+  restart: ({ workspace, payload }) => restartJobFromControl({ workspace, payload }),
+  handoff: handleHandoffAction,
+  'worktree:list': ({ workspace }) => {
+    const res = listManagedWorktrees(resolveBoardWorkspace(workspace));
+    return { ok: res.ok, status: 200, body: res };
+  },
+  'worktree:cleanup': handleWorktreeCleanup,
+  'workflow:approve': ({ workspace, payload, currentHost }) =>
+    handleWorkflowApprove(workspace, payload, currentHost),
+  models: ({ workspace, payload }) => handleModels(workspace, payload),
+  config: ({ payload }) => handleConfigSet(payload),
+  'settings:get': ({ workspace, payload }) => handleSettingsGet(workspace, payload),
+  'settings:patch': ({ workspace, payload }) => handleSettingsPatch(workspace, payload),
+  'trajectories:list': handleTrajectoriesList,
+  doctor: () => ({ ok: true, status: 200, body: runEnvironmentDoctor() }),
+  usage: ({ workspace, payload }) => ({
+    ok: true,
+    status: 200,
+    body: collectUsageLedger({
+      workspace: workspace || null,
+      allWorkspaces: Boolean(payload?.allWorkspaces),
+      days: payload?.days !== undefined ? Number(payload.days) : 30,
+    }),
+  }),
+  'open-config': ({ payload }) => {
+    const res = openGlobalConfigFile({ dryRun: Boolean(payload?.dryRun) });
+    return { ok: res.ok, status: res.ok ? 200 : 500, body: res };
+  },
+};
+
+export async function executeControlAction({
+  action,
+  workspace = null,
+  trajectoryDir = null,
+  sessionId = null,
+  payload = {},
+  liveTitles = {},
+  currentHost = 'agy',
+} = {}) {
+  const act = String(action || 'list').trim();
+  const handler = Object.prototype.hasOwnProperty.call(CONTROL_ACTION_HANDLERS, act)
+    ? CONTROL_ACTION_HANDLERS[act]
+    : null;
+  if (!handler) {
+    return {
+      ok: false,
+      status: 400,
+      body: { ok: false, error: `Unknown control action "${act}"` },
+    };
+  }
+  return handler({ workspace, trajectoryDir, sessionId, payload, liveTitles, currentHost });
+}

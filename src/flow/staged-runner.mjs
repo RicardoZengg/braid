@@ -1,0 +1,314 @@
+import fs from 'node:fs';
+import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
+import { loadEffectiveConfig } from '../config.mjs';
+import { stripDeliverableFooter } from '../envelope.mjs';
+import { liveJobStatus, lookupJob, updateState } from '../job-store.mjs';
+import { launchDetachedJob } from '../job-worker.mjs';
+import { createManagedWorktree } from '../worktree.mjs';
+import { readTextRetry } from '../state-lock.mjs';
+import { spawnDetachedWorkerProcess } from '../worker-shared.mjs';
+import {
+  approveStagedWorkflow,
+  claimStagedTaskIntent,
+  collectChildObservations,
+  ensureWorkflowCheckpoint,
+  markStagedTaskRunning,
+  readVerifiedStageResult,
+  reconcileStagedWorkflow,
+  saveWorkflowCheckpoint,
+  writeVerifiedStageResult,
+} from './checkpoint.mjs';
+import { publishFlowStage, readFinishedTurnText } from './runtime.mjs';
+import { appendSchemaInstruction, extractStructuredJson, validateJsonSchema } from './schema.mjs';
+import {
+  reduceStagedWorkflow,
+  renderStageTaskPrompt,
+  taskSlotKey,
+  validateStagedWorkflowDefinition,
+} from './staged.mjs';
+import { recordTraceStep } from './trace.mjs';
+
+const STAGE_POLL_MS = 100;
+
+function collectStageOutputs(def, wf, root) {
+  const outputs = {};
+  const obs = collectChildObservations(wf._flowId || '', root);
+  for (const stage of def.stages) {
+    const sObj = {};
+    let hasAny = false;
+    for (const t of stage.tasks) {
+      const slot = taskSlotKey(stage.key, t.key);
+      const tState = wf.tasks[slot];
+      if (!tState || tState.phase !== 'done') continue;
+      hasAny = true;
+      if (tState.result_ref) {
+        sObj[t.key] = readVerifiedStageResult(tState.result_ref);
+      } else if (obs[slot]?.job?.result_file && fs.existsSync(obs[slot].job.result_file)) {
+        sObj[t.key] = stripDeliverableFooter(readTextRetry(obs[slot].job.result_file));
+      } else {
+        sObj[t.key] = '';
+      }
+    }
+    if (hasAny) outputs[stage.key] = sObj;
+  }
+  return outputs;
+}
+
+function verifyAndRecordTaskCompletion(flowId, stageKey, taskDef, o, entry, root, trace) {
+  const { cleanText } = readFinishedTurnText(o.job, 'done');
+  if (taskDef.schema) {
+    const parsed = extractStructuredJson(cleanText);
+    const check = parsed.ok
+      ? validateJsonSchema(parsed.value, taskDef.schema)
+      : { ok: false, errors: ['no valid JSON found in response'] };
+    if (!check.ok) {
+      entry.status = 'failed';
+      entry.error = `Schema validation failed: ${check.errors.join('; ')}`;
+    } else {
+      entry.result_ref = writeVerifiedStageResult(
+        flowId,
+        stageKey,
+        taskDef.key,
+        parsed.value,
+        root
+      );
+    }
+  }
+  if (trace) {
+    recordTraceStep(trace, {
+      stage: stageKey,
+      role: taskDef.key,
+      target: taskDef.target,
+      model: o.job.model || taskDef.model,
+      status: entry.status === 'done' ? 'done' : 'error',
+      jobId: o.job.id,
+      startedAt: o.job.started_at,
+      finishedAt: o.job.finished_at || new Date().toISOString(),
+    });
+  }
+}
+
+function finalizeCompletedTaskResults(flowId, def, wf, rawObs, root, trace) {
+  const enriched = {};
+  for (const stage of def.stages) {
+    for (const taskDef of stage.tasks) {
+      const slot = taskSlotKey(stage.key, taskDef.key);
+      const o = rawObs[slot];
+      if (!o) continue;
+      const entry = { status: o.status, error: o.error, result_ref: o.result_ref };
+      if (o.status === 'done' && !o.result_ref && wf.tasks[slot]?.phase !== 'done') {
+        verifyAndRecordTaskCompletion(flowId, stage.key, taskDef, o, entry, root, trace);
+      }
+      enriched[slot] = entry;
+    }
+  }
+  return enriched;
+}
+
+function buildStagedSummaryMarkdown(def, wf, outputs) {
+  const lines = [`# Staged Workflow Summary (${wf.phase.toUpperCase()})`, ''];
+  for (const s of wf.stages) {
+    const icon = s.phase === 'done' ? '✓' : s.phase === 'waiting_approval' ? '⏸' : '•';
+    lines.push(`- ${icon} **${s.title}** (\`${s.key}\`): ${s.phase}`);
+  }
+  const lastDone = [...def.stages].reverse().find((s) => outputs[s.key]);
+  if (lastDone) {
+    lines.push('', `## Latest Stage Output (\`${lastDone.key}\`)`, '');
+    for (const [k, v] of Object.entries(outputs[lastDone.key])) {
+      lines.push(`### ${k}`, '', typeof v === 'string' ? v : JSON.stringify(v, null, 2), '');
+    }
+  }
+  return lines.join('\n').trimEnd() + '\n';
+}
+
+function resolveConfiguredSendTimeout(root, explicitConfigPath) {
+  try {
+    const cfg = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath }).config;
+    if (cfg?.timeouts?.send) return cfg.timeouts.send;
+  } catch {}
+  return DEFAULT_SEND_TIMEOUT;
+}
+
+function dispatchSingleStagedTask({ flowJobId, def, item, spec, outputs, root, ctx }) {
+  const sIdx = def.stages.findIndex((s) => s.key === item.stageKey);
+  const prevKey = sIdx > 0 ? def.stages[sIdx - 1].key : null;
+  const claimed = claimStagedTaskIntent(
+    flowJobId,
+    item.stageKey,
+    item.task.key,
+    item.task.target,
+    root
+  );
+  if (!claimed.claimed) return false;
+  let prompt = renderStageTaskPrompt(item.task, spec.prompt, outputs, prevKey);
+  if (item.task.schema) prompt = appendSchemaInstruction(prompt, item.task.schema);
+  const fallback = resolveConfiguredSendTimeout(root, spec.explicit_config_path || null);
+  const timeout = parseValidSendTimeout(item.task.timeout || fallback);
+  publishFlowStage(ctx, {
+    phase: `stage:${item.stageKey}`,
+    stepLabel: `${item.stageKey}/${item.task.key}`,
+    status: 'running',
+  });
+  let taskCwd = spec.cwd;
+  let worktreeMeta = null;
+  if (item.task.worktree) {
+    const wtName =
+      typeof item.task.worktree === 'string' ? item.task.worktree : `${flowJobId}-${item.task.key}`;
+    worktreeMeta = createManagedWorktree(root, {
+      name: wtName,
+      mirrorEnv: Boolean(item.task.mirrorEnv),
+    });
+    taskCwd = worktreeMeta.path;
+  }
+  const rec = launchDetachedJob({
+    jobId: claimed.jobId,
+    target: item.task.target,
+    prompt,
+    readonly: item.task.readonly,
+    permissions: spec.permissions || null,
+    explicitConfigPath: spec.explicit_config_path || null,
+    model: item.task.model || undefined,
+    effort: item.task.effort || undefined,
+    timeout,
+    worktreeMeta,
+    verifyCmd: item.task.verify || null,
+    flowMeta: {
+      flowId: flowJobId,
+      parentJobId: flowJobId,
+      flowStage: item.stageKey,
+      flowRole: item.task.key,
+      workflowTask: { flow_id: flowJobId, stage_key: item.stageKey, task_key: item.task.key },
+      ownerPid: ctx?.ownerPid || process.pid,
+      ownerIdentity: ctx?.ownerIdentity || null,
+    },
+    cwd: taskCwd,
+  });
+  markStagedTaskRunning(flowJobId, item.stageKey, item.task.key, rec.id, root);
+  return true;
+}
+
+function handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx) {
+  if (wf.phase === 'waiting_approval') {
+    publishFlowStage(ctx, {
+      phase: `waiting_approval:${wf.waiting_stage}`,
+      stepLabel: `approve:${wf.waiting_stage}`,
+      status: 'attention',
+    });
+    return {
+      kind: 'staged_waiting_approval',
+      stageKey: wf.waiting_stage,
+      text:
+        `Workflow ${flowJobId} paused before stage "${wf.waiting_stage}" awaiting approval.\n` +
+        `Approve & resume: braid flow approve ${flowJobId} ${wf.waiting_stage}\n`,
+    };
+  }
+  if (wf.phase === 'done') {
+    const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root);
+    return { kind: 'staged_done', text: buildStagedSummaryMarkdown(def, wf, outputs), outputs };
+  }
+  if (wf.phase === 'failed' || wf.phase === 'attention') {
+    throw Object.assign(new Error(wf.error || `Staged workflow ended in "${wf.phase}".`), {
+      reason: wf.phase === 'attention' ? 'attention' : 'stage_failed',
+    });
+  }
+  return null;
+}
+
+export async function runStagedWorkflow({
+  flowJobId,
+  job,
+  spec,
+  rawWorkflow,
+  root,
+  signal,
+  trace,
+  ctx,
+}) {
+  const def = validateStagedWorkflowDefinition(spec.workflow_definition || rawWorkflow);
+  let wf = ensureWorkflowCheckpoint(flowJobId, def, job.spec_file, root);
+  wf = reconcileStagedWorkflow(flowJobId, root) || wf;
+
+  while (true) {
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' });
+    }
+    const rawObs = collectChildObservations(flowJobId, root);
+    const observations = finalizeCompletedTaskResults(flowJobId, def, wf, rawObs, root, trace);
+    const reduced = reduceStagedWorkflow(def, wf, observations);
+    wf = reduced.next;
+    saveWorkflowCheckpoint(flowJobId, wf, root);
+
+    const settled = handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx);
+    if (settled) return settled;
+
+    if (reduced.toDispatch.length > 0) {
+      const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root);
+      for (const item of reduced.toDispatch) {
+        if (dispatchSingleStagedTask({ flowJobId, def, item, spec, outputs, root, ctx })) {
+          wf = collectCurrentWorkflow(flowJobId, root) || wf;
+        }
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, STAGE_POLL_MS));
+  }
+}
+
+function collectCurrentWorkflow(flowId, root) {
+  return lookupJob(flowId, root)?.job?.workflow || null;
+}
+
+export function resumeStagedFlowWorker(
+  flowId,
+  workspaceRoot,
+  { approveStageKey = null, approvedVia = 'ui' } = {}
+) {
+  const found = lookupJob(flowId, workspaceRoot);
+  if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };
+  const targetRoot = found.root;
+  if (!found.job.workflow) {
+    return { ok: false, error: `Job "${flowId}" is not a resumable staged workflow.` };
+  }
+  let approvedStage = null;
+  if (approveStageKey !== null || found.job.workflow.phase === 'waiting_approval') {
+    const app = approveStagedWorkflow(flowId, approveStageKey, { approvedVia, root: targetRoot });
+    if (!app.ok) return app;
+    approvedStage = app.stage_key;
+    if (app.already_approved && liveJobStatus(found.job) === 'running') {
+      return { ok: true, flow_id: flowId, status: 'running', already_approved: true };
+    }
+  }
+  if (liveJobStatus(found.job) === 'running') {
+    return { ok: true, flow_id: flowId, status: 'running', approved_stage: approvedStage };
+  }
+  if (found.job.result_file) {
+    try {
+      fs.unlinkSync(`${found.job.result_file}.status.json`);
+    } catch {}
+  }
+  const child = spawnDetachedWorkerProcess(
+    flowId,
+    found.job.cwd || targetRoot,
+    found.job.log_file,
+    '_flow_worker'
+  );
+  updateState((state) => {
+    const j = (state.jobs || []).find((x) => x.id === flowId);
+    if (!j) return;
+    j.status = 'running';
+    j.pid = child.pid;
+    j.finished_at = null;
+    j.reason = null;
+    if (j.workflow && j.workflow.phase !== 'done') {
+      j.workflow.phase = 'running';
+      j.workflow.execution_seq = (Number(j.workflow.execution_seq) || 1) + 1;
+    }
+  }, targetRoot);
+  return {
+    ok: true,
+    flow_id: flowId,
+    status: 'running',
+    pid: child.pid,
+    approved_stage: approvedStage,
+  };
+}

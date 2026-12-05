@@ -1,0 +1,242 @@
+<p align="center"><img src="assets/logo/braid.svg" width="300" alt="BRAID"></p>
+
+<h1 align="center">Braid：跨 Coding Agent 统一编排 CLI、工作台与插件</h1>
+
+<p align="center"><a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a></p>
+
+<p align="center">
+  <a href="#安装"><img src="assets/badges/antigravity-plugin.svg" height="20" alt="Antigravity: plugin"></a>
+  <a href="#安装"><img src="assets/badges/codex-plugin.svg" height="20" alt="Codex: plugin"></a>
+  <a href="#安装"><img src="assets/badges/dsh-plugin.svg" height="20" alt="DeepSeek Harness: plugin"></a>
+  <a href="#安装"><img src="assets/badges/claude-code-plugin.svg" height="20" alt="Claude Code: plugin"></a>
+  <a href="#安装"><img src="assets/badges/grok-plugin.svg" height="20" alt="Grok Build: plugin"></a><br>
+  <a href="#braid-flow"><img src="assets/badges/braid-flow.svg" height="20" alt="braid-flow: workflow"></a>
+  <a href="LICENSE"><img src="assets/badges/license-mit.svg" height="20" alt="license: MIT"></a>
+</p>
+
+**将你的多个 Coding Agent 编织成一条协作流——在 Antigravity（`agy`）、OpenAI Codex（`codex`）、Claude Code（`claude`）、DeepSeek Harness（`dsh`）与 Grok Build（`grok`）之间提供对称异步委派、跨端结构化交接、可编程持久化工作流与 Claude 风格可视化工作台。**
+
+纯 ESM（`Node >= 20.6`）、**零运行时依赖**、原生宿主插件、标准 stdio MCP Server（`braid_*`），全部轨迹外置存储于 `~/.braid/trajectories/`，不污染代码仓库。
+
+<p align="center">
+  <img src="assets/workbench-preview.png" width="900" alt="Braid 工作台界面：Claude 风格纯白画布、项目 -> 父会话 -> 线程层级树、行级 Diff 审查与验证实证">
+</p>
+
+<p align="center">
+  <a href="#核心能力"><b>核心能力</b></a> ·
+  <a href="#安装"><b>安装</b></a> ·
+  <a href="#快速上手"><b>快速上手</b></a> ·
+  <a href="#braid-flow"><b>braid-flow</b></a> ·
+  <a href="#cli-与-mcp-速查"><b>CLI 与 MCP</b></a> ·
+  <a href="#底层架构"><b>底层架构</b></a>
+</p>
+
+---
+
+## 核心能力
+
+- **五端对称委派（`Model × Harness`）** — 直接驱动本机已认证的官方无头 CLI（`agy`、`codex`、`claude`、`dsh`、`grok`），不走 API 反代，完整保留各家原生工具链与现有订阅额度。
+- **零轮询异步生命周期** — 后台派活（`braid send`）、单任务/批量并发等待（`braid wait <id1> <id2>`）、限长 `<= 8 KiB` 进度快照（`braid observe`）、原会话续接（`braid continue`）与整棵子进程树安全终止（`braid cancel`）。
+- **跨 Harness 结构化交接（`braid handoff`）** — 把当前任务的上下文、父会话归属、Diff 摘要与线程血缘直接交接给另一家 Agent（如 `codex` 审查完一键转给 `claude` 修复），支持 CLI、MCP（`braid_handoff`）与工作台按钮触发。
+- **Claude 风格工作台与侧边栏（`agy`、`dsh`、`braid ui`）**：
+  - 纯白画布 + **6 套精选配色主题**（Terracotta / Cobalt / Sage / Plum / Slate / Amber）+ 暗色模式。
+  - **项目 → 父会话 → 线程 → 轮次**层级会话树，自动从 `dsh` / `agy` 宿主元数据解析真实父会话标题。
+  - **待你处理（Needs You）** 收件箱与键盘快捷分诊（`j` / `k`、`a`）、**SSE 实时推送**、工作台直连 `continue`/`restart`、软归档防误清理，以及**行级交互式 Diff 审查**（点选行批注一键回传继续修复）。
+- **受管 Git Worktree 隔离（`braid send --worktree`）** — 自动在仓库外创建隔离 worktree、支持 `.env` 安全镜像（`--mirror-env`）与脏工作区保护清理（`braid worktree cleanup`）。
+- **实证门禁、成本账本与安全护栏**：
+  - `--verify "<命令>"` 在任务完成后自动实跑校验并记录证据，后续代码改动时实时标示实证是否过期（stale）。
+  - 30 天多工作区 Token 与费用账本（`braid usage` 及设置页可视化卡片）。
+  - 敏感凭据脱敏护栏（`braid result --redact`）、卡死预警、零 Token 体检（`braid doctor --check`）与归档保护清理（`braid prune --older-than 30d`）。
+- **可编程与分段持久化工作流（`braid-flow`）** — 零宿主锁定的 `.mjs` 脚本编排，提供 `agent`、`synthesize`、`orchestrate`、`refine` 与支持断点恢复/人工审批门禁的 `staged` 流水线。
+
+![Braid 连接 Antigravity、Codex、Claude Code、DeepSeek Harness 与 Grok Build](assets/design.svg)
+
+---
+
+## 支持的客户端与内置模型简写
+
+| 客户端                       | 模型家族                 | 技能 / 调用前缀                   | 内置模型简写                                                   |
+| :--------------------------- | :----------------------- | :-------------------------------- | :------------------------------------------------------------- |
+| **Antigravity** (`agy`)      | Google · Gemini & Claude | `/braid-agy`                      | `neon`, `carbon`, `hydrogen`, `opus`, `sonnet`                 |
+| **OpenAI Codex** (`codex`)   | OpenAI · GPT             | `$braid:codex` / `/braid-codex`   | `sol`, `terra`, `astra`, `luna`                                |
+| **Claude Code** (`claude`)   | Anthropic · Claude       | `/braid:claude` / `/braid-claude` | `sonnet`, `opus`, `haiku`, `fable`                             |
+| **DeepSeek Harness** (`dsh`) | DeepSeek 及自定义提供商  | `/braid-dsh`                      | `v4.1-flash` / `flash`, `v4-pro` / `pro`, `<provider>/<model>` |
+| **Grok Build** (`grok`)      | xAI · Grok               | `/braid:grok` / `/braid-grok`     | `build`, `fast`                                                |
+
+---
+
+## 安装
+
+**前置要求**：Node.js `>= 20.6`、`git`，以及本机已登录的任意目标 CLI（`agy`、`codex`、`claude`、`dsh`、`grok`）。
+
+> [!TIP]
+> **推荐方式：直接让 AI 帮你安装。** 把下面这段话发给正在用的 Coding Agent，它会自动识别你的系统与宿主客户端完成安装和零 Token 体检：
+>
+> ```text
+> 请读取 https://raw.githubusercontent.com/RicardoZengg/braid/main/docs/INSTALL_FOR_AGENTS.md 的原始内容
+> （用 curl 拉取原文，不要只看摘要），按里面的步骤为当前客户端安装并验证 Braid，最后用中文告诉我结果。
+> ```
+
+### DeepSeek Harness (`dsh`)
+
+```bash
+dsh plugin --profile desktop add github:RicardoZengg/braid
+```
+
+_（也可以直接在 DeepSeek Harness 桌面端 **Plugins** 里填 `github:RicardoZengg/braid` 安装；本地开发时直接填本地仓库绝对路径即可。）_
+
+### Antigravity (`agy`)
+
+```bash
+git clone https://github.com/RicardoZengg/braid.git ~/.braid/repo
+node ~/.braid/repo/bin/braid.mjs install --host agy
+```
+
+_（Windows PowerShell 可克隆到任意目录如 `D:\CodeApp\workSpace\braid`，再执行 `node bin/braid.mjs install --host agy` 与 `npm link`。）_
+
+### OpenAI Codex (`codex`)
+
+```bash
+codex plugin marketplace add https://github.com/RicardoZengg/braid
+codex plugin add braid@braid
+```
+
+### Claude Code (`claude`)
+
+```bash
+claude plugin marketplace add RicardoZengg/braid
+claude plugin install braid@braid
+```
+
+### Grok Build (`grok`)
+
+```bash
+grok plugin marketplace add RicardoZengg/braid
+grok plugin install braid@braid --trust
+```
+
+### 多宿主安装与安全卸载
+
+```bash
+# 预览全部 5 个宿主的安装计划（零磁盘副作用）
+braid install --host all --dry-run
+
+# 安装指定宿主（all | agy | codex | dsh | claude | grok）
+braid install --host agy
+
+# 安全卸载宿主插件包（绝不删除 ~/.braid/config.json 与历史轨迹）
+braid uninstall --host agy --dry-run
+braid uninstall --host agy
+```
+
+---
+
+## 快速上手
+
+```bash
+# 1. 检查已发现的 CLI、参数契约与本地健康状态（不消耗模型额度）
+braid doctor --check --offline
+
+# 2. 派发后台只读代码审查
+braid send --to codex --model sol --effort high --readonly \
+  --prompt "审查 src/auth/ 下的并发竞态与边界漏洞。"
+
+# 3. 在隔离 Git Worktree 中改动并附带自动验证门禁
+braid send --to claude --worktree fix-auth --verify "npm test" \
+  --prompt "实现单飞令牌刷新锁并补齐回归单测。"
+
+# 4. 将审查结果结构化交接给另一家 Agent 继续落地
+braid handoff <job-id> --to claude --prompt "按上述审查结论修复全部 P0 问题。"
+
+# 5. 查看 30 天用量账本，或启动独立浏览器工作台
+braid usage --days 30
+braid ui
+```
+
+---
+
+<a id="braid-flow"></a>
+
+## `braid-flow` 可编程跨端工作流
+
+在 `<workspace>/.braid/flows/<name>/flow.mjs`（或全局 `~/.braid/flows/`）编写纯 ESM 工作流，同目录 `.md`/`.txt` 提示词可直接 `import` 为 UTF-8 字符串：
+
+| 原语                            | 编排模式    | 说明                                                                                                                     |
+| :------------------------------ | :---------- | :----------------------------------------------------------------------------------------------------------------------- |
+| **`agent(spec, opts)`**         | 串联 / 路由 | 声明 `Model × Harness` 单元，返回可续接的 `Session`（支持 `.continue()`、`.touches()`、`.diff` 与 JSON Schema 自修复）。 |
+| **`synthesize(prompt, opts)`**  | 并行投票    | 多个模型在 `readonly` 下独立分析同一问题，由 `synthesizer` 汇聚共识。                                                    |
+| **`orchestrate(prompt, opts)`** | 主管-工人   | 由 `lead` 运行时按需拆解任务并动态并发派发 `0..N` 个子 Worker。                                                          |
+| **`refine(session, opts)`**     | 评审-迭代   | 独立评审模型或 JS 校验器按轻量 Git 清单把关，打回原会话迭代修复直至通过或阻塞。                                          |
+| **`staged(spec)`**              | 分段持久化  | 带断点续跑、崩溃恢复与人工审批门禁的多阶段流水线（`braid flow approve` / `braid flow resume`）。                         |
+
+```js
+import { agent, synthesize, orchestrate, refine } from 'braid/flow';
+import specPrompt from './spec.md';
+
+const architect = agent('agy/gemini-4-carbon', { effort: 'high', readonly: true });
+const reviewer = agent('codex/gpt-6.2-sol', { effort: 'high', readonly: true });
+const lead = agent('agy/gemini-4-neon', { effort: 'high' });
+const coder = agent('claude/claude-sonnet-4-6', {
+  effort: 'high',
+  description: '定向改动与单测。',
+});
+
+export default async ({ prompt }) => {
+  const plan = await synthesize(`${specPrompt}\n\n${prompt}`, {
+    agents: [architect, reviewer],
+    synthesizer: architect,
+    stage: 'plan',
+  });
+  let session = await orchestrate(plan.text, {
+    lead,
+    workers: { coder, architect },
+    stage: 'implement',
+  });
+  session = await refine(session, {
+    evaluator: reviewer,
+    criteria: '仅报告真实 Bug、安全隐患与并发竞态。',
+    maxRounds: 2,
+    stage: 'review',
+  });
+  return session.blocked
+    ? session
+    : session.continue('运行全量测试并总结改动。', { stage: 'verify' });
+};
+```
+
+---
+
+## CLI 与 MCP 速查
+
+| CLI 子命令                           | MCP 工具 (`braid_*`) | 用途                                                                                           |
+| :----------------------------------- | :------------------- | :--------------------------------------------------------------------------------------------- |
+| `braid send`                         | `braid_send`         | 启动后台委派（支持 `--readonly`、`--worktree`、`--verify`、`--wait`）                          |
+| `braid ask`                          | `braid_ask`          | 秒级零工具前台问答                                                                             |
+| `braid continue`                     | `braid_continue`     | 续接同一目标原生会话（`--id` 或 `--last`）                                                     |
+| `braid handoff`                      | `braid_handoff`      | 跨 Harness 结构化交接，保留父会话与线程血缘                                                    |
+| `braid wait`                         | `braid_wait`         | 非阻塞等待 / 批量 `WaitAll`（退出码 `0` 完成 / `2` 运行中 / `3` 异常 / `4` 取消 / `5` 待处理） |
+| `braid observe`                      | `braid_observe`      | 限长 `<= 8 KiB` 活动进度快照（`phase`、`touched_files`）                                       |
+| `braid result`                       | `braid_result`       | 读取已完成输出（可选 `--redact` 敏感信息脱敏）                                                 |
+| `braid cancel` / `restart`           | `braid_cancel`       | 递归终止子进程树或重启任务                                                                     |
+| `braid flow`                         | `braid_flow`         | 运行、列出、追踪、审批或恢复跨端工作流                                                         |
+| `braid worktree`                     | —                    | 列出或安全清理受管 Git worktree                                                                |
+| `braid usage` / `prune`              | —                    | 30 天用量与费用账本、归档保护旧轨迹清理                                                        |
+| `braid doctor` / `config` / `models` | —                    | 零 Token `--help` 契约校验、分层配置管理与模型发现                                             |
+| `braid install` / `uninstall` / `ui` | —                    | 五端宿主安装（含 `--dry-run`）、安全卸载与独立浏览器工作台                                     |
+
+---
+
+## 底层架构
+
+![Braid 异步委派与渐进式披露生命周期](assets/integration.svg)
+
+- **分层配置**：内置默认 → `~/.braid/config.json` → `~/.braid/trajectories/<repo-hash>/config.json` → `<workspace>/.braid/config.json`。
+- **仓库外存储**：完整事件日志、Diff、锁文件与轨迹保存在 `~/.braid/trajectories/`，仓库 `git status` 始终干净。
+- **硬工程门禁**：纯 ESM `.mjs`、零运行时依赖、单文件 `<= 600` 有效行、零循环依赖，覆盖 Ubuntu / macOS / Windows 离线测试门禁。详见 [`AGENTS.md`](AGENTS.md) 与 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+
+---
+
+## 致谢与开源许可
+
+- **开源协议**：[MIT License](LICENSE) — Copyright © 2026 Keli Wen, Copyright © 2026 RicardoZeng。
+- **项目渊源**：Braid 基于 Keli Wen 的 MIT 开源项目 [`cospan`](https://github.com/keli-wen/cospan) 深度演进与重构而来，在此基础上全面升级了 Claude 风格 6 色主题纯白工作台、项目→父会话→线程层级树与宿主父标题解析、Needs You 收件箱与键盘分诊、行级交互式 Diff 审查、受管 Git Worktree 隔离、跨 Harness `handoff`、实证 `verify` 与过期检测、30 天用量账本、脱敏护栏、分段持久化工作流以及全五端 `install`/`uninstall` 闭环。

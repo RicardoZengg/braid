@@ -1,0 +1,35 @@
+{
+  "name": "braid",
+  "owner": {
+    "name": "RicardoZeng",
+    "url": "https://github.com/RicardoZengg"
+  },
+  "description": "Unified orchestration across coding agents — connect Antigravity, OpenAI Codex, Claude Code, DeepSeek Harness, and Grok Build via async delegation and programmable cross-harness workflows (braid-flow).",
+  "plugins": [
+    {
+      "name": "braid",
+      "source": "./",
+      "description": "Cross-harness async delegation and programmable workflows (braid-flow) connecting Antigravity (agy), OpenAI Codex (codex), Claude Code (claude), DeepSeek Harness (dsh), and Grok Build (grok).",
+      "tags": [
+        "braid",
+        "braid-flow",
+        "workflows",
+        "orchestration",
+        "multi-agent",
+        "coding-agent",
+        "subagents",
+        "code-review",
+        "mcp",
+        "mcp-server",
+        "agent-skills",
+        "antigravity",
+        "codex",
+        "claude-code",
+        "deepseek-harness",
+        "grok",
+        "grok-build",
+        "delegation"
+      ]
+    }
+  ]
+}
