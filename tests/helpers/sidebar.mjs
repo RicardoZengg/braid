@@ -10,7 +10,9 @@ const { agy: FAKE_AGY, codex: FAKE_CODEX } = FAKE_FILES;
 export async function withTempWorkspaces(count, fn) {
   const repos = [];
   for (let i = 0; i < count; i += 1) {
-    const repo = fs.mkdtempSync(path.join(os.tmpdir(), `braid-sidebar-${i}-`));
+    const repo = fs.realpathSync.native(
+      fs.mkdtempSync(path.join(os.tmpdir(), `braid-sidebar-${i}-`))
+    );
     const init = spawnSync('git', ['-c', 'core.fsmonitor=false', 'init', '-q'], {
       cwd: repo,
       encoding: 'utf8',
@@ -19,7 +21,9 @@ export async function withTempWorkspaces(count, fn) {
     assert.equal(init.status, 0, init.stderr || 'git init failed');
     repos.push(repo);
   }
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-sidebar-home-'));
+  const home = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'braid-sidebar-home-'))
+  );
   const prevHome = process.env.BRAID_HOME;
   process.env.BRAID_HOME = home;
   let cleanupErr = null;
