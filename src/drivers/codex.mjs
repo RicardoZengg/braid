@@ -136,21 +136,29 @@ function buildRestrictedExecPermFlags(readonly, isResume) {
 
 function finalizeCodexStream({
   exitCode,
-  streamErrorMessage,
+  turnFailedMessage,
+  transientErrorMessage,
   itemErrors,
   turnCompleted,
   lastAgentMessage,
   threadId,
   usage,
 }) {
+  const recoveredTransient = Boolean(
+    !turnFailedMessage && transientErrorMessage && turnCompleted && exitCode === 0
+  );
+  const fatalStreamError = turnFailedMessage || (recoveredTransient ? null : transientErrorMessage);
   const native = {
     target: 'codex',
     exit_code: exitCode,
-    ...(streamErrorMessage ? { stream_error: excerpt(streamErrorMessage, 512).text } : {}),
+    ...(fatalStreamError ? { stream_error: excerpt(fatalStreamError, 512).text } : {}),
+    ...(recoveredTransient
+      ? { recovered_stream_error: excerpt(transientErrorMessage, 512).text }
+      : {}),
     ...(itemErrors.length ? { errors: itemErrors } : {}),
   };
-  if (streamErrorMessage) {
-    return { payload: null, streamFailure: streamErrorMessage, native };
+  if (fatalStreamError) {
+    return { payload: null, streamFailure: fatalStreamError, native };
   }
   if (turnCompleted || (typeof lastAgentMessage === 'string' && lastAgentMessage.length > 0)) {
     return {
@@ -278,7 +286,8 @@ export const codexDriver = {
     let lastAgentMessage = null;
     let turnCompleted = false;
     let usage = null;
-    let streamErrorMessage = null;
+    let turnFailedMessage = null;
+    let transientErrorMessage = null;
     const itemErrors = [];
     const projCtx = {
       tracker,
@@ -321,11 +330,12 @@ export const codexDriver = {
           return true;
         }
         if (type === 'turn.failed') {
-          streamErrorMessage = event.error?.message || 'Codex turn failed.';
+          turnFailedMessage = event.error?.message || 'Codex turn failed.';
           return true;
         }
         if (type === 'error') {
-          streamErrorMessage = event.message || 'Codex stream error.';
+          transientErrorMessage = event.message || 'Codex stream error.';
+          tracker.warn(excerpt(transientErrorMessage, 256).text);
           return false;
         }
         dispatchItemEvent(type, event?.item);
@@ -334,7 +344,8 @@ export const codexDriver = {
       finalize(exitCode) {
         return finalizeCodexStream({
           exitCode,
-          streamErrorMessage,
+          turnFailedMessage,
+          transientErrorMessage,
           itemErrors,
           turnCompleted,
           lastAgentMessage,

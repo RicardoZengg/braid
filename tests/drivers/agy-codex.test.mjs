@@ -374,3 +374,36 @@ test('codex stream session projects ThreadEvents and keeps last agent_message', 
   assert.equal(fin.payload.conversation_id, 'thr-abc');
   assert.equal(fin.payload.response, 'Status: DONE\nFound foo in bar.js.');
 });
+
+test('codex recovers transient mid-stream error when turn.completed exits 0', () => {
+  const recovered = codexDriver.createStreamSession();
+  recovered.acceptEvent({ type: 'thread.started', thread_id: 'thr-rec' });
+  recovered.acceptEvent({
+    type: 'error',
+    message: 'Reconnecting... 5/5 (EOF 502)',
+  });
+  recovered.acceptEvent({
+    type: 'item.completed',
+    item: { id: 'm1', type: 'agent_message', text: 'Final completed report.' },
+  });
+  recovered.acceptEvent({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } });
+  const okFin = recovered.finalize(0);
+  assert.equal(okFin.streamFailure, null);
+  assert.equal(okFin.payload.response, 'Final completed report.');
+  assert.match(okFin.native.recovered_stream_error, /Reconnecting/);
+  assert.ok(recovered.snapshot().warnings.some((w) => w.includes('Reconnecting')));
+
+  // Non-zero exit or missing turn.completed must still fail
+  const unrecovered = codexDriver.createStreamSession();
+  unrecovered.acceptEvent({ type: 'error', message: 'Fatal transport error' });
+  const errFin = unrecovered.finalize(1);
+  assert.equal(errFin.payload, null);
+  assert.equal(errFin.streamFailure, 'Fatal transport error');
+
+  // Explicit turn.failed always fails even on exit 0
+  const failedTurn = codexDriver.createStreamSession();
+  failedTurn.acceptEvent({ type: 'turn.failed', error: { message: 'Turn aborted' } });
+  const failFin = failedTurn.finalize(0);
+  assert.equal(failFin.payload, null);
+  assert.equal(failFin.streamFailure, 'Turn aborted');
+});

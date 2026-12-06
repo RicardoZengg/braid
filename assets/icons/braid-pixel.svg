@@ -1,64 +1,34 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" role="img" aria-label="Braid">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Braid">
   <title>Braid</title>
-  <g shape-rendering="crispEdges">
-    <g fill="#3B35B5">
-      <rect x="3" y="1" width="14" height="1"/>
-      <rect x="2" y="2" width="16" height="1"/>
-      <rect x="0" y="3" width="20" height="4"/>
-      <rect x="5" y="7" width="10" height="1"/>
-      <rect x="7" y="8" width="6" height="1"/>
-      <rect x="8" y="9" width="4" height="1"/>
-      <rect x="9" y="10" width="2" height="1"/>
-      <rect x="0" y="13" width="2" height="1"/>
-      <rect x="18" y="13" width="2" height="1"/>
-      <rect x="0" y="14" width="4" height="1"/>
-      <rect x="16" y="14" width="4" height="1"/>
-      <rect x="0" y="15" width="5" height="1"/>
-      <rect x="15" y="15" width="5" height="1"/>
-      <rect x="0" y="16" width="6" height="1"/>
-      <rect x="14" y="16" width="6" height="1"/>
-      <rect x="1" y="17" width="5" height="1"/>
-      <rect x="14" y="17" width="5" height="1"/>
-      <rect x="2" y="18" width="5" height="1"/>
-      <rect x="13" y="18" width="5" height="1"/>
-      <rect x="3" y="19" width="4" height="1"/>
-      <rect x="13" y="19" width="4" height="1"/>
-    </g>
-    <g fill="#4C46CC">
-      <rect x="3" y="0" width="14" height="1"/>
-      <rect x="2" y="1" width="1" height="1"/>
-      <rect x="17" y="1" width="1" height="1"/>
-      <rect x="1" y="2" width="1" height="1"/>
-      <rect x="18" y="2" width="1" height="1"/>
-    </g>
-    <g fill="#00C48C">
-      <rect x="0" y="7" width="5" height="1"/>
-      <rect x="0" y="8" width="7" height="1"/>
-      <rect x="0" y="9" width="8" height="1"/>
-      <rect x="0" y="10" width="9" height="1"/>
-      <rect x="0" y="11" width="10" height="1"/>
-      <rect x="0" y="12" width="9" height="1"/>
-      <rect x="2" y="13" width="6" height="1"/>
-      <rect x="4" y="14" width="4" height="1"/>
-      <rect x="5" y="15" width="3" height="1"/>
-      <rect x="6" y="16" width="1" height="2"/>
-    </g>
-    <g fill="#00B4FF">
-      <rect x="15" y="7" width="5" height="1"/>
-      <rect x="13" y="8" width="7" height="1"/>
-      <rect x="12" y="9" width="8" height="1"/>
-      <rect x="11" y="10" width="9" height="1"/>
-      <rect x="10" y="11" width="10" height="1"/>
-      <rect x="11" y="12" width="9" height="1"/>
-      <rect x="12" y="13" width="6" height="1"/>
-      <rect x="12" y="14" width="4" height="1"/>
-      <rect x="12" y="15" width="3" height="1"/>
-      <rect x="13" y="16" width="1" height="2"/>
-    </g>
-    <g fill="#FFE03D">
-      <rect x="9" y="12" width="2" height="1"/>
-      <rect x="8" y="13" width="4" height="3"/>
-      <rect x="7" y="16" width="6" height="4"/>
-    </g>
+  <defs>
+    <linearGradient id="braid-prism-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1B1F33" />
+      <stop offset="100%" stop-color="#101321" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#braid-prism-bg)" />
+  <rect
+    x="0.75"
+    y="0.75"
+    width="62.5"
+    height="62.5"
+    rx="14.25"
+    stroke="#FFFFFF"
+    stroke-opacity="0.1"
+    stroke-width="1.5"
+  />
+  <g transform="translate(32 32) rotate(45)">
+    <line x1="-16.5" y1="-7.5" x2="16.5" y2="-7.5" stroke="#F07167" stroke-width="7.2" stroke-linecap="round" />
+    <line x1="-16.5" y1="7.5" x2="16.5" y2="7.5" stroke="#2EC4B6" stroke-width="7.2" stroke-linecap="round" />
+    <line x1="-7.5" y1="-16.5" x2="-7.5" y2="16.5" stroke="#4EA8DE" stroke-width="7.2" stroke-linecap="round" />
+    <line x1="7.5" y1="-16.5" x2="7.5" y2="16.5" stroke="#F4B942" stroke-width="7.2" stroke-linecap="round" />
+    <line x1="-13.5" y1="-7.5" x2="-1.5" y2="-7.5" stroke="#15192A" stroke-width="11.5" stroke-linecap="round" />
+    <line x1="-16.5" y1="-7.5" x2="1.5" y2="-7.5" stroke="#F07167" stroke-width="7.2" stroke-linecap="round" />
+    <line x1="7.5" y1="-13.5" x2="7.5" y2="-1.5" stroke="#15192A" stroke-width="11.5" stroke-linecap="round" />
+    <line x1="7.5" y1="-16.5" x2="7.5" y2="1.5" stroke="#F4B942" stroke-width="7.2" stroke-linecap="round" />
+    <line x1="1.5" y1="7.5" x2="13.5" y2="7.5" stroke="#15192A" stroke-width="11.5" stroke-linecap="round" />
+    <line x1="-1.5" y1="7.5" x2="16.5" y2="7.5" stroke="#2EC4B6" stroke-width="7.2" stroke-linecap="round" />
+    <line x1="-7.5" y1="1.5" x2="-7.5" y2="13.5" stroke="#15192A" stroke-width="11.5" stroke-linecap="round" />
+    <line x1="-7.5" y1="-1.5" x2="-7.5" y2="16.5" stroke="#4EA8DE" stroke-width="7.2" stroke-linecap="round" />
   </g>
 </svg>
