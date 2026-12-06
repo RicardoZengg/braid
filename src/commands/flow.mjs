@@ -14,6 +14,7 @@ import { formatStandingInstructions } from '../envelope.mjs';
 import { listFlows, loadFlowModule, resolveFlowFile } from '../flow/loader.mjs';
 import { publishFlowStage, runWithFlowContext } from '../flow/runtime.mjs';
 import { resumeStagedFlowWorker, runStagedWorkflow } from '../flow/staged-runner.mjs';
+import { runFlowInitCommand } from '../flow/templates.mjs';
 import {
   createFlowTrace,
   runFlowTraceCommand,
@@ -516,6 +517,7 @@ function validateFlowLaunchOptions(opts, first) {
 
 export async function cmdFlow(opts) {
   const first = opts._[0] || '';
+  if (first === 'init') return runFlowInitCommand(opts);
   if (first === 'list') return cmdFlowList(opts);
   if (first === 'trace') return runFlowTraceCommand(opts, opts._[1]);
   if (first === 'spawn') return cmdFlowSpawn(opts, opts._[1]);

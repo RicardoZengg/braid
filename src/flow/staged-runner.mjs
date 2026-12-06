@@ -6,6 +6,7 @@ import { liveJobStatus, lookupJob, updateState } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { createManagedWorktree } from '../worktree.mjs';
 import { readTextRetry } from '../state-lock.mjs';
+import { formatVerificationFooter } from '../verify-runner.mjs';
 import { spawnDetachedWorkerProcess } from '../worker-shared.mjs';
 import {
   approveStagedWorkflow,
@@ -45,6 +46,9 @@ function collectStageOutputs(def, wf, root) {
         sObj[t.key] = readVerifiedStageResult(tState.result_ref);
       } else if (obs[slot]?.job?.result_file && fs.existsSync(obs[slot].job.result_file)) {
         sObj[t.key] = stripDeliverableFooter(readTextRetry(obs[slot].job.result_file));
+        const verification = formatVerificationFooter(obs[slot].job.verification);
+        // workspace delta 截断会连带移除验证页脚；后续评审仍需真实验证证据。
+        if (verification && !sObj[t.key].includes(verification)) sObj[t.key] += verification;
       } else {
         sObj[t.key] = '';
       }
@@ -187,6 +191,54 @@ function dispatchSingleStagedTask({ flowJobId, def, item, spec, outputs, root, c
   return true;
 }
 
+function evidenceExcerpt(value, limit = 240) {
+  const text = (typeof value === 'string' ? value : JSON.stringify(value ?? ''))
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
+}
+
+function approvalEvidence(flowJobId, def, wf, root) {
+  const waitingIndex = wf.stages.findIndex((stage) => stage.key === wf.waiting_stage);
+  const previous = wf.stages
+    .slice(0, waitingIndex)
+    .reverse()
+    .find((stage) => stage.phase === 'done');
+  if (!previous) return 'Prior stage evidence: no completed stage.\n';
+  const observations = collectChildObservations(flowJobId, root);
+  const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root);
+  const stage = def.stages.find((entry) => entry.key === previous.key);
+  const files = new Set();
+  const tasks = stage.tasks.map((task) => {
+    const slot = taskSlotKey(stage.key, task.key);
+    const observation = observations[slot];
+    const job = observation?.job;
+    for (const entry of job?.workspace_delta || []) files.add(entry.path);
+    const verification = job?.verification;
+    const verify = verification
+      ? `; --verify ${verification.ok ? 'PASS' : 'FAIL'}: ${evidenceExcerpt(verification.command)}`
+      : '';
+    return (
+      `- ${task.key}: ${observation?.status || wf.tasks[slot]?.phase || 'unknown'}; ` +
+      `${job?.target || task.target}/${job?.model || task.model || 'default'}${verify}\n` +
+      `  Output: ${evidenceExcerpt(outputs[stage.key]?.[task.key])}`
+    );
+  });
+  const taskText = tasks.join('\n');
+  const changed = [...files].filter(Boolean);
+  return (
+    `Prior stage: ${evidenceExcerpt(previous.title)} (${previous.key})\n` +
+    (taskText.length > 4000 ? taskText.slice(0, 4000) + '\n[Task evidence truncated]' : taskText) +
+    '\nChanged files: ' +
+    (changed
+      .slice(0, 15)
+      .map((file) => evidenceExcerpt(file, 160))
+      .join(', ') || 'none recorded') +
+    (changed.length > 15 ? ` (+${changed.length - 15} more)` : '') +
+    '\n'
+  );
+}
+
 function handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx) {
   if (wf.phase === 'waiting_approval') {
     publishFlowStage(ctx, {
@@ -199,6 +251,7 @@ function handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx) {
       stageKey: wf.waiting_stage,
       text:
         `Workflow ${flowJobId} paused before stage "${wf.waiting_stage}" awaiting approval.\n` +
+        approvalEvidence(flowJobId, def, wf, root) +
         `Approve & resume: braid flow approve ${flowJobId} ${wf.waiting_stage}\n`,
     };
   }

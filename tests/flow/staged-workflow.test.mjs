@@ -14,6 +14,7 @@ import {
   validateStagedWorkflowDefinition,
 } from '../../src/flow/staged.mjs';
 import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
+import { runStagedWorkflow } from '../../src/flow/staged-runner.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 test('staged workflow validation rejects forward refs and reducer honors pools & approvals', () => {
@@ -214,7 +215,13 @@ test('staged workflow pauses for approval and resumes without rerunning stage 1'
     });
     const flowId = JSON.parse(started.stdout).flow_id;
     // Wait until paused for approval (exit code 5 = attention)
-    runBraidInHome(['wait', flowId, '--timeout', '20s'], { cwd: repo, home, allowFail: true });
+    const paused = runBraidInHome(['wait', flowId, '--timeout', '60s'], { cwd: repo, home });
+    assert.equal(paused.code, 5, paused.stderr);
+    assert.match(paused.stdout, /Prior stage: Analyze \(analyze\)/u);
+    assert.match(paused.stdout, /a1: done; codex\//u);
+    assert.match(paused.stdout, /Output: .+/u);
+    assert.match(paused.stdout, /Changed files: none recorded/u);
+    assert.ok(paused.stdout.includes(`Approve & resume: braid flow approve ${flowId} ship`));
     const pausedJob = loadState(repo).jobs.find((j) => j.id === flowId);
     assert.equal(pausedJob.status, 'attention');
     assert.equal(pausedJob.reason, 'waiting_approval');
@@ -228,7 +235,7 @@ test('staged workflow pauses for approval and resumes without rerunning stage 1'
       home,
     });
     assert.equal(JSON.parse(approved.stdout).ok, true);
-    const finalWait = runBraidInHome(['wait', flowId, '--timeout', '20s'], { cwd: repo, home });
+    const finalWait = runBraidInHome(['wait', flowId, '--timeout', '60s'], { cwd: repo, home });
     assert.equal(finalWait.code, 0);
     const doneJob = loadState(repo).jobs.find((j) => j.id === flowId);
     assert.equal(doneJob.status, 'done');
@@ -236,5 +243,103 @@ test('staged workflow pauses for approval and resumes without rerunning stage 1'
     // Stage 1 was NOT re-dispatched (same job_id!)
     assert.equal(doneJob.workflow.tasks['analyze/a1'].job_id, stage1JobId);
     assert.ok(doneJob.workflow.tasks['ship/s1'].job_id);
+  });
+});
+
+test('approval evidence bounds outputs, deduplicates files and reports verification', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const rawWorkflow = {
+      stages: [
+        { key: 'fix', title: 'Fix', tasks: [{ key: 'code', target: 'codex', prompt: 'Fix' }] },
+        {
+          key: 'ship',
+          requiresApproval: true,
+          tasks: [{ key: 'publish', target: 'agy', prompt: 'Review' }],
+        },
+      ],
+    };
+    const dir = path.join(workspaceStateDir(repo), 'jobs');
+    const specFile = path.join(dir, 'flow-evidence.spec.json');
+    const resultFile = path.join(dir, 'fix-result.md');
+    fs.writeFileSync(specFile, '{}');
+    fs.writeFileSync(resultFile, `Regression fixed ${'x'.repeat(500)}`);
+    const job = { id: 'flow-evidence', target: 'flow', spec_file: specFile, status: 'running' };
+    updateState((state) => state.jobs.push(job), repo);
+    ensureWorkflowCheckpoint(job.id, validateStagedWorkflowDefinition(rawWorkflow), specFile, repo);
+    updateState((state) => {
+      const saved = state.jobs.find((entry) => entry.id === job.id);
+      saved.workflow.tasks['fix/code'] = { phase: 'done', job_id: 'fix-child' };
+      saved.workflow.stages[0].phase = 'done';
+      state.jobs.push({
+        id: 'fix-child',
+        target: 'codex',
+        model: 'sol',
+        status: 'done',
+        result_file: resultFile,
+        workspace_delta: [
+          { path: 'src/fix.mjs' },
+          { path: 'src/fix.mjs' },
+          ...Array.from({ length: 16 }, (_, index) => ({ path: `file-${index}.mjs` })),
+        ],
+        verification: { ok: false, command: 'npm test' },
+      });
+    }, repo);
+    const paused = await runStagedWorkflow({
+      flowJobId: job.id,
+      job,
+      spec: {},
+      rawWorkflow,
+      root: repo,
+    });
+    assert.equal(paused.kind, 'staged_waiting_approval');
+    assert.equal(paused.stageKey, 'ship');
+    assert.match(paused.text, /Prior stage: Fix \(fix\)/u);
+    assert.match(paused.text, /code: done; codex\/sol; --verify FAIL: npm test/u);
+    assert.match(paused.text, /Output: Regression fixed/u);
+    const excerpt = paused.text.split('Output: ')[1].split('\n')[0];
+    assert.ok(excerpt.length <= 240);
+    assert.equal(paused.text.split('src/fix.mjs').length - 1, 1);
+    assert.match(paused.text, /\(\+2 more\)/u);
+    assert.doesNotMatch(paused.text, /file-15\.mjs/u);
+    assert.match(paused.text, /Approve & resume: braid flow approve flow-evidence ship/u);
+  });
+});
+
+test('stage outputs retain verification after stripping workspace delta footers', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const rawWorkflow = {
+      stages: [{ key: 'fix', tasks: [{ key: 'code', target: 'codex', prompt: 'Fix' }] }],
+    };
+    const dir = path.join(workspaceStateDir(repo), 'jobs');
+    const specFile = path.join(dir, 'flow-verify.spec.json');
+    const resultFile = path.join(dir, 'fix-result.md');
+    fs.writeFileSync(specFile, '{}');
+    fs.writeFileSync(resultFile, 'Fixed\n\n---\n[braid workspace delta]\nM src/fix.mjs\n');
+    const job = { id: 'flow-verify', target: 'flow', spec_file: specFile, status: 'running' };
+    updateState((state) => state.jobs.push(job), repo);
+    ensureWorkflowCheckpoint(job.id, validateStagedWorkflowDefinition(rawWorkflow), specFile, repo);
+    updateState((state) => {
+      state.jobs.find((entry) => entry.id === job.id).workflow.tasks['fix/code'] = {
+        phase: 'done',
+        job_id: 'fix-child',
+      };
+      state.jobs.push({
+        id: 'fix-child',
+        target: 'codex',
+        status: 'done',
+        result_file: resultFile,
+        verification: { ok: true, command: 'npm test', duration_ms: 1000 },
+      });
+    }, repo);
+    const result = await runStagedWorkflow({
+      flowJobId: job.id,
+      job,
+      spec: {},
+      rawWorkflow,
+      root: repo,
+    });
+    assert.equal(result.kind, 'staged_done');
+    assert.match(result.outputs.fix.code, /\[braid verification: PASS in 1\.0s\] `npm test`/u);
+    assert.doesNotMatch(result.outputs.fix.code, /workspace delta/u);
   });
 });

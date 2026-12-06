@@ -186,6 +186,7 @@ export function renderAgyFlowSkill({
   const launchSection = useInlineWait
     ? `## Launch & Collect (Windows Single-Command, Zero Polling)\n\n` +
       `- List presets: \`${cmd} flow list\`\n` +
+      `- Create a template: \`${cmd} flow init <pr-review|bugfix-tdd> [--global] [--force]\`\n` +
       `- Start & collect in one command (\`WaitMsBeforeAsync: 500\`, then end turn): ` +
       `\`${cmd} flow <name-or-path> --wait --prompt "<prompt>"\` (keeps the flow worker alive ` +
       `inside Antigravity's Windows Job Object and exits with the report + bottleneck footer; ` +
@@ -194,6 +195,7 @@ export function renderAgyFlowSkill({
       `- Stage profile & PR diagram: \`${cmd} flow trace [<flow-id>] [--markdown|--json]\`\n\n`
     : `## Launch & Collect (Detached, Zero Polling)\n\n` +
       `- List presets: \`${cmd} flow list\`\n` +
+      `- Create a template: \`${cmd} flow init <pr-review|bugfix-tdd> [--global] [--force]\`\n` +
       `- Start detached flow: \`${cmd} flow <name-or-path> --prompt "<prompt>"\` ` +
       `(prints \`Flow flow-xxxx started\`)\n` +
       `- Collect using background \`wait\` (\`WaitMsBeforeAsync: 500\`), then end turn: ` +
@@ -221,6 +223,7 @@ export function renderCodexFlowSkill({ braidBin = BRAID_BIN_PATH } = {}) {
     `---\nname: flow\ndescription: ${desc}\n---\n\n` +
     `# $braid:flow — Cross-Harness Programmable Workflows\n\n` +
     `${FLOW_STORAGE_NOTE} via \`braid_flow\` (preferred) or CLI:\n\n` +
+    `- **CLI templates**: \`${cmd} flow init <pr-review|bugfix-tdd> [--global] [--force]\`\n` +
     `- **MCP**: \`braid_flow({ cwd, flow: "<name-or-path>", prompt: "<prompt>" })\` -> ` +
     `\`braid_wait({ cwd, id: "<flow-id>", timeout: "30m" })\`\n` +
     `- **CLI fallback**: \`${cmd} flow <name-or-path> --prompt "<prompt>"\` -> ` +
