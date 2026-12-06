@@ -9,9 +9,19 @@ export { BRAID_BIN, FAKE_FILES, MCP_SERVER, ROOT_DIR };
 export const TARGET_BIN_ENV_VARS = ['AGY_BIN', 'CODEX_BIN', 'CLAUDE_BIN', 'DSH_BIN', 'GROK_BIN'];
 export const WIN_ONLY = { skip: process.platform !== 'win32', timeout: 60000 };
 
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
 export function rmTree(dir) {
   if (!dir) return;
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  for (let i = 0; i < 30; i += 1) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      return;
+    } catch (err) {
+      if (i === 29 || !['EBUSY', 'EPERM', 'ENOTEMPTY'].includes(err?.code)) throw err;
+      Atomics.wait(SLEEP_BUF, 0, 0, 150);
+    }
+  }
 }
 
 export function buildChildEnv(overrides = {}, unsetKeys = []) {
