@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { repoRoot, workspaceStateDir } from '../job-store.mjs';
 import { resolveBoardWorkspace } from '../sidebar-state.mjs';
 
@@ -33,6 +34,25 @@ function writeSseError(res, error) {
   res.end(JSON.stringify({ ok: false, error }));
 }
 
+// Live `events.jsonl` / `progress.json` writes land in `<trajectory>/jobs/`, which a
+// root-directory watch never sees — watch both so SSE pushes immediately.
+function dirWatchTargets(dirKey) {
+  return [dirKey, path.join(dirKey, 'jobs')].filter((dir) => {
+    try {
+      return fs.statSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+
+function isSameDirKey(a, b) {
+  return (
+    (process.platform === 'win32' ? a.toLowerCase() : a) ===
+    (process.platform === 'win32' ? b.toLowerCase() : b)
+  );
+}
+
 export function createSidecarSseHub({
   maxClients = DEFAULT_MAX_CLIENTS,
   heartbeatMs = DEFAULT_HEARTBEAT_MS,
@@ -50,31 +70,32 @@ export function createSidecarSseHub({
     }
   }
 
-  function closeWatcher(dirKey) {
-    const entry = watchers.get(dirKey);
+  function closeWatcher(dir) {
+    const entry = watchers.get(dir);
     if (!entry) return;
-    watchers.delete(dirKey);
+    watchers.delete(dir);
     entry.clearTimer();
     try {
       entry.watcher.close();
     } catch {}
   }
 
-  function ensureWatcher(dirKey) {
-    if (!dirKey || watchers.has(dirKey) || closed || !fs.existsSync(dirKey)) return;
+  function addWatcher(dirKey, dir) {
     let debounceTimer = null;
     try {
-      const watcher = fs.watch(dirKey, { persistent: false }, (_eventType, filename) => {
+      const watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
         const name = String(filename || '');
         if (name && name.includes('.tmp-')) return;
+        // `jobs/` may appear after connect; pick it up on the next root-directory event.
+        if (dir === dirKey) ensureWatcher(dirKey);
         if (debounceTimer) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
           debounceTimer = null;
           broadcastToDir(dirKey, { type: 'board_changed', file: name || 'state', ts: Date.now() });
         }, debounceMs);
       });
-      watcher.on('error', () => closeWatcher(dirKey));
-      watchers.set(dirKey, {
+      watcher.on('error', () => closeWatcher(dir));
+      watchers.set(dir, {
         watcher,
         clearTimer: () => {
           if (debounceTimer) {
@@ -86,6 +107,21 @@ export function createSidecarSseHub({
     } catch {}
   }
 
+  function ensureWatcher(dirKey) {
+    if (!dirKey || closed) return;
+    for (const dir of dirWatchTargets(dirKey)) {
+      if (!watchers.has(dir)) addWatcher(dirKey, dir);
+    }
+  }
+
+  function closeDirWatchers(dirKey) {
+    for (const key of [...watchers.keys()]) {
+      if (isSameDirKey(key, dirKey) || isSameDirKey(key, path.join(dirKey, 'jobs'))) {
+        closeWatcher(key);
+      }
+    }
+  }
+
   function removeClient(client) {
     if (!clients.has(client)) return;
     clients.delete(client);
@@ -94,7 +130,7 @@ export function createSidecarSseHub({
       if (!client.res.writableEnded) client.res.end();
     } catch {}
     if (client.dirKey && ![...clients].some((c) => c.dirKey === client.dirKey)) {
-      closeWatcher(client.dirKey);
+      closeDirWatchers(client.dirKey);
     }
   }
 
@@ -125,11 +161,27 @@ export function createSidecarSseHub({
     broadcastToDir(resolveSseDirKey(workspace), { type: 'board_changed', reason, ts: Date.now() });
   }
 
+  function releaseDirWatcher(dirKey) {
+    if (dirKey) closeDirWatchers(dirKey);
+  }
+
+  function notifyTrajectoriesChanged(reason = 'trajectory:delete') {
+    if (closed || clients.size === 0) return;
+    broadcastToDir(null, { type: 'board_changed', reason, ts: Date.now() });
+  }
+
   function close() {
     closed = true;
     for (const c of [...clients]) removeClient(c);
     for (const key of [...watchers.keys()]) closeWatcher(key);
   }
 
-  return { handleRequest, notifyWorkspace, close, clientCount: () => clients.size };
+  return {
+    handleRequest,
+    notifyWorkspace,
+    releaseDirWatcher,
+    notifyTrajectoriesChanged,
+    close,
+    clientCount: () => clients.size,
+  };
 }

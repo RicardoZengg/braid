@@ -8,6 +8,7 @@ import {
   hasRunningDescendants,
 } from './commands/lifecycle.mjs';
 import { diagnosticPacket, readTail } from './job-diagnostics.mjs';
+import { readJobEventTimeline } from './job-events-stream.mjs';
 import { extractSessionRefsFromJobs, resolveHostSessions } from './host-sessions.mjs';
 import { liveJobStatus, loadState, loadTrajectoryJobs, pidAlive, repoRoot } from './job-store.mjs';
 import { excerpt } from './observation.mjs';
@@ -170,6 +171,11 @@ function enrichTerminalFields(job, status) {
   };
 }
 
+function readProgressToolCallTotal(progress) {
+  const n = Number(progress?.total_tool_calls);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
 function extractBoardProgressSummary(progress) {
   const touchedFiles = Array.isArray(progress?.touched_files)
     ? progress.touched_files.slice(0, 8).map((f) => excerpt(String(f), 160).text)
@@ -183,6 +189,7 @@ function extractBoardProgressSummary(progress) {
       : [],
     latest_text: rawLatest ? excerpt(rawLatest, LATEST_TEXT_PREVIEW_BYTES).text : '',
     last_event_at: progress?.last_event_at || null,
+    total_tool_calls: readProgressToolCallTotal(progress),
   };
 }
 
@@ -516,6 +523,7 @@ export function readBoardJobDetail(workspaceInput, jobId, { full = false } = {})
     ...verifyExtra,
     diagnostics: diagnosticPacket(enrichedRaw),
     progress,
+    timeline: readJobEventTimeline(rawJob.events_file),
     result_text: resultEx.text,
     result_truncated: resultEx.truncated,
     log_tail: readTail(rawJob.log_file, LOG_TAIL_MAX_BYTES),

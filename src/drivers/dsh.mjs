@@ -224,6 +224,7 @@ export const dshDriver = {
       turnCompleted: false,
       usage: null,
       streamError: null,
+      thinkingPhaseSet: false,
     };
 
     const captureSession = (ev) => {
@@ -267,6 +268,15 @@ export const dshDriver = {
             'DeepSeek Harness stream error.'
           );
           return true;
+        }
+        if (type === 'thinking') {
+          // Keep last_event_at fresh during long reasoning turns without touching the
+          // <= 8 KiB progress.json budget (thinking text lives in events.jsonl).
+          if (!state.thinkingPhaseSet) {
+            state.thinkingPhaseSet = true;
+            tracker.setPhase('thinking');
+          }
+          return false;
         }
         if (TERMINAL_DSH_TYPES.has(type)) {
           applyDshTerminalEvent(event, state);
