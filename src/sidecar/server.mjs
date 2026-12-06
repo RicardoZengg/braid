@@ -188,12 +188,19 @@ async function serveJobOrDiffGet(res, url, wsParam, trajParam, workspaceFallback
     sendJson(res, 404, { ok: false, error: resolved.error });
     return true;
   }
+  const action =
+    url.pathname === '/api/job'
+      ? 'detail'
+      : url.pathname === '/api/export-markdown'
+        ? 'export-markdown'
+        : 'diff';
   const out = await executeControlAction({
-    action: url.pathname === '/api/job' ? 'detail' : 'diff',
+    action,
     workspace: resolved.workspace,
     payload: {
       id: url.searchParams.get('id') || '',
       full: parseBoolParam(url.searchParams.get('full')),
+      includeThread: url.searchParams.get('includeThread') !== '0',
     },
     currentHost: 'agy',
   });
@@ -260,7 +267,11 @@ async function serveGetRoute(res, url, workspaceFallback) {
   if (url.pathname === '/api/board') {
     return serveBoardGet(res, url, wsParam, trajParam, workspaceFallback);
   }
-  if (url.pathname === '/api/job' || url.pathname === '/api/diff') {
+  if (
+    url.pathname === '/api/job' ||
+    url.pathname === '/api/diff' ||
+    url.pathname === '/api/export-markdown'
+  ) {
     return serveJobOrDiffGet(res, url, wsParam, trajParam, workspaceFallback);
   }
   const simple = await buildSimpleGetAction(url, wsParam || workspaceFallback || process.cwd());

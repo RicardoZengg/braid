@@ -163,6 +163,7 @@ test('export handles missing jobs, missing trace files, and missing result artif
     });
     const flow = saveJob(repo, 'flow-no-trace', { target: 'flow' });
     fs.unlinkSync(flow.result_file);
+    fs.writeFileSync(flow.spec_file, '{truncated-json');
     const exported = buildRedactedMarkdownExport(repo, flow.id);
     assert.equal(exported.ok, true);
     assert.doesNotMatch(exported.markdown, /```mermaid/u);

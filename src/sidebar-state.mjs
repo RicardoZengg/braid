@@ -8,6 +8,7 @@ import {
   hasRunningDescendants,
 } from './commands/lifecycle.mjs';
 import { diagnosticPacket, readTail } from './job-diagnostics.mjs';
+import { buildWorkflowApprovalEvidence } from './flow/approval-evidence.mjs';
 import { readJobEventTimeline } from './job-events-stream.mjs';
 import { extractSessionRefsFromJobs, resolveHostSessions } from './host-sessions.mjs';
 import { liveJobStatus, loadState, loadTrajectoryJobs, pidAlive, repoRoot } from './job-store.mjs';
@@ -441,11 +442,13 @@ function extractPromptAndEnvelope(spec, full) {
 }
 
 function buildDetailThreadTurns(familyEntries, threadIds) {
+  const byId = new Map(familyEntries.map((f) => [f.job.id, f.job]));
   return threadIds
     .map((id) => familyEntries.find((f) => f.job.id === id))
     .filter(Boolean)
     .map(({ job: tj, entry: te }) => {
       const t = buildBoardJobItem(tj, null, te);
+      const src = t.handed_off_from ? byId.get(t.handed_off_from) : null;
       return {
         id: t.id,
         status: t.status,
@@ -458,10 +461,23 @@ function buildDetailThreadTurns(familyEntries, threadIds) {
         prompt_preview: t.prompt_preview,
         continued_from: t.continued_from,
         restarted_from: t.restarted_from,
+        handed_off_from: t.handed_off_from,
+        handed_off_from_target: src?.target || null,
         has_result: t.has_result,
       };
     })
     .sort((a, b) => String(a.started_at || '').localeCompare(String(b.started_at || '')));
+}
+
+function buildHandedOffFromMeta(rawJob, allRawJobs) {
+  if (!rawJob?.handed_off_from) return null;
+  const src = allRawJobs.find((j) => j.id === rawJob.handed_off_from) || null;
+  return {
+    id: rawJob.handed_off_from,
+    target: src?.target || null,
+    model: src?.model || null,
+    status: src ? liveJobStatus(src) : null,
+  };
 }
 
 export function readBoardJobDetail(workspaceInput, jobId, { full = false } = {}) {
@@ -495,6 +511,8 @@ export function readBoardJobDetail(workspaceInput, jobId, { full = false } = {})
   }
   const enrichedRaw = { ...rawJob, finished_at: item.finished_at, reason: item.reason };
   const threadIds = collectThreadJobIds(allRawJobs, rawJob);
+  const handedOffFromMeta = buildHandedOffFromMeta(rawJob, allRawJobs);
+  const approvalEvidence = buildWorkflowApprovalEvidence(rawJob, familyEntries, workspace);
   const verifyExtra = rawJob.verification
     ? {
         verification: rawJob.verification,
@@ -519,7 +537,9 @@ export function readBoardJobDetail(workspaceInput, jobId, { full = false } = {})
     thread_turns: buildDetailThreadTurns(familyEntries, threadIds),
     flow_child_ids: rawJob.target === 'flow' ? collectFlowChildIds(allRawJobs, rawJob) : [],
     flow_trace: readFlowTraceSummary(rawJob),
+    ...(handedOffFromMeta ? { handed_off_from_meta: handedOffFromMeta } : {}),
     ...(rawJob.workflow ? { workflow: rawJob.workflow } : {}),
+    ...(approvalEvidence ? { workflow_approval_evidence: approvalEvidence } : {}),
     ...verifyExtra,
     diagnostics: diagnosticPacket(enrichedRaw),
     progress,

@@ -7,6 +7,7 @@ description: Programmable cross-harness workflows via braid (`braid_flow` MCP or
 
 Run saved flows — folder-packaged (`<workspace>/.braid/flows/<name>/flow.mjs` or `~/.braid/flows/<name>/flow.mjs` with colocated `.md` prompts) or single-file (`<name>.mjs`) — or pass an explicit `.mjs` file / flow directory path via `braid_flow` (preferred) or CLI:
 
+- **CLI templates**: `node "<skill-dir>/../../bin/braid.mjs" flow init <pr-review|bugfix-tdd> [--global] [--force]`
 - **MCP**: `braid_flow({ cwd, flow: "<name-or-path>", prompt: "<prompt>" })` -> `braid_wait({ cwd, id: "<flow-id>", timeout: "30m" })`
 - **CLI fallback**: `node "<skill-dir>/../../bin/braid.mjs" flow <name-or-path> --prompt "<prompt>"` -> `node "<skill-dir>/../../bin/braid.mjs" wait <flow-id> --timeout 30m` (profile: `node "<skill-dir>/../../bin/braid.mjs" flow trace [<flow-id>] [--markdown|--json]`)
 

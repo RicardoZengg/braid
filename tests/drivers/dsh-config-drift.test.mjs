@@ -166,4 +166,13 @@ test('provider parsing is CRLF safe and ignores comments, nested keys and creden
   assert.equal(report.ok, true);
   assert.deepEqual(report.desktop.providers, ['custom', 'other']);
   assert.ok(!JSON.stringify(report).includes('SECRET'));
+
+  const fourSpace = detectDshConfigDrift(
+    fixture(t, {
+      desktop: 'providers:\n    four-space:\n        apiKey: X\n',
+      headless: 'providers:\n    four-space:\n        models: []\n',
+    })
+  );
+  assert.equal(fourSpace.ok, true);
+  assert.deepEqual(fourSpace.headless.providers, ['four-space']);
 });

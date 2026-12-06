@@ -6,6 +6,7 @@ import {
   setGlobalConfigValue,
 } from './config.mjs';
 import { resumeStagedFlowWorker } from './flow/staged-runner.mjs';
+import { buildRedactedMarkdownExport } from './export-markdown.mjs';
 import {
   archiveWorkspaceJobs,
   deleteTrajectoryById,
@@ -280,6 +281,10 @@ const CONTROL_ACTION_HANDLERS = {
       readBoardJobDetail(ws, id, { full: Boolean(p?.full) })
     ),
   diff: ({ workspace, payload }) => handleJobLookupAction(workspace, payload, readJobWorkspaceDiff),
+  'export-markdown': ({ workspace, payload }) =>
+    handleJobLookupAction(workspace, payload, (ws, id, p) =>
+      buildRedactedMarkdownExport(ws, id, { includeThread: p?.includeThread !== false })
+    ),
   cancel: handleCancelAction,
   delete: ({ workspace, payload }) => handleDelete(workspace, payload),
   archive: ({ workspace, payload }) => handleArchive(workspace, payload),

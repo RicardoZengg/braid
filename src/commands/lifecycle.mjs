@@ -1,5 +1,6 @@
 import { collectUniqueWaitIds, waitForBatchJobs } from '../batch-wait.mjs';
 import { DEFAULT_WAIT_TIMEOUT, die, durationToMs, JOB_EXIT_CODES } from '../cli-args.mjs';
+import { buildRedactedMarkdownExport } from '../export-markdown.mjs';
 import { renderJobResponse } from '../job-diagnostics.mjs';
 import { fileExistsRetry } from '../state-lock.mjs';
 import {
@@ -153,6 +154,14 @@ export function cmdResult(opts) {
       `job ${job.id} is still running — collect with \`braid wait ${job.id}\` ` +
         `or peek with \`braid observe ${job.id}\``
     );
+  }
+  if (opts.markdown) {
+    const exported = buildRedactedMarkdownExport(jobRoot, job.id);
+    if (!exported.ok) die(exported.error || `failed to export markdown for ${job.id}`);
+    if (opts.json) process.stdout.write(JSON.stringify(exported, null, 2) + '\n');
+    else process.stdout.write(exported.markdown);
+    process.exitCode = job.status === 'attention' ? 5 : 0;
+    return;
   }
   if (!fileExistsRetry(job.result_file)) {
     die(`job ${job.id} (${job.status}) has no stored result. Log: ${job.log_file}`);

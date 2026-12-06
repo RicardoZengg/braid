@@ -124,26 +124,28 @@ function fixDeadRepoIndexes(dryRun) {
   for (const index of inspectDeadRepoIndexes()) {
     report.matched_entries += index.dead;
     if (dryRun) continue;
-    // 保留扫描后被其他进程更新的索引。
-    if (fs.readFileSync(index.path, 'utf8') !== index.raw) continue;
-    if (index.alive.length === 0) {
-      fs.unlinkSync(index.path);
-      report.removed_files.push(index.path);
-    } else {
-      const tmp = `${index.path}.tmp-${randomUUID()}`;
-      try {
-        fs.writeFileSync(
-          tmp,
-          JSON.stringify({ ...index.data, trajectories: index.alive }, null, 2) + '\n',
-          { flag: 'wx' }
-        );
-        replaceFile(tmp, index.path);
-      } finally {
-        fs.rmSync(tmp, { force: true });
+    try {
+      // 保留扫描后被其他进程更新的索引。
+      if (fs.readFileSync(index.path, 'utf8') !== index.raw) continue;
+      if (index.alive.length === 0) {
+        fs.unlinkSync(index.path);
+        report.removed_files.push(index.path);
+      } else {
+        const tmp = `${index.path}.tmp-${randomUUID()}`;
+        try {
+          fs.writeFileSync(
+            tmp,
+            JSON.stringify({ ...index.data, trajectories: index.alive }, null, 2) + '\n',
+            { flag: 'wx' }
+          );
+          replaceFile(tmp, index.path);
+        } finally {
+          fs.rmSync(tmp, { force: true });
+        }
+        report.updated_files.push(index.path);
       }
-      report.updated_files.push(index.path);
-    }
-    report.removed_entries += index.dead;
+      report.removed_entries += index.dead;
+    } catch {}
   }
   if (report.removed_entries) clearRepoFamilyCaches();
   return report;
@@ -159,16 +161,18 @@ function fixCurrentStateLock(root, dryRun) {
     return report;
   }
   const lockPath = path.join(safe.trajDir, 'state.lock');
-  const owners = fs.readdirSync(lockPath);
-  const [owner] = owners;
-  if (owners.length !== 1 || !owner.startsWith(`owner-${lock.owner_pid}-`)) return report;
-  if (!fs.lstatSync(path.join(lockPath, owner)).isFile()) return report;
-  report.matched.push({ path: lockPath, owner_pid: lock.owner_pid });
-  if (!dryRun) {
-    fs.unlinkSync(path.join(lockPath, owner));
-    fs.rmdirSync(lockPath);
-    report.removed.push(lockPath);
-  }
+  try {
+    const owners = fs.readdirSync(lockPath);
+    const [owner] = owners;
+    if (owners.length !== 1 || !owner.startsWith(`owner-${lock.owner_pid}-`)) return report;
+    if (!fs.lstatSync(path.join(lockPath, owner)).isFile()) return report;
+    report.matched.push({ path: lockPath, owner_pid: lock.owner_pid });
+    if (!dryRun) {
+      fs.unlinkSync(path.join(lockPath, owner));
+      fs.rmdirSync(lockPath);
+      report.removed.push(lockPath);
+    }
+  } catch {}
   return report;
 }
 

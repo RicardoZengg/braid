@@ -11,15 +11,20 @@ function readArtifact(file) {
   if (!file) return '';
   try {
     return readTextRetry(file);
-  } catch (err) {
-    if (err.code === 'ENOENT') return '';
-    throw err;
+  } catch {
+    return '';
   }
 }
 
 function jobPrompt(job) {
   const specText = readArtifact(job.spec_file);
-  return specText ? JSON.parse(specText).prompt || '' : job.prompt || '';
+  if (specText) {
+    try {
+      const parsed = JSON.parse(specText);
+      if (parsed && typeof parsed.prompt === 'string') return parsed.prompt;
+    } catch {}
+  }
+  return job.prompt || '';
 }
 
 function jobDuration(job) {

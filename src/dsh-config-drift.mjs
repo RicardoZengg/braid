@@ -2,19 +2,35 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { dshHomeDir, extractDshAgentDefaultModelFromText } from './drivers/dsh-protocol.mjs';
 
+function leadingIndentWidth(line) {
+  const match = /^([ \t]*)/u.exec(line);
+  return match ? match[1].replace(/\t/gu, '  ').length : 0;
+}
+
 function parseProviderIds(text) {
   const providers = new Set();
-  let inProviders = false;
+  let providersIndent = -1;
+  let entryIndent = -1;
   for (const line of text.split(/\r?\n/u)) {
-    if (!line.trim() || line.trimStart().startsWith('#')) continue;
-    if (/^providers:\s*(?:#.*)?$/u.test(line)) {
-      inProviders = true;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = leadingIndentWidth(line);
+    if (/^providers:\s*(?:#.*)?$/u.test(trimmed)) {
+      providersIndent = indent;
+      entryIndent = -1;
       continue;
     }
-    if (/^\S/u.test(line)) inProviders = false;
-    if (!inProviders) continue;
-    const match = /^ {2}(?:"([^"]+)"|'([^']+)'|([^\s:'"]+)):\s*(?:.*)$/u.exec(line);
-    if (match) providers.add(match[1] ?? match[2] ?? match[3]);
+    if (providersIndent < 0) continue;
+    if (indent <= providersIndent) {
+      providersIndent = -1;
+      entryIndent = -1;
+      continue;
+    }
+    if (entryIndent < 0) entryIndent = indent;
+    if (indent !== entryIndent) continue;
+    const match = /^(?:"([^"]+)"|'([^']+)'|([^\s:'"]+)):\s*(?:.*)$/u.exec(trimmed);
+    const id = match ? (match[1] ?? match[2] ?? match[3]) : null;
+    if (id && id !== 'providers') providers.add(id);
   }
   return [...providers];
 }
