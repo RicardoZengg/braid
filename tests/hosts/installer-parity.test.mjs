@@ -195,3 +195,199 @@ test('CLI install and uninstall accept all 5 hosts and --dry-run --json', () => 
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test('installForAgyHost updates sidecar and skills in place while pruning stale entries', () => {
+  const { tmp, home, agyPlugins } = makeEnvSandbox('braid-agy-inplace-');
+  const savedCfgDir = process.env.BRAID_CONFIG_DIR;
+  process.env.BRAID_CONFIG_DIR = home;
+  try {
+    const discovered = {
+      agy: { id: 'agy', installed: true, binary: FAKE_FILES.agy, version: '1.0', phase: 1 },
+      codex: { id: 'codex', installed: true, binary: FAKE_FILES.codex, version: '1.0', phase: 1 },
+      grok: { id: 'grok', installed: true, binary: FAKE_FILES.grok, version: '1.0', phase: 1 },
+    };
+    const first = installForAgyHost({ discovered, pluginsRoot: agyPlugins });
+    const sidecarsRoot = path.join(first.pluginDir, 'sidecars');
+    const braidBoardDir = path.join(sidecarsRoot, 'braid_board');
+    const skillsRoot = path.join(first.pluginDir, 'skills');
+
+    fs.writeFileSync(path.join(braidBoardDir, 'sidecar.json'), '{"stale":true}\n');
+    fs.writeFileSync(path.join(braidBoardDir, 'stale.txt'), 'remove-me\n');
+    fs.mkdirSync(path.join(sidecarsRoot, 'old_sidecar'), { recursive: true });
+    fs.writeFileSync(path.join(sidecarsRoot, 'old_sidecar', 'sidecar.json'), '{}');
+
+    fs.mkdirSync(path.join(skillsRoot, 'braid-stale'), { recursive: true });
+    fs.writeFileSync(path.join(skillsRoot, 'braid-stale', 'SKILL.md'), 'stale');
+    fs.writeFileSync(path.join(skillsRoot, 'braid-codex', 'references', 'stale.md'), 'stale');
+    fs.writeFileSync(path.join(skillsRoot, 'braid-grok', 'references', 'stale.md'), 'stale');
+    fs.mkdirSync(path.join(skillsRoot, 'braid-agy', 'references'), { recursive: true });
+    fs.writeFileSync(path.join(skillsRoot, 'braid-agy', 'references', 'stale.md'), 'stale');
+
+    const beforeBoardStat = fs.statSync(braidBoardDir);
+    const beforeSkillsStat = fs.statSync(skillsRoot);
+
+    installForAgyHost({ discovered, pluginsRoot: agyPlugins });
+
+    const afterBoardStat = fs.statSync(braidBoardDir);
+    const afterSkillsStat = fs.statSync(skillsRoot);
+    if (beforeBoardStat.ino) assert.equal(afterBoardStat.ino, beforeBoardStat.ino);
+    if (beforeSkillsStat.ino) assert.equal(afterSkillsStat.ino, beforeSkillsStat.ino);
+
+    const sidecarManifest = JSON.parse(
+      fs.readFileSync(path.join(braidBoardDir, 'sidecar.json'), 'utf8')
+    );
+    assert.equal(sidecarManifest.stale, undefined);
+    assert.ok(sidecarManifest.name || sidecarManifest.command);
+    assert.equal(fs.existsSync(path.join(braidBoardDir, 'stale.txt')), false);
+    assert.equal(fs.existsSync(path.join(sidecarsRoot, 'old_sidecar')), false);
+
+    assert.equal(fs.existsSync(path.join(skillsRoot, 'braid-stale')), false);
+    assert.equal(
+      fs.existsSync(path.join(skillsRoot, 'braid-codex', 'references', 'stale.md')),
+      false
+    );
+    assert.equal(
+      fs.existsSync(path.join(skillsRoot, 'braid-codex', 'references', 'draw.md')),
+      true
+    );
+    assert.equal(
+      fs.existsSync(path.join(skillsRoot, 'braid-grok', 'references', 'stale.md')),
+      false
+    );
+    assert.equal(
+      fs.existsSync(path.join(skillsRoot, 'braid-grok', 'references', 'live-search.md')),
+      true
+    );
+    assert.equal(fs.existsSync(path.join(skillsRoot, 'braid-agy', 'references')), false);
+  } finally {
+    if (savedCfgDir === undefined) delete process.env.BRAID_CONFIG_DIR;
+    else process.env.BRAID_CONFIG_DIR = savedCfgDir;
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+function setupFakeDshSandbox(prefix) {
+  const { tmp, home } = makeEnvSandbox(prefix);
+  const dshHome = path.join(tmp, 'dsh-home');
+  const desktopPkgPath = path.join(dshHome, 'profiles', 'desktop', 'package.json');
+  const fakePkg = path.join(tmp, 'pkg');
+  const logFile = path.join(tmp, 'dsh-calls.jsonl');
+  const fakeDsh = path.join(tmp, 'fake-dsh.mjs');
+  fs.mkdirSync(fakePkg, { recursive: true });
+  fs.writeFileSync(
+    path.join(fakePkg, 'package.json'),
+    JSON.stringify({ name: '@ricardozengg/braid' }) + '\n'
+  );
+  const logJson = JSON.stringify(logFile);
+  fs.writeFileSync(
+    fakeDsh,
+    [
+      "import fs from 'node:fs';",
+      `fs.appendFileSync(${logJson}, JSON.stringify(process.argv.slice(2)) + '\\n');`,
+      'process.exit(0);',
+    ].join('\n')
+  );
+  const readCalls = () =>
+    fs.existsSync(logFile)
+      ? fs
+          .readFileSync(logFile, 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+      : [];
+  const writeDeps = (dependencies) => {
+    fs.mkdirSync(path.dirname(desktopPkgPath), { recursive: true });
+    fs.writeFileSync(desktopPkgPath, JSON.stringify({ dependencies }) + '\n');
+  };
+  return { tmp, home, dshHome, desktopPkgPath, fakePkg, logFile, fakeDsh, readCalls, writeDeps };
+}
+
+test('DSH installer migrates legacy braid package and uninstalls @ricardozengg/braid', () => {
+  const sb = setupFakeDshSandbox('braid-dsh-migrate-');
+  const saved = {
+    home: process.env.BRAID_HOME,
+    cfg: process.env.BRAID_CONFIG_DIR,
+    dsh: process.env.DSH_HOME,
+  };
+  process.env.BRAID_HOME = sb.home;
+  process.env.BRAID_CONFIG_DIR = sb.home;
+  process.env.DSH_HOME = sb.dshHome;
+  try {
+    const dryUninst = runUninstall({ host: 'dsh', dryRun: true, registerWithCli: false });
+    assert.equal(
+      dryUninst.results[0].manualCommand,
+      'dsh plugin --profile desktop remove @ricardozengg/braid'
+    );
+
+    sb.writeDeps({ braid: 'file:/legacy/braid' });
+    const migrated = installForDshHost({
+      discovered: { dsh: { binary: sb.fakeDsh } },
+      dryRun: false,
+      registerWithDshCli: true,
+      packageRoot: sb.fakePkg,
+    });
+    assert.equal(migrated.registration.attempted, true);
+    assert.equal(migrated.registration.ok, true);
+    assert.deepEqual(
+      migrated.registration.details.map((d) => d.step),
+      ['dsh_plugin_migrate_remove_legacy', 'dsh_plugin_add']
+    );
+    assert.deepEqual(sb.readCalls(), [
+      ['plugin', '--profile', 'desktop', 'remove', 'braid'],
+      ['plugin', '--profile', 'desktop', 'add', sb.fakePkg],
+    ]);
+
+    fs.rmSync(sb.logFile, { force: true });
+    sb.writeDeps({
+      '@ricardozengg/braid': 'file:/new/braid',
+      braid: 'file:/legacy/braid',
+    });
+    const realUninst = runUninstall({
+      host: 'dsh',
+      dryRun: false,
+      registerWithCli: true,
+      discovered: { dsh: { binary: sb.fakeDsh } },
+    });
+    assert.equal(realUninst.results[0].removed, true);
+    assert.equal(realUninst.results[0].cli.ok, true);
+    assert.deepEqual(sb.readCalls(), [
+      ['plugin', '--profile', 'desktop', 'remove', '@ricardozengg/braid'],
+      ['plugin', '--profile', 'desktop', 'remove', 'braid'],
+    ]);
+
+    fs.rmSync(sb.logFile, { force: true });
+    fs.rmSync(sb.desktopPkgPath, { force: true });
+    const cleanInstall = installForDshHost({
+      discovered: { dsh: { binary: sb.fakeDsh } },
+      dryRun: false,
+      registerWithDshCli: true,
+      packageRoot: sb.fakePkg,
+    });
+    assert.deepEqual(
+      cleanInstall.registration.details.map((d) => d.step),
+      ['dsh_plugin_add']
+    );
+    const fallbackUninst = runUninstall({
+      host: 'dsh',
+      dryRun: false,
+      registerWithCli: true,
+      discovered: { dsh: { binary: sb.fakeDsh } },
+    });
+    assert.equal(fallbackUninst.results[0].removed, true);
+    assert.deepEqual(sb.readCalls(), [
+      ['plugin', '--profile', 'desktop', 'add', sb.fakePkg],
+      ['plugin', '--profile', 'desktop', 'remove', '@ricardozengg/braid'],
+    ]);
+  } finally {
+    for (const [envKey, val] of [
+      ['BRAID_HOME', saved.home],
+      ['BRAID_CONFIG_DIR', saved.cfg],
+      ['DSH_HOME', saved.dsh],
+    ]) {
+      if (val === undefined) delete process.env[envKey];
+      else process.env[envKey] = val;
+    }
+    fs.rmSync(sb.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

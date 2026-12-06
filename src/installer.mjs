@@ -52,17 +52,37 @@ function writeCleanDirFile(filePath, content) {
   fs.writeFileSync(filePath, content);
 }
 
+function pruneStaleEntries(dirPath, keepNames) {
+  if (!fs.existsSync(dirPath)) return;
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (keepNames.has(entry)) continue;
+    try {
+      fs.rmSync(path.join(dirPath, entry), { recursive: true, force: true });
+    } catch {}
+  }
+}
+
 function writeTargetReferences(skillDir, targetId, hostMode, braidBin, platform) {
+  const refsDir = path.join(skillDir, 'references');
   if (targetId === 'codex') {
     writeCleanDirFile(
-      path.join(skillDir, 'references', 'draw.md'),
+      path.join(refsDir, 'draw.md'),
       renderCodexDrawReference({ hostMode, braidBin, platform })
     );
+    pruneStaleEntries(refsDir, new Set(['draw.md']));
   } else if (targetId === 'grok') {
-    writeCleanDirFile(
-      path.join(skillDir, 'references', 'live-search.md'),
-      renderGrokSearchReference()
-    );
+    writeCleanDirFile(path.join(refsDir, 'live-search.md'), renderGrokSearchReference());
+    pruneStaleEntries(refsDir, new Set(['live-search.md']));
+  } else {
+    try {
+      fs.rmSync(refsDir, { recursive: true, force: true });
+    } catch {}
   }
 }
 
@@ -97,8 +117,8 @@ export function installForAgyHost({
     return { host: 'agy', dryRun: true, pluginDir, sidecar: sidecarPath, skills };
   }
 
-  fs.rmSync(skillsRoot, { recursive: true, force: true });
   fs.mkdirSync(skillsRoot, { recursive: true });
+  pruneStaleEntries(skillsRoot, new Set(skills));
   for (const targetId of mountedTargets) {
     const skillDir = path.join(skillsRoot, `braid-${targetId}`);
     writeCleanDirFile(
@@ -118,8 +138,9 @@ export function installForAgyHost({
     renderAgyHostJobsSkill({ braidBin, platform })
   );
 
-  fs.rmSync(sidecarsRoot, { recursive: true, force: true });
+  pruneStaleEntries(sidecarsRoot, new Set(['braid_board']));
   writeCleanDirFile(sidecarPath, JSON.stringify(renderAgySidecarManifest(), null, 2) + '\n');
+  pruneStaleEntries(path.dirname(sidecarPath), new Set(['sidecar.json']));
 
   const srcIconSvg = path.join(PACKAGE_ROOT, 'assets', 'icon.svg');
   const hasIconSvg = fs.existsSync(srcIconSvg);

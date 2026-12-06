@@ -16,6 +16,9 @@ const KEYWORDS = (
   'grok-build delegation'
 ).split(' ');
 
+const DSH_PACKAGE_NAME = '@ricardozengg/braid';
+const LEGACY_DSH_PACKAGE_NAME = 'braid';
+
 function writeJsonFile(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf8');
@@ -29,6 +32,39 @@ function runHostCli(binary, args, timeout = 20000) {
     windowsHide: true,
     windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
   });
+}
+
+function dshDesktopDependencies() {
+  const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+  const pkgPath = path.join(dshHome, 'profiles', 'desktop', 'package.json');
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    if (
+      parsed?.dependencies &&
+      typeof parsed.dependencies === 'object' &&
+      !Array.isArray(parsed.dependencies)
+    ) {
+      return parsed.dependencies;
+    }
+  } catch {}
+  return {};
+}
+
+function readRootPackageName(packageRoot) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8'));
+    if (typeof parsed?.name === 'string' && parsed.name.trim()) return parsed.name.trim();
+  } catch {}
+  return DSH_PACKAGE_NAME;
+}
+
+function formatCliStep(step, res) {
+  return {
+    step,
+    status: res.status,
+    stdout: (res.stdout || '').trim(),
+    stderr: (res.stderr || '').trim(),
+  };
 }
 
 export function installManifestPath() {
@@ -75,14 +111,20 @@ export function installForDshHost({
   const registration = { attempted: false, ok: false, details: [] };
   if (registerWithDshCli && dshBin && !dryRun) {
     registration.attempted = true;
+    if (
+      readRootPackageName(packageRoot) === DSH_PACKAGE_NAME &&
+      Object.hasOwn(dshDesktopDependencies(), LEGACY_DSH_PACKAGE_NAME)
+    ) {
+      const rmLegacy = runHostCli(
+        dshBin,
+        ['plugin', '--profile', 'desktop', 'remove', LEGACY_DSH_PACKAGE_NAME],
+        45000
+      );
+      registration.details.push(formatCliStep('dsh_plugin_migrate_remove_legacy', rmLegacy));
+    }
     const res = runHostCli(dshBin, ['plugin', '--profile', 'desktop', 'add', packageRoot], 60000);
     registration.ok = res.status === 0;
-    registration.details.push({
-      step: 'dsh_plugin_add',
-      status: res.status,
-      stdout: (res.stdout || '').trim(),
-      stderr: (res.stderr || '').trim(),
-    });
+    registration.details.push(formatCliStep('dsh_plugin_add', res));
   }
 
   return {
@@ -255,15 +297,22 @@ function uninstallDsh({ dryRun, discovered, registerWithCli }) {
   const cli = { attempted: false, ok: false };
   if (registerWithCli && dshBin && !dryRun) {
     cli.attempted = true;
-    const res = runHostCli(dshBin, ['plugin', '--profile', 'desktop', 'remove', 'braid'], 45000);
-    cli.ok = res.status === 0;
+    const deps = dshDesktopDependencies();
+    const matched = [DSH_PACKAGE_NAME, LEGACY_DSH_PACKAGE_NAME].filter((name) =>
+      Object.hasOwn(deps, name)
+    );
+    const removeNames = matched.length > 0 ? matched : [DSH_PACKAGE_NAME];
+    for (const name of removeNames) {
+      const res = runHostCli(dshBin, ['plugin', '--profile', 'desktop', 'remove', name], 45000);
+      if (res.status === 0) cli.ok = true;
+    }
   }
   return {
     host: 'dsh',
     dryRun,
     removed: cli.ok,
     cli,
-    manualCommand: 'dsh plugin --profile desktop remove braid',
+    manualCommand: `dsh plugin --profile desktop remove ${DSH_PACKAGE_NAME}`,
   };
 }
 
