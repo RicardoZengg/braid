@@ -1,6 +1,6 @@
 # Braid 后续演进路线图（Roadmap）
 
-> 本文档记录 **Braid** 在 `v1.0.0` 之后的演进状态与迭代规划（最后同步：2026-12-06）。整体按 **已合入 `main` 的 `v1.0.1` + `v1.1`（Wave 1 / Wave 2）→ `v1.1.0` 发版前收尾与打标 → 可信计量与按需扩展（`v1.2`）→ 需求驱动实验（`v2.0`）** 分阶段推进。
+> 本文档记录 **Braid** 在 `v1.0.0` 之后的演进状态与迭代规划（最后同步：2026-12-06）。整体按 **已发布 `v1.1.0`（含 `v1.0.1` + `v1.1` Wave 1/2 + 22 项全量审查加固）→ 可信计量与按需扩展（`v1.2`）→ 需求驱动实验（`v2.0`）** 分阶段推进。
 
 ---
 
@@ -12,9 +12,9 @@
 - **编排引擎**：`braid/flow` 四个函数式原语（`agent` / `synthesize` / `orchestrate` / `refine`）与分段持久化流水线（`staged` + 断点恢复 + 阶段前审批门禁）。
 - **可视化工作台与交付**：Claude 风格多主题画布、项目 → 父会话 → 线程 → 轮次层级树、行级 Diff 折叠/批注/`continue`、全 5 端 `install`/`uninstall`、零运行时依赖纯 ESM 与三平台离线 CI。
 
-### 已合入 `main`（待发版打标 `v1.1.0`）· `v1.0.1` & `v1.1` ✅
+### 已发布基线 · `v1.1.0` ✅
 
-> 原 51 个工作区改动与 `v1.1 Wave 1` / `Wave 2` 已全部按 Conventional Commits 收口推送至 `origin/main`（`7c95625`），Ubuntu / macOS / Windows 三平台离线 CI 全绿。
+> `v1.0.1` + `v1.1 Wave 1/2` + 本机多宿主安装修复 + 22 项全量联合审查与反例复审加固（`BUG-01..BUG-22`）已全部验证合入 `main` 并发布 `v1.1.0`。
 
 - **可靠性与数据生命周期补洞（`v1.0.1`）**：
   - **工作区轨迹安全删除闭环**：`state.json` 持久化 `workspace_root` 与 `workspace_exists`；新增 `src/trajectory-manage.mjs`（单段目录名、防软链/junction、canonical `realpath`、`state.lock` 串行保护与安全校验），统一接入 Sidecar `POST /api/trajectory/delete`、DSH `/api/braid/ctl`、设置页「删除记录」入口及 CLI `braid prune --all --empty-workspaces` / `--trajectory <id>`；统一 `pruneExpiredJobs` 保护未完成工作流子任务并清理 `state.sessions[id]` 与 staged 产出。
@@ -29,19 +29,13 @@
   - **分段工作流审批依据与内置模板**：审批暂停卡片与 CLI 输出直接展示上一阶段关键产出、变更文件清单与 `--verify` 实证状态，支持一键批准推进；新增 `braid flow init <pr-review|bugfix-tdd>` 内置 2 个可直接修改的 `.mjs` 模板。
   - **一键导出脱敏 Markdown 复盘**：新增 `src/export-markdown.mjs`，复用 `redactSensitiveText` 与 Mermaid 阶段/轮次图渲染，统一打通工作台导出按钮、Sidecar `/api/export-markdown`、DSH `export-markdown` 与 CLI `braid result --markdown`。
 
+- **全量审查与稳定性加固（`BUG-01..BUG-22`）**：修复未暂存 porcelain 路径解析、分段工作流 `worktree` 与跨审批 Trace 保留、AGY/Grok 流式时间线与增量缓存一致性、Inspector 输入保焦与中文 IME 光标、DSH 无会话锁定与历史轨迹透传、Windows 删轨迹前释放 `fs.watch` 句柄与 Worktree 自清理、以及审批证据先脱敏后截断。
+
 ---
 
-## 1. 近期计划 · `v1.1.0` 发版前收尾
+## 1. 近期计划 · `v1.1.0` 已收口
 
-`v1.1` 功能主体已全部落地，正式打标 `v1.1.0` 前需先收口 2 项实机宿主安装修复与发版流程：
-
-- **宿主安装器实机问题修复（阻塞发版体验）**：
-  - **Antigravity Windows 运行中 sidecar 原地更新**：修复 `src/installer.mjs` 在 `installForAgyHost` 中先 `fs.rmSync(sidecarsRoot)` 导致 Windows 下运行中 sidecar 目录锁触发 `EPERM` 并误删 `sidecar.json` 的缺陷，改为原地覆写并仅清理过期兄弟项。
-  - **DSH `@ricardozengg/braid` 包名平滑迁移与卸载兼容**：修复 `src/installer-hosts.mjs` 在安装前检测旧 `braid` 注册并先移除再 `add`（避免与 `@ricardozengg/braid` 重复加载），同步更新 `uninstallDsh` 兼容新旧包名。
-  - **本机三宿主同步验收**：修复后重跑 `node bin/braid.mjs install` 与 `node bin/braid.mjs install --host dsh`，实机核验 Antigravity（恢复 `sidecar.json` 与 `braid-flow`）、Codex（刷新插件缓存 `flow init`）与 DSH（单条 `@ricardozengg/braid` 软链）。
-- **`v1.1.0` 正式发版打标**：
-  - 按 `CONTRIBUTING.md` §6 同步全部 9 处版本号至 `1.1.0`，生成 `releases/assets/braid-1.1.0-overview.png` 与 `docs/releases/v1.1.0.md`；
-  - 推送 `v1.1.0` annotated tag 触发 `.github/workflows/release.yml` 自动发布 GitHub Release（若已配置 `NPM_TOKEN` 则自动发布 `@ricardozengg/braid@1.1.0`）。
+`v1.1.0` 全部发版前收尾（Antigravity Sidecar 原地更新、DSH `@ricardozengg/braid` 平滑迁移、22 项全量审查修复与三平台自动化发布校验）均已完成并打标 `v1.1.0`。下一步直接转入 `v1.2` 规划。
 
 ---
 
