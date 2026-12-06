@@ -190,7 +190,7 @@ test('dsh model/effort resolution, out-of-tree --patch overlay, and stream proje
       effort: null,
     });
 
-    // Default inherit omits --patch completely so user profile model is preserved
+    // Default inherit still isolates headless sessions under BRAID_HOME without touching model
     const invInherit = dshDriver.buildInvocation({
       kind: 'send',
       prompt: 'check tests',
@@ -199,13 +199,37 @@ test('dsh model/effort resolution, out-of-tree --patch overlay, and stream proje
       workspace: '/repo',
       readonly: false,
     });
-    assert.ok(!invInherit.args.includes('--patch'));
-    assert.deepEqual(invInherit.args.slice(0, 3), ['--profile', 'headless', '--json']);
+    const inheritPatchIdx = invInherit.args.indexOf('--patch');
+    assert.ok(inheritPatchIdx > 0 && inheritPatchIdx < invInherit.args.indexOf('--json'));
+    const inheritPatch = JSON.parse(fs.readFileSync(invInherit.args[inheritPatchIdx + 1], 'utf8'));
+    assert.deepEqual(
+      inheritPatch.map((entry) => entry.id),
+      ['session-persistence-jsonl', 'storage-json']
+    );
+    assert.equal(inheritPatch[0].config.root, path.join(tmpHome, 'dsh-sessions', 'sessions'));
+    assert.equal(inheritPatch[1].config.root, path.join(tmpHome, 'dsh-sessions', 'storages'));
     assert.equal(
       invInherit.args[invInherit.args.indexOf('--permission-mode') + 1],
       'danger-full-access'
     );
     assert.equal(invInherit.args.at(-1), '-');
+
+    // Opt-out via BRAID_DSH_ISOLATE_SESSIONS=0 omits --patch completely for inherit
+    process.env.BRAID_DSH_ISOLATE_SESSIONS = '0';
+    try {
+      const invUnisolated = dshDriver.buildInvocation({
+        kind: 'send',
+        prompt: 'check tests',
+        model: null,
+        effort: null,
+        workspace: '/repo',
+        readonly: false,
+      });
+      assert.ok(!invUnisolated.args.includes('--patch'));
+      assert.deepEqual(invUnisolated.args.slice(0, 3), ['--profile', 'headless', '--json']);
+    } finally {
+      delete process.env.BRAID_DSH_ISOLATE_SESSIONS;
+    }
 
     // Explicit model/effort generates out-of-tree patch BEFORE --json
     const invPatched = dshDriver.buildInvocation({
@@ -225,6 +249,14 @@ test('dsh model/effort resolution, out-of-tree --patch overlay, and stream proje
     assert.ok(patchFile.startsWith(tmpHome), 'patch file must live out-of-tree under BRAID_HOME');
     const patchJson = JSON.parse(fs.readFileSync(patchFile, 'utf8'));
     assert.deepEqual(patchJson, [
+      {
+        id: 'session-persistence-jsonl',
+        config: { root: path.join(tmpHome, 'dsh-sessions', 'sessions') },
+      },
+      {
+        id: 'storage-json',
+        config: { root: path.join(tmpHome, 'dsh-sessions', 'storages') },
+      },
       {
         id: 'agent-default-model',
         config: { provider: 'deepseek-official', model: 'deepseek-v4-pro', reasoningEffort: 'max' },
@@ -289,12 +321,13 @@ test('dsh inherit + --effort preserves DSH_HOME model without deepseek-flash fal
     });
     const pIdx1 = invProfile.args.indexOf('--patch');
     const patch1 = JSON.parse(fs.readFileSync(invProfile.args[pIdx1 + 1], 'utf8'));
-    assert.deepEqual(patch1, [
+    assert.deepEqual(
+      patch1.find((entry) => entry.id === 'agent-default-model'),
       {
         id: 'agent-default-model',
         config: { provider: 'custom-prov', model: 'deepseek-v4-pro', reasoningEffort: 'high' },
-      },
-    ]);
+      }
+    );
 
     fs.writeFileSync(
       path.join(tmpDsh, 'cordis.patch.yml'),
@@ -314,12 +347,26 @@ test('dsh inherit + --effort preserves DSH_HOME model without deepseek-flash fal
     });
     const pIdx2 = invHome.args.indexOf('--patch');
     const patch2 = JSON.parse(fs.readFileSync(invHome.args[pIdx2 + 1], 'utf8'));
-    assert.deepEqual(patch2, [
+    assert.deepEqual(
+      patch2.find((entry) => entry.id === 'agent-default-model'),
       {
         id: 'agent-default-model',
         config: { provider: 'home-prov', model: 'home-model', reasoningEffort: 'max' },
-      },
-    ]);
+      }
+    );
+
+    // Resuming a pre-isolation legacy session stored in DSH_HOME preserves legacy storage
+    fs.mkdirSync(path.join(tmpDsh, 'sessions'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDsh, 'sessions', 'legacy-sess-1.jsonl'), '{}\n');
+    const invLegacyResume = dshDriver.buildInvocation({
+      kind: 'send',
+      prompt: 'continue',
+      model: null,
+      effort: null,
+      workspace: '/repo',
+      conversationId: 'legacy-sess-1',
+    });
+    assert.ok(!invLegacyResume.args.includes('--patch'));
 
     assert.deepEqual(
       extractDshAgentDefaultModelFromText(

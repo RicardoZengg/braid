@@ -4,19 +4,38 @@ import path from 'node:path';
 
 const VALID_DSH_EFFORTS = new Set(['off', 'low', 'high', 'max']);
 
-function validatePatchOverlay(patchPath) {
+const VALID_DSH_PATCH_IDS = new Set([
+  'agent-default-model',
+  'session-persistence-jsonl',
+  'storage-json',
+]);
+
+function validatePatchOverlay(patchPath, state) {
   const parsed = JSON.parse(fs.readFileSync(patchPath, 'utf8'));
-  if (!Array.isArray(parsed) || !parsed[0] || parsed[0].id !== 'agent-default-model') {
-    throw new Error('invalid dsh --patch: expected array with id="agent-default-model"');
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new Error('invalid dsh --patch: expected non-empty array');
   }
-  const cfg = parsed[0].config || {};
-  if (!cfg.provider || !cfg.model) {
-    throw new Error('invalid dsh --patch: agent-default-model requires provider and model');
+  let nextModel = state.modelCfg;
+  let modelPatched = state.modelPatched;
+  for (const entry of parsed) {
+    if (!entry || !VALID_DSH_PATCH_IDS.has(entry.id)) {
+      throw new Error(`invalid dsh --patch entry id="${entry?.id}"`);
+    }
+    const cfg = entry.config || {};
+    if (entry.id === 'agent-default-model') {
+      if (!cfg.provider || !cfg.model) {
+        throw new Error('invalid dsh --patch: agent-default-model requires provider and model');
+      }
+      if (cfg.reasoningEffort != null && !VALID_DSH_EFFORTS.has(cfg.reasoningEffort)) {
+        throw new Error(`invalid dsh reasoningEffort: ${cfg.reasoningEffort}`);
+      }
+      nextModel = cfg;
+      modelPatched = true;
+    } else if (typeof cfg.root !== 'string' || !cfg.root.trim()) {
+      throw new Error(`invalid dsh --patch: ${entry.id} requires non-empty config.root`);
+    }
   }
-  if (cfg.reasoningEffort != null && !VALID_DSH_EFFORTS.has(cfg.reasoningEffort)) {
-    throw new Error(`invalid dsh reasoningEffort: ${cfg.reasoningEffort}`);
-  }
-  return cfg;
+  return { modelCfg: nextModel, modelPatched };
 }
 
 function parseFakeDshArgs(argv) {
@@ -92,17 +111,21 @@ if (st.profile !== 'headless') {
   process.exit(2);
 }
 
-let modelCfg = {
-  provider: 'deepseek-official',
-  model: 'deepseek-flash',
-  reasoningEffort: 'default',
+let patchState = {
+  modelCfg: {
+    provider: 'deepseek-official',
+    model: 'deepseek-flash',
+    reasoningEffort: 'default',
+  },
+  modelPatched: false,
 };
 try {
-  for (const p of st.patchFiles) modelCfg = validatePatchOverlay(p);
+  for (const p of st.patchFiles) patchState = validatePatchOverlay(p, patchState);
 } catch (err) {
   process.stderr.write(`fake-dsh patch error: ${err.message}\n`);
   process.exit(2);
 }
+const { modelCfg, modelPatched } = patchState;
 
 if (process.env.FAKE_DSH_UNAUTH === '1') {
   process.stdout.write(
@@ -170,7 +193,7 @@ if (process.env.FAKE_DSH_FINAL_ERROR === '1') {
 
 const summary =
   `Status: DONE\ndsh_provider=${modelCfg.provider} dsh_model=${modelCfg.model} ` +
-  `effort=${modelCfg.reasoningEffort || 'default'} patched=${st.patchFiles.length > 0} ` +
+  `effort=${modelCfg.reasoningEffort || 'default'} patched=${modelPatched} ` +
   `perm=${st.permMode} approval=${st.approval} ` +
   `resumed=${Boolean(st.sessionId)} session=${sessionId}\nprompt_echo=${prompt}`;
 

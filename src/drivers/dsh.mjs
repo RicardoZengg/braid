@@ -169,7 +169,7 @@ export const dshDriver = {
         : effectiveReadonly
           ? 'read-only'
           : 'workspace-write';
-    const patchFile = writeDshModelPatchFile({ workspace, model, effort });
+    const patchFile = writeDshModelPatchFile({ workspace, model, effort, conversationId });
 
     const args = [
       '--profile',

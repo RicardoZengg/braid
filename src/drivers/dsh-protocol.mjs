@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
+  braidHomeDir,
   buildSpawnCommand,
   BUILTIN_CONFIG,
   loadEffectiveConfig,
@@ -229,19 +230,55 @@ function pruneOldPatchFiles(patchesDir) {
   } catch {}
 }
 
-export function writeDshModelPatchFile({ workspace, model, effort }) {
-  if (!model && !effort) return null;
-  const { provider, model: modelId } = resolveDshPatchTarget({ model, effort, workspace });
-  const patchPayload = [
-    {
+export function braidDshSessionsDir() {
+  return path.join(braidHomeDir(), 'dsh-sessions');
+}
+
+function shouldIsolateDshSessions({ workspace, conversationId, isolateSessions }) {
+  if (isolateSessions === false || process.env.BRAID_DSH_ISOLATE_SESSIONS === '0') return false;
+  try {
+    const cfg = loadEffectiveConfig({ workspaceRoot: workspace }).config;
+    if (cfg?.defaults?.dsh?.isolateSessions === false) return false;
+  } catch {}
+  if (conversationId) {
+    const isolatedFile = path.join(braidDshSessionsDir(), 'sessions', `${conversationId}.jsonl`);
+    const legacyFile = path.join(dshHomeDir(), 'sessions', `${conversationId}.jsonl`);
+    if (!fs.existsSync(isolatedFile) && fs.existsSync(legacyFile)) return false;
+  }
+  return true;
+}
+
+export function writeDshModelPatchFile({
+  workspace,
+  model,
+  effort,
+  conversationId = null,
+  isolateSessions,
+}) {
+  const patchPayload = [];
+  if (shouldIsolateDshSessions({ workspace, conversationId, isolateSessions })) {
+    const base = braidDshSessionsDir();
+    const sessionsRoot = path.join(base, 'sessions');
+    const storagesRoot = path.join(base, 'storages');
+    fs.mkdirSync(sessionsRoot, { recursive: true });
+    fs.mkdirSync(storagesRoot, { recursive: true });
+    patchPayload.push(
+      { id: 'session-persistence-jsonl', config: { root: sessionsRoot } },
+      { id: 'storage-json', config: { root: storagesRoot } }
+    );
+  }
+  if (model || effort) {
+    const { provider, model: modelId } = resolveDshPatchTarget({ model, effort, workspace });
+    patchPayload.push({
       id: 'agent-default-model',
       config: {
         provider,
         model: modelId,
         ...(effort ? { reasoningEffort: effort } : {}),
       },
-    },
-  ];
+    });
+  }
+  if (!patchPayload.length) return null;
   const patchesDir = path.join(workspaceTrajectoryDir(workspace), 'patches');
   fs.mkdirSync(patchesDir, { recursive: true });
   const rand = Math.random().toString(36).slice(2, 8);
