@@ -11,6 +11,7 @@ npm test                                    # full offline suite
 npm test -- flow                            # programmable workflow suite
 npm test -- hosts                           # one domain directory
 npm test -- hosts/sidebar-ui.test.mjs       # one test file
+node tests/run.mjs --test-concurrency=4     # cap parallelism on Windows / loaded runners
 node tests/run.mjs --test-timeout=60000     # pass node --test flags directly
 ```
 
@@ -18,13 +19,13 @@ node tests/run.mjs --test-timeout=60000     # pass node --test flags directly
 
 Keep `tests/` root limited to `run.mjs` and this README. Append new regression cases to the matching domain file instead of creating per-PR or per-round files:
 
-| Directory        | Owns                                                                                                                                    |
-| :--------------- | :-------------------------------------------------------------------------------------------------------------------------------------- |
-| `tests/drivers/` | Target harness drivers (`agy`, `codex`, `claude`, `dsh`, `grok`), flag mapping, error propagation, model/effort resolution              |
-| `tests/flow/`    | Programmable `.mjs` workflows (`braid/flow` primitives `agent`/`synthesize`/`orchestrate`/`refine`, loader, git-delta, trace, MCP/CLI)  |
-| `tests/hosts/`   | Host bundles & sidebars (`dsh/index.mjs`, `dsh/client.js`, Antigravity sidecar, `braid-board.js` polling, installer, MCP, version sync) |
-| `tests/runtime/` | CLI commands, detached workers, job store, `wait` / `observe` / `cancel`, `repo-family`, `state-lock`                                   |
-| `tests/windows/` | Windows `.cmd` shim unwrapping, `windowsHide: true` invariants, Windows process/runtime behavior                                        |
+| Directory        | Owns                                                                                                                                                                                      |
+| :--------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tests/drivers/` | Target harness drivers (`agy`, `codex`, `claude`, `dsh`, `grok`), flag mapping, error propagation, model/effort resolution                                                                |
+| `tests/flow/`    | Programmable `.mjs` workflows (`braid/flow` & `@ricardozengg/braid/flow` primitives, `staged` checkpoints & approval evidence, `flow init` templates, loader, git-delta, trace, MCP/CLI)  |
+| `tests/hosts/`   | Host bundles & sidebars (`dsh/index.mjs` + `GET /api/braid/events` SSE, `dsh/client.js`, Antigravity sidecar + repo-family SSE, `braid-board.js` UI/drafts, installer, MCP, version sync) |
+| `tests/runtime/` | CLI commands, detached workers, job store, `wait` / `observe` / `cancel`, `doctor --fix`, DSH config drift, trajectory deletion, `result --markdown`, `repo-family`, `state-lock`         |
+| `tests/windows/` | Windows `.cmd` shim unwrapping, `windowsHide: true` invariants, Windows process/runtime behavior                                                                                          |
 
 ## 3. Shared Helpers & Deterministic Fakes
 
@@ -44,7 +45,7 @@ Reuse existing helpers and fakes before writing new harnesses:
 | `npm test`                                       | Seconds, 100% offline, 0 tokens        | CLI/MCP contracts, workers, locks, drivers, host sidebars against deterministic fakes                       | Real upstream CLI flags, real Electron/DSH/browser rendering, Windows-only handle locking on Unix |
 | `node bin/braid.mjs doctor --check`              | Seconds, 0 tokens, local CLIs          | Real installed CLI `--help` flag contracts (`src/contract-check.mjs`)                                       | Skips CLIs not installed locally; no live model inference                                         |
 | `npm run sync:ui` / `node bin/braid.mjs install` | Seconds, deterministic local codegen   | `dsh/client.js`, `skills/*`, and host manifests stay in sync with sources                                   | Does not load bundles inside live host UI                                                         |
-| `Tests (Windows)` CI (`windows-latest`)          | Automatic on non-draft PRs & `master`  | `.cmd` shims, `windowsHide`, file-handle release, Windows lock retries                                      | Skipped while PR is Draft; first-time external PRs require one-click maintainer CI approval       |
+| `Tests (Windows)` CI (`windows-latest`)          | Automatic on non-draft PRs & `main`    | `.cmd` shims, `windowsHide`, file-handle release, Windows lock retries                                      | Skipped while PR is Draft; first-time external PRs require one-click maintainer CI approval       |
 | Live smoke (`doctor --ping` / live host UI)      | Opt-in, burns tokens / needs live host | End-to-end upstream CLI or host UI behavior                                                                 | Never run in `npm test`; report observed output separately in the PR body                         |
 
 ## 5. Repo-Specific Test Rules

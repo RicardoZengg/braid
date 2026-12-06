@@ -28,7 +28,8 @@ Pure ESM (`Node >= 20.6`) with **zero runtime dependencies**, native host plugin
   <a href="#quick-start"><b>Quick Start</b></a> ·
   <a href="#braid-flow"><b>braid-flow</b></a> ·
   <a href="#cli--mcp-reference"><b>CLI & MCP</b></a> ·
-  <a href="#architecture"><b>Architecture</b></a>
+  <a href="#architecture"><b>Architecture</b></a> ·
+  <a href="docs/ROADMAP.md"><b>Roadmap</b></a>
 </p>
 
 ---
@@ -39,15 +40,15 @@ Pure ESM (`Node >= 20.6`) with **zero runtime dependencies**, native host plugin
 - **Zero-Polling Async Lifecycle** — Dispatch work in the background (`braid send`), block cleanly or batch-wait (`braid wait <id1> <id2>`), inspect bounded `<= 8 KiB` progress snapshots (`braid observe`), resume the exact native session (`braid continue`), or cancel entire descendant process trees (`braid cancel`).
 - **Cross-Harness Structured Handoff (`braid handoff`)** — Transfer an existing task's context, parent session attribution, diff summary, and thread lineage from one harness to another (e.g. `codex` review → `claude` implementation) via CLI, MCP (`braid_handoff`), or Workbench button.
 - **Claude-Style Workbench & Sidebar UI (`agy`, `dsh`, `braid ui`)**:
-  - Pure-white canvas with **6 selectable accent palettes** (Terracotta, Cobalt, Sage, Plum, Slate, Amber) + dark mode.
-  - Hierarchical **Project → Parent Session → Thread → Turns** session tree with automatic parent-session title resolution from host session stores (`dsh` / `agy`).
-  - **Needs You** triage inbox + keyboard navigation (`j` / `k`, `a`), **SSE** live updates, **direct continue/restart**, soft-archive protection, and **interactive line-level Diff review** that feeds review comments straight into `continue`.
+  - Pure-white canvas with **6 selectable accent palettes** (Terracotta, Cobalt, Sage, Plum, Slate, Amber) + dark mode, plus a dedicated left-sidebar Workbench in DeepSeek Harness (`sidebar.panellist` + `main` slot).
+  - Hierarchical **Project → Parent Session → Thread → Turns** tree with 4-bucket navigation (**Active / Needs You / Done / Archived**), automatic host parent-session title resolution, clickable `handed_off_from` lineage badges, live streaming thinking/tool timelines, and batch archive.
+  - **Needs You** triage inbox + keyboard navigation (`j` / `k`, `a`), dual-host **SSE** live updates (covering repo-family sibling worktrees), **direct continue/restart**, safe workspace trajectory deletion, and **interactive line-level Diff review** with path filtering, hide-lockfiles/generated toggle, and persistent review/follow-up drafts with stale warnings.
 - **Managed Git Worktree Isolation (`braid send --worktree`)** — Spin up isolated out-of-tree Git worktrees with optional `.env` mirroring (`--mirror-env`) and dirty-check safe cleanup (`braid worktree cleanup`).
-- **Verification Evidence, Cost Ledger & Safety Guardrails**:
+- **Verification Evidence, Cost Ledger, Diagnostics & Export**:
   - `--verify "<cmd>"` runs post-task verification commands, records pass/fail evidence, and detects live staleness after subsequent workspace edits.
-  - 30-day multi-workspace usage & cost ledger (`braid usage` + Settings UI).
-  - Secret redaction guardrails (`braid result --redact`), advisory stall warnings, zero-token local hygiene diagnostics (`braid doctor --check`), and archive-safe retention pruning (`braid prune --older-than 30d`).
-- **Programmable & Staged Persistent Workflows (`braid-flow`)** — Write zero-lock-in `.mjs` workflows using `agent`, `synthesize`, `orchestrate`, `refine`, and persistent `staged` pipelines with checkpoint/resume and human approval gates.
+  - 30-day multi-workspace usage & cost ledger (`braid usage` + Settings UI) and one-click redacted Markdown debrief export (`braid result --markdown` + Workbench export button with Mermaid timeline).
+  - Secret redaction guardrails (`braid result --redact`), advisory stall warnings, zero-token diagnostics + safe previewable auto-fix (`braid doctor --check --offline`, `braid doctor --fix --dry-run`, DSH `desktop`/`headless` provider drift detection), and archive-safe retention pruning (`braid prune --older-than 30d`).
+- **Programmable & Staged Persistent Workflows (`braid-flow`)** — Write zero-lock-in `.mjs` workflows using `agent`, `synthesize`, `orchestrate`, `refine`, and persistent `staged` pipelines with checkpoint/resume, rich stage-approval evidence cards, and starter templates (`braid flow init <pr-review|bugfix-tdd>`).
 
 ![Braid connects Antigravity, Codex, Claude Code, DeepSeek Harness, and Grok Build](assets/design.svg)
 
@@ -213,7 +214,7 @@ export default async ({ prompt }) => {
 };
 ```
 
-> **Import compatibility:** both `braid/flow` and `@ricardozengg/braid/flow` resolve to the same primitives, so existing `.mjs` flows keep working while npm-installed projects can use the scoped specifier.
+> **Templates & import compatibility:** scaffold a starter workflow with `braid flow init <pr-review|bugfix-tdd> [--global]`. Both `braid/flow` and `@ricardozengg/braid/flow` resolve to the same primitives, so existing `.mjs` flows keep working while npm-installed projects can use the scoped specifier.
 
 ---
 
@@ -227,12 +228,12 @@ export default async ({ prompt }) => {
 | `braid handoff`                      | `braid_handoff`      | Structured cross-harness handoff preserving thread & parent context                                 |
 | `braid wait`                         | `braid_wait`         | Non-blocking wait / batch `WaitAll` (`0` done, `2` running, `3` error, `4` canceled, `5` attention) |
 | `braid observe`                      | `braid_observe`      | Bounded `<= 8 KiB` JSON activity snapshot (`phase`, `touched_files`)                                |
-| `braid result`                       | `braid_result`       | Read stored output (optional `--redact` secret masking)                                             |
+| `braid result`                       | `braid_result`       | Read stored output (`--redact` secret masking, `--markdown` redacted debrief export)                |
 | `braid cancel` / `restart`           | `braid_cancel`       | Transitive process-tree cancellation or restart                                                     |
-| `braid flow`                         | `braid_flow`         | Run, list, trace, approve, or resume workflows                                                      |
+| `braid flow`                         | `braid_flow`         | Init (`pr-review`/`bugfix-tdd`), run, list, trace, approve, or resume workflows                     |
 | `braid worktree`                     | —                    | List or safely clean up managed Git worktrees                                                       |
-| `braid usage` / `prune`              | —                    | 30-day usage/cost ledger and archive-safe retention cleanup                                         |
-| `braid doctor` / `config` / `models` | —                    | Zero-token `--help` contract checks, layered config, live model discovery                           |
+| `braid usage` / `prune`              | —                    | 30-day usage/cost ledger, archive-safe retention pruning, and safe empty-workspace cleanup          |
+| `braid doctor` / `config` / `models` | —                    | Zero-token `--help` checks, narrow `--fix [--dry-run]`, DSH config drift, layered config & models   |
 | `braid install` / `uninstall` / `ui` | —                    | Multi-host bundle setup (`--dry-run`), safe uninstall, standalone Workbench                         |
 
 ---
@@ -243,7 +244,7 @@ export default async ({ prompt }) => {
 
 - **Layered Config**: Built-in defaults → `~/.braid/config.json` → `~/.braid/trajectories/<repo-hash>/config.json` → `<workspace>/.braid/config.json`.
 - **Out-of-Tree State**: All trajectories, event logs, diffs, and locks live under `~/.braid/trajectories/`, keeping your repository's `git status` clean.
-- **Hard Quality Gates**: Pure ESM `.mjs`, zero runtime dependencies, `<= 600` effective lines per module, `0` circular imports, verified offline on Ubuntu, macOS, and Windows CI. See [`AGENTS.md`](AGENTS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- **Hard Quality Gates & Roadmap**: Pure ESM `.mjs`, zero runtime dependencies, `<= 600` effective lines per module, `0` circular imports, verified offline on Ubuntu, macOS, and Windows CI. See [`AGENTS.md`](AGENTS.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`tests/README.md`](tests/README.md), and [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ---
 
