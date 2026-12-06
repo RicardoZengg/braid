@@ -11,7 +11,7 @@ Run saved flows — folder-packaged (`<workspace>/.braid/flows/<name>/flow.mjs` 
 - **MCP**: `braid_flow({ cwd, flow: "<name-or-path>", prompt: "<prompt>" })` -> `braid_wait({ cwd, id: "<flow-id>", timeout: "30m" })`
 - **CLI fallback**: `node "<skill-dir>/../../bin/braid.mjs" flow <name-or-path> --prompt "<prompt>"` -> `node "<skill-dir>/../../bin/braid.mjs" wait <flow-id> --timeout 30m` (profile: `node "<skill-dir>/../../bin/braid.mjs" flow trace [<flow-id>] [--markdown|--json]`)
 
-## Four Orthogonal Primitives (`import { agent, synthesize, orchestrate, refine } from 'braid/flow'`)
+## Four Orthogonal Primitives (`import { agent, synthesize, orchestrate, refine } from '@ricardozengg/braid/flow'`)
 
 Mapped directly to Anthropic's effective agent workflow patterns:
 
@@ -41,7 +41,7 @@ Mapped directly to Anthropic's effective agent workflow patterns:
 ## Chainable Example (`.braid/flows/dev/flow.mjs` + colocated `./dev.md`)
 
 ```js
-import { agent, refine } from 'braid/flow';
+import { agent, refine } from '@ricardozengg/braid/flow';
 import devPrompt from './dev.md'; // colocated .md/.txt prompts import directly as strings
 
 // Prefer globally unique `<harness>/<exact-model-id>` identifiers for version determinism:

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { braidHomeDir } from '../config.mjs';
-import { repoRoot, workspaceStateDir } from '../job-store.mjs';
+import { braidHomeDir, workspaceTrajectoryDir } from '../config.mjs';
+import { repoRoot } from '../job-store.mjs';
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
 import { resolveBoardWorkspace } from '../sidebar-state.mjs';
 
@@ -31,7 +31,7 @@ function resolveFamilyDirKeys(workspace) {
   const boardWorkspace = resolveBoardWorkspace(workspace || process.cwd());
   const keys = [];
   try {
-    keys.push(workspaceStateDir(repoRoot(boardWorkspace)));
+    keys.push(workspaceTrajectoryDir(repoRoot(boardWorkspace)));
   } catch {}
   try {
     for (const item of resolveFamilyTrajectories(boardWorkspace)) {
@@ -110,23 +110,40 @@ function createDirWatcherRegistry({ debounceMs, isClosed, broadcastToDir, refres
 
   function addWatcher(dirKey, dir) {
     let debounceTimer = null;
+    let lastFile = '';
+    let firstEventAt = 0;
+    const pendingJobIds = new Set();
+    const MAX_WAIT_MS = 300;
+    const flush = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = null;
+      firstEventAt = 0;
+      const jobIds = [...pendingJobIds];
+      pendingJobIds.clear();
+      const jobId = jobIds.length === 1 ? jobIds[0] : null;
+      broadcastToDir(dirKey, {
+        type: 'board_changed',
+        file: lastFile || 'state',
+        ...(jobId ? { jobId } : {}),
+        ...(jobIds.length > 0 ? { jobIds } : {}),
+        ts: Date.now(),
+      });
+    };
     try {
       const watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
         const name = String(filename || '');
         if (name && name.includes('.tmp-')) return;
         // `jobs/` may appear after connect; pick it up on the next root-directory event.
         if (dir === dirKey) ensureWatcher(dirKey);
+        if (name) lastFile = name;
+        const jobId = dir === dirKey ? null : parseJobId(name);
+        if (jobId) pendingJobIds.add(jobId);
+        const now = Date.now();
+        if (!firstEventAt) firstEventAt = now;
         if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-          debounceTimer = null;
-          const jobId = dir === dirKey ? null : parseJobId(name);
-          broadcastToDir(dirKey, {
-            type: 'board_changed',
-            file: name || 'state',
-            ...(jobId ? { jobId } : {}),
-            ts: Date.now(),
-          });
-        }, debounceMs);
+        // Trailing debounce with a hard max-wait cap so a high-frequency stream cannot starve us.
+        const wait = Math.max(0, Math.min(debounceMs, MAX_WAIT_MS - (now - firstEventAt)));
+        debounceTimer = setTimeout(flush, wait);
       });
       watcher.on('error', () => closeWatcher(dir));
       watchers.set(dir, {
@@ -271,6 +288,11 @@ function evictMatchingOrOldest(clients, maxClients, evictOldest, clientId, remov
   }
 }
 
+function broadcastBoardChanged(clients, dirKeys, reason, removeClient) {
+  const frame = formatSseFrame('board_changed', { type: 'board_changed', reason, ts: Date.now() });
+  sendToMatchingClients(clients, dirKeys && dirKeys.length ? dirKeys : null, frame, removeClient);
+}
+
 export function createSidecarSseHub({
   maxClients = DEFAULT_MAX_CLIENTS,
   evictOldest = false,
@@ -362,27 +384,22 @@ export function createSidecarSseHub({
 
   function notifyWorkspace(workspace, reason = 'action') {
     if (closed || clients.size === 0) return;
-    const dirKeys = resolveFamilyDirKeys(workspace);
-    const frame = formatSseFrame('board_changed', {
-      type: 'board_changed',
-      reason,
-      ts: Date.now(),
-    });
-    sendToMatchingClients(clients, dirKeys.length ? dirKeys : null, frame, removeClient);
+    broadcastBoardChanged(clients, resolveFamilyDirKeys(workspace), reason, removeClient);
   }
 
   function releaseDirWatcher(dirKey) {
     if (dirKey) registry.closeDirWatchers(dirKey);
   }
 
-  function notifyTrajectoriesChanged(reason = 'trajectory:delete') {
+  // Re-attach after a refused deletion: Windows keeps `fs.watch` handles open, so the caller
+  // must close them before renaming and restore them when the rename never happens.
+  function ensureDirWatchers(dirKey) {
+    if (dirKey && subscribedByAnyone(clients, dirKey)) registry.ensureWatcher(dirKey);
+  }
+
+  function notifyTrajectoriesChanged(reason = 'trajectory:delete', { dirKeys = null } = {}) {
     if (closed || clients.size === 0) return;
-    const frame = formatSseFrame('board_changed', {
-      type: 'board_changed',
-      reason,
-      ts: Date.now(),
-    });
-    sendToMatchingClients(clients, null, frame, removeClient);
+    broadcastBoardChanged(clients, dirKeys, reason, removeClient);
   }
 
   function close() {
@@ -393,8 +410,10 @@ export function createSidecarSseHub({
 
   return {
     handleRequest,
+    resolveFamilyDirKeys,
     notifyWorkspace,
     releaseDirWatcher,
+    ensureDirWatchers,
     notifyTrajectoriesChanged,
     createWebStreamResponse,
     close,

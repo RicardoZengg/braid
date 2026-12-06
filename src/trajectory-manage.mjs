@@ -279,14 +279,11 @@ export function inspectTrajectorySummaryMeta(trajDir, stateRes, activeWorkspace 
   const extras = scanTrajectoryExtras(trajDir);
   const meta = readTrajectoryWorkspaceMeta(trajDir, stateRes.ok ? stateRes.state : null);
   const isActive = isActiveTrajectoryMatch(trajDir, meta.workspace_root, activeWorkspace);
-  const evalRes = evaluateDeletionSafety({
-    id: path.basename(trajDir),
-    trajDir,
-    stateRes,
-    extras,
-    activeWorkspace,
-    includeExtras: true,
-  });
+  // `can_delete` mirrors the default `trajectory:delete` call (includeExtras: false), which
+  // refuses when config/extras exist; `can_delete_with_extras` is the explicit-confirm path.
+  const base = { id: path.basename(trajDir), trajDir, stateRes, extras, activeWorkspace };
+  const evalRes = evaluateDeletionSafety({ ...base, includeExtras: false });
+  const withExtras = evaluateDeletionSafety({ ...base, includeExtras: true });
   return {
     workspace_root: meta.workspace_root,
     workspace_exists: meta.workspace_exists,
@@ -295,6 +292,7 @@ export function inspectTrajectorySummaryMeta(trajDir, stateRes, activeWorkspace 
     extra_files: extras.extraFiles,
     can_delete: evalRes.can_delete,
     delete_block_reason: evalRes.can_delete ? null : evalRes.reason_code,
+    can_delete_with_extras: withExtras.can_delete,
   };
 }
 
@@ -321,17 +319,66 @@ export function deleteTrajectoryById(
   trajectoryId,
   { activeWorkspace = null, includeExtras = false, dryRun = false } = {}
 ) {
-  const inspection = inspectTrajectoryDeletion(trajectoryId, { activeWorkspace, includeExtras });
+  const safe = resolveSafeTrajectoryDir(trajectoryId);
+  if (!safe.ok) return { ...safe, can_delete: false, deleted: false, dry_run: Boolean(dryRun) };
+  const trajDir = safe.trajDir;
+  let quarantined = null;
+  let inspection;
+  try {
+    inspection = withStateLock(path.join(trajDir, 'state.lock'), () => {
+      const check = evaluateDeletionSafety({
+        id: safe.id,
+        trajDir,
+        stateRes: readTrajectoryStateStrict(trajDir),
+        extras: scanTrajectoryExtras(trajDir),
+        activeWorkspace,
+        includeExtras: Boolean(includeExtras),
+      });
+      if (!check.ok || !check.can_delete || dryRun) return check;
+      // 持锁后原子改名隔离；并发写入只能落到已不存在的原路径。
+      const trash = path.join(
+        path.dirname(trajDir),
+        `.trash-${safe.id}-${process.pid}-${Date.now()}`
+      );
+      try {
+        fs.renameSync(trajDir, trash);
+      } catch (err) {
+        const detail = err?.code || err?.message || 'unknown error';
+        return {
+          ...check,
+          ok: false,
+          status: 409,
+          can_delete: false,
+          reason_code: 'concurrent_change',
+          error: `Trajectory changed during deletion; refusing to remove it (${detail}).`,
+        };
+      }
+      quarantined = trash;
+      return check;
+    });
+  } catch (err) {
+    const notFound = err?.code === 'ENOENT';
+    return {
+      ok: false,
+      status: notFound ? 404 : 500,
+      deleted: false,
+      id: safe.id,
+      trajectory_dir: trajDir,
+      error: notFound
+        ? `Trajectory "${safe.id}" not found.`
+        : err?.message || `Failed to lock trajectory "${safe.id}".`,
+    };
+  }
   if (!inspection.ok || !inspection.can_delete) {
     return { ...inspection, deleted: false, dry_run: Boolean(dryRun) };
   }
-  if (dryRun) {
-    return { ...inspection, deleted: false, dry_run: true };
-  }
-  const trajDir = inspection.trajectory_dir;
+  if (dryRun) return { ...inspection, deleted: false, dry_run: true };
   try {
-    fs.rmSync(trajDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(quarantined, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   } catch (err) {
+    try {
+      fs.renameSync(quarantined, trajDir);
+    } catch {}
     return {
       ok: false,
       status: 500,
@@ -340,17 +387,6 @@ export function deleteTrajectoryById(
       id: inspection.id,
       trajectory_dir: trajDir,
       error: err?.message || `Failed to remove trajectory "${inspection.id}".`,
-    };
-  }
-  if (fs.existsSync(trajDir)) {
-    return {
-      ok: false,
-      status: 500,
-      deleted: false,
-      partial: true,
-      id: inspection.id,
-      trajectory_dir: trajDir,
-      error: `Trajectory directory "${inspection.id}" still exists after removal attempt.`,
     };
   }
   const indexRemoved = removeTrajectoryFromRepoIndex(trajDir);
@@ -379,6 +415,7 @@ export function pruneEmptyTrajectories({ activeWorkspace = null, dryRun = false 
   const skipped = [];
   for (const ent of fs.readdirSync(rootDir, { withFileTypes: true })) {
     if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+    if (ent.name.startsWith('.')) continue; // 删除隔离目录 `.trash-*`
     const id = ent.name;
     const check = inspectTrajectoryDeletion(id, { activeWorkspace, includeExtras: false });
     if (!check.can_delete) {

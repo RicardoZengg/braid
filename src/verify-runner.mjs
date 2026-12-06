@@ -78,11 +78,14 @@ export function runWorkspaceVerification({
   };
 }
 
-export function computeVerificationFreshness(verification, cwd) {
+// `memo` dedupes probes inside one board-detail build. A TTL cache would be
+// wrong here: an unstaged edit changes the fingerprint without touching .git/index.
+export function computeVerificationFreshness(verification, cwd, memo = null) {
   if (!verification || !verification.verified_at) return null;
   if (!verification.status_fingerprint && !verification.git_head) return 'unknown';
   if (!cwd || !fs.existsSync(cwd)) return 'unknown';
-  const live = captureWorkspaceFingerprint(cwd);
+  const live = memo?.has(cwd) ? memo.get(cwd) : captureWorkspaceFingerprint(cwd);
+  if (memo && !memo.has(cwd)) memo.set(cwd, live);
   if (!live.status_fingerprint && !live.git_head) return 'unknown';
   if (
     (verification.git_head && live.git_head !== verification.git_head) ||

@@ -3,10 +3,15 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { callTool, TOOLS } from '../src/mcp/tools.mjs';
 import { CONFIGURABLE_AGENT_IDS, isAgentEnabled, loadEffectiveConfig } from '../src/config.mjs';
-import { executeControlAction, GLOBAL_CONTROL_ACTIONS } from '../src/control-actions.mjs';
+import {
+  executeControlAction,
+  GLOBAL_CONTROL_ACTIONS,
+  resolveControlWorkspace,
+} from '../src/control-actions.mjs';
 import {
   hasTrajectoryById,
   listAllTrajectories,
+  resolveTrajectoryDirById,
   resolveTrajectoryWorkspaceById,
 } from '../src/job-manage.mjs';
 import { createSidecarSseHub } from '../src/sidecar/sse.mjs';
@@ -179,11 +184,12 @@ function ctlJsonResponse(kind, body) {
   return { kind, text: JSON.stringify(body) };
 }
 
-async function runCtlAction(cwd, sessionId, payload, liveTitles = {}) {
+async function runCtlAction(cwd, sessionId, payload, liveTitles = {}, trajectoryDir = null) {
   const action = String(payload?.action || 'list').trim();
   return executeControlAction({
     action,
     workspace: cwd,
+    trajectoryDir,
     sessionId,
     payload: payload || {},
     liveTitles,
@@ -257,35 +263,40 @@ function sessionUpdatedAt(sess) {
 /**
  * Sessionless fallback (DSH left sidebar `main` slot passes no `sessionId`): resolve the most
  * recently updated live session cwd, then the sandbox workspace root, then the newest trajectory.
+ * Returns the resolved session id too, so the client can pin reads/writes to it.
  */
 function resolveLatestWorkspaceCwd(ctx) {
   const liveMap = ctx?.get?.('sessions');
-  if (liveMap && typeof liveMap.values === 'function') {
+  if (liveMap && typeof liveMap.entries === 'function') {
     let best = null;
+    let bestId = null;
     let bestAt = -1;
-    for (const sess of liveMap.values()) {
+    for (const [id, sess] of liveMap.entries()) {
       const cwd = normalizeAbsoluteCwd(sess?.header?.cwd);
       if (!cwd) continue;
       const at = sessionUpdatedAt(sess);
       if (at > bestAt) {
         best = cwd;
+        bestId = id;
         bestAt = at;
       }
     }
-    if (best) return best;
+    if (best) return { cwd: best, sessionId: bestId || null };
   }
   const policyCwd = normalizeAbsoluteCwd(ctx?.get?.('sandboxPolicy')?.workspaceRoot);
-  if (policyCwd) return policyCwd;
+  if (policyCwd) return { cwd: policyCwd, sessionId: null };
   try {
     const trajs = listAllTrajectories();
     const newest = [...trajs].sort((a, b) =>
       String(b.last_activity_at || '').localeCompare(String(a.last_activity_at || ''))
     )[0];
-    if (newest?.id) return resolveTrajectoryWorkspaceById(newest.id) || null;
+    if (newest?.id) {
+      return { cwd: resolveTrajectoryWorkspaceById(newest.id) || null, sessionId: null };
+    }
   } catch {
     /* no trajectory storage yet */
   }
-  return null;
+  return { cwd: null, sessionId: null };
 }
 
 const PUSH_CONTROL_ACTIONS = new Set([
@@ -301,24 +312,59 @@ const PUSH_CONTROL_ACTIONS = new Set([
   'config',
 ]);
 
+// Actions that change one workspace's jobs. `fallbackLatest` resolves a different workspace on
+// every request, so these must carry an explicit sessionId or the pinned trajectoryId instead.
+const WORKSPACE_WRITE_ACTIONS = new Set([
+  'cancel',
+  'delete',
+  'archive',
+  'continue',
+  'restart',
+  'handoff',
+  'worktree:cleanup',
+  'workflow:approve',
+]);
+
 // DSH UI refreshes instantly from `/api/braid/events` instead of polling after each mutation.
-function pushControlChange(sseHub, cwd, action, res) {
+function pushControlChange(sseHub, cwd, action, res, { before = null, trajectoryDir = null } = {}) {
   if (!res.ok) return;
   if (action === 'trajectory:delete') {
     if (res.body?.trajectory_dir) sseHub.releaseDirWatcher(res.body.trajectory_dir);
-    sseHub.notifyTrajectoriesChanged('trajectory:delete');
+    // Only clients on the deleted trajectory's repo family need to refresh.
+    const dirKeys =
+      before?.ok && before.workspace
+        ? sseHub.resolveFamilyDirKeys(before.workspace)
+        : [res.body?.trajectory_dir].filter(Boolean);
+    sseHub.notifyTrajectoriesChanged('trajectory:delete', { dirKeys });
     return;
   }
   if (!PUSH_CONTROL_ACTIONS.has(action)) return;
   if (cwd) sseHub.notifyWorkspace(cwd, action);
+  else if (trajectoryDir) sseHub.notifyTrajectoriesChanged(action, { dirKeys: [trajectoryDir] });
   else sseHub.notifyTrajectoriesChanged(action);
 }
 
 async function handleGlobalCtlAction(connCtx, sseHub, action, sessionId, payload) {
   const cwd = sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null;
   const liveTitles = action === 'trajectories:list' ? collectLiveDshTitles(connCtx) : {};
-  const res = await runCtlAction(cwd, sessionId || null, payload, liveTitles);
-  pushControlChange(sseHub, cwd, action, res);
+  const trajId = String(payload?.trajectoryId || payload?.id || '').trim();
+  const deleting = action === 'trajectory:delete' && trajId && !payload?.dryRun;
+  const before = deleting
+    ? resolveControlWorkspace({ workspace: cwd, trajectoryId: trajId })
+    : null;
+  // Windows refuses to rename a watched directory, so release the watcher BEFORE deleting and
+  // restore it when the deletion is refused. The deleted dir is not the isolated control dir.
+  const targetDir = deleting ? resolveTrajectoryDirById(trajId) : null;
+  if (targetDir) sseHub.releaseDirWatcher(targetDir);
+  let res;
+  try {
+    res = await runCtlAction(cwd, sessionId || null, payload, liveTitles);
+  } catch (err) {
+    if (targetDir) sseHub.ensureDirWatchers(targetDir);
+    throw err;
+  }
+  if (!res.ok && targetDir) sseHub.ensureDirWatchers(targetDir);
+  pushControlChange(sseHub, cwd, action, res, { before });
   return ctlHttpJson(res.body, res.status);
 }
 
@@ -339,28 +385,33 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
   }
   const liveTitles = collectLiveDshTitles(connCtx);
   if (typeof payload.trajectoryId === 'string' && payload.trajectoryId.trim()) {
-    const trajCwd = resolveTrajectoryWorkspaceById(payload.trajectoryId);
-    if (!trajCwd) {
-      if (action === 'trajectory:jobs' && hasTrajectoryById(payload.trajectoryId)) {
+    const trajId = payload.trajectoryId.trim();
+    // Legacy dirs may have `workspace_root: null`; resolveControlWorkspace then pins the dir.
+    const resolved = resolveControlWorkspace({
+      workspace: sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null,
+      trajectoryId: trajId,
+      action,
+    });
+    if (!resolved.ok) {
+      if (action === 'trajectory:jobs' && hasTrajectoryById(trajId)) {
         return ctlHttpJson({ ok: true, workspace: '', jobs: [], session_titles: {} }, 200);
       }
-      return ctlHttpJson({ ok: false, error: 'Unknown or invalid trajectoryId.' }, 404);
+      return ctlHttpJson({ ok: false, error: resolved.error }, 404);
     }
-    const res = await runCtlAction(trajCwd, sessionId || null, payload, liveTitles);
-    pushControlChange(sseHub, trajCwd, action, res);
+    const res = await runCtlAction(
+      resolved.workspace,
+      sessionId || null,
+      payload,
+      liveTitles,
+      resolved.trajectoryDir
+    );
+    pushControlChange(sseHub, resolved.workspace, action, res, {
+      trajectoryDir: resolved.trajectoryDir,
+    });
     return ctlHttpJson(res.body, res.status);
   }
   if (!sessionId) {
-    if (payload.fallbackLatest !== true) {
-      return ctlHttpJson({ ok: false, error: 'Missing sessionId.' }, 400);
-    }
-    const fallbackCwd = resolveLatestWorkspaceCwd(connCtx);
-    if (!fallbackCwd) {
-      return ctlHttpJson({ ok: true, workspace: '', jobs: [], session_titles: {} }, 200);
-    }
-    const res = await runCtlAction(fallbackCwd, null, payload, liveTitles);
-    pushControlChange(sseHub, fallbackCwd, action, res);
-    return ctlHttpJson(res.body, res.status);
+    return handleSessionlessCtl(connCtx, sseHub, action, payload, liveTitles);
   }
   const cwd = await resolveRecordedSessionCwd(connCtx, sessionId);
   if (!cwd) {
@@ -368,6 +419,30 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
   }
   const res = await runCtlAction(cwd, sessionId, payload, liveTitles);
   pushControlChange(sseHub, cwd, action, res);
+  return ctlHttpJson(res.body, res.status);
+}
+
+// `fallbackLatest` resolves the newest live session; the resolved id is echoed so the client can
+// pin subsequent reads/writes instead of re-resolving "latest" on every request.
+async function handleSessionlessCtl(connCtx, sseHub, action, payload, liveTitles) {
+  if (payload.fallbackLatest !== true) {
+    return ctlHttpJson({ ok: false, error: 'Missing sessionId.' }, 400);
+  }
+  if (WORKSPACE_WRITE_ACTIONS.has(action)) {
+    return ctlHttpJson(
+      { ok: false, error: 'Mutating actions need a sessionId or trajectoryId.' },
+      400
+    );
+  }
+  const fallback = resolveLatestWorkspaceCwd(connCtx);
+  if (!fallback.cwd) {
+    return ctlHttpJson({ ok: true, workspace: '', jobs: [], session_titles: {} }, 200);
+  }
+  const res = await runCtlAction(fallback.cwd, null, payload, liveTitles);
+  if (action === 'list' && fallback.sessionId && res.ok) {
+    res.body = { ...res.body, resolved_session_id: fallback.sessionId };
+  }
+  pushControlChange(sseHub, fallback.cwd, action, res);
   return ctlHttpJson(res.body, res.status);
 }
 
@@ -395,11 +470,11 @@ async function handleBraidEventsFetch(connCtx, sseHub, req) {
   if (fallbackLatest !== '1' && fallbackLatest !== 'true') {
     return ctlHttpJson({ ok: false, error: 'Missing sessionId.' }, 400);
   }
-  const fallbackCwd = resolveLatestWorkspaceCwd(connCtx);
-  if (!fallbackCwd) {
+  const fallback = resolveLatestWorkspaceCwd(connCtx);
+  if (!fallback.cwd) {
     return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
   }
-  return sseHub.createWebStreamResponse({ workspace: fallbackCwd, clientId, signal: req.signal });
+  return sseHub.createWebStreamResponse({ workspace: fallback.cwd, clientId, signal: req.signal });
 }
 
 function registerBraidCtlApi(connCtx) {

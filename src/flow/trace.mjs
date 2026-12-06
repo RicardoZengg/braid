@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { die } from '../cli-args.mjs';
 import { collectTransitiveDescendants } from '../commands/cancel-tree.mjs';
-import { liveJobStatus, loadState, lookupJob, repoRoot, workspaceStateDir } from '../job-store.mjs';
+import { workspaceTrajectoryDir } from '../config.mjs';
+import { liveJobStatus, loadState, lookupJob, repoRoot } from '../job-store.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import { atomicJSON } from '../stream-worker.mjs';
 import {
@@ -17,6 +18,51 @@ import {
 export { renderTraceFooter, renderTraceMarkdown, summarizeTrace, upsertTraceBlock };
 
 let nextStageGroupSeq = 0;
+
+function readTraceJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function readFlowTraceSummary(rawJob) {
+  if (!rawJob || rawJob.target !== 'flow') return null;
+  const baseFile = rawJob.result_file || rawJob.spec_file || rawJob.log_file;
+  if (!baseFile) return null;
+  const tracePath = path.join(path.dirname(baseFile), `${rawJob.id}.trace.json`);
+  const data = readTraceJson(tracePath);
+  if (!data || !Array.isArray(data.steps) || data.steps.length === 0) return null;
+  const originMs = Date.parse(data.startedAt || rawJob.started_at || '') || 0;
+  let maxEndMs = Date.parse(data.finishedAt || rawJob.finished_at || '') || originMs;
+  const steps = data.steps.slice(0, 60).map((s) => {
+    const startMs = Date.parse(s.startedAt || '') || originMs;
+    const endMs = Date.parse(s.finishedAt || '') || startMs;
+    if (endMs > maxEndMs) maxEndMs = endMs;
+    const durMs = Number.isFinite(s.durationMs) ? s.durationMs : Math.max(0, endMs - startMs);
+    return {
+      stage: s.stage || s.kind || 'step',
+      role: s.role || null,
+      target: s.target || null,
+      model: s.model || null,
+      status: s.status || 'done',
+      job_id: s.jobId || null,
+      offset_ms: originMs > 0 ? Math.max(0, startMs - originMs) : 0,
+      duration_ms: Math.max(0, durMs),
+    };
+  });
+  const totalMs = Math.max(
+    1,
+    maxEndMs - originMs,
+    ...steps.map((s) => s.offset_ms + s.duration_ms)
+  );
+  return {
+    flow_name: data.flowName || rawJob.model || 'flow',
+    total_ms: totalMs,
+    steps,
+  };
+}
 
 export function createStageGroupId(stage) {
   nextStageGroupSeq += 1;
@@ -68,6 +114,16 @@ export function mergeSpawnedFlowJobs(flowId, steps, root) {
   return combined.map((e) => e.step);
 }
 
+function hydrateTraceSteps(traceFile) {
+  if (!traceFile || !fs.existsSync(traceFile)) return [];
+  try {
+    const parsed = JSON.parse(readTextRetry(traceFile));
+    return Array.isArray(parsed?.steps) ? parsed.steps : [];
+  } catch {
+    return [];
+  }
+}
+
 export function createFlowTrace({
   flowId,
   flowName,
@@ -75,7 +131,7 @@ export function createFlowTrace({
   traceFile = null,
   root = null,
 }) {
-  const steps = [];
+  const steps = hydrateTraceSteps(traceFile);
   let finishedAt = null;
   const rawPayload = () => ({
     version: 1,
@@ -88,6 +144,7 @@ export function createFlowTrace({
   const flush = () => {
     if (!traceFile) return;
     try {
+      fs.mkdirSync(path.dirname(traceFile), { recursive: true });
       atomicJSON(traceFile, rawPayload());
     } catch {}
   };
@@ -101,7 +158,11 @@ export function createFlowTrace({
     },
     record(step) {
       const normalized = normalizeStep(step);
-      steps.push(normalized);
+      const idx = normalized.jobId
+        ? steps.findIndex((entry) => entry.jobId === normalized.jobId)
+        : -1;
+      if (idx >= 0) steps[idx] = { ...steps[idx], ...normalized };
+      else steps.push(normalized);
       flush();
       return normalized;
     },
@@ -132,13 +193,14 @@ export function createFlowTrace({
 
 export function recordTraceStep(ctx, step) {
   if (ctx?.closed) return;
-  if (ctx?.trace && typeof ctx.trace.record === 'function') {
-    ctx.trace.record(step);
-  }
+  // staged-runner 直接传 trace 对象，primitives/runtime 传 ctx；两者都要接受。
+  const trace = typeof ctx?.trace?.record === 'function' ? ctx.trace : ctx;
+  if (trace && typeof trace.record === 'function') trace.record(step);
 }
 
 export function traceFilePath(flowId, root = repoRoot()) {
-  return path.join(workspaceStateDir(root), 'jobs', `${flowId}.trace.json`);
+  // Read-only: `doctor --check`, exports and UI reads must not create the trajectory dir.
+  return path.join(workspaceTrajectoryDir(root), 'jobs', `${flowId}.trace.json`);
 }
 
 export function saveFlowTrace(trace, root = repoRoot()) {
@@ -147,6 +209,7 @@ export function saveFlowTrace(trace, root = repoRoot()) {
   const file = traceFilePath(trace.flowId, root);
   const diskPayload = { ...trace.toJSON(root) };
   delete diskPayload.summary;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   atomicJSON(file, diskPayload);
   return file;
 }

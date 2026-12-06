@@ -29,16 +29,17 @@ export function workspaceStateDir(root = repoRoot()) {
   return dir;
 }
 
-function stateFilePath(root = repoRoot()) {
-  return path.join(workspaceStateDir(root), 'state.json');
+function stateFilePath(root = repoRoot(), { create = true } = {}) {
+  // Read paths must not create `~/.braid/trajectories/<slug>/` just by looking.
+  const dir = create ? workspaceStateDir(root) : workspaceTrajectoryDir(root);
+  return path.join(dir, 'state.json');
 }
 
 function lockDirPath(root = repoRoot()) {
   return path.join(workspaceStateDir(root), 'state.lock');
 }
 
-export function loadState(root = repoRoot()) {
-  const file = stateFilePath(root);
+function loadStateFile(file) {
   let raw;
   try {
     raw = readTextRetry(file);
@@ -51,6 +52,10 @@ export function loadState(root = repoRoot()) {
     throw new Error(`Invalid braid state file: ${file}`);
   }
   return parsed;
+}
+
+export function loadState(root = repoRoot()) {
+  return loadStateFile(stateFilePath(root, { create: false }));
 }
 
 export function pidAlive(pid) {
@@ -190,12 +195,18 @@ function pruneOldJobs(jobs, maxRetained = MAX_RETAINED_JOBS) {
   return jobs.filter((j) => !evictedIds.has(j.id));
 }
 
+function writeStateFile(file, state) {
+  const tmp = `${file}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
+  replaceFile(tmp, file);
+}
+
 export function updateState(mutator, root = repoRoot()) {
   const lock = lockDirPath(root);
   const file = stateFilePath(root);
   const maxRetained = resolveMaxRetainedJobs(root);
   return withStateLock(lock, () => {
-    const state = loadState(root);
+    const state = loadStateFile(file);
     state.jobs ||= [];
     state.sessions ||= {};
     if (root && typeof root === 'string') {
@@ -203,12 +214,24 @@ export function updateState(mutator, root = repoRoot()) {
     }
     const result = mutator(state);
     state.jobs = pruneOldJobs(state.jobs, maxRetained);
-    const tmp = `${file}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
-    replaceFile(tmp, file);
+    writeStateFile(file, state);
     try {
       registerRepoTrajectory(root);
     } catch {}
+    return result;
+  });
+}
+
+// Mutate one trajectory directory directly, for trajectories whose workspace_root
+// is unknown (legacy dirs whose hash no longer maps back to a live repo path).
+export function updateTrajectoryState(trajDir, mutator) {
+  const file = path.join(trajDir, 'state.json');
+  return withStateLock(path.join(trajDir, 'state.lock'), () => {
+    const state = loadStateFile(file);
+    state.jobs ||= [];
+    state.sessions ||= {};
+    const result = mutator(state);
+    writeStateFile(file, state);
     return result;
   });
 }
@@ -235,6 +258,67 @@ export function loadTrajectoryJobs(trajDir, { strict = false } = {}) {
     if (strict) throw err;
     return [];
   }
+}
+
+function readJsonQuiet(file) {
+  if (!file) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+// Continue/restart/handoff rebuild the launch spec from the previous job; without this
+// the worktree badge, cleanup button and --verify command disappear from the new job.
+// A readonly follow-up never inherits --verify: the worker would run a write-mode command.
+export function jobLaunchContinuity(job, { readonly = Boolean(job?.readonly) } = {}) {
+  if (!job) return {};
+  return {
+    ...(job.worktree_path
+      ? {
+          worktreeMeta: {
+            path: job.worktree_path,
+            branch: job.worktree_branch || null,
+            name: job.worktree_name || null,
+          },
+        }
+      : {}),
+    ...(job.verify_cmd && !readonly ? { verifyCmd: job.verify_cmd } : {}),
+  };
+}
+
+/** Normalize a git porcelain entry (or a plain path) into a repo-relative path. */
+export function normalizeWorkspaceDeltaPath(raw) {
+  // Never trim the leading space first: `git status --porcelain=v1` marks unstaged changes
+  // as `" M path"` / `" D path"`, so trimming would leave a path that still starts with `M `.
+  let s = String(raw ?? '').replace(/[\r\n]+$/u, '');
+  if (!s.trim()) return '';
+  s = s.replace(/^[ MADRCU?!]{2}\s+/u, '').trim();
+  const arrow = s.indexOf(' -> ');
+  if (arrow >= 0) s = s.slice(arrow + 4).trim();
+  s = s.replace(/^["']|["']$/gu, '');
+  if (!s) return '';
+  const clean = s.replaceAll('\\', '/').replace(/^\.\//u, '');
+  if (!clean || clean.startsWith('..') || clean.startsWith('/') || /^[A-Za-z]:\//u.test(clean)) {
+    return '';
+  }
+  return clean;
+}
+
+/** Delta paths of a finished job; tolerates porcelain strings, old objects and status.json. */
+export function extractWorkspaceDeltaPaths(job) {
+  const paths = [];
+  const push = (entry) => {
+    const clean = normalizeWorkspaceDeltaPath(typeof entry === 'string' ? entry : entry?.path);
+    if (clean && !paths.includes(clean)) paths.push(clean);
+  };
+  for (const entry of Array.isArray(job?.workspace_delta) ? job.workspace_delta : []) push(entry);
+  const finalMeta = readJsonQuiet(job?.result_file ? `${job.result_file}.status.json` : '');
+  for (const entry of Array.isArray(finalMeta?.workspace_delta) ? finalMeta.workspace_delta : []) {
+    push(entry);
+  }
+  return paths;
 }
 
 export function lookupJob(id, root = repoRoot()) {

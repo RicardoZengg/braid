@@ -3,6 +3,7 @@ const IDLE_POLL_MS = 8000;
 const SSE_RUNNING_POLL_MS = 10000;
 const SSE_IDLE_POLL_MS = 25000;
 const SSE_DETAIL_THROTTLE_MS = 350;
+const SSE_RELEASE_GRACE_MS = 2000;
 const TICK_MS = 1000;
 const LIVE_DETAIL_POLL_MS = 1500;
 const DELETE_CONFIRM_MS = 3200;
@@ -446,6 +447,7 @@ const I18N = {
     quickFollowupSentToast: '已派发续聊任务',
     directRestartSentToast: '已重新派发任务',
     wtCleanupBtn: '清理 Worktree',
+    wtForceConfirm: (n) => `含 ${n} 项未提交改动，确认强制清理？`,
     wtCleanedToast: 'Worktree 已清理',
     handoffBtn: '移交给其他 Agent',
     handoffSentToast: (t) => `已携带上下文移交至 ${t}`,
@@ -803,6 +805,7 @@ const I18N = {
     quickFollowupSentToast: 'Follow-up dispatched',
     directRestartSentToast: 'Restarted task',
     wtCleanupBtn: 'Clean worktree',
+    wtForceConfirm: (n) => `${n} uncommitted change(s); force remove?`,
     wtCleanedToast: 'Worktree removed',
     handoffBtn: 'Hand off',
     handoffSentToast: (t) => `Handed off to ${t}`,

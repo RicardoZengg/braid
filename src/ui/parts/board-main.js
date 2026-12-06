@@ -62,6 +62,87 @@ function focusSafe(node) {
   if (node && typeof node.focus === 'function') node.focus();
 }
 
+// Shell-safe inside a double-quoted argument: escape \ " $ ` and fold newlines.
+function shellQuotePrompt(value) {
+  return String(value == null ? '' : value)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\$/g, '\\$')
+    .replace(/`/g, '\\`')
+    .replace(/\s*\r?\n\s*/g, ' ');
+}
+
+// Re-rendering mid-composition destroys the input and kills the IME candidate window.
+function bindImeInput(node, handler) {
+  let composing = false;
+  node.addEventListener('compositionstart', () => {
+    composing = true;
+  });
+  node.addEventListener('compositionend', (ev) => {
+    composing = false;
+    handler(ev);
+  });
+  node.addEventListener('input', (ev) => {
+    if (!composing) handler(ev);
+  });
+}
+
+// A hidden container (`display:none`) still polls and holds an SSE stream unless it is watched.
+function createVisibilityMonitor(container, onChange) {
+  let visible = true;
+  let intersecting = true;
+  const read = () => {
+    if (!intersecting) return false;
+    if (typeof document !== 'undefined' && document.hidden === true) return false;
+    if (!container) return true;
+    if ('isConnected' in container && !container.isConnected) return false;
+    if (typeof container.getClientRects === 'function' && container.getClientRects().length === 0) {
+      return false;
+    }
+    return true;
+  };
+  // Start from the real state: a board mounted into a hidden tab must not fetch,
+  // and the first visibilitychange must still fire onChange.
+  visible = read();
+  const apply = () => {
+    const next = read();
+    if (next === visible) return;
+    visible = next;
+    if (typeof onChange === 'function') onChange(next);
+  };
+  const onDoc = () => apply();
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onDoc);
+  }
+  let observer = null;
+  if (typeof IntersectionObserver === 'function' && container) {
+    observer = new IntersectionObserver(
+      (entries) => {
+        // A scrolled-away / `content-visibility` container reports no intersection at all.
+        const last = entries[entries.length - 1];
+        if (last) intersecting = last.isIntersecting !== false;
+        apply();
+      },
+      { threshold: 0 }
+    );
+    observer.observe(container);
+  }
+  return {
+    isVisible: read,
+    apply,
+    destroy() {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onDoc);
+      }
+      if (observer) {
+        try {
+          observer.disconnect();
+        } catch {}
+      }
+    },
+  };
+}
+
 function setStyleProp(node, prop, val) {
   if (!node || !node.style) return;
   if (typeof node.style.setProperty === 'function') node.style.setProperty(prop, val);
@@ -2004,28 +2085,33 @@ function mount(container, adapter) {
     }
   }
 
-  function onVisibilityChange() {
+  let sseReleaseTimer = null;
+
+  function onVisibilityChange(visible) {
     if (state.destroyed) return;
-    if (!isVisible()) {
+    if (visible === false) {
       stopTimers();
-    } else if (!state.pollTimer && !state.inFlight) {
-      void refresh();
+      // Only boards with a live SSE stream owe the server a disconnect.
+      if (unsubscribeEvents && !sseReleaseTimer) {
+        sseReleaseTimer = setTimeout(() => {
+          sseReleaseTimer = null;
+          if (unsubscribeEvents) {
+            unsubscribeEvents();
+            unsubscribeEvents = null;
+          }
+        }, SSE_RELEASE_GRACE_MS);
+      }
+      return;
     }
+    if (sseReleaseTimer) {
+      clearTimeout(sseReleaseTimer);
+      sseReleaseTimer = null;
+    }
+    if (!unsubscribeEvents) unsubscribeEvents = attachEvents();
+    if (!state.pollTimer && !state.inFlight) void refresh();
   }
 
-  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-    document.addEventListener('visibilitychange', onVisibilityChange);
-  }
-  let observer = null;
-  if (typeof IntersectionObserver === 'function') {
-    observer = new IntersectionObserver((entries) => {
-      const last = entries && entries[entries.length - 1];
-      if (!last) return;
-      if (last.isIntersecting) onVisibilityChange();
-      else stopTimers();
-    });
-    observer.observe(container);
-  }
+  const visibilityMonitor = createVisibilityMonitor(container, onVisibilityChange);
 
   const unsubscribe =
     adapter && adapter.subscribe
@@ -2046,24 +2132,26 @@ function mount(container, adapter) {
         })
       : null;
 
-  const unsubscribeEvents =
-    adapter && typeof adapter.subscribeEvents === 'function'
-      ? adapter.subscribeEvents(
-          () => {
-            if (state.destroyed || !isVisible()) return;
-            if (!state.sseRefreshTimer) {
-              state.sseRefreshTimer = setTimeout(() => {
-                state.sseRefreshTimer = null;
-                if (!state.destroyed && isVisible()) void refresh();
-              }, 150);
-            }
-          },
-          (connected) => {
-            state.sseConnected = Boolean(connected);
-            if (!state.destroyed && isVisible()) scheduleNextPoll();
-          }
-        )
-      : null;
+  function attachEvents() {
+    if (!adapter || typeof adapter.subscribeEvents !== 'function') return null;
+    return adapter.subscribeEvents(
+      () => {
+        if (state.destroyed || !isVisible()) return;
+        if (!state.sseRefreshTimer) {
+          state.sseRefreshTimer = setTimeout(() => {
+            state.sseRefreshTimer = null;
+            if (!state.destroyed && isVisible()) void refresh();
+          }, 150);
+        }
+      },
+      (connected) => {
+        state.sseConnected = Boolean(connected);
+        if (!state.destroyed && isVisible()) scheduleNextPoll();
+      }
+    );
+  }
+  // A board mounted into a hidden tab must not open an SSE stream it will never consume.
+  let unsubscribeEvents = isVisible() ? attachEvents() : null;
 
   renderAll();
   if (adapter && typeof adapter.getSettings === 'function') {
@@ -2089,10 +2177,11 @@ function mount(container, adapter) {
       clearInlineDeleteConfirm();
       modelPicker.destroy();
       stopTimers();
-      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-        document.removeEventListener('visibilitychange', onVisibilityChange);
+      visibilityMonitor.destroy();
+      if (sseReleaseTimer) {
+        clearTimeout(sseReleaseTimer);
+        sseReleaseTimer = null;
       }
-      if (observer) observer.disconnect();
       if (typeof unsubscribe === 'function') unsubscribe();
       if (typeof unsubscribeEvents === 'function') unsubscribeEvents();
       container.textContent = '';

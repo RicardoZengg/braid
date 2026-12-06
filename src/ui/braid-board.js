@@ -7,6 +7,7 @@ const BraidBoard = (function () {
   const SSE_RUNNING_POLL_MS = 10000;
   const SSE_IDLE_POLL_MS = 25000;
   const SSE_DETAIL_THROTTLE_MS = 350;
+  const SSE_RELEASE_GRACE_MS = 2000;
   const TICK_MS = 1000;
   const LIVE_DETAIL_POLL_MS = 1500;
   const DELETE_CONFIRM_MS = 3200;
@@ -450,6 +451,7 @@ const BraidBoard = (function () {
       quickFollowupSentToast: '已派发续聊任务',
       directRestartSentToast: '已重新派发任务',
       wtCleanupBtn: '清理 Worktree',
+      wtForceConfirm: (n) => `含 ${n} 项未提交改动，确认强制清理？`,
       wtCleanedToast: 'Worktree 已清理',
       handoffBtn: '移交给其他 Agent',
       handoffSentToast: (t) => `已携带上下文移交至 ${t}`,
@@ -807,6 +809,7 @@ const BraidBoard = (function () {
       quickFollowupSentToast: 'Follow-up dispatched',
       directRestartSentToast: 'Restarted task',
       wtCleanupBtn: 'Clean worktree',
+      wtForceConfirm: (n) => `${n} uncommitted change(s); force remove?`,
       wtCleanedToast: 'Worktree removed',
       handoffBtn: 'Hand off',
       handoffSentToast: (t) => `Handed off to ${t}`,
@@ -1896,15 +1899,16 @@ const BraidBoard = (function () {
       const seen = new Set();
       while (rootJob && !seen.has(rootJob.id)) {
         seen.add(rootJob.id);
-        const prevId = rootJob.continued_from || rootJob.restarted_from;
+        const prevId = rootJob.continued_from || rootJob.restarted_from || rootJob.handed_off_from;
         if (prevId && byId.has(prevId)) {
           rootJob = byId.get(prevId);
+          if (rootJob.thread_id) break;
           continue;
         }
         break;
       }
-      const tKey = job.thread_id
-        ? `tid:${job.thread_id}`
+      const tKey = rootJob.thread_id
+        ? `tid:${rootJob.thread_id}`
         : rootJob.conversation_id && rootJob.target
           ? `conv:${rootJob.target}:${rootJob.conversation_id}`
           : `job:${rootJob.id}`;
@@ -1923,9 +1927,12 @@ const BraidBoard = (function () {
         turns.sort((a, b) => String(a.started_at || '').localeCompare(String(b.started_at || '')));
         const head = turns[turns.length - 1];
         const anyRun = turns.some((j) => j.status === 'running' || j.status === 'queued');
-        const anyErr = turns.some(
-          (j) => j.status === 'error' || j.status === 'crashed' || j.status === 'attention'
-        );
+        const anyErr =
+          !anyRun &&
+          (head.status === 'error' ||
+            head.status === 'crashed' ||
+            head.status === 'attention' ||
+            head.workflow_phase === 'waiting_approval');
         const allArch = turns.every((j) => Boolean(j.archived_at));
         const waiting = Boolean(head.workflow_phase === 'waiting_approval');
         if (anyRun || waiting) runningCount += 1;
@@ -3662,6 +3669,87 @@ const BraidBoard = (function () {
 
   function focusSafe(node) {
     if (node && typeof node.focus === 'function') node.focus();
+  }
+
+  // Shell-safe inside a double-quoted argument: escape \ " $ ` and fold newlines.
+  function shellQuotePrompt(value) {
+    return String(value == null ? '' : value)
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"')
+      .replace(/\$/g, '\\$')
+      .replace(/`/g, '\\`')
+      .replace(/\s*\r?\n\s*/g, ' ');
+  }
+
+  // Re-rendering mid-composition destroys the input and kills the IME candidate window.
+  function bindImeInput(node, handler) {
+    let composing = false;
+    node.addEventListener('compositionstart', () => {
+      composing = true;
+    });
+    node.addEventListener('compositionend', (ev) => {
+      composing = false;
+      handler(ev);
+    });
+    node.addEventListener('input', (ev) => {
+      if (!composing) handler(ev);
+    });
+  }
+
+  // A hidden container (`display:none`) still polls and holds an SSE stream unless it is watched.
+  function createVisibilityMonitor(container, onChange) {
+    let visible = true;
+    let intersecting = true;
+    const read = () => {
+      if (!intersecting) return false;
+      if (typeof document !== 'undefined' && document.hidden === true) return false;
+      if (!container) return true;
+      if ('isConnected' in container && !container.isConnected) return false;
+      if (typeof container.getClientRects === 'function' && container.getClientRects().length === 0) {
+        return false;
+      }
+      return true;
+    };
+    // Start from the real state: a board mounted into a hidden tab must not fetch,
+    // and the first visibilitychange must still fire onChange.
+    visible = read();
+    const apply = () => {
+      const next = read();
+      if (next === visible) return;
+      visible = next;
+      if (typeof onChange === 'function') onChange(next);
+    };
+    const onDoc = () => apply();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onDoc);
+    }
+    let observer = null;
+    if (typeof IntersectionObserver === 'function' && container) {
+      observer = new IntersectionObserver(
+        (entries) => {
+          // A scrolled-away / `content-visibility` container reports no intersection at all.
+          const last = entries[entries.length - 1];
+          if (last) intersecting = last.isIntersecting !== false;
+          apply();
+        },
+        { threshold: 0 }
+      );
+      observer.observe(container);
+    }
+    return {
+      isVisible: read,
+      apply,
+      destroy() {
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('visibilitychange', onDoc);
+        }
+        if (observer) {
+          try {
+            observer.disconnect();
+          } catch {}
+        }
+      },
+    };
   }
 
   function setStyleProp(node, prop, val) {
@@ -5606,28 +5694,33 @@ const BraidBoard = (function () {
       }
     }
 
-    function onVisibilityChange() {
+    let sseReleaseTimer = null;
+
+    function onVisibilityChange(visible) {
       if (state.destroyed) return;
-      if (!isVisible()) {
+      if (visible === false) {
         stopTimers();
-      } else if (!state.pollTimer && !state.inFlight) {
-        void refresh();
+        // Only boards with a live SSE stream owe the server a disconnect.
+        if (unsubscribeEvents && !sseReleaseTimer) {
+          sseReleaseTimer = setTimeout(() => {
+            sseReleaseTimer = null;
+            if (unsubscribeEvents) {
+              unsubscribeEvents();
+              unsubscribeEvents = null;
+            }
+          }, SSE_RELEASE_GRACE_MS);
+        }
+        return;
       }
+      if (sseReleaseTimer) {
+        clearTimeout(sseReleaseTimer);
+        sseReleaseTimer = null;
+      }
+      if (!unsubscribeEvents) unsubscribeEvents = attachEvents();
+      if (!state.pollTimer && !state.inFlight) void refresh();
     }
 
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('visibilitychange', onVisibilityChange);
-    }
-    let observer = null;
-    if (typeof IntersectionObserver === 'function') {
-      observer = new IntersectionObserver((entries) => {
-        const last = entries && entries[entries.length - 1];
-        if (!last) return;
-        if (last.isIntersecting) onVisibilityChange();
-        else stopTimers();
-      });
-      observer.observe(container);
-    }
+    const visibilityMonitor = createVisibilityMonitor(container, onVisibilityChange);
 
     const unsubscribe =
       adapter && adapter.subscribe
@@ -5648,24 +5741,26 @@ const BraidBoard = (function () {
           })
         : null;
 
-    const unsubscribeEvents =
-      adapter && typeof adapter.subscribeEvents === 'function'
-        ? adapter.subscribeEvents(
-            () => {
-              if (state.destroyed || !isVisible()) return;
-              if (!state.sseRefreshTimer) {
-                state.sseRefreshTimer = setTimeout(() => {
-                  state.sseRefreshTimer = null;
-                  if (!state.destroyed && isVisible()) void refresh();
-                }, 150);
-              }
-            },
-            (connected) => {
-              state.sseConnected = Boolean(connected);
-              if (!state.destroyed && isVisible()) scheduleNextPoll();
-            }
-          )
-        : null;
+    function attachEvents() {
+      if (!adapter || typeof adapter.subscribeEvents !== 'function') return null;
+      return adapter.subscribeEvents(
+        () => {
+          if (state.destroyed || !isVisible()) return;
+          if (!state.sseRefreshTimer) {
+            state.sseRefreshTimer = setTimeout(() => {
+              state.sseRefreshTimer = null;
+              if (!state.destroyed && isVisible()) void refresh();
+            }, 150);
+          }
+        },
+        (connected) => {
+          state.sseConnected = Boolean(connected);
+          if (!state.destroyed && isVisible()) scheduleNextPoll();
+        }
+      );
+    }
+    // A board mounted into a hidden tab must not open an SSE stream it will never consume.
+    let unsubscribeEvents = isVisible() ? attachEvents() : null;
 
     renderAll();
     if (adapter && typeof adapter.getSettings === 'function') {
@@ -5691,10 +5786,11 @@ const BraidBoard = (function () {
         clearInlineDeleteConfirm();
         modelPicker.destroy();
         stopTimers();
-        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-          document.removeEventListener('visibilitychange', onVisibilityChange);
+        visibilityMonitor.destroy();
+        if (sseReleaseTimer) {
+          clearTimeout(sseReleaseTimer);
+          sseReleaseTimer = null;
         }
-        if (observer) observer.disconnect();
         if (typeof unsubscribe === 'function') unsubscribe();
         if (typeof unsubscribeEvents === 'function') unsubscribeEvents();
         container.textContent = '';
@@ -5984,16 +6080,17 @@ const BraidBoard = (function () {
     pathInp.value = st.diffFilterQuery || '';
     pathInp.placeholder = tr.diffFilterPlaceholder;
     pathInp.setAttribute('data-diff-filter', 'path');
-    pathInp.addEventListener('input', (ev) => {
+    bindImeInput(pathInp, (ev) => {
       st.diffFilterQuery = (ev && ev.target && ev.target.value) || '';
+      const selStart = pathInp.selectionStart;
+      const selEnd = pathInp.selectionEnd;
       render();
       const liveHost = root || wrap.parentNode;
       const nextInp = liveHost && liveHost.querySelector('[data-diff-filter="path"]');
       if (nextInp && typeof nextInp.focus === 'function') {
         nextInp.focus();
-        if (typeof nextInp.setSelectionRange === 'function') {
-          const len = nextInp.value.length;
-          nextInp.setSelectionRange(len, len);
+        if (typeof nextInp.setSelectionRange === 'function' && typeof selStart === 'number') {
+          nextInp.setSelectionRange(selStart, typeof selEnd === 'number' ? selEnd : selStart);
         }
       }
     });
@@ -6190,8 +6287,7 @@ const BraidBoard = (function () {
             if (!st.destroyed) render();
           }
         } else {
-          const escaped = prompt.replace(/"/g, '\\"');
-          emitCmd(`braid continue --id ${st.job.id} --prompt "${escaped}"`);
+          emitCmd(`braid continue --id ${st.job.id} --prompt "${shellQuotePrompt(prompt)}"`);
         }
       });
       acts.appendChild(clearBtn);
@@ -6610,6 +6706,26 @@ const BraidBoard = (function () {
     container.textContent = '';
     container.appendChild(root);
 
+    let renderDeferred = false;
+
+    function hasActiveInput() {
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      if (!active || !root.contains(active)) return false;
+      const tag = String(active.tagName || '').toLowerCase();
+      return tag === 'input' || tag === 'textarea' || active.isContentEditable === true;
+    }
+
+    // Rebuilding the stage wipes focus, selection and open <details>. While the user types in the
+    // inspector, keep the DOM alive and flush the pending rebuild once focus leaves.
+    root.addEventListener('focusout', () => {
+      if (!renderDeferred) return;
+      setTimeout(() => {
+        if (st.destroyed || renderDeferred === false || hasActiveInput()) return;
+        renderDeferred = false;
+        renderNow();
+      }, 0);
+    });
+
     const t = () => I18N[getLang()] || I18N.en;
 
     function clearDelTimer() {
@@ -6661,7 +6777,7 @@ const BraidBoard = (function () {
       } finally {
         st.detailLoading = false;
         st.fullLoading = false;
-        if (!st.destroyed) render();
+        if (!st.destroyed) render({ deferIfTyping: true });
       }
     }
 
@@ -6684,7 +6800,7 @@ const BraidBoard = (function () {
         st.diff = { ok: false, error: (err && err.message) || 'Diff error' };
       } finally {
         st.diffLoading = false;
-        if (!st.destroyed) render();
+        if (!st.destroyed) render({ deferIfTyping: true });
       }
     }
 
@@ -7581,7 +7697,7 @@ const BraidBoard = (function () {
           const sHead = el('div', 'braid-wf-stage-head');
           sHead.appendChild(el('strong', '', stage.title || stage.key));
           sHead.appendChild(el('span', 'braid-pill-tag braid-mono', stage.phase || 'pending'));
-          if (stage.require_approval) {
+          if (stage.requires_approval || stage.require_approval) {
             sHead.appendChild(
               el('span', 'braid-pill-tag', stage.approved_at ? '✓ approved' : '⏸ approval gate')
             );
@@ -7732,15 +7848,29 @@ const BraidBoard = (function () {
         wtBtn.type = 'button';
         wtBtn.setAttribute('data-action', 'cleanup-worktree');
         wtBtn.addEventListener('click', async () => {
-          const res = await adapter.cleanupWorktree({
-            path: st.job.worktree_path,
-            trajectoryId: trajectoryId || undefined,
-          });
-          if (res && res.ok) {
-            showBraidToast(tr.wtCleanedToast, 'ok');
-            if (typeof onChanged === 'function') onChanged();
-          } else {
-            showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+          const cleanup = (force) =>
+            adapter.cleanupWorktree({
+              path: st.job.worktree_path,
+              trajectoryId: trajectoryId || undefined,
+              force: Boolean(force),
+            });
+          try {
+            let res = await cleanup(false);
+            if (res && !res.ok && res.dirty) {
+              const count = res.dirty_count || 0;
+              const confirmFn =
+                typeof globalThis.confirm === 'function' ? globalThis.confirm.bind(globalThis) : null;
+              if (!confirmFn || !confirmFn(tr.wtForceConfirm(count))) return;
+              res = await cleanup(true);
+            }
+            if (res && res.ok) {
+              showBraidToast(tr.wtCleanedToast, 'ok');
+              if (typeof onChanged === 'function') onChanged();
+            } else {
+              showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+            }
+          } catch (err) {
+            showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
           }
         });
         card.appendChild(wtBtn);
@@ -7801,7 +7931,19 @@ const BraidBoard = (function () {
       return aside;
     }
 
-    function render() {
+    function render(opts) {
+      if (st.destroyed) return;
+      // Only background refreshes may defer: user-initiated renders must land immediately or the
+      // diff filter / Ctrl+Enter follow-up would keep showing stale state while focused.
+      if (opts && opts.deferIfTyping && hasActiveInput()) {
+        renderDeferred = true;
+        return;
+      }
+      renderDeferred = false;
+      renderNow();
+    }
+
+    function renderNow() {
       if (st.destroyed) return;
       const prevScroll = mainScrollEl ? mainScrollEl.scrollTop : 0;
       const tr = t();
@@ -8027,10 +8169,11 @@ const BraidBoard = (function () {
       if (prevScroll > 0) main.scrollTop = prevScroll;
     }
 
+    const visibilityMonitor = createVisibilityMonitor(container, onInspectorVis);
+
     function isDocVisible() {
       if (st.destroyed) return false;
-      if (typeof document !== 'undefined' && document.hidden === true) return false;
-      return true;
+      return visibilityMonitor.isVisible();
     }
 
     // While a job runs, re-fetch detail so the events.jsonl timeline streams in live. Pause
@@ -8043,6 +8186,8 @@ const BraidBoard = (function () {
       st.liveTimer = setTimeout(() => {
         st.liveTimer = null;
         if (!isDocVisible() || !st.job) return;
+        // ensureDetail skips on an unchanged stamp; clear it so the poll really re-fetches.
+        st.detailStamp = '';
         void ensureDetail(false, true).finally(() => startLivePoll());
       }, LIVE_DETAIL_POLL_MS);
     }
@@ -8058,9 +8203,9 @@ const BraidBoard = (function () {
       }
     }
 
-    function onInspectorVis() {
+    function onInspectorVis(visible) {
       if (st.destroyed) return;
-      if (!isDocVisible()) {
+      if (visible === false) {
         stopLivePoll();
       } else if (st.job) {
         const status = String(st.job.status || '');
@@ -8069,10 +8214,6 @@ const BraidBoard = (function () {
           void ensureDetail(false, true).finally(() => startLivePoll());
         }
       }
-    }
-
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('visibilitychange', onInspectorVis);
     }
 
     function hydrateJobDraft(jobId) {
@@ -8153,10 +8294,12 @@ const BraidBoard = (function () {
           st.liveOpenKeys.clear();
           hydrateJobDraft(nextId);
         }
-        render();
+        // Board refreshes re-send the same job every few hundred ms; only rebuild when it changed.
+        const changed = prevId !== nextId || nextStamp !== prevStamp;
+        if (changed || initialTab) render({ deferIfTyping: prevId === nextId });
         if (st.job) {
           const silent = prevId === nextId && Boolean(st.detail);
-          if (prevId !== nextId || nextStamp !== prevStamp || !st.detail) {
+          if (changed || !st.detail) {
             void ensureDetail(false, silent);
             if (st.activeTab === 'diff') void ensureDiff(prevId === nextId && Boolean(st.diff));
           }
@@ -8167,8 +8310,11 @@ const BraidBoard = (function () {
       },
       notifyBoardEvent(payload) {
         if (!isDocVisible() || !st.job) return;
+        const ids = Array.isArray(payload && payload.jobIds) ? payload.jobIds : [];
         const evJobId = payload && typeof payload.jobId === 'string' ? payload.jobId : '';
-        if (evJobId && evJobId !== st.job.id && st.job.target !== 'flow') return;
+        if (ids.length > 0) {
+          if (st.job.target !== 'flow' && !ids.includes(st.job.id)) return;
+        } else if (evJobId && evJobId !== st.job.id && st.job.target !== 'flow') return;
         scheduleThrottledSseDetailRefresh();
       },
       refresh() {
@@ -8179,7 +8325,7 @@ const BraidBoard = (function () {
           void ensureDetail(false, true);
           if (st.activeTab === 'diff') void ensureDiff(true);
         }
-        render();
+        render({ deferIfTyping: true });
       },
       closeAside() {
         if (st.asideOpen) {
@@ -8192,9 +8338,7 @@ const BraidBoard = (function () {
         st.destroyed = true;
         stopLivePoll();
         clearDelTimer();
-        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-          document.removeEventListener('visibilitychange', onInspectorVis);
-        }
+        visibilityMonitor.destroy();
         container.textContent = '';
       },
     };
@@ -8670,8 +8814,9 @@ const BraidBoard = (function () {
 
     async function deleteWorkspaceRecord(traj) {
       if (!adapter || typeof adapter.deleteTrajectory !== 'function' || !traj || !traj.id) return;
+      const extrasList = Array.isArray(traj.extra_files) ? traj.extra_files : [];
       const includeExtras = Boolean(
-        traj.has_config || (Array.isArray(traj.extra_files) && traj.extra_files.length > 0)
+        extrasList.length > 0 || traj.has_config || (!traj.can_delete && traj.can_delete_with_extras)
       );
       try {
         const res = await adapter.deleteTrajectory({
@@ -8914,7 +9059,7 @@ const BraidBoard = (function () {
       searchInput.type = 'search';
       searchInput.value = st.sessionSearch;
       searchInput.placeholder = tr.wbSearchPlaceholder;
-      searchInput.addEventListener('input', (ev) => {
+      bindImeInput(searchInput, (ev) => {
         st.sessionSearch = (ev && ev.target && ev.target.value) || '';
         render();
       });
@@ -9040,16 +9185,20 @@ const BraidBoard = (function () {
           }
         }
         if (canSupportWsDel) {
+          // `can_delete_with_extras` is the explicit-confirm path (config.json / extra files).
           const wsCanDelete =
-            traj.can_delete !== undefined
-              ? Boolean(traj.can_delete)
-              : !traj.is_active && (traj.total || 0) === 0;
+            traj.can_delete_with_extras !== undefined
+              ? Boolean(traj.can_delete_with_extras)
+              : traj.can_delete !== undefined
+                ? Boolean(traj.can_delete)
+                : !traj.is_active && (traj.total || 0) === 0;
           const wsKey = `ws:${traj.id}`;
           const wsConfirm = st.deleteConfirmKey === wsKey;
           const extrasList = Array.isArray(traj.extra_files) ? traj.extra_files : [];
+          const extrasLabel = extrasList.length ? extrasList : traj.has_config ? ['config.json'] : [];
           const confirmLabel =
-            extrasList.length > 0
-              ? tr.setWsDeleteConfirmExtras(extrasList.slice(0, 2).join(', '))
+            extrasLabel.length > 0
+              ? tr.setWsDeleteConfirmExtras(extrasLabel.slice(0, 2).join(', '))
               : tr.setWsDeleteConfirm;
           const delWsBtn = el(
             'button',
@@ -9922,11 +10071,15 @@ const BraidBoard = (function () {
     let inspectorCtrl = null;
     let settingsCtrl = null;
     let searchInputRef = null;
+    let searchComposing = false;
+    let sidebarRenderPending = false;
+    let sseReleaseTimer = null;
+
+    const visibilityMonitor = createVisibilityMonitor(container, onVis);
 
     function isVisible() {
       if (st.destroyed) return false;
-      if (typeof document !== 'undefined' && document.hidden === true) return false;
-      return true;
+      return visibilityMonitor.isVisible();
     }
 
     function stopPoll() {
@@ -10081,9 +10234,16 @@ const BraidBoard = (function () {
     }
 
     function renderSidebar() {
+      // Rebuilding the search input mid-IME drops the composition buffer and its caret.
+      if (searchComposing) {
+        sidebarRenderPending = true;
+        return;
+      }
       const tr = t();
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
       const keepFocus = Boolean(searchInputRef && activeEl === searchInputRef);
+      const selStart = keepFocus ? searchInputRef.selectionStart : null;
+      const selEnd = keepFocus ? searchInputRef.selectionEnd : null;
       const stats = (st.sessionTree && st.sessionTree.stats) || { active: 0, archived: 0 };
 
       if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
@@ -10162,10 +10322,22 @@ const BraidBoard = (function () {
         inp.type = 'search';
         inp.value = st.query;
         inp.placeholder = tr.wbSearchPlaceholder;
-        inp.addEventListener('input', (ev) => {
+        bindImeInput(inp, (ev) => {
           st.query = (ev && ev.target && ev.target.value) || '';
           renderSidebar();
         });
+        inp.addEventListener('compositionstart', () => {
+          searchComposing = true;
+        });
+        const endComposition = () => {
+          searchComposing = false;
+          if (!sidebarRenderPending) return;
+          sidebarRenderPending = false;
+          renderSidebar();
+        };
+        inp.addEventListener('compositionend', endComposition);
+        // A composition can end without `compositionend` (e.g. the pane is hidden): never wedge.
+        inp.addEventListener('blur', endComposition);
         searchInputRef = inp;
         searchWrap.appendChild(inp);
         sidebar.appendChild(searchWrap);
@@ -10375,7 +10547,16 @@ const BraidBoard = (function () {
           }
         }
         sidebar.appendChild(scroll);
-        if (keepFocus) focusSafe(inp);
+        if (keepFocus) {
+          focusSafe(inp);
+          if (typeof selStart === 'number' && typeof inp.setSelectionRange === 'function') {
+            try {
+              inp.setSelectionRange(selStart, typeof selEnd === 'number' ? selEnd : selStart);
+            } catch {
+              /* ignore unsupported input types */
+            }
+          }
+        }
       } else {
         sidebar.appendChild(el('div', 'braid-wb-list-scroll'));
       }
@@ -10453,7 +10634,12 @@ const BraidBoard = (function () {
         const firstId =
           visible[0] && visible[0].threads[0] ? visible[0].threads[0].head_job_id : null;
         const visibleIds = new Set();
-        for (const g of visible) for (const th of g.threads) visibleIds.add(th.head_job_id);
+        for (const g of visible) {
+          for (const th of g.threads) {
+            visibleIds.add(th.head_job_id);
+            for (const turnId of th.turn_ids || []) visibleIds.add(turnId);
+          }
+        }
         const selectedJob =
           (visibleIds.has(st.selectedId) ? st.jobs.find((j) => j.id === st.selectedId) : null) ||
           (firstId ? st.jobs.find((j) => j.id === firstId) : null) ||
@@ -10584,13 +10770,30 @@ const BraidBoard = (function () {
       }
     }
 
-    function onVis() {
-      if (!isVisible()) stopPoll();
-      else void refreshBoard();
+    function onVis(visible) {
+      if (st.destroyed) return;
+      if (visible === false) {
+        stopPoll();
+        if (!sseReleaseTimer) {
+          sseReleaseTimer = setTimeout(() => {
+            sseReleaseTimer = null;
+            if (unsubEvents) {
+              unsubEvents();
+              unsubEvents = null;
+            }
+          }, SSE_RELEASE_GRACE_MS);
+        }
+        return;
+      }
+      if (sseReleaseTimer) {
+        clearTimeout(sseReleaseTimer);
+        sseReleaseTimer = null;
+      }
+      if (!unsubEvents) unsubEvents = attachEvents();
+      void refreshBoard();
     }
 
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('visibilitychange', onVis);
       document.addEventListener('keydown', onKeyDown);
     }
 
@@ -10602,27 +10805,28 @@ const BraidBoard = (function () {
           })
         : null;
 
-    const unsubEvents =
-      adapter && typeof adapter.subscribeEvents === 'function'
-        ? adapter.subscribeEvents(
-            (payload) => {
-              if (st.destroyed || !isVisible()) return;
-              if (inspectorCtrl && typeof inspectorCtrl.notifyBoardEvent === 'function') {
-                inspectorCtrl.notifyBoardEvent(payload);
-              }
-              if (!st.sseRefreshTimer) {
-                st.sseRefreshTimer = setTimeout(() => {
-                  st.sseRefreshTimer = null;
-                  if (!st.destroyed && isVisible()) void refreshBoard();
-                }, 150);
-              }
-            },
-            (connected) => {
-              st.sseConnected = Boolean(connected);
-              if (!st.destroyed) schedulePoll();
-            }
-          )
-        : null;
+    function attachEvents() {
+      if (!adapter || typeof adapter.subscribeEvents !== 'function') return null;
+      return adapter.subscribeEvents(
+        (payload) => {
+          if (st.destroyed || !isVisible()) return;
+          if (inspectorCtrl && typeof inspectorCtrl.notifyBoardEvent === 'function') {
+            inspectorCtrl.notifyBoardEvent(payload);
+          }
+          if (!st.sseRefreshTimer) {
+            st.sseRefreshTimer = setTimeout(() => {
+              st.sseRefreshTimer = null;
+              if (!st.destroyed && isVisible()) void refreshBoard();
+            }, 150);
+          }
+        },
+        (connected) => {
+          st.sseConnected = Boolean(connected);
+          if (!st.destroyed) schedulePoll();
+        }
+      );
+    }
+    let unsubEvents = isVisible() ? attachEvents() : null;
 
     switchNav('tasks');
     if (adapter && typeof adapter.getSettings === 'function') {
@@ -10638,7 +10842,8 @@ const BraidBoard = (function () {
         })
         .catch(() => {});
     }
-    void refreshBoard();
+    // Mounted hidden: the visibilitychange handler performs the first refresh on reveal.
+    if (isVisible()) void refreshBoard();
 
     return {
       refresh: () => void refreshBoard(),
@@ -10649,10 +10854,14 @@ const BraidBoard = (function () {
       destroy() {
         st.destroyed = true;
         stopPoll();
+        visibilityMonitor.destroy();
+        if (sseReleaseTimer) {
+          clearTimeout(sseReleaseTimer);
+          sseReleaseTimer = null;
+        }
         if (unsub) unsub();
         if (unsubEvents) unsubEvents();
         if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-          document.removeEventListener('visibilitychange', onVis);
           document.removeEventListener('keydown', onKeyDown);
         }
         if (inspectorCtrl) inspectorCtrl.destroy();

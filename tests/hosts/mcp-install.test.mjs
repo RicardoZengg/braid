@@ -462,6 +462,9 @@ test('stdio MCP server handles initialize, tools/list, braid_send, and braid_wai
     assert.ok(waitTool);
     assert.equal(waitTool.inputSchema.properties.ids.type, 'array');
     assert.deepEqual(waitTool.inputSchema.required, ['cwd']);
+    const effortEnum = sendTool.inputSchema.properties.effort.enum;
+    assert.ok(effortEnum.includes('off'), 'dsh effort "off" must pass the MCP schema');
+    assert.ok(effortEnum.includes('minimal'), 'grok effort "minimal" must pass the MCP schema');
     const flowTool = list.result.tools.find((t) => t.name === 'braid_flow');
     assert.ok(flowTool);
     assert.match(flowTool.description, /\.braid\/flows\/<name>\/flow\.mjs/);

@@ -1,4 +1,5 @@
 import test from 'node:test';
+
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -250,7 +251,12 @@ test('DSH /api/braid/events streams SSE, isolates sessions, and pushes mutations
       const jobsDir = path.join(workspaceTrajectoryDir(repoA), 'jobs');
       fs.mkdirSync(jobsDir, { recursive: true });
       fs.writeFileSync(path.join(jobsDir, 'codex-abc123.events.jsonl'), '{}\n');
-      const jobFrame = await reader.next(5000, (frame) => frame.data?.jobId === 'codex-abc123');
+      const jobFrame = await reader.next(
+        5000,
+        (frame) =>
+          frame.data?.jobId === 'codex-abc123' ||
+          (frame.data?.jobIds || []).includes('codex-abc123')
+      );
       assert.equal(jobFrame.event, 'board_changed');
       assert.equal(jobFrame.data.file, 'codex-abc123.events.jsonl');
 

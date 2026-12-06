@@ -4,7 +4,7 @@ import { die } from '../cli-args.mjs';
 import { braidHomeDir } from '../config.mjs';
 import { repoRoot } from '../job-store.mjs';
 
-const PR_REVIEW_SOURCE = `import { agent, synthesize } from 'braid/flow';
+const PR_REVIEW_SOURCE = `import { agent, synthesize } from '@ricardozengg/braid/flow';
 
 // 可替换 target/model；所有评审与汇总保持只读。
 const reviewInstructions =

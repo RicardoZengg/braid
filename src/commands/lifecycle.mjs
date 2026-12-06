@@ -17,6 +17,7 @@ import { DEFAULT_CANCEL_GRACE_MS } from '../worker-shared.mjs';
 import {
   cancelFlowDescendants,
   cancelJobTree,
+  cancelTrajectoryJobTree,
   collectTransitiveDescendants,
   hasRunningDescendants,
   listRunningDescendants,
@@ -28,6 +29,7 @@ import {
 export {
   cancelFlowDescendants,
   cancelJobTree,
+  cancelTrajectoryJobTree,
   collectTransitiveDescendants,
   hasRunningDescendants,
   requestSafeJobCancellation,

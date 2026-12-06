@@ -3,8 +3,10 @@ import {
   liveJobStatus,
   loadState,
   loadTrajectoryJobs,
+  pidAlive,
   repoRoot,
   updateState,
+  updateTrajectoryState,
 } from '../job-store.mjs';
 import { processIdentity, sameBorn } from '../process-tree.mjs';
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
@@ -203,4 +205,76 @@ export function cancelJobTree(id, root, opts) {
     };
   }
   return { ...res, descendants, descendantErrors: [] };
+}
+
+function collectTrajectoryTreeIds(jobs, rootId) {
+  const ids = new Set([rootId]);
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const job of jobs) {
+      if (ids.has(job.id)) continue;
+      if (ids.has(job.parent_job_id) || ids.has(job.flow_id)) {
+        ids.add(job.id);
+        changed = true;
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * Cancel a job and its descendants inside one trajectory dir. Legacy dirs have no repo root, so
+ * `loadState`/`updateState` cannot locate their `state.json`; mutate the dir once instead.
+ */
+export async function cancelTrajectoryJobTree(
+  trajectoryDir,
+  id,
+  { waitMs = DEFAULT_CANCEL_GRACE_MS } = {}
+) {
+  const jobs = loadTrajectoryJobs(trajectoryDir);
+  const target = jobs.find((job) => job?.id === id) || null;
+  if (!target) {
+    return { ok: false, job_id: id, status: null, message: `no job "${id}" in this trajectory` };
+  }
+  const status = liveJobStatus(target);
+  if (status !== 'running') {
+    return {
+      ok: true,
+      job_id: id,
+      status,
+      message: `Job ${id} is not running (status: ${status}).`,
+    };
+  }
+  const ids = collectTrajectoryTreeIds(jobs, id);
+  const stamp = new Date().toISOString();
+  const canceled = updateTrajectoryState(trajectoryDir, (state) => {
+    const changed = [];
+    for (const job of state.jobs || []) {
+      if (!ids.has(job.id) || liveJobStatus(job) !== 'running' || !job.spec_file) continue;
+      job.cancel_requested_at ||= stamp;
+      try {
+        fs.writeFileSync(`${job.spec_file}.cancel`, job.cancel_requested_at);
+      } catch {}
+      changed.push(job);
+    }
+    return changed;
+  });
+  for (const job of canceled) terminateVerifiedWorker(job);
+  const deadline = Date.now() + Math.max(0, waitMs);
+  while (Date.now() < deadline) {
+    const now = loadTrajectoryJobs(trajectoryDir);
+    const settled = now.find((job) => job?.id === id) || target;
+    const running = now.filter((job) => ids.has(job.id) && liveJobStatus(job) === 'running');
+    if (running.length === 0 && liveJobStatus(settled) !== 'running' && !pidAlive(settled.pid)) {
+      const finalStatus = liveJobStatus(settled);
+      return {
+        ok: true,
+        job_id: id,
+        status: finalStatus,
+        message: `Job ${id} is ${finalStatus}.`,
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return { ok: false, job_id: id, status: 'running', message: 'Worker has not exited yet.' };
 }

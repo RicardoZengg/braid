@@ -128,7 +128,14 @@
     }
     if (!res.ok) {
       const msg = (data && (data.error || data.message)) || `HTTP ${res.status}`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = res.status;
+      // 409 dirty worktree: keep the counts so the caller can offer a forced retry.
+      if (data && typeof data === 'object' && data.dirty) {
+        err.dirty = true;
+        err.dirty_count = data.dirty_count || 0;
+      }
+      throw err;
     }
     return data || {};
   }
@@ -323,19 +330,29 @@
           }),
         });
       },
-      cleanupWorktree(opts) {
+      async cleanupWorktree(opts) {
         const p = opts || {};
-        return fetchJson('/api/worktree/cleanup', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            workspace: p.trajectoryId ? undefined : currentWorkspace,
-            trajectoryId: p.trajectoryId || undefined,
-            path: p.path || undefined,
-            name: p.name || undefined,
-            force: Boolean(p.force),
-          }),
-        });
+        try {
+          return await fetchJson('/api/worktree/cleanup', {
+            method: 'POST',
+            headers: buildHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+              workspace: p.trajectoryId ? undefined : currentWorkspace,
+              trajectoryId: p.trajectoryId || undefined,
+              path: p.path || undefined,
+              name: p.name || undefined,
+              force: Boolean(p.force),
+            }),
+          });
+        } catch (err) {
+          // Surface a 409 dirty refusal as data so the UI can confirm and retry with force.
+          return {
+            ok: false,
+            dirty: Boolean(err && err.dirty),
+            dirty_count: (err && err.dirty_count) || 0,
+            error: (err && err.message) || 'Worktree cleanup failed.',
+          };
+        }
       },
       subscribeEvents(onChange, onStatus) {
         if (typeof window.EventSource !== 'function' || typeof onChange !== 'function') {

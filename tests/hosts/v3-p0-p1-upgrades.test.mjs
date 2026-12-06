@@ -289,6 +289,26 @@ test('P1.1 & P1.3: SSE stream emits ready/board_changed and direct continue/rest
   });
 });
 
+test('BUG-19 worktrees created inside a linked worktree share the main repo bucket', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const prevHome = process.env.BRAID_HOME;
+    process.env.BRAID_HOME = home;
+    try {
+      initGitCommit(repo);
+      const first = createManagedWorktree(repo, { name: 'base-wt' });
+      const nested = createManagedWorktree(first.path, { name: 'nested-wt' });
+      assert.equal(path.dirname(nested.path), path.dirname(first.path));
+
+      const cleaned = cleanupManagedWorktree(first.path, 'nested-wt', { force: true });
+      assert.equal(cleaned.ok, true, cleaned.error);
+      assert.equal(fs.existsSync(nested.path), false);
+    } finally {
+      if (prevHome === undefined) delete process.env.BRAID_HOME;
+      else process.env.BRAID_HOME = prevHome;
+    }
+  });
+});
+
 test('P1.4: managed git worktree out-of-tree, .env mirror, safe dirty cleanup', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
     const prevHome = process.env.BRAID_HOME;

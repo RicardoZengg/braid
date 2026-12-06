@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { braidHomeDir, realpathNative } from './config.mjs';
 import { sh } from './envelope.mjs';
 import { repoRoot } from './job-store.mjs';
+import { gitCommonDir } from './repo-family.mjs';
 
 const SAFE_WT_NAME_RE = /[^a-zA-Z0-9._-]+/gu;
 const MAX_ENV_MIRROR_BYTES = 256 * 1024;
@@ -20,15 +21,19 @@ function gitExec(args, cwd) {
 
 function repoWorktreeBucket(workspaceRoot) {
   const root = repoRoot(workspaceRoot);
+  // Anchor every git command on the main repo: inside a linked worktree repoRoot() is the
+  // worktree itself, so `git worktree remove` / `git branch -D` would run in a directory we
+  // are about to delete (and fail with ENOENT after the first removal).
   let canonical = root;
   try {
-    canonical = realpathNative(root);
+    const commonDir = gitCommonDir(root);
+    canonical = realpathNative(commonDir ? path.dirname(commonDir) : root);
   } catch {}
   const slug =
     (path.basename(canonical) || 'repo').replace(SAFE_WT_NAME_RE, '-').replace(/^-+|-+$/gu, '') ||
     'repo';
   const hash = createHash('sha256').update(canonical).digest('hex').slice(0, 10);
-  return { root, dir: path.join(braidHomeDir(), 'worktrees', `${slug}-${hash}`) };
+  return { root: canonical, dir: path.join(braidHomeDir(), 'worktrees', `${slug}-${hash}`) };
 }
 
 function sanitizeWorktreeName(rawName) {

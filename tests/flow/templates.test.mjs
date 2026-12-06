@@ -31,6 +31,11 @@ test('flow init pr-review loads, protects existing edits, and accepts --force', 
     assert.match(created.stdout, /braid flow pr-review --wait --prompt/u);
     assert.equal((await loadFlowModule(file)).kind, 'functional');
     const original = fs.readFileSync(file, 'utf8');
+    assert.match(
+      original,
+      /from '@ricardozengg\/braid\/flow'/u,
+      'scaffolds must use the scoped specifier'
+    );
     fs.writeFileSync(file, '// custom edit\n');
     const refused = runBraidInHome(args, { cwd: repo, home });
     assert.notEqual(refused.code, 0);

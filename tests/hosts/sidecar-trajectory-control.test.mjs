@@ -1,0 +1,267 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { workspaceTrajectoryDir } from '../../src/config.mjs';
+import { registerRepoTrajectory } from '../../src/repo-family.mjs';
+import { startSidecarServer } from '../../src/sidecar/server.mjs';
+import { withTempWorkspace } from '../helpers/sidebar.mjs';
+
+// BUG-17: a trajectory dir whose id no longer matches workspaceTrajectoryDir(cwd)
+// (legacy hash, case/symlink drift) must still serve detail/export/archive/delete.
+function writeLegacyTrajectory(home, repo) {
+  const trajDir = path.join(home, 'trajectories', 'legacy-hash-drift');
+  fs.mkdirSync(path.join(trajDir, 'jobs'), { recursive: true });
+  const job = {
+    id: 'agy-legacy-1',
+    target: 'agy',
+    status: 'done',
+    cwd: repo,
+    started_at: '2026-01-01T00:00:00.000Z',
+    finished_at: '2026-01-01T00:05:00.000Z',
+    workspace_delta: ['M  src/demo.mjs'],
+  };
+  fs.writeFileSync(
+    path.join(trajDir, 'state.json'),
+    JSON.stringify({ workspace_root: null, jobs: [job], sessions: {} }, null, 2)
+  );
+  return { trajDir, job };
+}
+
+async function withSidecar(fn) {
+  const sidecar = await startSidecarServer({ port: 0, quiet: true });
+  try {
+    await fn(sidecar);
+  } finally {
+    await sidecar.close();
+  }
+}
+
+function postJson(url, body) {
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+function initGitCommit(repo) {
+  spawnSync('git', ['config', 'user.email', 'test@braid.local'], { cwd: repo, windowsHide: true });
+  spawnSync('git', ['config', 'user.name', 'Braid Test'], { cwd: repo, windowsHide: true });
+  fs.writeFileSync(path.join(repo, 'README.md'), 'init\n', 'utf8');
+  spawnSync('git', ['add', 'README.md'], { cwd: repo, windowsHide: true });
+  const commit = spawnSync('git', ['commit', '-m', 'init'], {
+    cwd: repo,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(commit.status, 0, commit.stderr || 'git commit failed');
+}
+
+function parseSseFrame(raw) {
+  const event = /^event: (.+)$/mu.exec(raw);
+  const data = /^data: (.+)$/mu.exec(raw);
+  if (!event) return null;
+  return { event: event[1], data: JSON.parse(data ? data[1] : 'null') };
+}
+
+function createSseReader(response) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  return {
+    async next(timeoutMs = 5000, predicate = () => true) {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        let idx = buffer.indexOf('\n\n');
+        while (idx >= 0) {
+          const frame = parseSseFrame(buffer.slice(0, idx));
+          buffer = buffer.slice(idx + 2);
+          if (frame && predicate(frame)) return frame;
+          idx = buffer.indexOf('\n\n');
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error('SSE frame timeout');
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('SSE read timeout')), remaining)
+          ),
+        ]);
+        if (chunk.done) throw new Error('SSE stream closed');
+        buffer += decoder.decode(chunk.value, { stream: true });
+      }
+    },
+  };
+}
+
+test('BUG-17 legacy trajectory serves detail/export/archive/delete', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const { trajDir } = writeLegacyTrajectory(home, repo);
+    await withSidecar(async ({ url }) => {
+      const q = `trajectoryId=legacy-hash-drift`;
+      const board = await fetch(`${url}/api/board?${q}`).then((r) => r.json());
+      assert.equal(board.ok, true);
+      assert.deepEqual(
+        board.jobs.map((job) => job.id),
+        ['agy-legacy-1']
+      );
+
+      const detailRes = await fetch(`${url}/api/job?${q}&id=agy-legacy-1`);
+      assert.equal(detailRes.status, 200);
+      const detail = await detailRes.json();
+      assert.equal(detail.ok, true);
+      assert.equal(detail.job.id, 'agy-legacy-1');
+
+      const exportRes = await fetch(`${url}/api/export-markdown?${q}&id=agy-legacy-1`);
+      assert.equal(exportRes.status, 200);
+      assert.match((await exportRes.json()).markdown, /Delegation debrief/u);
+
+      const archiveRes = await postJson(`${url}/api/archive`, {
+        trajectoryId: 'legacy-hash-drift',
+        id: 'agy-legacy-1',
+      });
+      assert.equal(archiveRes.status, 200);
+      const archived = JSON.parse(fs.readFileSync(path.join(trajDir, 'state.json'), 'utf8'));
+      assert.ok(archived.jobs[0].archived_at, 'archive must write into the legacy dir');
+
+      const deleteRes = await postJson(`${url}/api/delete`, {
+        trajectoryId: 'legacy-hash-drift',
+        id: 'agy-legacy-1',
+      });
+      assert.equal(deleteRes.status, 200);
+      const after = JSON.parse(fs.readFileSync(path.join(trajDir, 'state.json'), 'utf8'));
+      assert.deepEqual(after.jobs, []);
+    });
+  });
+});
+
+test('B9 legacy trajectory without root or cwd never adopts the daemon cwd', async () => {
+  const savedCwd = process.cwd();
+  const nonGit = fs.mkdtempSync(path.join(nonGitTempRoot(), 'braid-nongit-'));
+  await withTempWorkspace(async ({ repo, home }) => {
+    const trajDir = path.join(home, 'trajectories', 'legacy-no-cwd');
+    fs.mkdirSync(path.join(trajDir, 'jobs'), { recursive: true });
+    fs.writeFileSync(
+      path.join(trajDir, 'state.json'),
+      JSON.stringify({
+        workspace_root: null,
+        jobs: [
+          {
+            id: 'j1',
+            target: 'codex',
+            status: 'done',
+            started_at: '2026-01-01T00:00:00.000Z',
+            finished_at: '2026-01-01T00:01:00.000Z',
+          },
+        ],
+        sessions: {},
+      })
+    );
+    process.chdir(nonGit);
+    try {
+      await withSidecar(async ({ url }) => {
+        const q = 'trajectoryId=legacy-no-cwd';
+        const boardRes = await fetch(`${url}/api/board?${q}`);
+        assert.equal(boardRes.status, 200);
+        const board = await boardRes.json();
+        assert.equal(board.ok, true);
+        assert.deepEqual(
+          board.jobs.map((job) => job.id),
+          ['j1']
+        );
+        assert.equal(board.workspace, '');
+
+        const detailRes = await fetch(`${url}/api/job?${q}&id=j1`);
+        assert.equal(detailRes.status, 200);
+        assert.equal((await detailRes.json()).job_id, 'j1');
+
+        const exportRes = await fetch(`${url}/api/export-markdown?${q}&id=j1`);
+        assert.equal(exportRes.status, 200);
+        assert.match((await exportRes.json()).markdown, /Delegation debrief: j1/u);
+
+        const archiveRes = await postJson(`${url}/api/archive`, {
+          trajectoryId: 'legacy-no-cwd',
+          id: 'j1',
+        });
+        assert.equal(archiveRes.status, 200);
+        const deleteRes = await postJson(`${url}/api/delete`, {
+          trajectoryId: 'legacy-no-cwd',
+          id: 'j1',
+        });
+        assert.equal(deleteRes.status, 200);
+        const after = JSON.parse(fs.readFileSync(path.join(trajDir, 'state.json'), 'utf8'));
+        assert.deepEqual(after.jobs, []);
+        // The daemon cwd must never get a trajectory dir created for it.
+        assert.equal(fs.existsSync(workspaceTrajectoryDir(nonGit)), false);
+        assert.equal(fs.existsSync(workspaceTrajectoryDir(repo)), false);
+      });
+    } finally {
+      process.chdir(savedCwd);
+      fs.rmSync(nonGit, { recursive: true, force: true });
+    }
+  });
+});
+
+function nonGitTempRoot() {
+  const root = process.env.TEMP || process.env.TMPDIR || '/tmp';
+  return root;
+}
+
+test('B4 deleting a watched trajectory releases the fs.watch handles first', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    initGitCommit(repo);
+    const wtPath = path.join(home, 'watched-worktree');
+    const added = spawnSync('git', ['worktree', 'add', '-b', 'braid/watched', wtPath], {
+      cwd: repo,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(added.status, 0, added.stderr || 'git worktree add failed');
+    const sibling = fs.realpathSync.native(wtPath);
+    assert.ok(registerRepoTrajectory(sibling), 'sibling worktree should register');
+    const siblingTraj = workspaceTrajectoryDir(sibling);
+    fs.mkdirSync(path.join(siblingTraj, 'jobs'), { recursive: true });
+    fs.writeFileSync(path.join(siblingTraj, 'state.json'), '{"jobs":[],"sessions":{}}\n');
+    // The active workspace's own trajectory must exist before the stream opens so the hub
+    // really watches it (the refused-delete case below asserts the watcher comes back).
+    const primaryTraj = workspaceTrajectoryDir(repo);
+    fs.mkdirSync(path.join(primaryTraj, 'jobs'), { recursive: true });
+    fs.writeFileSync(path.join(primaryTraj, 'state.json'), '{"jobs":[],"sessions":{}}\n');
+
+    await withSidecar(async ({ url }) => {
+      const abort = new AbortController();
+      const stream = await fetch(`${url}/api/events?workspace=${encodeURIComponent(repo)}`, {
+        signal: abort.signal,
+      });
+      assert.equal(stream.status, 200);
+      const reader = createSseReader(stream);
+      assert.equal((await reader.next()).event, 'ready');
+      try {
+        const delRes = await postJson(`${url}/api/trajectory/delete`, {
+          trajectoryId: path.basename(siblingTraj),
+          workspace: repo,
+        });
+        const body = await delRes.json();
+        assert.equal(delRes.status, 200, JSON.stringify(body));
+        assert.equal(body.deleted, true);
+        assert.equal(fs.existsSync(siblingTraj), false);
+        const frame = await reader.next(5000, (f) => f.data?.reason === 'trajectory:delete');
+        assert.equal(frame.event, 'board_changed');
+
+        // A refused delete must re-attach the watcher so the client keeps receiving events.
+        const blocked = await postJson(`${url}/api/trajectory/delete`, {
+          trajectoryId: path.basename(primaryTraj),
+          workspace: repo,
+        });
+        assert.equal(blocked.status, 409);
+        fs.writeFileSync(path.join(primaryTraj, 'state.json'), '{"jobs":[]}\n');
+        const live = await reader.next(5000, (f) => f.data?.file === 'state.json');
+        assert.equal(live.event, 'board_changed');
+      } finally {
+        abort.abort();
+      }
+    });
+  });
+});

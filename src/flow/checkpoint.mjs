@@ -3,11 +3,13 @@ import path from 'node:path';
 import {
   liveJobStatus,
   loadState,
+  loadTrajectoryJobs,
   lookupJob,
   makeJobId,
   updateState,
   workspaceStateDir,
 } from '../job-store.mjs';
+import { resolveFamilyTrajectories } from '../repo-family.mjs';
 import { atomicJSON } from '../stream-worker.mjs';
 import { taskSlotKey } from './staged.mjs';
 
@@ -125,12 +127,24 @@ export function markStagedTaskRunning(flowId, stageKey, taskKey, jobId, root) {
  * - claimed + no child row + no spec file => crash before spawn; reset to pending
  * - claimed + no child row + spec file exists => uncertain launch; mark attention (no re-dispatch)
  */
+/** Jobs and their artifact dirs across the primary workspace and its worktrees. */
+function collectFamilyJobs(root) {
+  const byId = new Map();
+  const jobsDirs = [];
+  for (const entry of resolveFamilyTrajectories(root)) {
+    for (const job of loadTrajectoryJobs(entry.trajectory_dir)) {
+      if (job?.id && !byId.has(job.id)) byId.set(job.id, job);
+    }
+    jobsDirs.push(path.join(entry.trajectory_dir, 'jobs'));
+  }
+  return { byId, jobsDirs };
+}
+
 export function reconcileStagedWorkflow(flowId, root) {
-  const jobsDir = path.join(workspaceStateDir(root), 'jobs');
   return updateState((state) => {
     const flowJob = (state.jobs || []).find((j) => j.id === flowId);
     if (!flowJob?.workflow?.tasks) return null;
-    const byId = new Map((state.jobs || []).map((j) => [j.id, j]));
+    const { byId, jobsDirs } = collectFamilyJobs(root);
     for (const tState of Object.values(flowJob.workflow.tasks)) {
       if (tState.phase !== 'claimed') continue;
       const child = tState.job_id ? byId.get(tState.job_id) : null;
@@ -138,8 +152,10 @@ export function reconcileStagedWorkflow(flowId, root) {
         tState.phase = 'running';
         continue;
       }
-      const specPath = tState.job_id ? path.join(jobsDir, `${tState.job_id}.spec.json`) : null;
-      if (specPath && fs.existsSync(specPath)) {
+      const launched =
+        tState.job_id &&
+        jobsDirs.some((dir) => fs.existsSync(path.join(dir, `${tState.job_id}.spec.json`)));
+      if (launched) {
         tState.phase = 'attention';
         tState.error = 'interrupted during launch; refusing blind re-dispatch';
       } else {
@@ -216,7 +232,7 @@ export function collectChildObservations(flowId, root) {
   const state = loadState(root);
   const flowJob = (state.jobs || []).find((j) => j.id === flowId);
   if (!flowJob?.workflow?.tasks) return {};
-  const byId = new Map((state.jobs || []).map((j) => [j.id, j]));
+  const { byId } = collectFamilyJobs(root);
   const obs = {};
   for (const [slot, tState] of Object.entries(flowJob.workflow.tasks)) {
     if (!tState.job_id) continue;

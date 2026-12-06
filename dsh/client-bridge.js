@@ -92,8 +92,7 @@ window.__ModuleLoader__.load({
     }
 
     function createHeaderAction(ctx) {
-      return function BraidHeaderAction(props) {
-        rememberSessionId(props && props.sessionId);
+      return function BraidHeaderAction(_props) {
         const onClick = React.useCallback(() => {
           try {
             const target =
@@ -167,9 +166,6 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // DSH does not always pass `props.sessionId` when the left-sidebar `main` slot is opened.
-    // Track the last known session so the workbench can fall back to the latest live session.
-    let lastKnownSessionId = null;
     const localEventListeners = new Set();
     const MUTATING_CTL_ACTIONS = new Set([
       'cancel',
@@ -195,13 +191,6 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function rememberSessionId(sessionId) {
-      if (typeof sessionId === 'string' && sessionId.trim()) {
-        lastKnownSessionId = sessionId.trim();
-      }
-      return lastKnownSessionId;
-    }
-
     async function postBraidCtl(sessionId, payload, opts) {
       const allowSessionless = Boolean(opts && opts.allowSessionless);
       if (!sessionId && !allowSessionless) {
@@ -225,7 +214,13 @@ window.__ModuleLoader__.load({
         const msg =
           (parsed && typeof parsed === 'object' && (parsed.error || parsed.message)) ||
           `Braid API request failed (HTTP ${res.status})`;
-        throw new Error(msg);
+        const err = new Error(msg);
+        // 409 dirty worktree: keep the counts so the caller can offer a forced retry.
+        if (parsed && typeof parsed === 'object' && parsed.dirty) {
+          err.dirty = true;
+          err.dirty_count = parsed.dirty_count || 0;
+        }
+        throw err;
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('Unexpected non-JSON response from Braid API');
@@ -244,15 +239,45 @@ window.__ModuleLoader__.load({
     function buildDshAdapter(sessionRef, inputActionsRef, listenersRef, adapterOpts) {
       const allowFallbackLatest = Boolean(adapterOpts && adapterOpts.allowFallbackLatest);
       const getSid = () => (sessionRef && sessionRef.current) || null;
-      // Sessionless left-sidebar mount: prefer the live session, then the last known one, and
-      // let the server resolve the latest workspace when both are empty.
-      const resolveSid = () =>
-        getSid() || (allowFallbackLatest ? lastKnownSessionId : null) || null;
+      // Sessionless mounts read the newest live session, but writes must not follow that moving
+      // target: the last board response pins the trajectory every mutation operates on.
+      const resolveSid = () => getSid();
       const fallbackPayload = () => (allowFallbackLatest ? { fallbackLatest: true } : {});
       const withFallback = (payload) => Object.assign(payload, fallbackPayload());
       const ctlOpts = (allowSessionless) => ({
         allowSessionless: Boolean(allowSessionless) || allowFallbackLatest,
       });
+      let pinnedTrajectoryId = null;
+      let pinnedSessionId = null;
+      const pinBoard = (res) => {
+        if (getSid()) {
+          pinnedTrajectoryId = null;
+          pinnedSessionId = null;
+          return res;
+        }
+        // Sessionless mounts pin the board they rendered: a newer session must not drift them.
+        if (res && res.trajectory_id !== undefined) pinnedTrajectoryId = res.trajectory_id || null;
+        if (res && res.resolved_session_id !== undefined) {
+          pinnedSessionId = res.resolved_session_id || null;
+        }
+        return res;
+      };
+      const hasPin = () => Boolean(getSid() || pinnedSessionId || pinnedTrajectoryId);
+      // Reads and writes follow the pinned session first, then the pinned trajectory, so an
+      // open workbench never silently retargets another workspace.
+      const pinnedCtl = (payload, explicitTraj) => {
+        const sid = getSid() || pinnedSessionId;
+        const traj = explicitTraj || pinnedTrajectoryId || undefined;
+        const body =
+          sid || traj ? Object.assign(payload, { trajectoryId: traj }) : withFallback(payload);
+        return postBraidCtl(sid, body, ctlOpts(Boolean(traj)));
+      };
+      const postWrite = (p, extra) => {
+        if (!hasPin() && !(p && p.trajectoryId)) {
+          return { ok: false, error: 'Open a conversation session to change tasks.' };
+        }
+        return pinnedCtl(Object.assign({}, extra), p && p.trajectoryId);
+      };
       return {
         host: 'dsh',
         getInitialState() {
@@ -284,51 +309,41 @@ window.__ModuleLoader__.load({
               notice: 'Open a conversation session to view workspace tasks.',
             };
           }
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({ action: 'list', scope }),
-            ctlOpts(false)
+          return pinBoard(
+            await postBraidCtl(
+              resolveSid(),
+              withFallback({ action: 'list', scope }),
+              ctlOpts(false)
+            )
           );
         },
         async fetchDetail(jobId, opts) {
           const trajId = opts && opts.trajectoryId ? opts.trajectoryId : undefined;
-          if (!resolveSid() && !trajId && !allowFallbackLatest) return { ok: false };
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({
-              action: 'detail',
-              id: jobId,
-              full: Boolean(opts && opts.full),
-              trajectoryId: trajId,
-            }),
-            ctlOpts(trajId)
+          if (!hasPin() && !trajId && !allowFallbackLatest) return { ok: false };
+          return pinnedCtl(
+            { action: 'detail', id: jobId, full: Boolean(opts && opts.full) },
+            trajId
           );
         },
         async fetchDiff(jobId, opts) {
           const trajId = opts && opts.trajectoryId ? opts.trajectoryId : undefined;
-          if (!resolveSid() && !trajId && !allowFallbackLatest) {
+          if (!hasPin() && !trajId && !allowFallbackLatest) {
             return { ok: false, files: [], diff: '' };
           }
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({ action: 'diff', id: jobId, trajectoryId: trajId }),
-            ctlOpts(trajId)
-          );
+          return pinnedCtl({ action: 'diff', id: jobId }, trajId);
         },
         async exportMarkdown(jobId, opts) {
           const trajId = opts && opts.trajectoryId ? opts.trajectoryId : undefined;
-          if (!resolveSid() && !trajId && !allowFallbackLatest) {
+          if (!hasPin() && !trajId && !allowFallbackLatest) {
             return { ok: false, error: 'No active DSH session.' };
           }
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({
+          return pinnedCtl(
+            {
               action: 'export-markdown',
               id: jobId,
               includeThread: !(opts && opts.includeThread === false),
-              trajectoryId: trajId,
-            }),
-            ctlOpts(trajId)
+            },
+            trajId
           );
         },
         subscribeEvents(onChange, onStatus) {
@@ -498,143 +513,80 @@ window.__ModuleLoader__.load({
           return postBraidCtl(getSid(), { action: 'open-config' }, { allowSessionless: true });
         },
         async cancelJob(jobId, opts) {
-          const p = opts || {};
-          const trajId = p.trajectoryId || undefined;
-          if (!resolveSid() && !trajId && !allowFallbackLatest) {
-            return { ok: false, message: 'No active DSH session.' };
-          }
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({ action: 'cancel', id: jobId, trajectoryId: trajId }),
-            ctlOpts(trajId)
-          );
+          return postWrite(opts, { action: 'cancel', id: jobId });
         },
         async deleteJobs(opts) {
           const p = opts || {};
-          const trajId = p.trajectoryId || undefined;
-          if (!resolveSid() && !trajId && !allowFallbackLatest) {
-            return { ok: false, error: 'No active DSH session.' };
-          }
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({
-              action: 'delete',
-              ids: p.ids || (p.id ? [p.id] : []),
-              trajectoryId: trajId,
-              includeThread: Boolean(p.includeThread),
-              includeFlowChildren: Boolean(p.includeFlowChildren),
-              cancelRunning: Boolean(p.cancelRunning),
-            }),
-            ctlOpts(trajId)
-          );
+          return postWrite(p, {
+            action: 'delete',
+            ids: p.ids || (p.id ? [p.id] : []),
+            includeThread: Boolean(p.includeThread),
+            includeFlowChildren: Boolean(p.includeFlowChildren),
+            cancelRunning: Boolean(p.cancelRunning),
+          });
         },
         async archiveJobs(opts) {
           const p = opts || {};
-          const trajId = p.trajectoryId || undefined;
-          if (!resolveSid() && !trajId && !allowFallbackLatest) {
-            return { ok: false, error: 'No active DSH session.' };
-          }
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({
-              action: 'archive',
-              ids: p.ids || (p.id ? [p.id] : []),
-              trajectoryId: trajId,
-              includeThread: p.includeThread !== false,
-              includeFlowChildren: Boolean(p.includeFlowChildren),
-              archived: p.archived !== false,
-            }),
-            ctlOpts(trajId)
-          );
+          return postWrite(p, {
+            action: 'archive',
+            ids: p.ids || (p.id ? [p.id] : []),
+            includeThread: p.includeThread !== false,
+            includeFlowChildren: Boolean(p.includeFlowChildren),
+            archived: p.archived !== false,
+          });
         },
         async approveWorkflowStage(opts) {
           const p = opts || {};
-          const trajId = p.trajectoryId || undefined;
-          if (!resolveSid() && !trajId && !allowFallbackLatest) {
-            return { ok: false, error: 'No active DSH session.' };
-          }
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({
-              action: 'workflow:approve',
-              flowId: p.flowId,
-              stageKey: p.stageKey,
-              trajectoryId: trajId,
-            }),
-            ctlOpts(trajId)
-          );
+          return postWrite(p, {
+            action: 'workflow:approve',
+            flowId: p.flowId,
+            stageKey: p.stageKey,
+          });
         },
         async continueJob(opts) {
           const p = opts || {};
-          const trajId = p.trajectoryId || undefined;
-          if (!resolveSid() && !trajId && !allowFallbackLatest) {
-            return { ok: false, error: 'No active DSH session.' };
-          }
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({
-              action: 'continue',
-              id: p.id || p.jobId,
-              prompt: p.prompt,
-              timeout: p.timeout || undefined,
-              trajectoryId: trajId,
-            }),
-            ctlOpts(trajId)
-          );
+          return postWrite(p, {
+            action: 'continue',
+            id: p.id || p.jobId,
+            prompt: p.prompt,
+            timeout: p.timeout || undefined,
+          });
         },
         async restartJob(opts) {
           const p = opts || {};
-          const trajId = p.trajectoryId || undefined;
-          if (!resolveSid() && !trajId && !allowFallbackLatest) {
-            return { ok: false, error: 'No active DSH session.' };
-          }
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({
-              action: 'restart',
-              id: p.id || p.jobId,
-              timeout: p.timeout || undefined,
-              trajectoryId: trajId,
-            }),
-            ctlOpts(trajId)
-          );
+          return postWrite(p, {
+            action: 'restart',
+            id: p.id || p.jobId,
+            timeout: p.timeout || undefined,
+          });
         },
         async handoffJob(opts) {
           const p = opts || {};
-          const trajId = p.trajectoryId || undefined;
-          if (!resolveSid() && !trajId && !allowFallbackLatest) {
-            return { ok: false, error: 'No active DSH session.' };
-          }
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({
-              action: 'handoff',
-              id: p.id || p.jobId,
-              to: p.to,
-              prompt: p.prompt || '',
-              timeout: p.timeout || undefined,
-              trajectoryId: trajId,
-            }),
-            ctlOpts(trajId)
-          );
+          return postWrite(p, {
+            action: 'handoff',
+            id: p.id || p.jobId,
+            to: p.to,
+            prompt: p.prompt || '',
+            timeout: p.timeout || undefined,
+          });
         },
         async cleanupWorktree(opts) {
           const p = opts || {};
-          const trajId = p.trajectoryId || undefined;
-          if (!resolveSid() && !trajId && !allowFallbackLatest) {
-            return { ok: false, error: 'No active DSH session.' };
-          }
-          return postBraidCtl(
-            resolveSid(),
-            withFallback({
+          try {
+            return await postWrite(p, {
               action: 'worktree:cleanup',
               path: p.path || undefined,
               name: p.name || undefined,
               force: Boolean(p.force),
-              trajectoryId: trajId,
-            }),
-            ctlOpts(trajId)
-          );
+            });
+          } catch (err) {
+            return {
+              ok: false,
+              dirty: Boolean(err && err.dirty),
+              dirty_count: (err && err.dirty_count) || 0,
+              error: (err && err.message) || 'Worktree cleanup failed.',
+            };
+          }
         },
         async listModels({ refresh, target, fast } = {}) {
           const payload = {
@@ -678,7 +630,6 @@ window.__ModuleLoader__.load({
         const inputActionsRef = React.useRef(inputActions);
         inputActionsRef.current = inputActions;
         const listenersRef = React.useRef(new Set());
-        rememberSessionId(sessionId);
 
         React.useEffect(() => {
           ensureStyles();
@@ -724,7 +675,6 @@ window.__ModuleLoader__.load({
         const inputActionsRef = React.useRef(inputActions);
         inputActionsRef.current = inputActions;
         const listenersRef = React.useRef(new Set());
-        rememberSessionId(sessionId);
 
         React.useEffect(() => {
           ensureStyles();

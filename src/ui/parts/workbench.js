@@ -103,11 +103,15 @@ function mountWorkbench(container, adapter) {
   let inspectorCtrl = null;
   let settingsCtrl = null;
   let searchInputRef = null;
+  let searchComposing = false;
+  let sidebarRenderPending = false;
+  let sseReleaseTimer = null;
+
+  const visibilityMonitor = createVisibilityMonitor(container, onVis);
 
   function isVisible() {
     if (st.destroyed) return false;
-    if (typeof document !== 'undefined' && document.hidden === true) return false;
-    return true;
+    return visibilityMonitor.isVisible();
   }
 
   function stopPoll() {
@@ -262,9 +266,16 @@ function mountWorkbench(container, adapter) {
   }
 
   function renderSidebar() {
+    // Rebuilding the search input mid-IME drops the composition buffer and its caret.
+    if (searchComposing) {
+      sidebarRenderPending = true;
+      return;
+    }
     const tr = t();
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
     const keepFocus = Boolean(searchInputRef && activeEl === searchInputRef);
+    const selStart = keepFocus ? searchInputRef.selectionStart : null;
+    const selEnd = keepFocus ? searchInputRef.selectionEnd : null;
     const stats = (st.sessionTree && st.sessionTree.stats) || { active: 0, archived: 0 };
 
     if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
@@ -343,10 +354,22 @@ function mountWorkbench(container, adapter) {
       inp.type = 'search';
       inp.value = st.query;
       inp.placeholder = tr.wbSearchPlaceholder;
-      inp.addEventListener('input', (ev) => {
+      bindImeInput(inp, (ev) => {
         st.query = (ev && ev.target && ev.target.value) || '';
         renderSidebar();
       });
+      inp.addEventListener('compositionstart', () => {
+        searchComposing = true;
+      });
+      const endComposition = () => {
+        searchComposing = false;
+        if (!sidebarRenderPending) return;
+        sidebarRenderPending = false;
+        renderSidebar();
+      };
+      inp.addEventListener('compositionend', endComposition);
+      // A composition can end without `compositionend` (e.g. the pane is hidden): never wedge.
+      inp.addEventListener('blur', endComposition);
       searchInputRef = inp;
       searchWrap.appendChild(inp);
       sidebar.appendChild(searchWrap);
@@ -556,7 +579,16 @@ function mountWorkbench(container, adapter) {
         }
       }
       sidebar.appendChild(scroll);
-      if (keepFocus) focusSafe(inp);
+      if (keepFocus) {
+        focusSafe(inp);
+        if (typeof selStart === 'number' && typeof inp.setSelectionRange === 'function') {
+          try {
+            inp.setSelectionRange(selStart, typeof selEnd === 'number' ? selEnd : selStart);
+          } catch {
+            /* ignore unsupported input types */
+          }
+        }
+      }
     } else {
       sidebar.appendChild(el('div', 'braid-wb-list-scroll'));
     }
@@ -634,7 +666,12 @@ function mountWorkbench(container, adapter) {
       const firstId =
         visible[0] && visible[0].threads[0] ? visible[0].threads[0].head_job_id : null;
       const visibleIds = new Set();
-      for (const g of visible) for (const th of g.threads) visibleIds.add(th.head_job_id);
+      for (const g of visible) {
+        for (const th of g.threads) {
+          visibleIds.add(th.head_job_id);
+          for (const turnId of th.turn_ids || []) visibleIds.add(turnId);
+        }
+      }
       const selectedJob =
         (visibleIds.has(st.selectedId) ? st.jobs.find((j) => j.id === st.selectedId) : null) ||
         (firstId ? st.jobs.find((j) => j.id === firstId) : null) ||
@@ -765,13 +802,30 @@ function mountWorkbench(container, adapter) {
     }
   }
 
-  function onVis() {
-    if (!isVisible()) stopPoll();
-    else void refreshBoard();
+  function onVis(visible) {
+    if (st.destroyed) return;
+    if (visible === false) {
+      stopPoll();
+      if (!sseReleaseTimer) {
+        sseReleaseTimer = setTimeout(() => {
+          sseReleaseTimer = null;
+          if (unsubEvents) {
+            unsubEvents();
+            unsubEvents = null;
+          }
+        }, SSE_RELEASE_GRACE_MS);
+      }
+      return;
+    }
+    if (sseReleaseTimer) {
+      clearTimeout(sseReleaseTimer);
+      sseReleaseTimer = null;
+    }
+    if (!unsubEvents) unsubEvents = attachEvents();
+    void refreshBoard();
   }
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-    document.addEventListener('visibilitychange', onVis);
     document.addEventListener('keydown', onKeyDown);
   }
 
@@ -783,27 +837,28 @@ function mountWorkbench(container, adapter) {
         })
       : null;
 
-  const unsubEvents =
-    adapter && typeof adapter.subscribeEvents === 'function'
-      ? adapter.subscribeEvents(
-          (payload) => {
-            if (st.destroyed || !isVisible()) return;
-            if (inspectorCtrl && typeof inspectorCtrl.notifyBoardEvent === 'function') {
-              inspectorCtrl.notifyBoardEvent(payload);
-            }
-            if (!st.sseRefreshTimer) {
-              st.sseRefreshTimer = setTimeout(() => {
-                st.sseRefreshTimer = null;
-                if (!st.destroyed && isVisible()) void refreshBoard();
-              }, 150);
-            }
-          },
-          (connected) => {
-            st.sseConnected = Boolean(connected);
-            if (!st.destroyed) schedulePoll();
-          }
-        )
-      : null;
+  function attachEvents() {
+    if (!adapter || typeof adapter.subscribeEvents !== 'function') return null;
+    return adapter.subscribeEvents(
+      (payload) => {
+        if (st.destroyed || !isVisible()) return;
+        if (inspectorCtrl && typeof inspectorCtrl.notifyBoardEvent === 'function') {
+          inspectorCtrl.notifyBoardEvent(payload);
+        }
+        if (!st.sseRefreshTimer) {
+          st.sseRefreshTimer = setTimeout(() => {
+            st.sseRefreshTimer = null;
+            if (!st.destroyed && isVisible()) void refreshBoard();
+          }, 150);
+        }
+      },
+      (connected) => {
+        st.sseConnected = Boolean(connected);
+        if (!st.destroyed) schedulePoll();
+      }
+    );
+  }
+  let unsubEvents = isVisible() ? attachEvents() : null;
 
   switchNav('tasks');
   if (adapter && typeof adapter.getSettings === 'function') {
@@ -819,7 +874,8 @@ function mountWorkbench(container, adapter) {
       })
       .catch(() => {});
   }
-  void refreshBoard();
+  // Mounted hidden: the visibilitychange handler performs the first refresh on reveal.
+  if (isVisible()) void refreshBoard();
 
   return {
     refresh: () => void refreshBoard(),
@@ -830,10 +886,14 @@ function mountWorkbench(container, adapter) {
     destroy() {
       st.destroyed = true;
       stopPoll();
+      visibilityMonitor.destroy();
+      if (sseReleaseTimer) {
+        clearTimeout(sseReleaseTimer);
+        sseReleaseTimer = null;
+      }
       if (unsub) unsub();
       if (unsubEvents) unsubEvents();
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-        document.removeEventListener('visibilitychange', onVis);
         document.removeEventListener('keydown', onKeyDown);
       }
       if (inspectorCtrl) inspectorCtrl.destroy();

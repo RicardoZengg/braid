@@ -198,6 +198,30 @@ test('incremental byteOffset reads only newly appended events', () => {
   });
 });
 
+test('BUG-11 cached timeline merges an appended tool_result without double counting', () => {
+  withTempDir((tmp) => {
+    const file = path.join(tmp, 'cache.events.jsonl');
+    writeLines(file, [{ type: 'tool_call', callId: 'c1', tool: 'read', input: { path: 'a.mjs' } }]);
+    const first = readJobEventTimeline(file);
+    assert.equal(first.total_tool_calls, 1);
+
+    const appended = { type: 'tool_result', callId: 'c1', result: 'ok' };
+    fs.appendFileSync(file, `${JSON.stringify(appended)}\n`);
+    // The sidebar refreshes with no offset; the cache must merge instead of rescanning.
+    const refreshed = readJobEventTimeline(file);
+    const tools = refreshed.items.filter((i) => i.kind === 'tool');
+    assert.equal(tools.length, 1);
+    assert.equal(tools[0].tool, 'read');
+    assert.equal(tools[0].status, 'done');
+    assert.equal(refreshed.total_tool_calls, 1, 'cached tool state must keep counting once');
+
+    // An explicit offset still returns only the newly parsed delta.
+    const delta = readJobEventTimeline(file, { byteOffset: first.byte_offset });
+    assert.equal(delta.total_tool_calls, 1);
+    assert.equal(delta.items.filter((i) => i.kind === 'tool').length, 1);
+  });
+});
+
 test('partial trailing line is not consumed and resumes cleanly', () => {
   withTempDir((tmp) => {
     const file = path.join(tmp, 'partial.events.jsonl');
@@ -267,6 +291,150 @@ test('oversized thinking text is bounded to 1200 chars with an ellipsis', () => 
     assert.equal(thinking.kind, 'thinking');
     assert.equal(thinking.text.length, 1200);
     assert.ok(thinking.text.endsWith('…'));
+  });
+});
+
+test('B7 AGY step_update tracks ACTIVE→DONE, coalesces text deltas and reports errors', () => {
+  withTempDir((tmp) => {
+    const step = (step_update) => ({ event: 'step_update', step_update });
+    const file = writeLines(path.join(tmp, 'agy.events.jsonl'), [
+      step({
+        step_type: 'tool',
+        step_index: 0,
+        tool_name: 'read_file',
+        state: 'ACTIVE',
+        tool_info: { parameters: { path: 'a.mjs' } },
+      }),
+      step({ step_type: 'agent_response', text_delta: 'Hello ' }),
+      step({ step_type: 'agent_response', text_delta: 'world' }),
+      step({ step_type: 'tool', step_index: 0, state: 'DONE', tool_info: { output: 'file body' } }),
+      step({
+        step_type: 'tool',
+        step_index: 1,
+        state: 'ACTIVE',
+        tool_info: { name: 'grep_search' },
+      }),
+      step({
+        step_type: 'tool',
+        step_index: 2,
+        tool_name: 'run_cmd',
+        state: 'ERROR',
+        error: 'boom',
+      }),
+    ]);
+    const res = readJobEventTimeline(file);
+    const tools = res.items.filter((i) => i.kind === 'tool');
+    assert.equal(tools.length, 3);
+    assert.equal(tools[0].tool, 'read_file');
+    assert.equal(tools[0].status, 'done');
+    assert.equal(tools[0].output_preview, 'file body');
+    assert.equal(tools[1].tool, 'grep_search', 'tool_info.name is the fallback label');
+    assert.equal(tools[1].status, 'running');
+    assert.equal(tools[2].status, 'error', 'state=ERROR marks the tool failed');
+    assert.equal(tools[2].output_preview, 'boom', 'su.error is surfaced as the output');
+    assert.deepEqual(
+      res.items.filter((i) => i.kind === 'text').map((i) => i.text),
+      ['Hello world']
+    );
+    assert.equal(res.streaming_text, 'Hello world');
+    assert.equal(res.total_tool_calls, 3);
+  });
+});
+
+test('B7 grok text data coalesces, tool updates honor in_progress, errors keep data', () => {
+  withTempDir((tmp) => {
+    const file = path.join(tmp, 'grok.events.jsonl');
+    writeLines(file, [
+      { type: 'text', data: 'Hello ' },
+      { type: 'text', data: 'world!' },
+      { type: 'tool_call', toolCallId: 'tc-1', toolName: 'read_file', rawInput: { path: 'a.mjs' } },
+      { type: 'tool_call_update', toolCallId: 'tc-1', status: 'in_progress', rawOutput: 'partial' },
+    ]);
+    const running = readJobEventTimeline(file);
+    assert.deepEqual(
+      running.items.filter((i) => i.kind === 'text').map((i) => i.text),
+      ['Hello world!']
+    );
+    assert.equal(running.streaming_text, 'Hello world!');
+    const liveTool = running.items.find((i) => i.kind === 'tool');
+    assert.equal(liveTool.tool, 'read_file');
+    assert.equal(liveTool.input_preview, '{"path":"a.mjs"}');
+    assert.equal(liveTool.status, 'running', 'in_progress must not be reported as done');
+
+    fs.appendFileSync(
+      file,
+      JSON.stringify({ type: 'tool_call_update', toolCallId: 'tc-1', status: 'completed' }) +
+        '\n' +
+        JSON.stringify({ type: 'error', data: 'quota exceeded' }) +
+        '\n'
+    );
+    const settled = readJobEventTimeline(file);
+    const doneTool = settled.items.find((i) => i.kind === 'tool');
+    assert.equal(doneTool.status, 'done');
+    assert.equal(doneTool.output_preview, 'partial');
+    assert.equal(settled.items.find((i) => i.kind === 'error').text, 'quota exceeded');
+  });
+});
+
+test('B7 claude tool_use counts a running tool before its result arrives', () => {
+  withTempDir((tmp) => {
+    const file = writeLines(path.join(tmp, 'claude-live.events.jsonl'), [
+      {
+        type: 'assistant',
+        message: {
+          content: [{ type: 'tool_use', id: 'tu-9', name: 'Bash', input: { cmd: 'ls' } }],
+        },
+      },
+    ]);
+    const res = readJobEventTimeline(file);
+    assert.equal(res.total_tool_calls, 1);
+    assert.equal(res.items.find((i) => i.kind === 'tool').status, 'running');
+  });
+});
+
+test('B8 an explicit byteOffset read never poisons the next full refresh', () => {
+  withTempDir((tmp) => {
+    const file = path.join(tmp, 'offset.events.jsonl');
+    writeLines(file, [
+      { type: 'thinking', text: 'first' },
+      { type: 'text', text: 'second' },
+    ]);
+    const full = readJobEventTimeline(file);
+    assert.equal(full.items.length, 2);
+    fs.appendFileSync(file, `${JSON.stringify({ type: 'text', text: 'third' })}\n`);
+    const delta = readJobEventTimeline(file, { byteOffset: full.byte_offset });
+    assert.deepEqual(
+      delta.items.map((i) => i.text),
+      ['third']
+    );
+    const refreshed = readJobEventTimeline(file);
+    assert.deepEqual(
+      refreshed.items.map((i) => i.text),
+      ['first', 'second', 'third']
+    );
+  });
+});
+
+test('B8 maxItems never truncates the cached timeline for other caps', () => {
+  withTempDir((tmp) => {
+    const file = writeLines(
+      path.join(tmp, 'cap-cache.events.jsonl'),
+      Array.from({ length: 6 }, (_, i) => ({ type: 'text', text: `t${i}` }))
+    );
+    const small = readJobEventTimeline(file, { maxItems: 2 });
+    assert.deepEqual(
+      small.items.map((i) => i.text),
+      ['t4', 't5']
+    );
+    const all = readJobEventTimeline(file, { maxItems: 250 });
+    assert.equal(all.items.length, 6);
+    all.items.push({ kind: 'text', text: 'injected' });
+    const again = readJobEventTimeline(file, { maxItems: 2 });
+    assert.deepEqual(
+      again.items.map((i) => i.text),
+      ['t4', 't5'],
+      'returned items must be a copy and other caps must stay intact'
+    );
   });
 });
 

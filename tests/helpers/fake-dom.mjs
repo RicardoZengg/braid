@@ -66,6 +66,14 @@ function createDomMutationMethods(node) {
     append(...items) {
       for (const it of items) node.appendChild(it);
     },
+    contains(descendant) {
+      let cur = descendant;
+      while (cur) {
+        if (cur === node) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
     replaceChildren(...items) {
       node.scrollTop = 0;
       node.children = [];

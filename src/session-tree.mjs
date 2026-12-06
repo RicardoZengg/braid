@@ -125,15 +125,22 @@ function resolveStableThreadKey(job, jobsById) {
   return `job:${cur.id}`;
 }
 
+function threadNeedsAttention(head) {
+  return (
+    head.status === 'error' ||
+    head.status === 'crashed' ||
+    head.status === 'attention' ||
+    head.workflow_phase === 'waiting_approval'
+  );
+}
+
 function buildThreadRecord(threadKey, turns) {
   const ordered = [...turns].sort((a, b) =>
     String(a.started_at || '').localeCompare(String(b.started_at || ''))
   );
   const head = ordered[ordered.length - 1];
   const anyRunning = ordered.some((j) => j.status === 'running' || j.status === 'queued');
-  const anyAttention = ordered.some(
-    (j) => j.status === 'error' || j.status === 'crashed' || j.status === 'attention'
-  );
+  const anyAttention = !anyRunning && threadNeedsAttention(head);
   const allArchived = ordered.every((j) => Boolean(j.archived_at));
   const latestAt = head.finished_at || head.started_at || '';
   const wtStatus = head.worktree_name ? classifyWorktreePath(head.workspace_root) : null;
@@ -261,12 +268,15 @@ export function collectThreadJobIds(allJobs, seedJob) {
       const sameConv = Boolean(
         cur.conversation_id && j.conversation_id && cur.conversation_id === j.conversation_id
       );
+      const sameThread = Boolean(cur.thread_id && j.thread_id && cur.thread_id === j.thread_id);
       const linked =
         j.continued_from === cur.id ||
         cur.continued_from === j.id ||
         j.handed_off_from === cur.id ||
-        cur.handed_off_from === j.id;
-      if (sameConv || linked) {
+        cur.handed_off_from === j.id ||
+        j.restarted_from === cur.id ||
+        cur.restarted_from === j.id;
+      if (sameConv || sameThread || linked) {
         visited.add(j.id);
         queue.push(byId.get(j.id) || j);
       }
@@ -294,6 +304,29 @@ export function collectFlowChildIds(allJobs, seedJob) {
   return children;
 }
 
+function linkThreadLineage(allJobs, byId, union, { tidLeader, convLeader }) {
+  const link = (field) => (j) => {
+    const from = j[field];
+    if (from && byId.has(from)) union(j.id, from);
+  };
+  const links = [link('continued_from'), link('handed_off_from'), link('restarted_from')];
+  const leader = (map, key) => (j) => {
+    if (!key(j)) return;
+    const prev = map.get(key(j));
+    if (prev) union(j.id, prev);
+    else map.set(key(j), j.id);
+  };
+  const leaders = [
+    leader(tidLeader, (j) => j.thread_id),
+    leader(convLeader, (j) => j.conversation_id),
+  ];
+  for (const j of allJobs) {
+    if (!j?.id) continue;
+    for (const fn of links) fn(j);
+    for (const fn of leaders) fn(j);
+  }
+}
+
 export function buildThreadSizeIndex(allJobs) {
   const parent = new Map();
   const find = (x) => {
@@ -314,21 +347,13 @@ export function buildThreadSizeIndex(allJobs) {
   };
   const byId = new Set();
   const convLeader = new Map();
+  const tidLeader = new Map();
   for (const j of allJobs) {
     if (!j?.id) continue;
     parent.set(j.id, j.id);
     byId.add(j.id);
   }
-  for (const j of allJobs) {
-    if (!j?.id) continue;
-    if (j.continued_from && byId.has(j.continued_from)) union(j.id, j.continued_from);
-    if (j.handed_off_from && byId.has(j.handed_off_from)) union(j.id, j.handed_off_from);
-    if (j.conversation_id) {
-      const prev = convLeader.get(j.conversation_id);
-      if (prev) union(j.id, prev);
-      else convLeader.set(j.conversation_id, j.id);
-    }
-  }
+  linkThreadLineage(allJobs, byId, union, { tidLeader, convLeader });
   const counts = new Map();
   for (const id of byId) {
     const r = find(id);

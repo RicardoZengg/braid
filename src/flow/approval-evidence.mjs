@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { stripDeliverableFooter } from '../envelope.mjs';
-import { liveJobStatus } from '../job-store.mjs';
+import { redactSensitiveText } from '../guardrails.mjs';
+import { extractWorkspaceDeltaPaths, liveJobStatus } from '../job-store.mjs';
 import { excerpt } from '../observation.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import { computeVerificationFreshness } from '../verify-runner.mjs';
@@ -24,20 +25,16 @@ function readTaskSummaryExcerpt(tState, job) {
       raw = stripDeliverableFooter(readTextRetry(job.result_file));
     } catch {}
   }
-  const clean = String(raw || '')
+  // Redact BEFORE excerpting: a PEM block or token straddling the byte cap would otherwise
+  // leave its raw prefix in the evidence.
+  const clean = redactSensitiveText(String(raw || ''))
     .replace(/\s+/gu, ' ')
     .trim();
   return clean ? excerpt(clean, MAX_EXCERPT_BYTES).text : '';
 }
 
 function collectDeltaPaths(job) {
-  if (!Array.isArray(job?.workspace_delta)) return [];
-  const paths = [];
-  for (const item of job.workspace_delta) {
-    const fp = typeof item === 'string' ? item : item?.path;
-    if (fp && !paths.includes(fp)) paths.push(fp);
-  }
-  return paths;
+  return extractWorkspaceDeltaPaths(job);
 }
 
 function findPriorDoneStage(stages, waitingStageKey) {
@@ -64,19 +61,19 @@ function indexFlowStageChildren(familyEntries, flowId, stageKey) {
   return { byJobId, bySlot };
 }
 
-function buildVerificationSummary(job, fallbackWorkspace) {
+function buildVerificationSummary(job, fallbackWorkspace, freshnessMemo) {
   const v = job?.verification;
   if (!v) return null;
   return {
     ok: Boolean(v.ok),
     exit_code: v.exit_code ?? null,
-    command: v.command || '',
+    command: redactSensitiveText(v.command || ''),
     duration_ms: v.duration_ms ?? null,
-    freshness: computeVerificationFreshness(v, job?.cwd || fallbackWorkspace),
+    freshness: computeVerificationFreshness(v, job?.cwd || fallbackWorkspace, freshnessMemo),
   };
 }
 
-function summarizeStageTask(taskKey, tState, job, fallbackWorkspace) {
+function summarizeStageTask(taskKey, tState, job, fallbackWorkspace, freshnessMemo) {
   const changed = collectDeltaPaths(job);
   return {
     task_key: taskKey,
@@ -86,11 +83,17 @@ function summarizeStageTask(taskKey, tState, job, fallbackWorkspace) {
     status: job ? liveJobStatus(job) : tState?.phase || 'done',
     summary_excerpt: readTaskSummaryExcerpt(tState, job),
     changed_files: changed.slice(0, MAX_TASK_FILES),
-    verification: buildVerificationSummary(job, fallbackWorkspace),
+    verification: buildVerificationSummary(job, fallbackWorkspace, freshnessMemo),
   };
 }
 
-function collectPreviousStageEvidence(rawJob, previous, familyEntries, fallbackWorkspace) {
+function collectPreviousStageEvidence(
+  rawJob,
+  previous,
+  familyEntries,
+  fallbackWorkspace,
+  freshnessMemo
+) {
   const { byJobId, bySlot } = indexFlowStageChildren(familyEntries, rawJob.id, previous.key);
   const prefix = `${previous.key}/`;
   const tasks = [];
@@ -101,7 +104,7 @@ function collectPreviousStageEvidence(rawJob, previous, familyEntries, fallbackW
     if (!slot.startsWith(prefix)) continue;
     const taskKey = slot.slice(prefix.length);
     const job = (tState?.job_id ? byJobId.get(tState.job_id) : null) || bySlot.get(slot) || null;
-    const summary = summarizeStageTask(taskKey, tState, job, fallbackWorkspace);
+    const summary = summarizeStageTask(taskKey, tState, job, fallbackWorkspace, freshnessMemo);
     tasks.push(summary);
     for (const fp of collectDeltaPaths(job)) {
       if (!allFiles.includes(fp)) allFiles.push(fp);
@@ -113,7 +116,12 @@ function collectPreviousStageEvidence(rawJob, previous, familyEntries, fallbackW
   return { tasks, allFiles, verifications };
 }
 
-export function buildWorkflowApprovalEvidence(rawJob, familyEntries, fallbackWorkspace) {
+export function buildWorkflowApprovalEvidence(
+  rawJob,
+  familyEntries,
+  fallbackWorkspace,
+  freshnessMemo = null
+) {
   const wf = rawJob?.workflow;
   if (!wf || wf.phase !== 'waiting_approval' || !Array.isArray(wf.stages)) return null;
   const waitingStage =
@@ -134,7 +142,8 @@ export function buildWorkflowApprovalEvidence(rawJob, familyEntries, fallbackWor
     rawJob,
     previous,
     familyEntries,
-    fallbackWorkspace
+    fallbackWorkspace,
+    freshnessMemo
   );
   return {
     waiting_stage: waitingMeta,

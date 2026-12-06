@@ -421,8 +421,9 @@ function mountSettings(container, adapter, opts) {
 
   async function deleteWorkspaceRecord(traj) {
     if (!adapter || typeof adapter.deleteTrajectory !== 'function' || !traj || !traj.id) return;
+    const extrasList = Array.isArray(traj.extra_files) ? traj.extra_files : [];
     const includeExtras = Boolean(
-      traj.has_config || (Array.isArray(traj.extra_files) && traj.extra_files.length > 0)
+      extrasList.length > 0 || traj.has_config || (!traj.can_delete && traj.can_delete_with_extras)
     );
     try {
       const res = await adapter.deleteTrajectory({
@@ -665,7 +666,7 @@ function mountSettings(container, adapter, opts) {
     searchInput.type = 'search';
     searchInput.value = st.sessionSearch;
     searchInput.placeholder = tr.wbSearchPlaceholder;
-    searchInput.addEventListener('input', (ev) => {
+    bindImeInput(searchInput, (ev) => {
       st.sessionSearch = (ev && ev.target && ev.target.value) || '';
       render();
     });
@@ -791,16 +792,20 @@ function mountSettings(container, adapter, opts) {
         }
       }
       if (canSupportWsDel) {
+        // `can_delete_with_extras` is the explicit-confirm path (config.json / extra files).
         const wsCanDelete =
-          traj.can_delete !== undefined
-            ? Boolean(traj.can_delete)
-            : !traj.is_active && (traj.total || 0) === 0;
+          traj.can_delete_with_extras !== undefined
+            ? Boolean(traj.can_delete_with_extras)
+            : traj.can_delete !== undefined
+              ? Boolean(traj.can_delete)
+              : !traj.is_active && (traj.total || 0) === 0;
         const wsKey = `ws:${traj.id}`;
         const wsConfirm = st.deleteConfirmKey === wsKey;
         const extrasList = Array.isArray(traj.extra_files) ? traj.extra_files : [];
+        const extrasLabel = extrasList.length ? extrasList : traj.has_config ? ['config.json'] : [];
         const confirmLabel =
-          extrasList.length > 0
-            ? tr.setWsDeleteConfirmExtras(extrasList.slice(0, 2).join(', '))
+          extrasLabel.length > 0
+            ? tr.setWsDeleteConfirmExtras(extrasLabel.slice(0, 2).join(', '))
             : tr.setWsDeleteConfirm;
         const delWsBtn = el(
           'button',

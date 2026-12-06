@@ -66,15 +66,16 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
     const seen = new Set();
     while (rootJob && !seen.has(rootJob.id)) {
       seen.add(rootJob.id);
-      const prevId = rootJob.continued_from || rootJob.restarted_from;
+      const prevId = rootJob.continued_from || rootJob.restarted_from || rootJob.handed_off_from;
       if (prevId && byId.has(prevId)) {
         rootJob = byId.get(prevId);
+        if (rootJob.thread_id) break;
         continue;
       }
       break;
     }
-    const tKey = job.thread_id
-      ? `tid:${job.thread_id}`
+    const tKey = rootJob.thread_id
+      ? `tid:${rootJob.thread_id}`
       : rootJob.conversation_id && rootJob.target
         ? `conv:${rootJob.target}:${rootJob.conversation_id}`
         : `job:${rootJob.id}`;
@@ -93,9 +94,12 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
       turns.sort((a, b) => String(a.started_at || '').localeCompare(String(b.started_at || '')));
       const head = turns[turns.length - 1];
       const anyRun = turns.some((j) => j.status === 'running' || j.status === 'queued');
-      const anyErr = turns.some(
-        (j) => j.status === 'error' || j.status === 'crashed' || j.status === 'attention'
-      );
+      const anyErr =
+        !anyRun &&
+        (head.status === 'error' ||
+          head.status === 'crashed' ||
+          head.status === 'attention' ||
+          head.workflow_phase === 'waiting_approval');
       const allArch = turns.every((j) => Boolean(j.archived_at));
       const waiting = Boolean(head.workflow_phase === 'waiting_approval');
       if (anyRun || waiting) runningCount += 1;

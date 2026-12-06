@@ -4,6 +4,7 @@ import {
   loadEffectiveConfig,
   patchGlobalConfig,
   setGlobalConfigValue,
+  workspaceTrajectoryDir,
 } from './config.mjs';
 import { resumeStagedFlowWorker } from './flow/staged-runner.mjs';
 import { buildRedactedMarkdownExport } from './export-markdown.mjs';
@@ -19,6 +20,7 @@ import {
   resolveTrajectoryWorkspaceById,
   runEnvironmentDoctor,
 } from './job-manage.mjs';
+import { repoRoot } from './job-store.mjs';
 import { discoverAllModelsAsync } from './model-catalog.mjs';
 import {
   cancelBoardJob,
@@ -83,21 +85,44 @@ function readEffectiveModelConfig(workspace) {
   }
 }
 
-export function resolveControlWorkspace({ workspace, trajectoryId, fallback = null } = {}) {
+export function resolveControlWorkspace({
+  workspace,
+  trajectoryId,
+  fallback = null,
+  action = null,
+} = {}) {
   const traj = typeof trajectoryId === 'string' ? trajectoryId.trim() : '';
   if (traj) {
-    const trajCwd = resolveTrajectoryWorkspaceById(traj);
-    if (!trajCwd) {
+    const trajDir = resolveTrajectoryDirById(traj);
+    if (!trajDir) {
       return {
         ok: false,
         existsEmpty: hasTrajectoryById(traj),
         error: 'Unknown or invalid trajectoryId.',
       };
     }
-    return { ok: true, workspace: trajCwd, trajectoryDir: resolveTrajectoryDirById(traj) };
+    // Legacy dirs can lack workspace_root; callers then operate on trajectoryDir directly.
+    const trajWorkspace = resolveTrajectoryWorkspaceById(traj, { includeJobCwd: true });
+    return {
+      ok: true,
+      workspace: trajWorkspace,
+      trajectoryDir: shouldIsolateTrajectory(trajWorkspace, trajDir, action) ? trajDir : null,
+    };
   }
   const ws = workspace || fallback || process.cwd();
   return { ok: true, workspace: ws, trajectoryDir: null };
+}
+
+// A live repo trajectory keeps repo-family resolution so sibling worktree jobs stay visible and
+// operable; only legacy/drifted dirs (or an explicit `trajectory:jobs` read) pin one directory.
+function shouldIsolateTrajectory(workspace, trajDir, action) {
+  if (action === 'trajectory:jobs') return true;
+  if (!workspace) return true;
+  try {
+    return workspaceTrajectoryDir(repoRoot(workspace)) !== trajDir;
+  } catch {
+    return true;
+  }
 }
 
 async function handleSettingsGet(workspace, payload) {
@@ -178,25 +203,27 @@ async function handleModels(workspace, payload) {
   };
 }
 
-async function handleDelete(workspace, payload) {
+async function handleDelete(workspace, payload, trajectoryDir) {
   const ids = Array.isArray(payload?.ids) ? payload.ids : payload?.id ? [payload.id] : [];
   const res = await deleteWorkspaceJobs(workspace, {
     ids,
     includeThread: Boolean(payload?.includeThread),
     includeFlowChildren: Boolean(payload?.includeFlowChildren),
     cancelRunning: Boolean(payload?.cancelRunning),
+    trajectoryDir,
   });
   const status = res.ok ? 200 : res.not_found?.length ? 404 : 400;
   return { ok: res.ok, status, body: res };
 }
 
-function handleArchive(workspace, payload) {
+function handleArchive(workspace, payload, trajectoryDir) {
   const ids = Array.isArray(payload?.ids) ? payload.ids : payload?.id ? [payload.id] : [];
   const res = archiveWorkspaceJobs(workspace, {
     ids,
     includeThread: payload?.includeThread !== false,
     includeFlowChildren: Boolean(payload?.includeFlowChildren),
     archived: payload?.archived !== false,
+    trajectoryDir,
   });
   return { ok: res.ok, status: res.ok ? 200 : 400, body: res };
 }
@@ -246,10 +273,10 @@ function handleJobLookupAction(workspace, payload, reader) {
   return { ok: result.ok, status: result.ok ? 200 : 404, body: result };
 }
 
-async function handleCancelAction({ workspace, payload, currentHost }) {
+async function handleCancelAction({ workspace, trajectoryDir, payload, currentHost }) {
   const id = extractJobId(payload);
   if (!id) return { ok: false, status: 400, body: { ok: false, error: 'Missing job id' } };
-  const res = await cancelBoardJob(workspace, id);
+  const res = await cancelBoardJob(workspace, id, { trajectoryDir });
   const status = currentHost === 'dsh' && !res.ok ? (res.status === null ? 404 : 400) : 200;
   return { ok: res.ok, status, body: res };
 }
@@ -304,18 +331,26 @@ function handleTrajectoryDelete({ workspace, payload }) {
 const CONTROL_ACTION_HANDLERS = {
   list: handleListAction,
   'trajectory:jobs': handleListAction,
-  detail: ({ workspace, payload }) =>
+  detail: ({ workspace, trajectoryDir, payload }) =>
     handleJobLookupAction(workspace, payload, (ws, id, p) =>
-      readBoardJobDetail(ws, id, { full: Boolean(p?.full) })
+      readBoardJobDetail(ws, id, { full: Boolean(p?.full), trajectoryDir })
     ),
-  diff: ({ workspace, payload }) => handleJobLookupAction(workspace, payload, readJobWorkspaceDiff),
-  'export-markdown': ({ workspace, payload }) =>
+  diff: ({ workspace, trajectoryDir, payload }) =>
+    handleJobLookupAction(workspace, payload, (ws, id) =>
+      readJobWorkspaceDiff(ws, id, { trajectoryDir })
+    ),
+  'export-markdown': ({ workspace, trajectoryDir, payload }) =>
     handleJobLookupAction(workspace, payload, (ws, id, p) =>
-      buildRedactedMarkdownExport(ws, id, { includeThread: p?.includeThread !== false })
+      buildRedactedMarkdownExport(ws, id, {
+        includeThread: p?.includeThread !== false,
+        trajectoryDir,
+      })
     ),
   cancel: handleCancelAction,
-  delete: ({ workspace, payload }) => handleDelete(workspace, payload),
-  archive: ({ workspace, payload }) => handleArchive(workspace, payload),
+  delete: ({ workspace, trajectoryDir, payload }) =>
+    handleDelete(workspace, payload, trajectoryDir),
+  archive: ({ workspace, trajectoryDir, payload }) =>
+    handleArchive(workspace, payload, trajectoryDir),
   continue: ({ workspace, payload }) => continueJobFromControl({ workspace, payload }),
   restart: ({ workspace, payload }) => restartJobFromControl({ workspace, payload }),
   handoff: handleHandoffAction,

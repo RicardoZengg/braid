@@ -406,6 +406,26 @@ function createInspectorController(container, opts) {
   container.textContent = '';
   container.appendChild(root);
 
+  let renderDeferred = false;
+
+  function hasActiveInput() {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (!active || !root.contains(active)) return false;
+    const tag = String(active.tagName || '').toLowerCase();
+    return tag === 'input' || tag === 'textarea' || active.isContentEditable === true;
+  }
+
+  // Rebuilding the stage wipes focus, selection and open <details>. While the user types in the
+  // inspector, keep the DOM alive and flush the pending rebuild once focus leaves.
+  root.addEventListener('focusout', () => {
+    if (!renderDeferred) return;
+    setTimeout(() => {
+      if (st.destroyed || renderDeferred === false || hasActiveInput()) return;
+      renderDeferred = false;
+      renderNow();
+    }, 0);
+  });
+
   const t = () => I18N[getLang()] || I18N.en;
 
   function clearDelTimer() {
@@ -457,7 +477,7 @@ function createInspectorController(container, opts) {
     } finally {
       st.detailLoading = false;
       st.fullLoading = false;
-      if (!st.destroyed) render();
+      if (!st.destroyed) render({ deferIfTyping: true });
     }
   }
 
@@ -480,7 +500,7 @@ function createInspectorController(container, opts) {
       st.diff = { ok: false, error: (err && err.message) || 'Diff error' };
     } finally {
       st.diffLoading = false;
-      if (!st.destroyed) render();
+      if (!st.destroyed) render({ deferIfTyping: true });
     }
   }
 
@@ -1377,7 +1397,7 @@ function createInspectorController(container, opts) {
         const sHead = el('div', 'braid-wf-stage-head');
         sHead.appendChild(el('strong', '', stage.title || stage.key));
         sHead.appendChild(el('span', 'braid-pill-tag braid-mono', stage.phase || 'pending'));
-        if (stage.require_approval) {
+        if (stage.requires_approval || stage.require_approval) {
           sHead.appendChild(
             el('span', 'braid-pill-tag', stage.approved_at ? '✓ approved' : '⏸ approval gate')
           );
@@ -1528,15 +1548,29 @@ function createInspectorController(container, opts) {
       wtBtn.type = 'button';
       wtBtn.setAttribute('data-action', 'cleanup-worktree');
       wtBtn.addEventListener('click', async () => {
-        const res = await adapter.cleanupWorktree({
-          path: st.job.worktree_path,
-          trajectoryId: trajectoryId || undefined,
-        });
-        if (res && res.ok) {
-          showBraidToast(tr.wtCleanedToast, 'ok');
-          if (typeof onChanged === 'function') onChanged();
-        } else {
-          showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+        const cleanup = (force) =>
+          adapter.cleanupWorktree({
+            path: st.job.worktree_path,
+            trajectoryId: trajectoryId || undefined,
+            force: Boolean(force),
+          });
+        try {
+          let res = await cleanup(false);
+          if (res && !res.ok && res.dirty) {
+            const count = res.dirty_count || 0;
+            const confirmFn =
+              typeof globalThis.confirm === 'function' ? globalThis.confirm.bind(globalThis) : null;
+            if (!confirmFn || !confirmFn(tr.wtForceConfirm(count))) return;
+            res = await cleanup(true);
+          }
+          if (res && res.ok) {
+            showBraidToast(tr.wtCleanedToast, 'ok');
+            if (typeof onChanged === 'function') onChanged();
+          } else {
+            showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+          }
+        } catch (err) {
+          showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
         }
       });
       card.appendChild(wtBtn);
@@ -1597,7 +1631,19 @@ function createInspectorController(container, opts) {
     return aside;
   }
 
-  function render() {
+  function render(opts) {
+    if (st.destroyed) return;
+    // Only background refreshes may defer: user-initiated renders must land immediately or the
+    // diff filter / Ctrl+Enter follow-up would keep showing stale state while focused.
+    if (opts && opts.deferIfTyping && hasActiveInput()) {
+      renderDeferred = true;
+      return;
+    }
+    renderDeferred = false;
+    renderNow();
+  }
+
+  function renderNow() {
     if (st.destroyed) return;
     const prevScroll = mainScrollEl ? mainScrollEl.scrollTop : 0;
     const tr = t();
@@ -1823,10 +1869,11 @@ function createInspectorController(container, opts) {
     if (prevScroll > 0) main.scrollTop = prevScroll;
   }
 
+  const visibilityMonitor = createVisibilityMonitor(container, onInspectorVis);
+
   function isDocVisible() {
     if (st.destroyed) return false;
-    if (typeof document !== 'undefined' && document.hidden === true) return false;
-    return true;
+    return visibilityMonitor.isVisible();
   }
 
   // While a job runs, re-fetch detail so the events.jsonl timeline streams in live. Pause
@@ -1839,6 +1886,8 @@ function createInspectorController(container, opts) {
     st.liveTimer = setTimeout(() => {
       st.liveTimer = null;
       if (!isDocVisible() || !st.job) return;
+      // ensureDetail skips on an unchanged stamp; clear it so the poll really re-fetches.
+      st.detailStamp = '';
       void ensureDetail(false, true).finally(() => startLivePoll());
     }, LIVE_DETAIL_POLL_MS);
   }
@@ -1854,9 +1903,9 @@ function createInspectorController(container, opts) {
     }
   }
 
-  function onInspectorVis() {
+  function onInspectorVis(visible) {
     if (st.destroyed) return;
-    if (!isDocVisible()) {
+    if (visible === false) {
       stopLivePoll();
     } else if (st.job) {
       const status = String(st.job.status || '');
@@ -1865,10 +1914,6 @@ function createInspectorController(container, opts) {
         void ensureDetail(false, true).finally(() => startLivePoll());
       }
     }
-  }
-
-  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-    document.addEventListener('visibilitychange', onInspectorVis);
   }
 
   function hydrateJobDraft(jobId) {
@@ -1949,10 +1994,12 @@ function createInspectorController(container, opts) {
         st.liveOpenKeys.clear();
         hydrateJobDraft(nextId);
       }
-      render();
+      // Board refreshes re-send the same job every few hundred ms; only rebuild when it changed.
+      const changed = prevId !== nextId || nextStamp !== prevStamp;
+      if (changed || initialTab) render({ deferIfTyping: prevId === nextId });
       if (st.job) {
         const silent = prevId === nextId && Boolean(st.detail);
-        if (prevId !== nextId || nextStamp !== prevStamp || !st.detail) {
+        if (changed || !st.detail) {
           void ensureDetail(false, silent);
           if (st.activeTab === 'diff') void ensureDiff(prevId === nextId && Boolean(st.diff));
         }
@@ -1963,8 +2010,11 @@ function createInspectorController(container, opts) {
     },
     notifyBoardEvent(payload) {
       if (!isDocVisible() || !st.job) return;
+      const ids = Array.isArray(payload && payload.jobIds) ? payload.jobIds : [];
       const evJobId = payload && typeof payload.jobId === 'string' ? payload.jobId : '';
-      if (evJobId && evJobId !== st.job.id && st.job.target !== 'flow') return;
+      if (ids.length > 0) {
+        if (st.job.target !== 'flow' && !ids.includes(st.job.id)) return;
+      } else if (evJobId && evJobId !== st.job.id && st.job.target !== 'flow') return;
       scheduleThrottledSseDetailRefresh();
     },
     refresh() {
@@ -1975,7 +2025,7 @@ function createInspectorController(container, opts) {
         void ensureDetail(false, true);
         if (st.activeTab === 'diff') void ensureDiff(true);
       }
-      render();
+      render({ deferIfTyping: true });
     },
     closeAside() {
       if (st.asideOpen) {
@@ -1988,9 +2038,7 @@ function createInspectorController(container, opts) {
       st.destroyed = true;
       stopLivePoll();
       clearDelTimer();
-      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-        document.removeEventListener('visibilitychange', onInspectorVis);
-      }
+      visibilityMonitor.destroy();
       container.textContent = '';
     },
   };

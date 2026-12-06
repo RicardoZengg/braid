@@ -126,6 +126,27 @@ test('doctor --fix --dry-run previews three fixes without changing disk content'
   });
 });
 
+test('BUG-20 doctor --fix clears a dead lock before deleting its empty trajectory', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    makeFixture(repo, home);
+    const otherRepo = path.join(home, 'other-repo');
+    fs.mkdirSync(otherRepo, { recursive: true });
+    const locked = path.join(home, 'trajectories', 'empty-locked');
+    fs.mkdirSync(locked, { recursive: true });
+    fs.writeFileSync(
+      path.join(locked, 'state.json'),
+      JSON.stringify({ workspace_root: otherRepo, jobs: [], sessions: {} })
+    );
+    const lockDir = path.join(locked, 'state.lock');
+    fs.mkdirSync(lockDir);
+    fs.writeFileSync(path.join(lockDir, `owner-999999-${process.pid}`), '');
+
+    const report = JSON.parse(runDoctor(repo, home, { fix: true, json: true })).fixes;
+    assert.equal(fs.existsSync(locked), false);
+    assert.ok(report.stale_locks.removed.some((entry) => entry.includes('empty-locked')));
+  });
+});
+
 test('doctor --fix preserves live entries and data requiring manual action', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
     const fixture = makeFixture(repo, home);

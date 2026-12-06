@@ -151,28 +151,36 @@ function fixDeadRepoIndexes(dryRun) {
   return report;
 }
 
-function fixCurrentStateLock(root, dryRun) {
+function fixStaleStateLocks(root, dryRun) {
   const report = { matched: [], removed: [] };
-  const dir = workspaceTrajectoryDir(root);
-  const safe = resolveSafeTrajectoryDir(path.basename(dir));
-  if (!safe.ok) return report;
-  const lock = inspectStaleStateLock(safe.trajDir);
-  if (!lock.present || !lock.stale || !(lock.owner_pid > 1) || pidAlive(lock.owner_pid)) {
-    return report;
-  }
-  const lockPath = path.join(safe.trajDir, 'state.lock');
-  try {
-    const owners = fs.readdirSync(lockPath);
-    const [owner] = owners;
-    if (owners.length !== 1 || !owner.startsWith(`owner-${lock.owner_pid}-`)) return report;
-    if (!fs.lstatSync(path.join(lockPath, owner)).isFile()) return report;
-    report.matched.push({ path: lockPath, owner_pid: lock.owner_pid });
-    if (!dryRun) {
-      fs.unlinkSync(path.join(lockPath, owner));
-      fs.rmdirSync(lockPath);
-      report.removed.push(lockPath);
+  const candidates = new Set([path.basename(workspaceTrajectoryDir(root))]);
+  const dir = trajectoriesRootDir();
+  if (fs.existsSync(dir)) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) candidates.add(entry.name);
     }
-  } catch {}
+  }
+  for (const id of candidates) {
+    const safe = resolveSafeTrajectoryDir(id);
+    if (!safe.ok) continue;
+    const lock = inspectStaleStateLock(safe.trajDir);
+    if (!lock.present || !lock.stale || !(lock.owner_pid > 1) || pidAlive(lock.owner_pid)) {
+      continue;
+    }
+    const lockPath = path.join(safe.trajDir, 'state.lock');
+    try {
+      const owners = fs.readdirSync(lockPath);
+      const [owner] = owners;
+      if (owners.length !== 1 || !owner.startsWith(`owner-${lock.owner_pid}-`)) continue;
+      if (!fs.lstatSync(path.join(lockPath, owner)).isFile()) continue;
+      report.matched.push({ path: lockPath, owner_pid: lock.owner_pid });
+      if (!dryRun) {
+        fs.unlinkSync(path.join(lockPath, owner));
+        fs.rmdirSync(lockPath);
+        report.removed.push(lockPath);
+      }
+    } catch {}
+  }
   return report;
 }
 
@@ -223,9 +231,11 @@ function fixEmptyTrajectories(root, dryRun) {
 
 export function applyDoctorFixes(workspaceRoot = process.cwd(), { dryRun = false } = {}) {
   const root = repoRoot(workspaceRoot);
-  const deadRepoIndexes = fixDeadRepoIndexes(Boolean(dryRun));
+  // Order matters: dead locks first (they block empty-trajectory deletion), then the
+  // trajectories, then repo-index entries that point at the deleted dirs.
+  const staleLocks = fixStaleStateLocks(root, Boolean(dryRun));
   const emptyTrajectories = fixEmptyTrajectories(root, Boolean(dryRun));
-  const staleLocks = fixCurrentStateLock(root, Boolean(dryRun));
+  const deadRepoIndexes = fixDeadRepoIndexes(Boolean(dryRun));
   return {
     ok: true,
     dry_run: Boolean(dryRun),

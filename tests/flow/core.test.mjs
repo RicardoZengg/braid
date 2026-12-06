@@ -325,7 +325,8 @@ test('braid_flow MCP tool lists flows and passes prompt cleanly to flow runner',
 test('skill-template renders 4 primitives, Core Flow Principles, and Session example', () => {
   const agySkill = renderAgyFlowSkill();
   const codexSkill = renderCodexFlowSkill();
-  const expectedImport = /import \{ agent, synthesize, orchestrate, refine \} from 'braid\/flow'/;
+  const expectedImport =
+    /import \{ agent, synthesize, orchestrate, refine \} from '@ricardozengg\/braid\/flow'/;
   for (const text of [agySkill, codexSkill]) {
     assert.match(text, expectedImport);
     assert.doesNotMatch(text, /minQuorum/);

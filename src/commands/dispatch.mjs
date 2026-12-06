@@ -17,7 +17,13 @@ import {
   validatePermissionsFlags,
   validateSendTimeout,
 } from '../cli-args.mjs';
-import { liveJobStatus, loadState, repoRoot, resolveJob } from '../job-store.mjs';
+import {
+  jobLaunchContinuity,
+  liveJobStatus,
+  loadState,
+  repoRoot,
+  resolveJob,
+} from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { createManagedWorktree } from '../worktree.mjs';
 import { processTable, stopExecution } from '../process-tree.mjs';
@@ -418,10 +424,11 @@ export async function cmdContinue(opts) {
     explicitConfigPath: opts.config,
   });
   maybeEmitUpdateNotice(config);
+  const readonly = opts.readonly !== undefined ? Boolean(opts.readonly) : Boolean(prev.readonly);
   const record = launchDetachedJob({
     target: prev.target,
     prompt,
-    readonly: opts.readonly !== undefined ? Boolean(opts.readonly) : Boolean(prev.readonly),
+    readonly,
     permissions: pickExplicitPermission(opts, prev.permissions || null),
     explicitConfigPath: opts.config,
     raw: opts.raw !== undefined ? Boolean(opts.raw) : Boolean(prev.raw),
@@ -432,6 +439,7 @@ export async function cmdContinue(opts) {
     conversationId: prev.conversation_id,
     continuedFrom: prev.id,
     cwd: targetCwd,
+    ...jobLaunchContinuity(prev, { readonly }),
     callerHost: opts.callerHost || null,
     callerSessionId: opts.callerSession || null,
     callerSessionTitle: opts.callerTitle || null,
@@ -500,10 +508,11 @@ export async function cmdRestart(opts) {
   const spec = JSON.parse(fs.readFileSync(prev.spec_file, 'utf8'));
   const targetCwd = resolveExistingJobCwd(prev, jobRoot, spec.cwd);
   const timeout = validateSendTimeout(opts.timeout || spec.timeout);
+  const readonly = Boolean(spec.readonly);
   const record = launchDetachedJob({
     target: spec.target,
     prompt: spec.prompt,
-    readonly: spec.readonly,
+    readonly,
     permissions: pickExplicitPermission(opts, spec.permissions || null),
     explicitConfigPath: opts.config,
     raw: spec.raw,
@@ -513,6 +522,7 @@ export async function cmdRestart(opts) {
     timeout,
     restartedFrom: prev.id,
     cwd: targetCwd,
+    ...jobLaunchContinuity(spec, { readonly }),
   });
   if (opts.wait) {
     return waitForLaunchedJob(record, {

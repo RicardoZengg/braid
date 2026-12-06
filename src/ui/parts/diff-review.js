@@ -280,16 +280,17 @@ function renderInteractiveDiffTab({
   pathInp.value = st.diffFilterQuery || '';
   pathInp.placeholder = tr.diffFilterPlaceholder;
   pathInp.setAttribute('data-diff-filter', 'path');
-  pathInp.addEventListener('input', (ev) => {
+  bindImeInput(pathInp, (ev) => {
     st.diffFilterQuery = (ev && ev.target && ev.target.value) || '';
+    const selStart = pathInp.selectionStart;
+    const selEnd = pathInp.selectionEnd;
     render();
     const liveHost = root || wrap.parentNode;
     const nextInp = liveHost && liveHost.querySelector('[data-diff-filter="path"]');
     if (nextInp && typeof nextInp.focus === 'function') {
       nextInp.focus();
-      if (typeof nextInp.setSelectionRange === 'function') {
-        const len = nextInp.value.length;
-        nextInp.setSelectionRange(len, len);
+      if (typeof nextInp.setSelectionRange === 'function' && typeof selStart === 'number') {
+        nextInp.setSelectionRange(selStart, typeof selEnd === 'number' ? selEnd : selStart);
       }
     }
   });
@@ -486,8 +487,7 @@ function renderInteractiveDiffTab({
           if (!st.destroyed) render();
         }
       } else {
-        const escaped = prompt.replace(/"/g, '\\"');
-        emitCmd(`braid continue --id ${st.job.id} --prompt "${escaped}"`);
+        emitCmd(`braid continue --id ${st.job.id} --prompt "${shellQuotePrompt(prompt)}"`);
       }
     });
     acts.appendChild(clearBtn);

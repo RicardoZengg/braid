@@ -5,10 +5,12 @@ import { enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
 import {
   cancelFlowDescendants,
   cancelJobTree,
+  cancelTrajectoryJobTree,
   hasRunningDescendants,
 } from './commands/lifecycle.mjs';
 import { diagnosticPacket, readTail } from './job-diagnostics.mjs';
 import { buildWorkflowApprovalEvidence } from './flow/approval-evidence.mjs';
+import { readFlowTraceSummary } from './flow/trace.mjs';
 import { readJobEventTimeline } from './job-events-stream.mjs';
 import { extractSessionRefsFromJobs, resolveHostSessions } from './host-sessions.mjs';
 import { liveJobStatus, loadState, loadTrajectoryJobs, pidAlive, repoRoot } from './job-store.mjs';
@@ -308,14 +310,19 @@ function compareBoardJobs(a, b) {
 function collectFamilyJobs(workspace) {
   const seen = new Set();
   const entries = [];
+  let primaryDir = null;
   for (const entry of resolveFamilyTrajectories(workspace)) {
+    if (entry.is_primary && !primaryDir) primaryDir = entry.trajectory_dir;
     for (const job of loadTrajectoryJobs(entry.trajectory_dir)) {
       if (!job?.id || seen.has(job.id)) continue;
       seen.add(job.id);
       entries.push({ job, entry });
     }
   }
-  return entries;
+  // A primary dir without state.json (worktree-only or brand-new repo) must never be pinned.
+  const dirs = [primaryDir, ...entries.map((item) => item.entry.trajectory_dir)];
+  primaryDir = dirs.find((dir) => dir && fs.existsSync(path.join(dir, 'state.json'))) || null;
+  return { entries, primaryDir };
 }
 
 function readWorkspaceEnabledAgents(workspace) {
@@ -326,17 +333,44 @@ function readWorkspaceEnabledAgents(workspace) {
   }
 }
 
+function collectTrajectoryEntries(trajectoryDir, workspace) {
+  return loadTrajectoryJobs(trajectoryDir)
+    .filter((job) => job?.id)
+    .map((job) => ({
+      job,
+      entry: {
+        workspace_root: job.cwd || workspace || trajectoryDir,
+        trajectory_dir: trajectoryDir,
+        is_primary: true,
+        worktree_name: null,
+      },
+    }));
+}
+
+// Legacy trajectories may have no workspace_root: never fall back to the daemon's cwd.
+function resolveBoardRoot(workspaceInput, trajectoryDir) {
+  const explicit = String(workspaceInput || '').trim();
+  if (!trajectoryDir || explicit) return resolveBoardWorkspace(workspaceInput);
+  return loadTrajectoryJobs(trajectoryDir).find((job) => job?.cwd)?.cwd || '';
+}
+
 export function listWorkspaceBoard(
   workspaceInput,
   { callerSessionId = null, currentHost = null, trajectoryDir = null, liveTitles = {} } = {}
 ) {
-  const workspace = resolveBoardWorkspace(workspaceInput);
+  const workspace = resolveBoardRoot(workspaceInput, trajectoryDir);
   const normalizedCaller =
     typeof callerSessionId === 'string' && callerSessionId.trim() ? callerSessionId.trim() : null;
-  const familyEntries = trajectoryDir
-    ? loadTrajectoryJobs(trajectoryDir)
-        .filter((j) => j && j.id)
-        .map((job) => ({ job, entry: { workspace_root: job.cwd || workspace, is_primary: true } }))
+  const { entries: familyEntries, primaryDir } = trajectoryDir
+    ? {
+        entries: loadTrajectoryJobs(trajectoryDir)
+          .filter((j) => j && j.id)
+          .map((job) => ({
+            job,
+            entry: { workspace_root: job.cwd || workspace, is_primary: true },
+          })),
+        primaryDir: trajectoryDir,
+      }
     : collectFamilyJobs(workspace);
   const rawJobs = familyEntries.map((item) => item.job);
   const threadSizes = buildThreadSizeIndex(rawJobs);
@@ -361,6 +395,8 @@ export function listWorkspaceBoard(
   });
   return {
     workspace,
+    // Pins sessionless workbench mutations to the workspace this list was rendered for.
+    trajectory_id: primaryDir ? path.basename(primaryDir) : null,
     project: deriveProjectKey(workspace),
     caller_session_id: normalizedCaller,
     enabled_agents: readWorkspaceEnabledAgents(workspace),
@@ -386,43 +422,6 @@ function sanitizeProgressDetail(progress) {
     activities: allActs.slice(-DETAIL_ACTIVITIES_MAX),
     latest_text: latest ? excerpt(latest, 2048, true).text : '',
     warnings: Array.isArray(progress.warnings) ? progress.warnings.slice(0, 5) : [],
-  };
-}
-
-function readFlowTraceSummary(rawJob) {
-  if (!rawJob || rawJob.target !== 'flow') return null;
-  const baseFile = rawJob.result_file || rawJob.spec_file || rawJob.log_file;
-  if (!baseFile) return null;
-  const tracePath = path.join(path.dirname(baseFile), `${rawJob.id}.trace.json`);
-  const data = readJsonSafe(tracePath);
-  if (!data || !Array.isArray(data.steps) || data.steps.length === 0) return null;
-  const originMs = Date.parse(data.startedAt || rawJob.started_at || '') || 0;
-  let maxEndMs = Date.parse(data.finishedAt || rawJob.finished_at || '') || originMs;
-  const steps = data.steps.slice(0, 60).map((s) => {
-    const startMs = Date.parse(s.startedAt || '') || originMs;
-    const endMs = Date.parse(s.finishedAt || '') || startMs;
-    if (endMs > maxEndMs) maxEndMs = endMs;
-    const durMs = Number.isFinite(s.durationMs) ? s.durationMs : Math.max(0, endMs - startMs);
-    return {
-      stage: s.stage || s.kind || 'step',
-      role: s.role || null,
-      target: s.target || null,
-      model: s.model || null,
-      status: s.status || 'done',
-      job_id: s.jobId || null,
-      offset_ms: originMs > 0 ? Math.max(0, startMs - originMs) : 0,
-      duration_ms: Math.max(0, durMs),
-    };
-  });
-  const totalMs = Math.max(
-    1,
-    maxEndMs - originMs,
-    ...steps.map((s) => s.offset_ms + s.duration_ms)
-  );
-  return {
-    flow_name: data.flowName || rawJob.model || 'flow',
-    total_ms: totalMs,
-    steps,
   };
 }
 
@@ -483,11 +482,17 @@ function buildHandedOffFromMeta(rawJob, allRawJobs) {
   };
 }
 
-export function readBoardJobDetail(workspaceInput, jobId, { full = false } = {}) {
-  const workspace = resolveBoardWorkspace(workspaceInput);
+export function readBoardJobDetail(
+  workspaceInput,
+  jobId,
+  { full = false, trajectoryDir = null } = {}
+) {
+  const workspace = resolveBoardRoot(workspaceInput, trajectoryDir);
   const targetId = typeof jobId === 'string' ? jobId.trim() : '';
   if (!targetId) return { ok: false, workspace, job_id: null, error: 'Job ID is required.' };
-  const familyEntries = collectFamilyJobs(workspace);
+  const { entries: familyEntries } = trajectoryDir
+    ? { entries: collectTrajectoryEntries(trajectoryDir, workspace) }
+    : collectFamilyJobs(workspace);
   const found = familyEntries.find((item) => item.job.id === targetId);
   if (!found) {
     return {
@@ -515,13 +520,21 @@ export function readBoardJobDetail(workspaceInput, jobId, { full = false } = {})
   const enrichedRaw = { ...rawJob, finished_at: item.finished_at, reason: item.reason };
   const threadIds = collectThreadJobIds(allRawJobs, rawJob);
   const handedOffFromMeta = buildHandedOffFromMeta(rawJob, allRawJobs);
-  const approvalEvidence = buildWorkflowApprovalEvidence(rawJob, familyEntries, workspace);
+  // One workspace snapshot per detail build: every freshness probe reuses it.
+  const freshnessMemo = new Map();
+  const approvalEvidence = buildWorkflowApprovalEvidence(
+    rawJob,
+    familyEntries,
+    workspace,
+    freshnessMemo
+  );
   const verifyExtra = rawJob.verification
     ? {
         verification: rawJob.verification,
         verification_freshness: computeVerificationFreshness(
           rawJob.verification,
-          rawJob.cwd || workspace
+          rawJob.cwd || workspace,
+          freshnessMemo
         ),
       }
     : {};
@@ -606,11 +619,12 @@ function tryCancelJobTree(targetId, targetWorkspace) {
 export async function cancelBoardJob(
   workspaceInput,
   jobId,
-  { waitMs = DEFAULT_CANCEL_GRACE_MS } = {}
+  { waitMs = DEFAULT_CANCEL_GRACE_MS, trajectoryDir = null } = {}
 ) {
-  const workspace = resolveBoardWorkspace(workspaceInput);
   const targetId = typeof jobId === 'string' ? jobId.trim() : '';
   if (!targetId) return cancelFail(null, null, 'Job ID is required.');
+  if (trajectoryDir) return cancelTrajectoryJobTree(trajectoryDir, targetId, { waitMs });
+  const workspace = resolveBoardWorkspace(workspaceInput);
   const targetWorkspace = findJobInFamily(workspace, targetId)?.entry?.workspace_root || workspace;
   const req = tryCancelJobTree(targetId, targetWorkspace);
   if (!req.ok) return cancelFail(targetId, req.status || null, req.error || 'Unable to cancel.');

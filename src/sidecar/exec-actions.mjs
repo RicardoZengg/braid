@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
 import { loadEffectiveConfig } from '../config.mjs';
-import { liveJobStatus, lookupJob, repoRoot } from '../job-store.mjs';
+import { jobLaunchContinuity, liveJobStatus, lookupJob, repoRoot } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { resolveBoardWorkspace } from '../sidebar-state.mjs';
 
@@ -72,10 +72,12 @@ export function continueJobFromControl({ workspace, payload = {} } = {}) {
   if (!cwdRes.ok) return failAction(400, cwdRes.error);
   try {
     const timeout = resolveTimeoutWithDefault(payload.timeout, prev.timeout, found.root);
+    const readonly =
+      payload.readonly !== undefined ? Boolean(payload.readonly) : Boolean(prev.readonly);
     const record = launchDetachedJob({
       target: prev.target,
       prompt,
-      readonly: payload.readonly !== undefined ? Boolean(payload.readonly) : Boolean(prev.readonly),
+      readonly,
       permissions: prev.permissions || null,
       raw: Boolean(prev.raw),
       model: payload.model || undefined,
@@ -85,6 +87,7 @@ export function continueJobFromControl({ workspace, payload = {} } = {}) {
       conversationId: prev.conversation_id,
       continuedFrom: prev.id,
       cwd: cwdRes.cwd,
+      ...jobLaunchContinuity(prev, { readonly }),
     });
     return {
       ok: true,
@@ -115,10 +118,11 @@ export function restartJobFromControl({ workspace, payload = {} } = {}) {
     const cwdRes = resolveRunnableCwd(prev, found.root, spec.cwd);
     if (!cwdRes.ok) return failAction(400, cwdRes.error);
     const timeout = resolveTimeoutWithDefault(payload.timeout, spec.timeout, found.root);
+    const readonly = Boolean(spec.readonly);
     const record = launchDetachedJob({
       target: spec.target,
       prompt: spec.prompt,
-      readonly: Boolean(spec.readonly),
+      readonly,
       permissions: spec.permissions || null,
       raw: Boolean(spec.raw),
       model: payload.model || undefined,
@@ -127,6 +131,7 @@ export function restartJobFromControl({ workspace, payload = {} } = {}) {
       timeout,
       restartedFrom: prev.id,
       cwd: cwdRes.cwd,
+      ...jobLaunchContinuity(spec, { readonly }),
     });
     return {
       ok: true,

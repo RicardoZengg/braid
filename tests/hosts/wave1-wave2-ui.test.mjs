@@ -351,7 +351,7 @@ function seedApprovalAndHandoffRepo(repo) {
         flow_id: 'flow-wf-1',
         flow_stage: 'plan',
         flow_role: 'architect',
-        workspace_delta: [{ path: 'src/foo.mjs', status: 'M' }],
+        workspace_delta: ['M  src/foo.mjs'],
         verification: { ok: true, exit_code: 0, command: 'npm test', duration_ms: 420 },
         started_at: '2026-12-06T02:00:00Z',
         finished_at: '2026-12-06T02:01:00Z',
@@ -369,7 +369,7 @@ function seedApprovalAndHandoffRepo(repo) {
           waiting_stage: 'fix',
           stages: [
             { key: 'plan', title: 'Plan & Diagnose', phase: 'done' },
-            { key: 'fix', title: 'Apply Fix', phase: 'waiting_approval', require_approval: true },
+            { key: 'fix', title: 'Apply Fix', phase: 'waiting_approval', requires_approval: true },
           ],
           tasks: {
             'plan/architect': { phase: 'done', job_id: 'codex-plan', target: 'codex' },
@@ -514,9 +514,11 @@ test('SSE status slows polling, hidden tab pauses, and jobId filters refreshes',
     // Hidden document must pause all polling and suppress SSE-driven refreshes
     doc.hidden = true;
     doc.emit('visibilitychange');
-    assert.equal(timeouts.size, 0);
+    const graceTimers = [...timeouts.values()].filter((t) => t.ms === 2000 && !t.interval);
+    assert.equal(graceTimers.length, 1);
+    assert.equal([...timeouts.values()].filter((t) => t.ms !== 2000).length, 0);
     emitSse({ type: 'board_changed', jobId: 'codex-live-1' });
-    assert.equal(timeouts.size, 0);
+    assert.equal([...timeouts.values()].filter((t) => t.ms !== 2000).length, 0);
     assert.equal(detailCalls, initialCalls);
 
     wb.destroy();

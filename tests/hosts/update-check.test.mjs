@@ -169,6 +169,53 @@ test('checkForUpdate uses HTTP server, respects TTL cache, and handles opt-out',
   }
 });
 
+test('BUG-20 offline outranks a cached failure and failures back off', async () => {
+  const { base, home } = makeTempEnv();
+  const cachePath = path.join(home, 'update-check.json');
+  const staleError = {
+    checkedAt: new Date(Date.now() - 30 * 60 * 1000).toISOString(),
+    latestVersion: null,
+    error: 'timed out after 800ms',
+  };
+  fs.writeFileSync(cachePath, JSON.stringify(staleError));
+  try {
+    const offline = await checkForUpdate({
+      cachePath,
+      offline: true,
+      url: 'https://example.invalid/latest',
+    });
+    assert.equal(offline.skipped, true);
+    assert.equal(offline.reason, 'offline');
+    assert.ok(!offline.error, 'offline must not surface the previous network error');
+
+    let hits = 0;
+    const failing = async () => {
+      hits += 1;
+      throw new Error('network down');
+    };
+    const first = await checkForUpdate({
+      cachePath,
+      url: 'https://example.invalid/latest',
+      fetchImpl: failing,
+    });
+    assert.equal(hits, 1);
+    assert.equal(first.ok, false);
+    assert.match(first.error, /network down/u);
+
+    // A fresh failure keeps the short backoff: no second network attempt.
+    const second = await checkForUpdate({
+      cachePath,
+      url: 'https://example.invalid/latest',
+      fetchImpl: failing,
+    });
+    assert.equal(hits, 1);
+    assert.equal(second.cached, true);
+    assert.match(second.error, /network down/u);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 function runBraidAsync(args, { cwd, env }) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [BRAID_BIN, ...args], { cwd, env });

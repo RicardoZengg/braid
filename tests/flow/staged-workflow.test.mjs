@@ -277,9 +277,9 @@ test('approval evidence bounds outputs, deduplicates files and reports verificat
         status: 'done',
         result_file: resultFile,
         workspace_delta: [
-          { path: 'src/fix.mjs' },
-          { path: 'src/fix.mjs' },
-          ...Array.from({ length: 16 }, (_, index) => ({ path: `file-${index}.mjs` })),
+          'M  src/fix.mjs',
+          'M  src/fix.mjs',
+          ...Array.from({ length: 16 }, (_, index) => `M  file-${index}.mjs`),
         ],
         verification: { ok: false, command: 'npm test' },
       });

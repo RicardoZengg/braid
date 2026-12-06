@@ -99,6 +99,7 @@ function createFakeSseClient() {
 test('sidecar SSE watches repo-family sibling worktree jobs and extracts jobId', async () => {
   await withTempWorkspaces(1, async ({ repos: [repo], home }) => {
     initGitCommit(repo);
+    fs.mkdirSync(path.join(workspaceTrajectoryDir(repo), 'jobs'), { recursive: true });
     const sibling = addSiblingWorktree(repo, home);
     const siblingJobs = path.join(workspaceTrajectoryDir(sibling), 'jobs');
     fs.mkdirSync(siblingJobs, { recursive: true });
@@ -125,9 +126,89 @@ test('sidecar SSE watches repo-family sibling worktree jobs and extracts jobId',
   });
 });
 
+test('sidecar SSE coalesces concurrent job writes into one frame with jobIds', async () => {
+  await withTempWorkspaces(1, async ({ repos: [repo] }) => {
+    initGitCommit(repo);
+    const jobs = path.join(workspaceTrajectoryDir(repo), 'jobs');
+    fs.mkdirSync(jobs, { recursive: true });
+
+    const hub = createSidecarSseHub({ heartbeatMs: 60_000, debounceMs: 60 });
+    const client = createFakeSseClient();
+    try {
+      hub.handleRequest(client.req, client.res, { workspace: repo });
+      await client.next();
+
+      fs.writeFileSync(path.join(jobs, 'agy-a1.events.jsonl'), '{}\n');
+      fs.writeFileSync(path.join(jobs, 'agy-b2.events.jsonl'), '{}\n');
+      const frame = await client.next(5000, (f) => Array.isArray(f.data?.jobIds));
+      assert.deepEqual([...frame.data.jobIds].sort(), ['agy-a1', 'agy-b2']);
+      assert.equal(frame.data.jobId, undefined, 'multi-job frames must not fake a single jobId');
+    } finally {
+      hub.close();
+    }
+  });
+});
+
+test('sidecar SSE flushes a continuous write stream within the max-wait cap', async () => {
+  await withTempWorkspaces(1, async ({ repos: [repo] }) => {
+    initGitCommit(repo);
+    const jobs = path.join(workspaceTrajectoryDir(repo), 'jobs');
+    fs.mkdirSync(jobs, { recursive: true });
+
+    const hub = createSidecarSseHub({ heartbeatMs: 60_000, debounceMs: 5000 });
+    const client = createFakeSseClient();
+    try {
+      hub.handleRequest(client.req, client.res, { workspace: repo });
+      await client.next();
+
+      const started = Date.now();
+      for (let i = 0; i < 15; i += 1) {
+        fs.writeFileSync(path.join(jobs, 'agy-hot.events.jsonl'), `${i}\n`);
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      const frame = await client.next(3000, (f) => f.data?.jobId === 'agy-hot');
+      assert.equal(frame.event, 'board_changed');
+      assert.ok(Date.now() - started < 1500, 'continuous writes must not starve the debounce');
+    } finally {
+      hub.close();
+    }
+  });
+});
+
+test('BUG-18 trajectory:delete broadcast only reaches the affected repo family', async () => {
+  await withTempWorkspaces(2, async ({ repos: [repoA, repoB] }) => {
+    initGitCommit(repoA);
+    initGitCommit(repoB);
+    const hub = createSidecarSseHub({ heartbeatMs: 60_000, debounceMs: 20 });
+    const clientA = createFakeSseClient();
+    const clientB = createFakeSseClient();
+    try {
+      hub.handleRequest(clientA.req, clientA.res, { workspace: repoA });
+      hub.handleRequest(clientB.req, clientB.res, { workspace: repoB });
+      await clientA.next();
+      await clientB.next();
+
+      const dirKeys = hub.resolveFamilyDirKeys(repoA);
+      assert.ok(dirKeys.length > 0, 'repo A must have family dir keys');
+      hub.notifyTrajectoriesChanged('trajectory:delete', { dirKeys });
+
+      const frame = await clientA.next(5000, (f) => f.data?.reason === 'trajectory:delete');
+      assert.equal(frame.event, 'board_changed');
+      await assert.rejects(
+        clientB.next(400),
+        /SSE frame timeout/u,
+        'repo B must not receive repo A trajectory changes'
+      );
+    } finally {
+      hub.close();
+    }
+  });
+});
+
 test('sidecar SSE picks up new sibling worktrees and reference-counts watchers', async () => {
   await withTempWorkspaces(1, async ({ repos: [repo], home }) => {
     initGitCommit(repo);
+    fs.mkdirSync(path.join(workspaceTrajectoryDir(repo), 'jobs'), { recursive: true });
     const hub = createSidecarSseHub({ heartbeatMs: 60_000, debounceMs: 20 });
     const first = createFakeSseClient();
     const second = createFakeSseClient();
@@ -187,10 +268,11 @@ test('sidecar SSE releaseDirWatcher closes dir and jobs handles immediately', as
   await withTempWorkspaces(1, async ({ repos: [repo] }) => {
     const hub = createSidecarSseHub({ heartbeatMs: 60_000, debounceMs: 20 });
     const client = createFakeSseClient();
+    const trajDir = workspaceTrajectoryDir(repo);
+    fs.mkdirSync(path.join(trajDir, 'jobs'), { recursive: true });
     try {
       hub.handleRequest(client.req, client.res, { workspace: repo });
       await client.next();
-      const trajDir = workspaceTrajectoryDir(repo);
       assert.equal(fs.existsSync(path.join(trajDir, 'jobs')), true);
       const before = hub.watcherCount();
       assert.ok(before >= 2);

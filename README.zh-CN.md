@@ -180,7 +180,7 @@ braid ui
 | **`staged(spec)`**              | 分段持久化  | 带断点续跑、崩溃恢复与人工审批门禁的多阶段流水线（`braid flow approve` / `braid flow resume`）。                         |
 
 ```js
-import { agent, synthesize, orchestrate, refine } from 'braid/flow';
+import { agent, synthesize, orchestrate, refine } from '@ricardozengg/braid/flow';
 import specPrompt from './spec.md';
 
 const architect = agent('agy/gemini-4-carbon', { effort: 'high', readonly: true });

@@ -332,3 +332,199 @@ test('BraidBoard openInspector modal closes cleanly on Escape', async () => {
     assert.ok(modal);
   });
 });
+
+test('BUG-07 board refreshes keep the focused follow-up input alive', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc, container, timeouts }) => {
+    const { adapter, jobs } = createWorkbenchFixture();
+    adapter.continueJob = async () => ({ ok: true, job_id: 'agy-p2-2' });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('[data-wb-nav="completed"]').click();
+    await flushMicrotasks();
+    container.querySelector('.braid-wb-card').click();
+    await flushMicrotasks();
+    const input = container.querySelector('.braid-followup-input');
+    assert.ok(input, 'done job with conversation_id renders the follow-up input');
+    doc.activeElement = input;
+    input.value = 'follow up on this';
+    input.emit('input');
+    const selected = jobs.find((job) => job.id === 'agy-p2-1');
+    for (let i = 0; i < 3; i += 1) {
+      const next = { ...selected, last_event_at: `2026-12-04T11:0${i}:00Z` };
+      adapter.fetchBoard = async () => ({
+        workspace: '/repo/braid',
+        jobs: jobs.map((job) => (job.id === next.id ? next : job)),
+      });
+      await wb.refresh();
+      await flushMicrotasks();
+    }
+    assert.equal(container.querySelector('.braid-followup-input'), input);
+    assert.equal(doc.activeElement, input);
+    doc.activeElement = null;
+    container.querySelector('.braid-ins').emit('focusout');
+    for (const [id, entry] of [...timeouts]) {
+      if (entry.ms === 0) {
+        timeouts.delete(id);
+        entry.cb();
+      }
+    }
+    await flushMicrotasks();
+    assert.notEqual(container.querySelector('.braid-followup-input'), input);
+    wb.destroy();
+  });
+});
+
+test('BUG-07 openInspector keeps polling a running task detail', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc, timeouts }) => {
+    const { adapter, jobs } = createWorkbenchFixture();
+    const running = Object.assign({}, jobs[0], {
+      id: 'live-1',
+      status: 'running',
+      finished_at: null,
+    });
+    let calls = 0;
+    adapter.fetchDetail = async (id) => {
+      calls += 1;
+      const detail = buildFixtureDetail([running], id);
+      detail.progress.activities =
+        calls === 1
+          ? [{ tool: 'read_file', detail: 'first-step.mjs' }]
+          : [
+              { tool: 'read_file', detail: 'first-step.mjs' },
+              { tool: 'edit_file', detail: 'second-step.mjs' },
+            ];
+      return detail;
+    };
+    BraidBoard.openInspector({ job: running, adapter });
+    await flushMicrotasks();
+    assert.equal(calls, 1);
+    const overlay = doc.body.querySelector('.braid-modal-overlay');
+    assert.ok(overlay);
+    overlay.querySelector('[data-ins-tab="trace"]').click();
+    await flushMicrotasks();
+    assert.match(collectText(overlay), /first-step\.mjs/u);
+    const timer = [...timeouts.values()].find((entry) => entry.ms === 1500);
+    assert.ok(timer, 'live poll timer armed for a running task');
+    timer.cb();
+    await flushMicrotasks();
+    assert.equal(calls, 2, 'poll re-fetches despite an unchanged content stamp');
+    overlay.querySelector('[data-ins-tab="trace"]').click();
+    await flushMicrotasks();
+    assert.match(collectText(overlay), /second-step\.mjs/u);
+    doc.emit('keydown', { key: 'Escape' });
+  });
+});
+
+test('BUG-15 a hidden workbench container releases polling and SSE', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc, container, timeouts }) => {
+    const fixture = createWorkbenchFixture();
+    let boardCalls = 0;
+    let subscriptions = 0;
+    let closed = 0;
+    const adapter = Object.assign({}, fixture.adapter, {
+      fetchBoard: async () => {
+        boardCalls += 1;
+        return { workspace: '/repo/braid', jobs: fixture.jobs, session_titles: {} };
+      },
+      subscribeEvents: (onChange, onStatus) => {
+        subscriptions += 1;
+        if (typeof onStatus === 'function') onStatus(true);
+        return () => {
+          closed += 1;
+        };
+      },
+    });
+    const ctrl = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    const initialCalls = boardCalls;
+    assert.equal(subscriptions, 1);
+
+    container.rects = [];
+    doc.emit('visibilitychange');
+    const graceTimers = [...timeouts.values()].filter((t) => t.ms === 2000 && !t.interval);
+    assert.equal(graceTimers.length, 1, 'hiding the container must schedule one SSE release');
+    graceTimers[0].cb();
+    await flushMicrotasks();
+    assert.equal(closed, 1, 'a hidden container must drop its SSE stream');
+    assert.equal(boardCalls, initialCalls, 'a hidden container must not keep refreshing');
+
+    container.rects = [{ width: 320, height: 600 }];
+    doc.emit('visibilitychange');
+    await flushMicrotasks();
+    assert.equal(subscriptions, 2, 'becoming visible must reconnect SSE');
+    assert.ok(boardCalls > initialCalls, 'becoming visible must refresh once');
+    ctrl.destroy();
+  });
+});
+
+test('BUG-16 IME composition keeps the search input and its caret', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const fixture = createWorkbenchFixture();
+    const ctrl = BraidBoard.mountWorkbench(container, fixture.adapter);
+    await flushMicrotasks();
+    const input = container.querySelector('input.braid-wb-search');
+    assert.ok(input, 'workbench search input must exist');
+
+    input.value = 'b';
+    input.selectionStart = 1;
+    input.selectionEnd = 1;
+    input.emit('compositionstart');
+    input.value = 'braid';
+    input.selectionStart = 2;
+    input.selectionEnd = 2;
+    input.emit('input', { target: input });
+    assert.equal(
+      container.querySelector('input.braid-wb-search'),
+      input,
+      'mid-IME input must not re-render'
+    );
+    assert.equal(input.selectionStart, 2, 'mid-IME caret must stay put');
+
+    input.emit('compositionend', { target: input });
+    await flushMicrotasks();
+    const next = container.querySelector('input.braid-wb-search');
+    assert.ok(next);
+    assert.equal(next.value, 'braid', 'the committed text must survive the re-render');
+    ctrl.destroy();
+  });
+});
+
+test('BUG-21 degraded diff review escapes the annotation for the CLI command', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, state } = createWorkbenchFixture();
+    const ctrl = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    // The needs_you job carries the fixture's real diff (the completed one is read-only).
+    container.querySelector('.braid-wb-card').click();
+    await flushMicrotasks();
+    container.querySelector('[data-ins-tab="diff"]').click();
+    await flushMicrotasks();
+    const gutter = container.querySelector('[data-diff-comment-line]');
+    assert.ok(gutter, 'fixture diff must expose annotatable lines');
+    gutter.click();
+    await flushMicrotasks();
+    const ta = container.querySelector('textarea.braid-diff-comment-ta');
+    assert.ok(ta);
+    ta.value = 'see `whoami` and $HOME \\ path\nsecond line';
+    ta.emit('input', { target: ta });
+    const actions = container.querySelector('.braid-diff-comment-actions');
+    assert.ok(actions);
+    const save = actions.querySelector('.braid-ins-btn.is-primary');
+    assert.ok(save);
+    save.click();
+    await flushMicrotasks();
+    const send = container.querySelector('[data-action="send-diff-review"]');
+    assert.ok(send);
+    send.click();
+    await flushMicrotasks();
+
+    const cmd = state.prefilled.at(-1);
+    assert.ok(cmd && cmd.startsWith('braid continue --id '), cmd);
+    assert.ok(cmd.includes('\\`whoami\\`'), cmd);
+    assert.ok(cmd.includes('\\$HOME'), cmd);
+    assert.ok(!cmd.includes('`whoami`'), cmd);
+    assert.ok(!/\n/u.test(cmd), 'newlines must be folded into the one-line command');
+    assert.ok(cmd.endsWith('"'));
+    ctrl.destroy();
+  });
+});

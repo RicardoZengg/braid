@@ -11,7 +11,7 @@ const GROK_BUILD_MODEL = BUILTIN_CONFIG.mappings.grok?.build || 'grok-4.7';
 
 const FLOW_EXAMPLE_SNIPPET = [
   '```js',
-  "import { agent, refine } from 'braid/flow';",
+  "import { agent, refine } from '@ricardozengg/braid/flow';",
   "import devPrompt from './dev.md'; // colocated .md/.txt prompts import directly as strings",
   '',
   '// Prefer globally unique `<harness>/<exact-model-id>` identifiers for version determinism:',
@@ -118,7 +118,7 @@ const CORE_FLOW_PRINCIPLES =
 function renderPrimitivesBody() {
   return (
     `## Four Orthogonal Primitives ` +
-    `(\`import { agent, synthesize, orchestrate, refine } from 'braid/flow'\`)\n\n` +
+    `(\`import { agent, synthesize, orchestrate, refine } from '@ricardozengg/braid/flow'\`)\n\n` +
     `Mapped directly to Anthropic's effective agent workflow patterns:\n\n` +
     `1. **\`agent('<harness>/<model-id>', options)\` (Chaining / Routing / Parallelism)**: ` +
     `Stateless preset using globally unique \`<harness>/<exact-model-id>\` (e.g. ` +

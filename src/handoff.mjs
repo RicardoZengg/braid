@@ -12,7 +12,7 @@ import { loadEffectiveConfig } from './config.mjs';
 import { getDriver } from './drivers/index.mjs';
 import { sh, stripDeliverableFooter } from './envelope.mjs';
 import { readTail } from './job-diagnostics.mjs';
-import { liveJobStatus, lookupJob, repoRoot } from './job-store.mjs';
+import { jobLaunchContinuity, liveJobStatus, lookupJob, repoRoot } from './job-store.mjs';
 import { launchDetachedJob } from './job-worker.mjs';
 import { excerpt } from './observation.mjs';
 import { readTextRetry } from './state-lock.mjs';
@@ -171,10 +171,11 @@ export function launchHandoffJob({
     const handoffPrompt = buildHandoffPrompt({ prevJob: prev, root: found.root, note: prompt });
     const sameTarget = driver.id === prev.target;
     const priorCarry = buildHandoffPriorCarry(prev, sameTarget);
+    const effectiveReadonly = readonly !== undefined ? Boolean(readonly) : Boolean(prev.readonly);
     const record = launchDetachedJob({
       target: driver.id,
       prompt: handoffPrompt,
-      readonly: readonly !== undefined ? Boolean(readonly) : Boolean(prev.readonly),
+      readonly: effectiveReadonly,
       permissions: permissions || prev.permissions || null,
       explicitConfigPath,
       raw: false,
@@ -185,6 +186,7 @@ export function launchHandoffJob({
       timeout: effectiveTimeout,
       handedOffFrom: prev.id,
       cwd: targetCwd,
+      ...jobLaunchContinuity(prev, { readonly: effectiveReadonly }),
     });
     return {
       ok: true,

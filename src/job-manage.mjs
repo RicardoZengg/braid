@@ -14,9 +14,11 @@ import { gitHeadSha, readGitDiff } from './flow/git-delta.mjs';
 import {
   liveJobStatus,
   loadTrajectoryJobs,
+  normalizeWorkspaceDeltaPath,
   repoRoot,
   unlinkJobArtifacts,
   updateState,
+  updateTrajectoryState,
 } from './job-store.mjs';
 import { excerpt } from './observation.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
@@ -69,6 +71,41 @@ function loadFamilyJobMap(workspace) {
   return { byId, allJobs };
 }
 
+// Single-trajectory map for legacy dirs whose workspace hash no longer resolves.
+function loadTrajectoryJobMap(trajectoryDir, workspaceRoot) {
+  const byId = new Map();
+  const allJobs = [];
+  for (const job of loadTrajectoryJobs(trajectoryDir)) {
+    if (!job?.id || byId.has(job.id)) continue;
+    byId.set(job.id, {
+      job,
+      entry: {
+        workspace_root: workspaceRoot || job.cwd || trajectoryDir,
+        trajectory_dir: trajectoryDir,
+        is_primary: true,
+        worktree_name: null,
+      },
+    });
+    allJobs.push(job);
+  }
+  return { byId, allJobs };
+}
+
+function resolveTargetWorkspace(workspaceInput, trajectoryDir) {
+  if (!trajectoryDir) return resolveBoardWorkspace(workspaceInput);
+  const cwd =
+    workspaceInput ||
+    loadTrajectoryJobs(trajectoryDir).find((job) => job?.cwd)?.cwd ||
+    trajectoryDir;
+  return resolveBoardWorkspace(cwd);
+}
+
+function loadJobMap(workspace, trajectoryDir) {
+  return trajectoryDir
+    ? loadTrajectoryJobMap(trajectoryDir, workspace)
+    : loadFamilyJobMap(workspace);
+}
+
 function expandDeleteTargets(requestedIds, byId, allJobs, { includeThread, includeFlowChildren }) {
   const expanded = new Set();
   const notFound = [];
@@ -89,7 +126,7 @@ function expandDeleteTargets(requestedIds, byId, allJobs, { includeThread, inclu
   return { expanded: [...expanded], notFound };
 }
 
-async function resolveDeletableByRoot(expandedIds, byId, cancelRunning) {
+async function resolveDeletableByRoot(expandedIds, byId, cancelRunning, trajectoryDir = null) {
   const byRoot = new Map();
   const skippedRunning = [];
   for (const id of expandedIds) {
@@ -102,7 +139,7 @@ async function resolveDeletableByRoot(expandedIds, byId, cancelRunning) {
         skippedRunning.push({ id, target: hit.job.target, status });
         continue;
       }
-      const canceled = await cancelBoardJob(root, id);
+      const canceled = await cancelBoardJob(root, id, { trajectoryDir });
       if (!canceled.ok || canceled.status === 'running') {
         skippedRunning.push({
           id,
@@ -121,7 +158,13 @@ async function resolveDeletableByRoot(expandedIds, byId, cancelRunning) {
 
 export async function deleteWorkspaceJobs(
   workspaceInput,
-  { ids = [], includeThread = false, includeFlowChildren = false, cancelRunning = false } = {}
+  {
+    ids = [],
+    includeThread = false,
+    includeFlowChildren = false,
+    cancelRunning = false,
+    trajectoryDir = null,
+  } = {}
 ) {
   const requested = normalizeIds(ids);
   if (!requested.length) {
@@ -133,8 +176,8 @@ export async function deleteWorkspaceJobs(
       not_found: [],
     };
   }
-  const workspace = resolveBoardWorkspace(workspaceInput);
-  const { byId, allJobs } = loadFamilyJobMap(workspace);
+  const workspace = resolveTargetWorkspace(workspaceInput, trajectoryDir);
+  const { byId, allJobs } = loadJobMap(workspace, trajectoryDir);
   const { expanded, notFound } = expandDeleteTargets(requested, byId, allJobs, {
     includeThread: Boolean(includeThread),
     includeFlowChildren: Boolean(includeFlowChildren),
@@ -142,12 +185,13 @@ export async function deleteWorkspaceJobs(
   const { byRoot, skippedRunning } = await resolveDeletableByRoot(
     expanded,
     byId,
-    Boolean(cancelRunning)
+    Boolean(cancelRunning),
+    trajectoryDir
   );
 
   const deleted = [];
   for (const [root, idSet] of byRoot.entries()) {
-    const removed = updateState((state) => {
+    const mutate = (state) => {
       const kept = [];
       const gone = [];
       for (const job of state.jobs || []) {
@@ -166,7 +210,10 @@ export async function deleteWorkspaceJobs(
       }
       state.jobs = kept;
       return gone;
-    }, root);
+    };
+    const removed = trajectoryDir
+      ? updateTrajectoryState(trajectoryDir, mutate)
+      : updateState(mutate, root);
     deleted.push(...removed);
   }
 
@@ -181,14 +228,20 @@ export async function deleteWorkspaceJobs(
 
 export function archiveWorkspaceJobs(
   workspaceInput,
-  { ids = [], includeThread = true, includeFlowChildren = false, archived = true } = {}
+  {
+    ids = [],
+    includeThread = true,
+    includeFlowChildren = false,
+    archived = true,
+    trajectoryDir = null,
+  } = {}
 ) {
   const requested = normalizeIds(ids);
   if (!requested.length) {
     return { ok: false, error: 'At least one job id is required.', updated: [], not_found: [] };
   }
-  const workspace = resolveBoardWorkspace(workspaceInput);
-  const { byId, allJobs } = loadFamilyJobMap(workspace);
+  const workspace = resolveTargetWorkspace(workspaceInput, trajectoryDir);
+  const { byId, allJobs } = loadJobMap(workspace, trajectoryDir);
   const { expanded, notFound } = expandDeleteTargets(requested, byId, allJobs, {
     includeThread: Boolean(includeThread),
     includeFlowChildren: Boolean(includeFlowChildren),
@@ -204,7 +257,7 @@ export function archiveWorkspaceJobs(
   const stamp = archived ? new Date().toISOString() : null;
   const updated = [];
   for (const [root, idSet] of byRoot.entries()) {
-    const changed = updateState((state) => {
+    const mutate = (state) => {
       const done = [];
       for (const job of state.jobs || []) {
         if (!idSet.has(job.id)) continue;
@@ -213,7 +266,10 @@ export function archiveWorkspaceJobs(
         done.push(job.id);
       }
       return done;
-    }, root);
+    };
+    const changed = trajectoryDir
+      ? updateTrajectoryState(trajectoryDir, mutate)
+      : updateState(mutate, root);
     updated.push(...changed);
   }
   return {
@@ -223,6 +279,22 @@ export function archiveWorkspaceJobs(
     updated,
     not_found: notFound,
   };
+}
+
+const TRAJECTORY_BYTES_TTL_MS = 10_000;
+const trajectoryBytesCache = new Map();
+
+function measureDirBytesCached(trajDir) {
+  const now = Date.now();
+  let mtime = 0;
+  try {
+    mtime = fs.statSync(path.join(trajDir, 'state.json')).mtimeMs;
+  } catch {}
+  const hit = trajectoryBytesCache.get(trajDir);
+  if (hit && hit.mtime === mtime && now - hit.at < TRAJECTORY_BYTES_TTL_MS) return hit.bytes;
+  const bytes = measureDirBytes(trajDir);
+  trajectoryBytesCache.set(trajDir, { at: now, mtime, bytes });
+  return bytes;
 }
 
 function measureDirBytes(dirPath) {
@@ -271,8 +343,9 @@ function summarizeTrajectoryDir(dirName, trajDir, activeWorkspace) {
     has_config: meta.has_config,
     extra_files: meta.extra_files,
     can_delete: meta.can_delete,
+    can_delete_with_extras: meta.can_delete_with_extras,
     delete_block_reason: meta.delete_block_reason,
-    bytes: measureDirBytes(trajDir),
+    bytes: measureDirBytesCached(trajDir),
     last_activity_at: lastActivityAt,
     archived: jobs.filter((j) => Boolean(j.archived_at)).length,
     ...counts,
@@ -293,6 +366,7 @@ export function listAllTrajectories({ activeWorkspace = null } = {}) {
   const items = [];
   for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith('.')) continue; // 删除隔离目录 `.trash-*`
     const trajDir = path.join(rootDir, entry.name);
     if (!fs.existsSync(path.join(trajDir, 'state.json'))) continue;
     items.push(summarizeTrajectoryDir(entry.name, trajDir, activeResolved));
@@ -314,10 +388,12 @@ export function hasTrajectoryById(trajectoryId) {
   return Boolean(resolveTrajectoryDirById(trajectoryId));
 }
 
-export function resolveTrajectoryWorkspaceById(trajectoryId) {
+export function resolveTrajectoryWorkspaceById(trajectoryId, { includeJobCwd = false } = {}) {
   const trajDir = resolveTrajectoryDirById(trajectoryId);
   if (!trajDir) return null;
-  return readTrajectoryWorkspaceMeta(trajDir).workspace_root;
+  const root = readTrajectoryWorkspaceMeta(trajDir).workspace_root;
+  if (root || !includeJobCwd) return root;
+  return loadTrajectoryJobs(trajDir).find((job) => job?.cwd)?.cwd || null;
 }
 
 function readJsonQuiet(filePath) {
@@ -342,9 +418,7 @@ function normalizeJobFilePath(raw, root) {
     if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) s = rel;
     else return '';
   }
-  const clean = s.replaceAll('\\', '/').replace(/^\.\//u, '');
-  if (!clean || clean.startsWith('..') || clean.startsWith('/')) return '';
-  return clean;
+  return normalizeWorkspaceDeltaPath(s);
 }
 
 function collectJobCandidateFiles(job, root) {
@@ -416,11 +490,23 @@ function parseUnifiedDiffStats(diffText) {
   };
 }
 
-export function readJobWorkspaceDiff(workspaceInput, jobId) {
-  const workspace = resolveBoardWorkspace(workspaceInput);
+function appendUntrackedDiffChunks(diff, root, files, covered) {
+  let out = diff;
+  for (const f of files) {
+    if (covered.has(f)) continue;
+    const remain = MAX_DIFF_VIEW_BYTES - Buffer.byteLength(out, 'utf8');
+    if (remain < 256) return { diff: out, truncated: true };
+    const chunk = buildUntrackedDiffChunk(root, f, remain);
+    if (chunk) out = out ? `${out}\n${chunk}` : chunk;
+  }
+  return { diff: out, truncated: false };
+}
+
+export function readJobWorkspaceDiff(workspaceInput, jobId, { trajectoryDir = null } = {}) {
+  const workspace = resolveTargetWorkspace(workspaceInput, trajectoryDir);
   const id = typeof jobId === 'string' ? jobId.trim() : '';
   if (!id) return { ok: false, workspace, job_id: null, error: 'Job ID is required.' };
-  const { byId } = loadFamilyJobMap(workspace);
+  const { byId } = loadJobMap(workspace, trajectoryDir);
   const found = byId.get(id);
   if (!found) {
     return {
@@ -448,18 +534,10 @@ export function readJobWorkspaceDiff(workspaceInput, jobId) {
   const initialStats = parseUnifiedDiffStats(diff);
   const covered = new Set(initialStats.fileStats.map((f) => f.path));
   let truncated = diff.includes('... [diff truncated]');
-
   if (baseHead && !truncated) {
-    for (const f of files) {
-      if (covered.has(f)) continue;
-      const remain = MAX_DIFF_VIEW_BYTES - Buffer.byteLength(diff, 'utf8');
-      if (remain < 256) {
-        truncated = true;
-        break;
-      }
-      const chunk = buildUntrackedDiffChunk(root, f, remain);
-      if (chunk) diff = diff ? `${diff}\n${chunk}` : chunk;
-    }
+    const appended = appendUntrackedDiffChunks(diff, root, files, covered);
+    diff = appended.diff;
+    truncated = appended.truncated;
   }
   const parsed = parseUnifiedDiffStats(diff);
   return {

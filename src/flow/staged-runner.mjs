@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
 import { loadEffectiveConfig } from '../config.mjs';
 import { stripDeliverableFooter } from '../envelope.mjs';
-import { liveJobStatus, lookupJob, updateState } from '../job-store.mjs';
+import { redactSensitiveText } from '../guardrails.mjs';
+import {
+  extractWorkspaceDeltaPaths,
+  liveJobStatus,
+  lookupJob,
+  updateState,
+} from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { createManagedWorktree } from '../worktree.mjs';
 import { readTextRetry } from '../state-lock.mjs';
@@ -30,6 +36,8 @@ import {
 import { recordTraceStep } from './trace.mjs';
 
 const STAGE_POLL_MS = 100;
+// Idle stages re-read state.json every tick; back off once nothing changed for a few ticks.
+const STAGE_POLL_IDLE_MS = 250;
 
 function collectStageOutputs(def, wf, root) {
   const outputs = {};
@@ -192,7 +200,8 @@ function dispatchSingleStagedTask({ flowJobId, def, item, spec, outputs, root, c
 }
 
 function evidenceExcerpt(value, limit = 240) {
-  const text = (typeof value === 'string' ? value : JSON.stringify(value ?? ''))
+  // Redact before slicing: a secret straddling the cap would otherwise leak its raw prefix.
+  const text = redactSensitiveText(typeof value === 'string' ? value : JSON.stringify(value ?? ''))
     .replace(/\s+/gu, ' ')
     .trim();
   return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
@@ -213,7 +222,7 @@ function approvalEvidence(flowJobId, def, wf, root) {
     const slot = taskSlotKey(stage.key, task.key);
     const observation = observations[slot];
     const job = observation?.job;
-    for (const entry of job?.workspace_delta || []) files.add(entry.path);
+    for (const file of extractWorkspaceDeltaPaths(job)) files.add(file);
     const verification = job?.verification;
     const verify = verification
       ? `; --verify ${verification.ok ? 'PASS' : 'FAIL'}: ${evidenceExcerpt(verification.command)}`
@@ -226,16 +235,19 @@ function approvalEvidence(flowJobId, def, wf, root) {
   });
   const taskText = tasks.join('\n');
   const changed = [...files].filter(Boolean);
-  return (
+  // 审批证据会写进 flow 结果和 UI，先脱敏再拼装。
+  return redactSensitiveText(
     `Prior stage: ${evidenceExcerpt(previous.title)} (${previous.key})\n` +
-    (taskText.length > 4000 ? taskText.slice(0, 4000) + '\n[Task evidence truncated]' : taskText) +
-    '\nChanged files: ' +
-    (changed
-      .slice(0, 15)
-      .map((file) => evidenceExcerpt(file, 160))
-      .join(', ') || 'none recorded') +
-    (changed.length > 15 ? ` (+${changed.length - 15} more)` : '') +
-    '\n'
+      (taskText.length > 4000
+        ? taskText.slice(0, 4000) + '\n[Task evidence truncated]'
+        : taskText) +
+      '\nChanged files: ' +
+      (changed
+        .slice(0, 15)
+        .map((file) => evidenceExcerpt(file, 160))
+        .join(', ') || 'none recorded') +
+      (changed.length > 15 ? ` (+${changed.length - 15} more)` : '') +
+      '\n'
   );
 }
 
@@ -280,30 +292,41 @@ export async function runStagedWorkflow({
   const def = validateStagedWorkflowDefinition(spec.workflow_definition || rawWorkflow);
   let wf = ensureWorkflowCheckpoint(flowJobId, def, job.spec_file, root);
   wf = reconcileStagedWorkflow(flowJobId, root) || wf;
+  let savedWf = JSON.stringify(wf);
+  let idlePolls = 0;
 
   while (true) {
     if (signal?.aborted) {
       throw Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' });
     }
+    let progressed = false;
     const rawObs = collectChildObservations(flowJobId, root);
     const observations = finalizeCompletedTaskResults(flowJobId, def, wf, rawObs, root, trace);
     const reduced = reduceStagedWorkflow(def, wf, observations);
     wf = reduced.next;
-    saveWorkflowCheckpoint(flowJobId, wf, root);
+    // 100ms 轮询期间工作流不变时不要再整文件写 state.json。
+    if (JSON.stringify(wf) !== savedWf) {
+      saveWorkflowCheckpoint(flowJobId, wf, root);
+      savedWf = JSON.stringify(wf);
+      progressed = true;
+    }
 
     const settled = handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx);
     if (settled) return settled;
 
     if (reduced.toDispatch.length > 0) {
+      progressed = true;
       const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root);
       for (const item of reduced.toDispatch) {
         if (dispatchSingleStagedTask({ flowJobId, def, item, spec, outputs, root, ctx })) {
           wf = collectCurrentWorkflow(flowJobId, root) || wf;
+          savedWf = JSON.stringify(wf);
         }
       }
     }
 
-    await new Promise((r) => setTimeout(r, STAGE_POLL_MS));
+    idlePolls = progressed ? 0 : idlePolls + 1;
+    await new Promise((r) => setTimeout(r, idlePolls > 2 ? STAGE_POLL_IDLE_MS : STAGE_POLL_MS));
   }
 }
 

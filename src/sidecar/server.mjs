@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { executeControlAction, resolveControlWorkspace } from '../control-actions.mjs';
+import { resolveTrajectoryDirById } from '../job-manage.mjs';
 import { evaluateSidecarRequest } from './security.mjs';
 import { createSidecarSseHub } from './sse.mjs';
 
@@ -13,6 +14,8 @@ const UI_DIR = path.resolve(SIDECAR_DIR, '..', 'ui');
 const BIND_HOST = '127.0.0.1';
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 const SESSION_TITLES_TTL_MS = 30_000;
+// An unreachable language server would otherwise stall every board/trajectory poll by 800ms.
+const SESSION_TITLES_FAIL_COOLDOWN_MS = 20_000;
 const WHATWG_BAD_PORTS = new Set([
   1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
   6679, 6697, 10080,
@@ -23,6 +26,14 @@ let agyTitlesCache = { at: 0, map: {} };
 export function isWhatwgBadPort(port) {
   const n = Number(port);
   return !Number.isInteger(n) || n < 1024 || WHATWG_BAD_PORTS.has(n);
+}
+
+function deferAgyTitlesRetry(now) {
+  agyTitlesCache = {
+    at: now - (SESSION_TITLES_TTL_MS - SESSION_TITLES_FAIL_COOLDOWN_MS),
+    map: agyTitlesCache.map,
+  };
+  return agyTitlesCache.map;
 }
 
 async function fetchAgySessionTitles() {
@@ -42,7 +53,7 @@ async function fetchAgySessionTitles() {
       body: JSON.stringify({ pageSize: 100, includeArchived: true }),
       signal: AbortSignal.timeout(800),
     });
-    if (!res.ok) return agyTitlesCache.map;
+    if (!res.ok) return deferAgyTitlesRetry(now);
     const data = await res.json();
     const map = {};
     for (const c of Array.isArray(data?.conversations) ? data.conversations : []) {
@@ -53,7 +64,7 @@ async function fetchAgySessionTitles() {
     agyTitlesCache = { at: now, map };
     return map;
   } catch {
-    return agyTitlesCache.map;
+    return deferAgyTitlesRetry(now);
   }
 }
 
@@ -155,6 +166,7 @@ async function serveBoardGet(res, url, wsParam, trajParam, workspaceFallback) {
     workspace: wsParam,
     trajectoryId: trajParam,
     fallback: workspaceFallback,
+    action: trajParam ? 'trajectory:jobs' : 'list',
   });
   if (!resolved.ok) {
     if (resolved.existsEmpty) {
@@ -179,24 +191,26 @@ async function serveBoardGet(res, url, wsParam, trajParam, workspaceFallback) {
 }
 
 async function serveJobOrDiffGet(res, url, wsParam, trajParam, workspaceFallback) {
-  const resolved = resolveControlWorkspace({
-    workspace: wsParam,
-    trajectoryId: trajParam,
-    fallback: workspaceFallback,
-  });
-  if (!resolved.ok) {
-    sendJson(res, 404, { ok: false, error: resolved.error });
-    return true;
-  }
   const action =
     url.pathname === '/api/job'
       ? 'detail'
       : url.pathname === '/api/export-markdown'
         ? 'export-markdown'
         : 'diff';
+  const resolved = resolveControlWorkspace({
+    workspace: wsParam,
+    trajectoryId: trajParam,
+    fallback: workspaceFallback,
+    action,
+  });
+  if (!resolved.ok) {
+    sendJson(res, 404, { ok: false, error: resolved.error });
+    return true;
+  }
   const out = await executeControlAction({
     action,
     workspace: resolved.workspace,
+    trajectoryDir: resolved.trajectoryDir,
     payload: {
       id: url.searchParams.get('id') || '',
       full: parseBoolParam(url.searchParams.get('full')),
@@ -300,18 +314,46 @@ const POST_ROUTE_ACTIONS = {
   '/api/open-config': 'open-config',
 };
 
+// Windows refuses to rename a directory while `fs.watch` holds handles inside it, so the watcher
+// must be released BEFORE the delete and restored if the delete is refused.
+async function deleteTrajectoryUnwatched(sseHub, targetDir, action) {
+  if (targetDir) sseHub.releaseDirWatcher(targetDir);
+  try {
+    const out = await executeControlAction(action);
+    if (!out.ok && targetDir) sseHub.ensureDirWatchers(targetDir);
+    return out;
+  } catch (err) {
+    if (targetDir) sseHub.ensureDirWatchers(targetDir);
+    throw err;
+  }
+}
+
+function notifyTrajectoryDeleted(sseHub, before, out) {
+  if (out.body?.trajectory_dir) sseHub.releaseDirWatcher(out.body.trajectory_dir);
+  // Only clients on the deleted trajectory's repo family need to refresh.
+  const dirKeys =
+    before?.ok && before.workspace
+      ? sseHub.resolveFamilyDirKeys(before.workspace)
+      : [out.body?.trajectory_dir].filter(Boolean);
+  sseHub.notifyTrajectoriesChanged('trajectory:delete', { dirKeys });
+}
+
 async function serveTrajectoryDeletePost(res, url, body, workspaceFallback, sseHub) {
   const activeWs = body.workspace || url.searchParams.get('workspace') || workspaceFallback || '';
-  const out = await executeControlAction({
+  const trajId = String(body.trajectoryId || body.id || '').trim();
+  const before =
+    trajId && sseHub
+      ? resolveControlWorkspace({ workspace: activeWs || null, trajectoryId: trajId })
+      : null;
+  // The exact dir being deleted is not the same as the isolated control workspace.
+  const targetDir = trajId && !body.dryRun ? resolveTrajectoryDirById(trajId) : null;
+  const out = await deleteTrajectoryUnwatched(sseHub, targetDir, {
     action: 'trajectory:delete',
     workspace: activeWs || null,
     payload: body,
     currentHost: 'agy',
   });
-  if (out.ok && sseHub) {
-    if (out.body?.trajectory_dir) sseHub.releaseDirWatcher(out.body.trajectory_dir);
-    sseHub.notifyTrajectoriesChanged('trajectory:delete');
-  }
+  if (out.ok && sseHub) notifyTrajectoryDeleted(sseHub, before, out);
   sendJson(res, out.status, out.body);
   return true;
 }
@@ -329,6 +371,7 @@ async function servePostRoute(req, res, url, workspaceFallback, sseHub) {
     workspace: body.workspace || url.searchParams.get('workspace') || '',
     trajectoryId: traj,
     fallback: workspaceFallback,
+    action,
   });
   if (!resolved.ok) {
     sendJson(res, 404, { ok: false, error: resolved.error });
@@ -341,10 +384,16 @@ async function servePostRoute(req, res, url, workspaceFallback, sseHub) {
   const out = await executeControlAction({
     action,
     workspace: resolved.workspace,
+    trajectoryDir: resolved.trajectoryDir,
     payload: merged,
     currentHost: 'agy',
   });
-  if (out.ok && sseHub) sseHub.notifyWorkspace(resolved.workspace, action);
+  if (out.ok && sseHub) {
+    if (resolved.workspace) sseHub.notifyWorkspace(resolved.workspace, action);
+    else if (resolved.trajectoryDir) {
+      sseHub.notifyTrajectoriesChanged(action, { dirKeys: [resolved.trajectoryDir] });
+    }
+  }
   sendJson(res, out.status, out.body);
   return true;
 }

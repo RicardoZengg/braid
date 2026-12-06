@@ -132,27 +132,16 @@ function appendTextDelta(state, chunk) {
 }
 
 function dshTextPayload(event) {
-  const { text, result, response, answer, output, content } = event;
-  return firstString(text, result, response, answer, output, content);
+  const { text, result, response, answer, output, content, data, text_delta } = event;
+  return firstString(text, result, response, answer, output, content, data, text_delta);
 }
 
-function normalizeDshTool(event, state, ts) {
-  const id = event.callId || event.id || event.toolCallId || 'dsh_tool';
-  if (DSH_TOOL_CALL_TYPES.has(event.type)) {
-    upsertTool(state, id, {
-      tool: event.name || event.tool || event.toolName || 'tool',
-      status: 'running',
-      input_preview: previewValue(event.input ?? event.args ?? event.arguments),
-      ts,
-    });
-    return;
-  }
-  const isError = Boolean(event.isError || event.is_error || event.error);
-  upsertTool(state, id, {
-    status: isError ? 'error' : 'done',
-    output_preview: previewValue(event.error ?? event.output ?? event.result ?? event.content),
-  });
-  state.totalToolCalls += 1;
+// Grok/AGY text streams carry the incremental chunk in `data`; `text` is only the snapshot.
+function dshTextDelta(event, type) {
+  if (typeof event.delta === 'string') return event.delta;
+  if (typeof event.text_delta === 'string') return event.text_delta;
+  if (type === 'text' && typeof event.data === 'string') return event.data;
+  return null;
 }
 
 function normalizeDshEvent(event, state) {
@@ -160,9 +149,10 @@ function normalizeDshEvent(event, state) {
   const ts = eventTs(event);
   if (type === 'thinking') pushThinking(state, dshTextPayload(event) || '', ts);
   else if (DSH_TEXT_TYPES.has(type)) {
-    const full = typeof event.delta === 'string' ? event.delta : dshTextPayload(event);
+    const delta = dshTextDelta(event, type);
+    const full = delta !== null ? delta : dshTextPayload(event);
     if (full !== null) {
-      if (typeof event.delta !== 'string' || !appendTextDelta(state, full)) {
+      if (delta === null || !appendTextDelta(state, full)) {
         pushText(state, full, ts);
       }
     }
@@ -172,8 +162,36 @@ function normalizeDshEvent(event, state) {
     const final = dshTextPayload(event);
     if (final) state.streamingText = capText(final, STREAM_TEXT_CAP, true);
   } else if (type === 'error') {
-    pushError(state, firstString(event.message, event.error, event.error?.message) || 'error', ts);
+    pushError(
+      state,
+      firstString(event.message, event.error, event.error?.message, event.data) || 'error',
+      ts
+    );
   }
+}
+
+function normalizeDshTool(event, state, ts) {
+  const id = event.callId || event.id || event.toolCallId || 'dsh_tool';
+  if (DSH_TOOL_CALL_TYPES.has(event.type)) {
+    upsertTool(state, id, {
+      tool: event.name || event.tool || event.toolName || 'tool',
+      status: 'running',
+      input_preview: previewValue(
+        event.input ?? event.rawInput ?? event.args ?? event.arguments ?? event.parameters
+      ),
+      ts,
+    });
+    countToolCallOnce(state, id);
+    return;
+  }
+  const isError = Boolean(event.isError || event.is_error || event.error);
+  upsertTool(state, id, {
+    status: isError ? 'error' : 'done',
+    output_preview: previewValue(
+      event.error ?? event.output ?? event.rawOutput ?? event.result ?? event.content
+    ),
+  });
+  countToolCallOnce(state, id);
 }
 
 function codexToolLabel(item) {
@@ -234,38 +252,47 @@ function normalizeClaudeEvent(event, state) {
   if (!Array.isArray(blocks)) return;
   const ts = eventTs(event);
   if (event.type === 'assistant') {
-    for (const block of blocks) {
-      if (!block || typeof block !== 'object') continue;
-      if (block.type === 'thinking') {
-        pushThinking(state, firstString(block.thinking, block.text) || '', ts);
-      } else if (block.type === 'text') {
-        pushText(state, firstString(block.text) || '', ts);
-      } else if (block.type === 'tool_use') {
-        upsertTool(state, block.id || 'tool', {
-          tool: block.name || 'tool',
-          status: 'running',
-          input_preview: previewValue(block.input),
-          ts,
-        });
-      }
-    }
+    for (const block of blocks) normalizeClaudeAssistantBlock(block, state, ts);
     return;
   }
-  for (const block of blocks) {
-    if (block?.type !== 'tool_result') continue;
-    upsertTool(state, block.tool_use_id || 'tool_result', {
-      status: block.is_error ? 'error' : 'done',
-      output_preview: previewValue(block.content),
+  for (const block of blocks) normalizeClaudeToolResult(block, state);
+}
+
+function normalizeClaudeAssistantBlock(block, state, ts) {
+  if (!block || typeof block !== 'object') return;
+  if (block.type === 'thinking') {
+    pushThinking(state, firstString(block.thinking, block.text) || '', ts);
+  } else if (block.type === 'text') {
+    pushText(state, firstString(block.text) || '', ts);
+  } else if (block.type === 'tool_use') {
+    const id = block.id || 'tool';
+    upsertTool(state, id, {
+      tool: block.name || 'tool',
+      status: 'running',
+      input_preview: previewValue(block.input),
+      ts,
     });
-    state.totalToolCalls += 1;
+    countToolCallOnce(state, id);
   }
+}
+
+function normalizeClaudeToolResult(block, state) {
+  if (block?.type !== 'tool_result') return;
+  const id = block.tool_use_id || 'tool_result';
+  upsertTool(state, id, {
+    status: block.is_error ? 'error' : 'done',
+    output_preview: previewValue(block.content),
+  });
+  countToolCallOnce(state, id);
 }
 
 function genericToolStatus(event) {
   const raw = String(event?.status || '').toLowerCase();
   if (GENERIC_ERROR_STATUSES.has(raw)) return 'error';
   if (event?.is_error || event?.isError || event?.error) return 'error';
-  return 'done';
+  // `in_progress` and unknown statuses stay running; only a terminal status finishes the tool.
+  if (raw === 'completed' || raw === 'done') return 'done';
+  return 'running';
 }
 
 function normalizeGenericText(event, state, type, ts) {
@@ -312,7 +339,39 @@ function normalizeGenericEvent(event, state) {
   }
 }
 
+function agyToolStep(su, info) {
+  const errVal = info.error ?? su.error;
+  const failed = Boolean(errVal) || /ERROR|FAIL/iu.test(String(su.state || ''));
+  const label = su.tool_name || info.name || null;
+  return {
+    // Omit an unknown label: a DONE update must not downgrade a known tool name back to "tool".
+    ...(label ? { tool: label } : {}),
+    status: failed ? 'error' : su.state === 'DONE' ? 'done' : 'running',
+    input_preview: previewValue(info.parameters),
+    output_preview: previewValue(errVal ?? info.output),
+  };
+}
+
+function normalizeAgyStepUpdate(event, state) {
+  const su = event?.step_update;
+  if (!su || typeof su !== 'object') return;
+  const ts = eventTs(su) ?? eventTs(event);
+  const stepType = su.step_type;
+  if (stepType === 'tool') {
+    const info = su.tool_info && typeof su.tool_info === 'object' ? su.tool_info : {};
+    const id = `agy:${su.step_index ?? su.step_name ?? 'step'}`;
+    upsertTool(state, id, { ...agyToolStep(su, info), ts });
+    countToolCallOnce(state, id);
+    return;
+  }
+  const chunk = firstString(su.text_delta, su.text, su.content);
+  if (!chunk) return;
+  if (stepType === 'thinking') pushThinking(state, chunk, ts);
+  else if (!appendTextDelta(state, chunk)) pushText(state, chunk, ts);
+}
+
 function normalizeEvent(event, state) {
+  if (event?.event === 'step_update') return normalizeAgyStepUpdate(event, state);
   const type = event?.type;
   if (type === 'assistant' || type === 'user') return normalizeClaudeEvent(event, state);
   if (CODEX_ITEM_TYPES.has(type)) return normalizeCodexEvent(event, state);
@@ -354,6 +413,34 @@ function consumeLines(consumed, state) {
   }
 }
 
+// Incremental timeline state per events file + item cap: resuming from a byte offset would
+// otherwise lose the toolIndex mapping and re-parse megabytes on every 350ms/1.5s refresh.
+const TIMELINE_CACHE_LIMIT = 8;
+const timelineCache = new Map();
+
+function rememberTimeline(cacheKey, entry) {
+  timelineCache.delete(cacheKey);
+  timelineCache.set(cacheKey, entry);
+  while (timelineCache.size > TIMELINE_CACHE_LIMIT) {
+    timelineCache.delete(timelineCache.keys().next().value);
+  }
+}
+
+function cachedTimeline(cacheKey, stat) {
+  const cached = timelineCache.get(cacheKey);
+  if (!cached) return null;
+  // A truncated/rotated/rewritten file invalidates the state entirely.
+  const rotated = Boolean(cached.ino && stat.ino && cached.ino !== stat.ino);
+  const shrunk = stat.size < cached.byteOffset;
+  const rewritten =
+    stat.size === cached.byteOffset && Number(stat.mtimeMs) !== Number(cached.mtimeMs);
+  if (rotated || shrunk || rewritten) {
+    timelineCache.delete(cacheKey);
+    return null;
+  }
+  return cached;
+}
+
 /**
  * Normalize a job's `events.jsonl` NDJSON stream into a compact UI timeline.
  * Supports incremental reads via `byteOffset` (partial trailing lines are never consumed).
@@ -363,24 +450,47 @@ export function readJobEventTimeline(
   { maxItems = DEFAULT_MAX_ITEMS, byteOffset = 0 } = {}
 ) {
   if (!eventsFile) return emptyTimeline();
-  const start = Math.max(0, Math.floor(Number(byteOffset) || 0));
+  let stat;
+  try {
+    stat = fs.statSync(eventsFile);
+  } catch {
+    return emptyTimeline();
+  }
+  const requested = Math.max(0, Math.floor(Number(byteOffset) || 0));
+  const cap = Number.isFinite(maxItems) && maxItems > 0 ? Math.floor(maxItems) : DEFAULT_MAX_ITEMS;
+  const cacheKey = `${eventsFile}::${cap}`;
+  // Explicit offsets ask for the delta only: caching that suffix would poison later full reads.
+  const cached = requested === 0 ? cachedTimeline(cacheKey, stat) : null;
+  const start = cached ? cached.byteOffset : requested;
+  const state = cached ? cached.state : createState();
   const text = readSlice(eventsFile, start);
   if (text === null) return emptyTimeline();
 
-  const cap = Number.isFinite(maxItems) && maxItems > 0 ? Math.floor(maxItems) : DEFAULT_MAX_ITEMS;
-  const state = createState();
   // A partial trailing line stays unread so the next call can resume exactly at `byte_offset`.
   const lastNewline = text.lastIndexOf('\n');
   const consumed = lastNewline === -1 ? '' : text.slice(0, lastNewline + 1);
   consumeLines(consumed, state);
 
   const truncated = state.items.length > cap;
+  if (truncated) state.items = state.items.slice(-cap);
+  const nextOffset = start + Buffer.byteLength(consumed, 'utf8');
+  const wasTruncated = Boolean(cached && cached.truncated);
+  if (requested === 0) {
+    rememberTimeline(cacheKey, {
+      ino: stat.ino,
+      mtimeMs: stat.mtimeMs,
+      byteOffset: nextOffset,
+      truncated: wasTruncated || truncated,
+      state,
+    });
+  }
+
   return {
-    items: truncated ? state.items.slice(-cap) : state.items,
+    items: state.items.slice(),
     total_tool_calls: state.totalToolCalls,
     total_thinking: state.totalThinking,
     streaming_text: state.streamingText,
-    byte_offset: start + Buffer.byteLength(consumed, 'utf8'),
-    truncated,
+    byte_offset: nextOffset,
+    truncated: wasTruncated || truncated,
   };
 }

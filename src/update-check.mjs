@@ -71,10 +71,19 @@ function shouldSkipNetworkForEnv(url) {
   return Boolean(process.env.NODE_TEST_CONTEXT || process.env.CI);
 }
 
+const FAILURE_BACKOFF_MS = 10 * 60 * 1000;
+
 function resolveTtlMs(explicitTtlMs) {
   if (Number.isFinite(explicitTtlMs) && explicitTtlMs >= 0) return explicitTtlMs;
   const fromEnv = Number(process.env.BRAID_UPDATE_TTL_MS);
   return Number.isFinite(fromEnv) && fromEnv >= 0 ? fromEnv : DEFAULT_UPDATE_TTL_MS;
+}
+
+// A cached failure backs off to 10 minutes so a flaky network cannot trigger a probe per command.
+function cacheTtlMs(cache, explicitTtlMs) {
+  return cache?.error
+    ? Math.min(resolveTtlMs(explicitTtlMs), FAILURE_BACKOFF_MS)
+    : resolveTtlMs(explicitTtlMs);
 }
 
 export function readUpdateCache(cachePath = updateCheckCachePath()) {
@@ -217,12 +226,15 @@ export async function checkForUpdate(opts = {}) {
   }
   const cachePath = opts.cachePath || updateCheckCachePath();
   const cache = readUpdateCache(cachePath);
-  if (!force && isCacheFresh(cache, resolveTtlMs(opts.ttlMs))) {
-    return cachedCheckResult(cache);
-  }
   const url = opts.url || process.env.BRAID_UPDATE_URL || DEFAULT_UPDATE_URL;
+  // An explicit `offline` request outranks a cached failure: the caller asked for no
+  // network, not for the previous network error.
   const skipReason = resolveNetworkSkipReason(offline, fetchImpl, url);
   if (skipReason) return skippedCheckResult(cache, skipReason);
+  const ttlMs = cacheTtlMs(cache, opts.ttlMs);
+  if (!force && isCacheFresh(cache, ttlMs)) {
+    return cachedCheckResult(cache);
+  }
 
   const timeoutMs =
     opts.timeoutMs || Number(process.env.BRAID_UPDATE_TIMEOUT_MS) || DEFAULT_FETCH_TIMEOUT_MS;
@@ -237,7 +249,7 @@ export function triggerBackgroundUpdateCheck({
 } = {}) {
   if (isUpdateCheckDisabled(config) || shouldSkipNetworkForEnv()) return false;
   const cache = readUpdateCache(cachePath);
-  if (isCacheFresh(cache, resolveTtlMs(ttlMs))) return false;
+  if (isCacheFresh(cache, cacheTtlMs(cache, ttlMs))) return false;
   try {
     const child = spawn(process.execPath, [binPath, '_update_check'], {
       cwd: os.tmpdir(),

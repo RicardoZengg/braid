@@ -38,6 +38,8 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
+      - name: Verify version fallback literals
+        run: node scripts/verify-release.mjs src/mcp/braid-mcp.mjs src/update-check.mjs
       - name: Verify tag, manifests, and package contents
         run: |
           node --input-type=module - <<'NODE'
@@ -66,14 +68,6 @@ jobs:
           const lock = readJson('package-lock.json');
           if (lock.version !== version) fail('package-lock.json version mismatch');
           if (lock.packages[''].version !== version) fail('package-lock.json packages[""] mismatch');
-
-          for (const file of ['src/mcp/braid-mcp.mjs', 'src/update-check.mjs']) {
-            const literals = fs.readFileSync(file, 'utf8').match(/\b\d+\.\d+\.\d+\b/g) || [];
-            if (literals.length === 0) fail(`${file} has no version fallback literal`);
-            for (const literal of literals) {
-              if (literal !== version) fail(`${file} fallback literal ${literal} != ${version}`);
-            }
-          }
 
           const pkg = readJson('package.json');
           if (pkg.name !== '@ricardozengg/braid') fail(`unexpected package name ${pkg.name}`);

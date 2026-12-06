@@ -180,7 +180,7 @@ Place reusable `.mjs` workflows in `<workspace>/.braid/flows/<name>/flow.mjs` (o
 | **`staged(spec)`**              | Persistent Pipeline  | Multi-stage DAG with checkpointing, crash recovery, and human approval gates (`braid flow approve` / `braid flow resume`).       |
 
 ```js
-import { agent, synthesize, orchestrate, refine } from 'braid/flow';
+import { agent, synthesize, orchestrate, refine } from '@ricardozengg/braid/flow';
 import specPrompt from './spec.md';
 
 const architect = agent('agy/gemini-4-carbon', { effort: 'high', readonly: true });

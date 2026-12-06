@@ -5,7 +5,13 @@ import path from 'node:path';
 import { buildRedactedMarkdownExport } from '../../src/export-markdown.mjs';
 import { traceFilePath } from '../../src/flow/trace.mjs';
 import { detectSensitiveMatches } from '../../src/guardrails.mjs';
-import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
+import {
+  extractWorkspaceDeltaPaths,
+  normalizeWorkspaceDeltaPath,
+  updateState,
+  workspaceStateDir,
+} from '../../src/job-store.mjs';
+import { workspaceTrajectoryDir } from '../../src/config.mjs';
 import { gitCommonDir, repoIndexFilePath } from '../../src/repo-family.mjs';
 import { withTempWorkspace, withTempWorkspaces } from '../helpers/sidebar.mjs';
 
@@ -54,7 +60,7 @@ test('thread export redacts all turns and shows continue, handoff and restart ed
       branch: `fix/${SECRETS[0]}`,
       worktree_path: path.join(repo, 'worktree'),
       verification: { ok: true, command: 'npm test' },
-      workspace_delta: [{ path: 'src/fix.mjs' }],
+      workspace_delta: ['M  src/fix.mjs'],
     });
     saveJob(repo, 'turn-2', {
       continued_from: 'turn-1',
@@ -112,12 +118,12 @@ test('flow export includes trace, timing, verification and deduplicated files', 
     saveJob(repo, 'fix-child', {
       flow_id: flow.id,
       verification: { ok: true, command: `npm test ${SECRETS[0]}` },
-      workspace_delta: [{ path: 'src/fix.mjs' }],
+      workspace_delta: ['M  src/fix.mjs'],
     });
     saveJob(repo, 'review-child', {
       parent_job_id: 'fix-child',
       verification: { ok: false, command: 'npm run lint' },
-      workspace_delta: [{ path: 'src/fix.mjs' }, { path: 'tests/fix.test.mjs' }],
+      workspace_delta: ['M  src/fix.mjs', 'A  tests/fix.test.mjs'],
     });
     fs.writeFileSync(
       traceFilePath(flow.id, repo),
@@ -192,5 +198,76 @@ test('export resolves jobs and thread turns from indexed family trajectories', a
     assert.equal(exported.turn_count, 2);
     assert.match(exported.markdown, /Reply for family-first/u);
     assert.match(exported.markdown, /Reply for family-next/u);
+  });
+});
+
+test('B1 porcelain status lines keep their paths (leading-space unstaged markers included)', () => {
+  const cases = [
+    [' M src/a.mjs', 'src/a.mjs'],
+    [' D src/b.mjs', 'src/b.mjs'],
+    ['M  src/c.mjs', 'src/c.mjs'],
+    ['MM src/d.mjs', 'src/d.mjs'],
+    ['?? src/e.mjs', 'src/e.mjs'],
+    ['R  old.mjs -> new.mjs', 'new.mjs'],
+    ['A  "quoted path.mjs"', 'quoted path.mjs'],
+    ['src/plain.mjs', 'src/plain.mjs'],
+  ];
+  for (const [raw, expected] of cases) {
+    assert.equal(normalizeWorkspaceDeltaPath(raw), expected, `raw=${JSON.stringify(raw)}`);
+  }
+  assert.equal(normalizeWorkspaceDeltaPath('   '), '');
+  assert.equal(normalizeWorkspaceDeltaPath('../escape.mjs'), '');
+  assert.equal(normalizeWorkspaceDeltaPath('C:/abs/path.mjs'), '');
+});
+
+test('B1 extractWorkspaceDeltaPaths falls back to the result .status.json deltas', async () => {
+  await withTempWorkspace(({ repo }) => {
+    const job = saveJob(repo, 'delta-status', { workspace_delta: [] });
+    fs.writeFileSync(
+      `${job.result_file}.status.json`,
+      JSON.stringify({ workspace_delta: [' M src/a.mjs', '?? src/e.mjs'] })
+    );
+    assert.deepEqual(extractWorkspaceDeltaPaths(job), ['src/a.mjs', 'src/e.mjs']);
+    const withInline = { ...job, workspace_delta: [' D src/b.mjs', { path: 'M  src/c.mjs' }] };
+    assert.deepEqual(extractWorkspaceDeltaPaths(withInline), [
+      'src/b.mjs',
+      'src/c.mjs',
+      'src/a.mjs',
+      'src/e.mjs',
+    ]);
+  });
+});
+
+test('B9 legacy trajectory export tolerates a null workspace and a cwd-less job', async () => {
+  await withTempWorkspace(({ home }) => {
+    const trajDir = path.join(home, 'trajectories', 'legacy-null-workspace');
+    fs.mkdirSync(path.join(trajDir, 'jobs'), { recursive: true });
+    const resultFile = path.join(trajDir, 'jobs', 'j1.result.md');
+    fs.writeFileSync(resultFile, 'Legacy reply body');
+    fs.writeFileSync(
+      path.join(trajDir, 'state.json'),
+      JSON.stringify({
+        workspace_root: null,
+        jobs: [{ id: 'j1', target: 'codex', status: 'done', result_file: resultFile }],
+      })
+    );
+    const exported = buildRedactedMarkdownExport(null, 'j1', { trajectoryDir: trajDir });
+    assert.equal(exported.ok, true);
+    assert.match(exported.markdown, /Delegation debrief: j1/u);
+    assert.match(exported.markdown, /Legacy reply body/u);
+    // The daemon cwd must never be adopted as the legacy trajectory's workspace.
+    assert.equal(fs.existsSync(workspaceTrajectoryDir(process.cwd())), false);
+  });
+});
+
+test('BUG-13 export never leaks the absolute repo or worktree path', async () => {
+  await withTempWorkspace(({ repo }) => {
+    const wt = path.join(repo, 'wt-checkout');
+    saveJob(repo, 'abs-1', { worktree_path: wt, branch: 'braid/abs-1' });
+    const exported = buildRedactedMarkdownExport(repo, 'abs-1');
+    assert.equal(exported.ok, true);
+    assert.ok(!exported.markdown.includes(repo), 'absolute repo path leaked');
+    assert.ok(!exported.markdown.includes(wt), 'absolute worktree path leaked');
+    assert.match(exported.markdown, /- Worktree: wt-checkout/u);
   });
 });

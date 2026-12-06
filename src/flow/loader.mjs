@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { braidHomeDir } from '../config.mjs';
 import { PACKAGE_ROOT } from '../installer-templates.mjs';
 
@@ -13,49 +13,61 @@ function packageModuleUrls() {
   };
 }
 
+function makeImportHooks(flowUrl, cliUrl) {
+  const textImportRe = /\.(?:md|txt)$/iu;
+  const flowSpecifiers = new Set(['braid/flow', '@ricardozengg/braid/flow']);
+  const cliSpecifiers = new Set(['braid', '@ricardozengg/braid']);
+  return {
+    resolve(specifier, context, nextResolve) {
+      if (flowSpecifiers.has(specifier)) return { shortCircuit: true, url: flowUrl };
+      if (cliSpecifiers.has(specifier)) return { shortCircuit: true, url: cliUrl };
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (!url.startsWith('file:')) return nextLoad(url, context);
+      const parsed = new URL(url);
+      if (!textImportRe.test(parsed.pathname)) return nextLoad(url, context);
+      parsed.search = '';
+      parsed.hash = '';
+      const text = fs.readFileSync(fileURLToPath(parsed), 'utf8');
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: `export default ${JSON.stringify(text)};\n`,
+      };
+    },
+  };
+}
+
+// Legacy register() path: the same hooks, shipped as a data: module.
+function buildHookSource(flowUrl, cliUrl) {
+  const factory = `${makeImportHooks.toString()}`;
+  const args = `${JSON.stringify(flowUrl)}, ${JSON.stringify(cliUrl)}`;
+  return [
+    "import fs from 'node:fs';",
+    "import { fileURLToPath } from 'node:url';",
+    `const hooks = (${factory})(${args});`,
+    'export const resolve = hooks.resolve;',
+    'export const load = hooks.load;',
+  ].join('\n');
+}
+
 export async function ensureFlowImportHook({
   loadModule = () => import('node:module'),
   force = false,
 } = {}) {
   if (importHookRegistered && !force) return true;
   const nodeModule = await loadModule();
-  if (typeof nodeModule?.register !== 'function') {
+  const { flowUrl, cliUrl } = packageModuleUrls();
+  if (typeof nodeModule?.registerHooks === 'function') {
+    const hooks = makeImportHooks(flowUrl, cliUrl);
+    nodeModule.registerHooks({ resolve: hooks.resolve, load: hooks.load });
+  } else if (typeof nodeModule?.register === 'function') {
+    const hookCode = buildHookSource(flowUrl, cliUrl);
+    nodeModule.register(`data:text/javascript;charset=utf-8,${encodeURIComponent(hookCode)}`);
+  } else {
     throw new Error('braid/flow requires Node.js >= 20.6 (node:module register support).');
   }
-  const { flowUrl, cliUrl } = packageModuleUrls();
-  const hookCode = [
-    "import fs from 'node:fs';",
-    "import { fileURLToPath } from 'node:url';",
-    'const TEXT_IMPORT_RE = /\\.(?:md|txt)$/iu;',
-    "const FLOW_SPECIFIERS = new Set(['braid/flow', '@ricardozengg/braid/flow']);",
-    "const CLI_SPECIFIERS = new Set(['braid', '@ricardozengg/braid']);",
-    'export async function resolve(specifier, context, nextResolve) {',
-    '  if (FLOW_SPECIFIERS.has(specifier)) {',
-    `    return { shortCircuit: true, url: ${JSON.stringify(flowUrl)} };`,
-    '  }',
-    '  if (CLI_SPECIFIERS.has(specifier)) {',
-    `    return { shortCircuit: true, url: ${JSON.stringify(cliUrl)} };`,
-    '  }',
-    '  return nextResolve(specifier, context);',
-    '}',
-    'export async function load(url, context, nextLoad) {',
-    "  if (url.startsWith('file:')) {",
-    '    const parsed = new URL(url);',
-    '    if (TEXT_IMPORT_RE.test(parsed.pathname)) {',
-    '      parsed.search = "";',
-    '      parsed.hash = "";',
-    "      const text = fs.readFileSync(fileURLToPath(parsed), 'utf8');",
-    '      return {',
-    "        format: 'module',",
-    '        shortCircuit: true,',
-    '        source: `export default ${JSON.stringify(text)};\\n`,',
-    '      };',
-    '    }',
-    '  }',
-    '  return nextLoad(url, context);',
-    '}',
-  ].join('\n');
-  nodeModule.register(`data:text/javascript;charset=utf-8,${encodeURIComponent(hookCode)}`);
   importHookRegistered = true;
   return true;
 }
