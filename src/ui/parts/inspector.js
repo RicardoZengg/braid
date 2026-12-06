@@ -379,17 +379,25 @@ function createInspectorController(container, opts) {
     approving: false,
     expandedBursts: new Set(),
     collapsedDiffFiles: new Set(),
+    hideGeneratedDiff: true,
+    diffFilterQuery: '',
     diffComments: [],
     activeCommentKey: null,
     activeCommentDraft: '',
+    diffDraftSignature: '',
+    diffDraftBaseHead: '',
     sendingReview: false,
     followupDraft: '',
+    followupDraftStamp: '',
+    exportingMd: false,
     dispatchingAction: false,
     deleteConfirm: false,
     deleteTimer: null,
     canceling: false,
     archiving: false,
     liveTimer: null,
+    sseDetailTimer: null,
+    lastSseDetailAt: 0,
     liveOpenKeys: new Set(),
   };
 
@@ -553,6 +561,16 @@ function createInspectorController(container, opts) {
         el('span', `braid-wb-dot is-${turn.status === 'running' ? 'running' : turn.status}`)
       );
       chip.appendChild(el('span', '', tr.insTurnChip(idx + 1, turns.length)));
+      if (turn.handed_off_from) {
+        const hoTag = el(
+          'span',
+          'braid-turn-handoff-tag',
+          tr.handoffFromShort(turn.handed_off_from_target)
+        );
+        hoTag.setAttribute('data-turn-handed-off-from', turn.handed_off_from);
+        hoTag.title = `${tr.handoffFromBadge(turn.handed_off_from_target)} (${turn.handed_off_from})`;
+        chip.appendChild(hoTag);
+      }
       chip.title = turn.prompt_preview || turn.id;
       chip.addEventListener('click', () => {
         if (!isActive && typeof onSelectJobId === 'function') onSelectJobId(turn.id);
@@ -692,10 +710,11 @@ function createInspectorController(container, opts) {
     );
     const stageKey = (waitingStage && waitingStage.key) || wf.waiting_stage || 'next';
     const bar = el('div', 'braid-approval-bar');
+    const head = el('div', 'braid-approval-head');
     const copy = el('div', 'braid-approval-copy');
     copy.appendChild(el('div', 'braid-approval-title', tr.approvalWaitingTitle(stageKey)));
     copy.appendChild(el('div', 'braid-ins-muted', tr.approvalWaitingSub));
-    bar.appendChild(copy);
+    head.appendChild(copy);
     if (adapter && adapter.approveWorkflowStage) {
       const btn = el(
         'button',
@@ -706,7 +725,74 @@ function createInspectorController(container, opts) {
       btn.disabled = st.approving;
       btn.setAttribute('data-approve-stage', stageKey);
       btn.addEventListener('click', () => void handleApproveStage(stageKey));
-      bar.appendChild(btn);
+      head.appendChild(btn);
+    }
+    bar.appendChild(head);
+
+    const ev = st.detail && st.detail.workflow_approval_evidence;
+    if (ev) {
+      const evBox = el('div', 'braid-approval-evidence');
+      evBox.setAttribute('data-approval-evidence', 'true');
+      const prev = ev.previous_stage;
+      if (prev) {
+        evBox.appendChild(
+          el('div', 'braid-approval-ev-title', tr.approvalPrevStageLabel(prev.title || prev.key))
+        );
+        if (Array.isArray(prev.tasks) && prev.tasks.length > 0) {
+          const tList = el('div', 'braid-approval-ev-tasks');
+          for (const tk of prev.tasks) {
+            const tRow = el('div', 'braid-approval-ev-task');
+            const tTop = el('div', 'braid-approval-ev-task-top');
+            if (tk.target) tTop.appendChild(brandIcon(tk.target, 13));
+            const labelBtn = el(
+              tk.job_id && typeof onSelectJobId === 'function' ? 'button' : 'span',
+              'braid-approval-ev-task-name braid-mono',
+              `${tk.task_key}${tk.model ? ` · ${shortModelLabel(tk.model)}` : ''}`
+            );
+            if (tk.job_id && typeof onSelectJobId === 'function') {
+              labelBtn.type = 'button';
+              labelBtn.addEventListener('click', () => onSelectJobId(tk.job_id));
+            }
+            tTop.appendChild(labelBtn);
+            tTop.appendChild(el('span', 'braid-pill-tag braid-mono', tk.status || 'done'));
+            if (tk.verification) {
+              const v = tk.verification;
+              const isStale = v.freshness === 'stale';
+              const tone = !v.ok ? 'is-fail' : isStale ? 'is-stale' : 'is-pass';
+              const vTxt = !v.ok
+                ? tr.verifyFailedBadge
+                : isStale
+                  ? tr.verifyStaleBadge
+                  : tr.verifyPassedBadge;
+              const vPill = el('span', `braid-verify-badge ${tone}`, vTxt);
+              vPill.title = v.command || '';
+              tTop.appendChild(vPill);
+            }
+            tRow.appendChild(tTop);
+            if (tk.summary_excerpt) {
+              tRow.appendChild(el('div', 'braid-approval-ev-excerpt', tk.summary_excerpt));
+            }
+            tList.appendChild(tRow);
+          }
+          evBox.appendChild(tList);
+        }
+        const files = Array.isArray(ev.changed_files) ? ev.changed_files : [];
+        if (files.length > 0) {
+          const totalFiles = Number(ev.changed_files_total) || files.length;
+          const fRow = el('div', 'braid-approval-ev-files');
+          fRow.appendChild(el('span', 'braid-ins-muted', tr.approvalChangedFilesLabel(totalFiles)));
+          for (const fp of files.slice(0, 8)) {
+            fRow.appendChild(el('span', 'braid-pill-tag braid-mono', fp));
+          }
+          if (totalFiles > 8) {
+            fRow.appendChild(el('span', 'braid-ins-muted', `+${totalFiles - 8}`));
+          }
+          evBox.appendChild(fRow);
+        }
+      } else {
+        evBox.appendChild(el('div', 'braid-ins-muted', tr.approvalNoPriorStage));
+      }
+      bar.appendChild(evBox);
     }
     return bar;
   }
@@ -983,9 +1069,30 @@ function createInspectorController(container, opts) {
 
     const mdBtn = el('button', 'braid-ghost-btn', tr.insExportMd);
     mdBtn.type = 'button';
-    mdBtn.addEventListener('click', () => {
-      const md = buildJobMarkdownExport(st.job, st.detail);
-      void copyTextSafe(md).then((ok) => ok && showBraidToast(tr.copiedInline, 'ok'));
+    mdBtn.disabled = Boolean(st.exportingMd);
+    mdBtn.setAttribute('data-action', 'export-markdown');
+    mdBtn.addEventListener('click', async () => {
+      if (st.exportingMd) return;
+      let md = '';
+      if (adapter && typeof adapter.exportMarkdown === 'function') {
+        st.exportingMd = true;
+        render();
+        try {
+          const res = await adapter.exportMarkdown(st.job.id, {
+            trajectoryId: trajectoryId || undefined,
+            includeThread: true,
+          });
+          if (res && res.ok && typeof res.markdown === 'string') md = res.markdown;
+        } catch {
+          /* fall back to client-side redacted markdown */
+        } finally {
+          st.exportingMd = false;
+          if (!st.destroyed) render();
+        }
+      }
+      if (!md) md = buildJobMarkdownExport(st.job, st.detail);
+      const ok = await copyTextSafe(md);
+      if (ok) showBraidToast(tr.insExportMdToast || tr.copiedInline, 'ok');
     });
     acts.appendChild(mdBtn);
 
@@ -1078,6 +1185,31 @@ function createInspectorController(container, opts) {
     ) {
       return null;
     }
+    const wrap = el('div', 'braid-followup-wrap');
+    const curStamp = jobContentStamp(st.job);
+    const followupStale = Boolean(
+      String(st.followupDraft || '').trim() &&
+      st.followupDraftStamp &&
+      curStamp &&
+      st.followupDraftStamp !== curStamp
+    );
+    if (followupStale) {
+      const sBar = el('div', 'braid-followup-stale');
+      sBar.setAttribute('data-followup-draft-stale', 'true');
+      sBar.appendChild(el('span', '', tr.followupDraftStaleNotice));
+      const clr = el('button', 'braid-mini-btn', tr.diffClearCommentsBtn);
+      clr.type = 'button';
+      clr.addEventListener('click', () => {
+        st.followupDraft = '';
+        st.followupDraftStamp = '';
+        if (st.job && st.job.id) {
+          saveJobDraft(st.job.id, { followupDraft: '', followupDraftStamp: '' });
+        }
+        render();
+      });
+      sBar.appendChild(clr);
+      wrap.appendChild(sBar);
+    }
     const bar = el('div', 'braid-followup-bar');
     const ta = el('textarea', 'braid-followup-input');
     ta.rows = 1;
@@ -1096,6 +1228,8 @@ function createInspectorController(container, opts) {
         });
         if (res && res.ok) {
           st.followupDraft = '';
+          st.followupDraftStamp = '';
+          saveJobDraft(st.job.id, { followupDraft: '', followupDraftStamp: '' });
           showBraidToast(tr.quickFollowupSentToast, 'ok');
           if (typeof onChanged === 'function') onChanged(res.job_id);
         } else {
@@ -1108,6 +1242,17 @@ function createInspectorController(container, opts) {
     };
     ta.addEventListener('input', (ev) => {
       st.followupDraft = (ev && ev.target && ev.target.value) || '';
+      if (st.followupDraft.trim() && !st.followupDraftStamp) {
+        st.followupDraftStamp = curStamp;
+      } else if (!st.followupDraft.trim()) {
+        st.followupDraftStamp = '';
+      }
+      if (st.job && st.job.id) {
+        saveJobDraft(st.job.id, {
+          followupDraft: st.followupDraft,
+          followupDraftStamp: st.followupDraftStamp,
+        });
+      }
     });
     ta.addEventListener('keydown', (ev) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
@@ -1122,7 +1267,8 @@ function createInspectorController(container, opts) {
     btn.addEventListener('click', () => void sendFollowup());
     bar.appendChild(ta);
     bar.appendChild(btn);
-    return bar;
+    wrap.appendChild(bar);
+    return wrap;
   }
 
   function renderDiffTab(tr) {
@@ -1131,6 +1277,7 @@ function createInspectorController(container, opts) {
       tr,
       adapter,
       trajectoryId,
+      root,
       render,
       emitCmd,
       onContinueLaunched: (newJobId) => {
@@ -1346,6 +1493,19 @@ function createInspectorController(container, opts) {
     const turns =
       st.detail && Array.isArray(st.detail.thread_job_ids) ? st.detail.thread_job_ids.length : 1;
     if (turns > 1) addKv(tr.insMetaTurns, tr.threadBadge(turns));
+    if (st.job.handed_off_from) {
+      const hoMeta = st.detail && st.detail.handed_off_from_meta;
+      const hoLabel =
+        hoMeta && hoMeta.target
+          ? `${hoMeta.target} · ${st.job.handed_off_from}`
+          : st.job.handed_off_from;
+      addKv(
+        tr.insMetaHandedOffFrom,
+        hoLabel,
+        true,
+        typeof onSelectJobId === 'function' ? () => onSelectJobId(st.job.handed_off_from) : null
+      );
+    }
     addKv(tr.insMetaDuration, formatClockDuration(st.job.elapsed_ms), true);
     addKv(tr.insMetaJobId, st.job.id, true, () => {
       void copyTextSafe(st.job.id).then((ok) => ok && showBraidToast(tr.copiedInline, 'ok'));
@@ -1474,6 +1634,21 @@ function createInspectorController(container, opts) {
     );
     topLeft.appendChild(agentCrumb);
     if (st.job.readonly) topLeft.appendChild(el('span', 'braid-pill-tag', tr.readOnly));
+    if (st.job.handed_off_from) {
+      const hoMeta = st.detail && st.detail.handed_off_from_meta;
+      const hoTag = el(
+        typeof onSelectJobId === 'function' ? 'button' : 'span',
+        'braid-pill-tag braid-handoff-pill',
+        tr.handoffFromBadge(hoMeta && hoMeta.target)
+      );
+      hoTag.setAttribute('data-handed-off-from', st.job.handed_off_from);
+      hoTag.title = st.job.handed_off_from;
+      if (typeof onSelectJobId === 'function') {
+        hoTag.type = 'button';
+        hoTag.addEventListener('click', () => onSelectJobId(st.job.handed_off_from));
+      }
+      topLeft.appendChild(hoTag);
+    }
     if (st.job.archived_at) topLeft.appendChild(el('span', 'braid-pill-tag', tr.archivedBadge));
     topbar.appendChild(topLeft);
 
@@ -1648,16 +1823,22 @@ function createInspectorController(container, opts) {
     if (prevScroll > 0) main.scrollTop = prevScroll;
   }
 
-  // While a job runs, re-fetch detail so the events.jsonl timeline streams in live. The
-  // render path preserves scrollTop and collapsed `<details>` state across refreshes.
+  function isDocVisible() {
+    if (st.destroyed) return false;
+    if (typeof document !== 'undefined' && document.hidden === true) return false;
+    return true;
+  }
+
+  // While a job runs, re-fetch detail so the events.jsonl timeline streams in live. Pause
+  // polling while hidden so background tabs stay quiet, and resume immediately on visibility.
   function startLivePoll() {
     stopLivePoll();
-    if (st.destroyed || !st.job) return;
+    if (!isDocVisible() || !st.job) return;
     const status = String(st.job.status || '');
     if (status !== 'running' && status !== 'queued') return;
     st.liveTimer = setTimeout(() => {
       st.liveTimer = null;
-      if (st.destroyed || !st.job) return;
+      if (!isDocVisible() || !st.job) return;
       void ensureDetail(false, true).finally(() => startLivePoll());
     }, LIVE_DETAIL_POLL_MS);
   }
@@ -1667,6 +1848,74 @@ function createInspectorController(container, opts) {
       clearTimeout(st.liveTimer);
       st.liveTimer = null;
     }
+    if (st.sseDetailTimer) {
+      clearTimeout(st.sseDetailTimer);
+      st.sseDetailTimer = null;
+    }
+  }
+
+  function onInspectorVis() {
+    if (st.destroyed) return;
+    if (!isDocVisible()) {
+      stopLivePoll();
+    } else if (st.job) {
+      const status = String(st.job.status || '');
+      if (status === 'running' || status === 'queued') {
+        st.detailStamp = '';
+        void ensureDetail(false, true).finally(() => startLivePoll());
+      }
+    }
+  }
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onInspectorVis);
+  }
+
+  function hydrateJobDraft(jobId) {
+    const saved = jobId ? loadJobDraft(jobId) : null;
+    st.diffComments =
+      saved && Array.isArray(saved.diffComments) ? saved.diffComments.map((c) => ({ ...c })) : [];
+    st.activeCommentKey = (saved && saved.activeCommentKey) || null;
+    st.activeCommentDraft = (saved && saved.activeCommentDraft) || '';
+    st.diffDraftSignature = (saved && saved.diffDraftSignature) || '';
+    st.diffDraftBaseHead = (saved && saved.diffDraftBaseHead) || '';
+    st.followupDraft = (saved && saved.followupDraft) || '';
+    st.followupDraftStamp = (saved && saved.followupDraftStamp) || '';
+  }
+
+  function flushJobDraft(jobId) {
+    if (!jobId) return;
+    saveJobDraft(
+      jobId,
+      {
+        diffComments: st.diffComments,
+        activeCommentKey: st.activeCommentKey,
+        activeCommentDraft: st.activeCommentDraft,
+        diffDraftSignature: st.diffDraftSignature,
+        diffDraftBaseHead: st.diffDraftBaseHead,
+        followupDraft: st.followupDraft,
+        followupDraftStamp: st.followupDraftStamp,
+      },
+      true
+    );
+  }
+
+  function scheduleThrottledSseDetailRefresh() {
+    if (!isDocVisible() || !st.job) return;
+    const now = Date.now();
+    const wait = Math.max(0, SSE_DETAIL_THROTTLE_MS - (now - st.lastSseDetailAt));
+    if (st.sseDetailTimer) return;
+    st.sseDetailTimer = setTimeout(() => {
+      st.sseDetailTimer = null;
+      if (!isDocVisible() || !st.job) return;
+      st.lastSseDetailAt = Date.now();
+      st.detailStamp = '';
+      void ensureDetail(false, true);
+      if (st.activeTab === 'diff') {
+        st.diffStamp = '';
+        void ensureDiff(true);
+      }
+    }, wait);
   }
 
   return {
@@ -1674,6 +1923,7 @@ function createInspectorController(container, opts) {
       const prevId = st.job && st.job.id;
       const nextId = job && job.id;
       const prevStamp = jobContentStamp(st.job);
+      if (prevId && prevId !== nextId) flushJobDraft(prevId);
       st.job = job || null;
       const nextStamp = jobContentStamp(st.job);
       if (initialTab) st.activeTab = initialTab;
@@ -1695,11 +1945,9 @@ function createInspectorController(container, opts) {
         st.execExpanded = false;
         st.expandedBursts.clear();
         st.collapsedDiffFiles.clear();
-        st.diffComments = [];
-        st.activeCommentKey = null;
-        st.activeCommentDraft = '';
-        st.followupDraft = '';
+        st.diffFilterQuery = '';
         st.liveOpenKeys.clear();
+        hydrateJobDraft(nextId);
       }
       render();
       if (st.job) {
@@ -1712,6 +1960,12 @@ function createInspectorController(container, opts) {
       } else {
         stopLivePoll();
       }
+    },
+    notifyBoardEvent(payload) {
+      if (!isDocVisible() || !st.job) return;
+      const evJobId = payload && typeof payload.jobId === 'string' ? payload.jobId : '';
+      if (evJobId && evJobId !== st.job.id && st.job.target !== 'flow') return;
+      scheduleThrottledSseDetailRefresh();
     },
     refresh() {
       if (st.job) {
@@ -1730,9 +1984,13 @@ function createInspectorController(container, opts) {
       }
     },
     destroy() {
+      if (st.job && st.job.id) flushJobDraft(st.job.id);
       st.destroyed = true;
       stopLivePoll();
       clearDelTimer();
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onInspectorVis);
+      }
       container.textContent = '';
     },
   };

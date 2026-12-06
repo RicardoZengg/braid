@@ -74,8 +74,13 @@ function mountWorkbench(container, adapter) {
     enabledAgents: defaultEnabledAgents(),
     uiPrefs: { groupThreads: true, notifyOnFinish: false, soundOnFinish: 'off' },
     selectedId: null,
+    selectMode: false,
+    selectedThreadIds: new Set(),
+    batchArchiving: false,
     filter: 'all',
     query: '',
+    sseConnected: false,
+    sseRefreshTimer: null,
     pollTimer: null,
     inFlight: false,
     queuedRefresh: false,
@@ -110,16 +115,58 @@ function mountWorkbench(container, adapter) {
       clearTimeout(st.pollTimer);
       st.pollTimer = null;
     }
+    if (st.sseRefreshTimer) {
+      clearTimeout(st.sseRefreshTimer);
+      st.sseRefreshTimer = null;
+    }
   }
 
   function schedulePoll() {
-    stopPoll();
+    if (st.pollTimer) {
+      clearTimeout(st.pollTimer);
+      st.pollTimer = null;
+    }
     if (!isVisible()) return;
     const hasRunning = st.jobs.some((j) => j.status === 'running');
-    st.pollTimer = setTimeout(
-      () => void refreshBoard(),
-      hasRunning ? RUNNING_POLL_MS : IDLE_POLL_MS
-    );
+    const delay = st.sseConnected
+      ? hasRunning
+        ? SSE_RUNNING_POLL_MS
+        : SSE_IDLE_POLL_MS
+      : hasRunning
+        ? RUNNING_POLL_MS
+        : IDLE_POLL_MS;
+    st.pollTimer = setTimeout(() => void refreshBoard(), delay);
+  }
+
+  async function runBatchArchive(ids, archived) {
+    if (!adapter || typeof adapter.archiveJobs !== 'function' || st.batchArchiving) return;
+    const cleanIds = [...new Set((ids || []).filter(Boolean))];
+    if (cleanIds.length === 0) return;
+    const tr = t();
+    st.batchArchiving = true;
+    renderSidebar();
+    try {
+      const res = await adapter.archiveJobs({
+        ids: cleanIds,
+        includeThread: true,
+        archived: Boolean(archived),
+      });
+      if (res && res.ok) {
+        const count = Array.isArray(res.updated) ? res.updated.length : cleanIds.length;
+        st.selectMode = false;
+        st.selectedThreadIds.clear();
+        showBraidToast(
+          archived ? tr.batchArchivedToast(count) : tr.batchUnarchivedToast(count),
+          'ok'
+        );
+        void refreshBoard();
+      } else {
+        showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+      }
+    } finally {
+      st.batchArchiving = false;
+      if (!st.destroyed) renderSidebar();
+    }
   }
 
   function toggleSidebar() {
@@ -331,15 +378,69 @@ function mountWorkbench(container, adapter) {
       const treeHdr = el('div', 'braid-wb-tree-hdr');
       const projLabel = st.projectName || projectShortName(st.workspace, tr.setProjShortFallback);
       treeHdr.appendChild(el('span', 'braid-wb-tree-ws', `${tr.scopeWorkspace} · ${projLabel}`));
+      const groups = collectVisibleThreads();
+      const visibleHeadIds = [];
+      for (const g of groups) {
+        for (const th of g.threads) visibleHeadIds.push(th.head_job_id);
+      }
+      const treeActs = el('div', 'braid-wb-tree-acts');
+      const canBatchArchive = Boolean(
+        adapter &&
+        typeof adapter.archiveJobs === 'function' &&
+        (st.nav === 'completed' || st.nav === 'needs_you' || st.nav === 'ledger') &&
+        visibleHeadIds.length > 0
+      );
+      if (canBatchArchive && st.nav === 'completed' && !st.selectMode) {
+        const archAllBtn = el('button', 'braid-mini-btn', tr.wbArchiveAllDoneBtn);
+        archAllBtn.type = 'button';
+        archAllBtn.disabled = Boolean(st.batchArchiving);
+        archAllBtn.setAttribute('data-action', 'archive-all-completed');
+        archAllBtn.addEventListener('click', () => void runBatchArchive(visibleHeadIds, true));
+        treeActs.appendChild(archAllBtn);
+      }
+      if (canBatchArchive) {
+        const selBtn = el(
+          'button',
+          `braid-mini-btn${st.selectMode ? ' is-active' : ''}`,
+          st.selectMode ? tr.wbBatchCancelBtn : tr.wbBatchSelectBtn
+        );
+        selBtn.type = 'button';
+        selBtn.setAttribute('data-action', 'toggle-batch-select');
+        selBtn.addEventListener('click', () => {
+          st.selectMode = !st.selectMode;
+          if (!st.selectMode) st.selectedThreadIds.clear();
+          renderSidebar();
+        });
+        treeActs.appendChild(selBtn);
+      }
       const refBtn = el('button', 'braid-ins-icon-btn', '↻');
       refBtn.type = 'button';
       refBtn.title = tr.refreshTip;
       refBtn.addEventListener('click', () => void refreshBoard());
-      treeHdr.appendChild(refBtn);
+      treeActs.appendChild(refBtn);
+      treeHdr.appendChild(treeActs);
       sidebar.appendChild(treeHdr);
 
+      if (st.selectMode && canBatchArchive) {
+        const bBar = el('div', 'braid-wb-batch-bar');
+        const isLedger = st.nav === 'ledger';
+        const selectedVisible = visibleHeadIds.filter((id) => st.selectedThreadIds.has(id));
+        const actBtn = el(
+          'button',
+          'braid-ins-btn is-primary',
+          isLedger
+            ? tr.wbBatchUnarchiveBtn(selectedVisible.length)
+            : tr.wbBatchArchiveBtn(selectedVisible.length)
+        );
+        actBtn.type = 'button';
+        actBtn.disabled = selectedVisible.length === 0 || Boolean(st.batchArchiving);
+        actBtn.setAttribute('data-action', 'wb-batch-archive');
+        actBtn.addEventListener('click', () => void runBatchArchive(selectedVisible, !isLedger));
+        bBar.appendChild(actBtn);
+        sidebar.appendChild(bBar);
+      }
+
       const scroll = el('div', 'braid-wb-list-scroll');
-      const groups = collectVisibleThreads();
       if (groups.length === 0) {
         const emptyText =
           st.nav === 'needs_you'
@@ -385,6 +486,22 @@ function mountWorkbench(container, adapter) {
               card.type = 'button';
               card.setAttribute('data-job-id', th.head_job_id);
               const top = el('div', 'braid-wb-card-top');
+              if (st.selectMode) {
+                const chk = el('input', 'braid-wb-card-chk');
+                chk.type = 'checkbox';
+                chk.checked = st.selectedThreadIds.has(th.head_job_id);
+                chk.setAttribute('data-batch-select-job', th.head_job_id);
+                chk.addEventListener(
+                  'click',
+                  (ev) => ev && ev.stopPropagation && ev.stopPropagation()
+                );
+                chk.addEventListener('change', () => {
+                  if (chk.checked) st.selectedThreadIds.add(th.head_job_id);
+                  else st.selectedThreadIds.delete(th.head_job_id);
+                  renderSidebar();
+                });
+                top.appendChild(chk);
+              }
               const dotCls = th.waiting_approval
                 ? 'is-waiting'
                 : th.status === 'running' || th.status === 'queued'
@@ -419,7 +536,18 @@ function mountWorkbench(container, adapter) {
               meta.appendChild(mLeft);
               meta.appendChild(el('span', '', formatTimeTag(th.latest_at, tr)));
               card.appendChild(meta);
-              card.addEventListener('click', () => selectJob(th.head_job_id));
+              card.addEventListener('click', () => {
+                if (st.selectMode) {
+                  if (st.selectedThreadIds.has(th.head_job_id)) {
+                    st.selectedThreadIds.delete(th.head_job_id);
+                  } else {
+                    st.selectedThreadIds.add(th.head_job_id);
+                  }
+                  renderSidebar();
+                  return;
+                }
+                selectJob(th.head_job_id);
+              });
               kids.appendChild(card);
             }
             sBox.appendChild(kids);
@@ -462,6 +590,8 @@ function mountWorkbench(container, adapter) {
   }
 
   function switchNav(next) {
+    st.selectMode = false;
+    st.selectedThreadIds.clear();
     st.nav =
       next === 'settings'
         ? 'settings'
@@ -655,9 +785,24 @@ function mountWorkbench(container, adapter) {
 
   const unsubEvents =
     adapter && typeof adapter.subscribeEvents === 'function'
-      ? adapter.subscribeEvents(() => {
-          if (!st.destroyed && isVisible()) void refreshBoard();
-        })
+      ? adapter.subscribeEvents(
+          (payload) => {
+            if (st.destroyed || !isVisible()) return;
+            if (inspectorCtrl && typeof inspectorCtrl.notifyBoardEvent === 'function') {
+              inspectorCtrl.notifyBoardEvent(payload);
+            }
+            if (!st.sseRefreshTimer) {
+              st.sseRefreshTimer = setTimeout(() => {
+                st.sseRefreshTimer = null;
+                if (!st.destroyed && isVisible()) void refreshBoard();
+              }, 150);
+            }
+          },
+          (connected) => {
+            st.sseConnected = Boolean(connected);
+            if (!st.destroyed) schedulePoll();
+          }
+        )
       : null;
 
   switchNav('tasks');

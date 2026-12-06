@@ -219,6 +219,7 @@ function mountSettings(container, adapter, opts) {
       if (!st.destroyed && res && res.ok) {
         st.targets = res.targets || st.targets;
         st.contracts = res.contracts || {};
+        st.dshConfigDrift = res.dsh_config_drift || null;
         showBraidToast(t().setScanDone, 'ok');
       }
     } catch (err) {
@@ -363,6 +364,34 @@ function mountSettings(container, adapter, opts) {
     }
   }
 
+  async function archiveTrajJobs(trajId, ids, archived) {
+    if (!adapter || typeof adapter.archiveJobs !== 'function' || !ids.length) return;
+    try {
+      const res = await adapter.archiveJobs({
+        ids,
+        trajectoryId: trajId,
+        includeThread: true,
+        archived: archived !== false,
+      });
+      if (res && res.ok) {
+        const updated = Array.isArray(res.updated) ? res.updated : ids;
+        const sel = st.selectedJobs.get(trajId);
+        if (sel) for (const id of updated) sel.delete(id);
+        showBraidToast(
+          archived !== false
+            ? t().batchArchivedToast(updated.length)
+            : t().batchUnarchivedToast(updated.length),
+          'ok'
+        );
+        await Promise.all([loadTrajectoryJobs(trajId), loadTrajectories()]);
+      } else {
+        showBraidToast((res && res.error) || t().diffReviewErrToast, 'error');
+      }
+    } catch (err) {
+      showBraidToast((err && err.message) || t().diffReviewErrToast, 'error');
+    }
+  }
+
   async function deleteWorkspaceRecord(traj) {
     if (!adapter || typeof adapter.deleteTrajectory !== 'function' || !traj || !traj.id) return;
     const includeExtras = Boolean(
@@ -429,6 +458,24 @@ function mountSettings(container, adapter, opts) {
       gRow.appendChild(refModelsBtn);
     }
     frag.appendChild(gRow);
+
+    if (
+      st.dshConfigDrift &&
+      !st.dshConfigDrift.ok &&
+      Array.isArray(st.dshConfigDrift.findings) &&
+      st.dshConfigDrift.findings.length > 0
+    ) {
+      const driftCard = el('div', 'braid-set-card braid-set-drift-card');
+      driftCard.setAttribute('data-dsh-config-drift', 'true');
+      driftCard.appendChild(el('div', 'braid-set-drift-title', tr.setDshDriftTitle));
+      for (const f of st.dshConfigDrift.findings) {
+        const item = el('div', 'braid-set-drift-item');
+        item.appendChild(el('div', 'braid-set-drift-msg', f.message || f.code));
+        if (f.hint) item.appendChild(el('div', 'braid-ins-muted braid-mono', f.hint));
+        driftCard.appendChild(item);
+      }
+      frag.appendChild(driftCard);
+    }
 
     const slotMap = {};
     const savedSlotMap = {};
@@ -649,6 +696,20 @@ function mountSettings(container, adapter, opts) {
       const canSupportWsDel = Boolean(adapter && typeof adapter.deleteTrajectory === 'function');
       const bulkWrap = el('div', 'braid-set-traj-actions');
       if (expanded && trajJobs.length > 0) {
+        const canArchive = Boolean(adapter && typeof adapter.archiveJobs === 'function');
+        const unarchivedDoneIds = trajJobs
+          .filter((j) => !j.archived_at && (j.status === 'done' || j.status === 'canceled'))
+          .map((j) => j.id);
+        if (canArchive && unarchivedDoneIds.length > 0) {
+          const archDoneBtn = el('button', 'braid-mini-btn', tr.setSessionsArchiveDone);
+          archDoneBtn.type = 'button';
+          archDoneBtn.setAttribute('data-action', 'settings-archive-done');
+          archDoneBtn.addEventListener(
+            'click',
+            () => void archiveTrajJobs(traj.id, unarchivedDoneIds, true)
+          );
+          bulkWrap.appendChild(archDoneBtn);
+        }
         const finishedIds = trajJobs
           .filter((j) => j.status === 'done' || j.status === 'canceled')
           .map((j) => j.id);
@@ -662,6 +723,20 @@ function mountSettings(container, adapter, opts) {
           bulkWrap.appendChild(cleanBtn);
         }
         if (selSet.size > 0) {
+          if (canArchive) {
+            const archSelBtn = el(
+              'button',
+              'braid-mini-btn',
+              tr.setSessionsBatchArchive(selSet.size)
+            );
+            archSelBtn.type = 'button';
+            archSelBtn.setAttribute('data-action', 'settings-batch-archive');
+            archSelBtn.addEventListener(
+              'click',
+              () => void archiveTrajJobs(traj.id, [...selSet], true)
+            );
+            bulkWrap.appendChild(archSelBtn);
+          }
           const delSelBtn = el(
             'button',
             'braid-mini-btn is-danger',

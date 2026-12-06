@@ -170,6 +170,30 @@ window.__ModuleLoader__.load({
     // DSH does not always pass `props.sessionId` when the left-sidebar `main` slot is opened.
     // Track the last known session so the workbench can fall back to the latest live session.
     let lastKnownSessionId = null;
+    const localEventListeners = new Set();
+    const MUTATING_CTL_ACTIONS = new Set([
+      'cancel',
+      'delete',
+      'archive',
+      'continue',
+      'restart',
+      'handoff',
+      'worktree:cleanup',
+      'workflow:approve',
+      'config',
+      'settings:patch',
+      'trajectory:delete',
+    ]);
+
+    function emitLocalBoardChange(payload) {
+      for (const fn of localEventListeners) {
+        try {
+          fn(payload);
+        } catch {
+          /* ignore listener errors */
+        }
+      }
+    }
 
     function rememberSessionId(sessionId) {
       if (typeof sessionId === 'string' && sessionId.trim()) {
@@ -205,6 +229,14 @@ window.__ModuleLoader__.load({
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('Unexpected non-JSON response from Braid API');
+      }
+      if (parsed.ok && payload && MUTATING_CTL_ACTIONS.has(payload.action)) {
+        emitLocalBoardChange({
+          type: 'board_changed',
+          reason: payload.action,
+          jobId: payload.id || payload.jobId || payload.flowId || null,
+          ts: Date.now(),
+        });
       }
       return parsed;
     }
@@ -282,6 +314,94 @@ window.__ModuleLoader__.load({
             withFallback({ action: 'diff', id: jobId, trajectoryId: trajId }),
             ctlOpts(trajId)
           );
+        },
+        async exportMarkdown(jobId, opts) {
+          const trajId = opts && opts.trajectoryId ? opts.trajectoryId : undefined;
+          if (!resolveSid() && !trajId && !allowFallbackLatest) {
+            return { ok: false, error: 'No active DSH session.' };
+          }
+          return postBraidCtl(
+            resolveSid(),
+            withFallback({
+              action: 'export-markdown',
+              id: jobId,
+              includeThread: !(opts && opts.includeThread === false),
+              trajectoryId: trajId,
+            }),
+            ctlOpts(trajId)
+          );
+        },
+        subscribeEvents(onChange, onStatus) {
+          if (typeof onChange !== 'function') return () => {};
+          localEventListeners.add(onChange);
+          let es = null;
+          let closed = false;
+          let errorStreak = 0;
+
+          const closeEs = () => {
+            if (typeof onStatus === 'function') onStatus(false);
+            if (!es) return;
+            try {
+              es.close();
+            } catch {}
+            es = null;
+          };
+
+          const connectEs = () => {
+            closeEs();
+            if (
+              closed ||
+              typeof window === 'undefined' ||
+              typeof window.EventSource !== 'function'
+            ) {
+              return;
+            }
+            const sid = resolveSid();
+            if (!sid && !allowFallbackLatest) return;
+            const q = new window.URLSearchParams();
+            if (sid) q.set('sessionId', sid);
+            else if (allowFallbackLatest) q.set('fallbackLatest', '1');
+            try {
+              es = new window.EventSource(`api/braid/events?${q.toString()}`);
+              es.addEventListener('ready', () => {
+                errorStreak = 0;
+                if (typeof onStatus === 'function') onStatus(true);
+              });
+              es.addEventListener('open', () => {
+                errorStreak = 0;
+                if (typeof onStatus === 'function') onStatus(true);
+              });
+              es.addEventListener('board_changed', (ev) => {
+                let data = null;
+                try {
+                  data = ev && ev.data ? JSON.parse(ev.data) : null;
+                } catch {}
+                onChange(data);
+              });
+              es.addEventListener('error', () => {
+                errorStreak += 1;
+                if (typeof onStatus === 'function') onStatus(false);
+                // Degrade cleanly to visibility-gated polling if host proxy doesn't stream SSE.
+                if (errorStreak >= 3) closeEs();
+              });
+            } catch {
+              closeEs();
+            }
+          };
+
+          const onSessionPatch = () => {
+            errorStreak = 0;
+            connectEs();
+          };
+          if (listenersRef && listenersRef.current) listenersRef.current.add(onSessionPatch);
+          connectEs();
+
+          return () => {
+            closed = true;
+            localEventListeners.delete(onChange);
+            if (listenersRef && listenersRef.current) listenersRef.current.delete(onSessionPatch);
+            closeEs();
+          };
         },
         async runDoctor() {
           return postBraidCtl(getSid(), { action: 'doctor' }, { allowSessionless: true });

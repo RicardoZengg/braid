@@ -306,6 +306,8 @@ function mount(container, adapter) {
     modelsRenderRev: 0,
     lastSavedTarget: '',
     lastSavedSeq: 0,
+    sseConnected: false,
+    sseRefreshTimer: null,
     pollTimer: null,
     tickTimer: null,
   };
@@ -1854,6 +1856,10 @@ function mount(container, adapter) {
       clearTimeout(state.pollTimer);
       state.pollTimer = null;
     }
+    if (state.sseRefreshTimer) {
+      clearTimeout(state.sseRefreshTimer);
+      state.sseRefreshTimer = null;
+    }
     if (state.tickTimer) {
       clearInterval(state.tickTimer);
       state.tickTimer = null;
@@ -1870,13 +1876,17 @@ function mount(container, adapter) {
       return;
     }
     const hasRunning = state.jobs.some((j) => j.status === 'running');
-    state.pollTimer = setTimeout(
-      () => {
-        state.pollTimer = null;
-        void refresh();
-      },
-      hasRunning ? RUNNING_POLL_MS : IDLE_POLL_MS
-    );
+    const delay = state.sseConnected
+      ? hasRunning
+        ? SSE_RUNNING_POLL_MS
+        : SSE_IDLE_POLL_MS
+      : hasRunning
+        ? RUNNING_POLL_MS
+        : IDLE_POLL_MS;
+    state.pollTimer = setTimeout(() => {
+      state.pollTimer = null;
+      void refresh();
+    }, delay);
 
     if (hasRunning && !state.tickTimer) {
       state.tickTimer = setInterval(() => {
@@ -2036,6 +2046,25 @@ function mount(container, adapter) {
         })
       : null;
 
+  const unsubscribeEvents =
+    adapter && typeof adapter.subscribeEvents === 'function'
+      ? adapter.subscribeEvents(
+          () => {
+            if (state.destroyed || !isVisible()) return;
+            if (!state.sseRefreshTimer) {
+              state.sseRefreshTimer = setTimeout(() => {
+                state.sseRefreshTimer = null;
+                if (!state.destroyed && isVisible()) void refresh();
+              }, 150);
+            }
+          },
+          (connected) => {
+            state.sseConnected = Boolean(connected);
+            if (!state.destroyed && isVisible()) scheduleNextPoll();
+          }
+        )
+      : null;
+
   renderAll();
   if (adapter && typeof adapter.getSettings === 'function') {
     void adapter
@@ -2065,6 +2094,7 @@ function mount(container, adapter) {
       }
       if (observer) observer.disconnect();
       if (typeof unsubscribe === 'function') unsubscribe();
+      if (typeof unsubscribeEvents === 'function') unsubscribeEvents();
       container.textContent = '';
     },
   };

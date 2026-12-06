@@ -4,12 +4,17 @@
 const BraidBoard = (function () {
   const RUNNING_POLL_MS = 2000;
   const IDLE_POLL_MS = 8000;
+  const SSE_RUNNING_POLL_MS = 10000;
+  const SSE_IDLE_POLL_MS = 25000;
+  const SSE_DETAIL_THROTTLE_MS = 350;
   const TICK_MS = 1000;
   const LIVE_DETAIL_POLL_MS = 1500;
   const DELETE_CONFIRM_MS = 3200;
   const LANG_STORAGE_KEY = 'braid-board-lang';
   const PALETTE_STORAGE_KEY = 'braid-board-palette';
   const THEME_STORAGE_KEY = 'braid-board-theme';
+  const DRAFTS_STORAGE_KEY = 'braid-ui-drafts-v1';
+  const DRAFTS_MAX_ENTRIES = 30;
   const BRAID_PALETTES = [
     {
       id: 'claude',
@@ -455,6 +460,33 @@ const BraidBoard = (function () {
       setUsageHideCost: '订阅制静默费用显示',
       setUsageHideCostHint: '使用包月订阅时隐藏美元成本估算',
       setUsageEmpty: '暂无近 30 天用量统计。',
+      diffHideGeneratedBtn: '隐藏 lockfile / 生成产物',
+      diffShowGeneratedBtn: '显示全部文件',
+      diffHiddenCount: (n) => `已隐藏 ${n} 个生成/锁文件`,
+      diffFilterPlaceholder: '按文件路径筛选…',
+      diffFilterEmpty: '没有匹配当前筛选条件的变更文件。',
+      diffDraftStaleNotice: '底层工作区或 Diff 已发生变化，当前保留的行级批注草稿可能已过时。',
+      diffDraftKeepBtn: '继续保留',
+      diffDraftDiscardBtn: '清空过时草稿',
+      followupDraftStaleNotice: '任务状态已更新，当前保留的续问草稿可能已过时。',
+      handoffFromBadge: (target) => (target ? `交接自 ${target}` : '跨 Agent 交接'),
+      handoffFromShort: (target) => (target ? `↪ ${target}` : '↪ 交接'),
+      insMetaHandedOffFrom: '交接来源',
+      wbBatchSelectBtn: '批量',
+      wbBatchCancelBtn: '取消',
+      wbBatchArchiveBtn: (n) => `归档 (${n})`,
+      wbBatchUnarchiveBtn: (n) => `恢复 (${n})`,
+      wbArchiveAllDoneBtn: '全部归档',
+      setSessionsBatchArchive: (n) => `批量归档 (${n})`,
+      setSessionsArchiveDone: '归档已完成',
+      batchArchivedToast: (n) => `已批量归档 ${n} 条任务`,
+      batchUnarchivedToast: (n) => `已恢复 ${n} 条任务`,
+      approvalPrevStageLabel: (title) => `上一阶段产出 · ${title}`,
+      approvalChangedFilesLabel: (n) => `变更文件 (${n})`,
+      approvalVerifyLabel: '验证实证',
+      approvalNoPriorStage: '即将启动首个需要审批的阶段。',
+      setDshDriftTitle: '检测到 DSH desktop 与 headless 配置漂移',
+      insExportMdToast: '已复制脱敏复盘 Markdown',
     },
     en: {
       capSub: 'Cross-harness delegation',
@@ -784,6 +816,35 @@ const BraidBoard = (function () {
       setUsageHideCost: 'Hide cost figures (subscription mode)',
       setUsageHideCostHint: 'Hide estimated USD cost when using flat-rate plans',
       setUsageEmpty: 'No usage recorded in the last 30 days.',
+      diffHideGeneratedBtn: 'Hide lockfiles / generated',
+      diffShowGeneratedBtn: 'Show all files',
+      diffHiddenCount: (n) => `${n} generated/lockfile${n === 1 ? '' : 's'} hidden`,
+      diffFilterPlaceholder: 'Filter files by path…',
+      diffFilterEmpty: 'No changed files match the current filter.',
+      diffDraftStaleNotice:
+        'Workspace diff has changed since these inline comments were drafted; review before sending.',
+      diffDraftKeepBtn: 'Keep',
+      diffDraftDiscardBtn: 'Clear stale draft',
+      followupDraftStaleNotice:
+        'Task state updated since this follow-up draft was written; review before sending.',
+      handoffFromBadge: (target) => (target ? `Handed off from ${target}` : 'Handed off'),
+      handoffFromShort: (target) => (target ? `↪ ${target}` : '↪ handoff'),
+      insMetaHandedOffFrom: 'Handed off from',
+      wbBatchSelectBtn: 'Select',
+      wbBatchCancelBtn: 'Cancel',
+      wbBatchArchiveBtn: (n) => `Archive (${n})`,
+      wbBatchUnarchiveBtn: (n) => `Restore (${n})`,
+      wbArchiveAllDoneBtn: 'Archive all',
+      setSessionsBatchArchive: (n) => `Archive (${n})`,
+      setSessionsArchiveDone: 'Archive done',
+      batchArchivedToast: (n) => `Archived ${n} task${n === 1 ? '' : 's'}`,
+      batchUnarchivedToast: (n) => `Restored ${n} task${n === 1 ? '' : 's'}`,
+      approvalPrevStageLabel: (title) => `Prior stage output · ${title}`,
+      approvalChangedFilesLabel: (n) => `Changed files (${n})`,
+      approvalVerifyLabel: 'Verification',
+      approvalNoPriorStage: 'Ready to launch the gated stage.',
+      setDshDriftTitle: 'DSH desktop vs headless provider config drift detected',
+      insExportMdToast: 'Copied redacted Markdown debrief',
     },
   };
 
@@ -3642,6 +3703,8 @@ const BraidBoard = (function () {
       modelsRenderRev: 0,
       lastSavedTarget: '',
       lastSavedSeq: 0,
+      sseConnected: false,
+      sseRefreshTimer: null,
       pollTimer: null,
       tickTimer: null,
     };
@@ -5190,6 +5253,10 @@ const BraidBoard = (function () {
         clearTimeout(state.pollTimer);
         state.pollTimer = null;
       }
+      if (state.sseRefreshTimer) {
+        clearTimeout(state.sseRefreshTimer);
+        state.sseRefreshTimer = null;
+      }
       if (state.tickTimer) {
         clearInterval(state.tickTimer);
         state.tickTimer = null;
@@ -5206,13 +5273,17 @@ const BraidBoard = (function () {
         return;
       }
       const hasRunning = state.jobs.some((j) => j.status === 'running');
-      state.pollTimer = setTimeout(
-        () => {
-          state.pollTimer = null;
-          void refresh();
-        },
-        hasRunning ? RUNNING_POLL_MS : IDLE_POLL_MS
-      );
+      const delay = state.sseConnected
+        ? hasRunning
+          ? SSE_RUNNING_POLL_MS
+          : SSE_IDLE_POLL_MS
+        : hasRunning
+          ? RUNNING_POLL_MS
+          : IDLE_POLL_MS;
+      state.pollTimer = setTimeout(() => {
+        state.pollTimer = null;
+        void refresh();
+      }, delay);
 
       if (hasRunning && !state.tickTimer) {
         state.tickTimer = setInterval(() => {
@@ -5372,6 +5443,25 @@ const BraidBoard = (function () {
           })
         : null;
 
+    const unsubscribeEvents =
+      adapter && typeof adapter.subscribeEvents === 'function'
+        ? adapter.subscribeEvents(
+            () => {
+              if (state.destroyed || !isVisible()) return;
+              if (!state.sseRefreshTimer) {
+                state.sseRefreshTimer = setTimeout(() => {
+                  state.sseRefreshTimer = null;
+                  if (!state.destroyed && isVisible()) void refresh();
+                }, 150);
+              }
+            },
+            (connected) => {
+              state.sseConnected = Boolean(connected);
+              if (!state.destroyed && isVisible()) scheduleNextPoll();
+            }
+          )
+        : null;
+
     renderAll();
     if (adapter && typeof adapter.getSettings === 'function') {
       void adapter
@@ -5401,12 +5491,108 @@ const BraidBoard = (function () {
         }
         if (observer) observer.disconnect();
         if (typeof unsubscribe === 'function') unsubscribe();
+        if (typeof unsubscribeEvents === 'function') unsubscribeEvents();
         container.textContent = '';
       },
     };
   }
 
-  /* Inline Diff Line Review & One-Click Continue Feedback Loop */
+  /* Inline Diff Line Review, File Filtering, Persistent Drafts & One-Click Continue Feedback */
+  const braidDraftStoreMem = new Map();
+  let draftStoreHydrated = false;
+  let draftPersistTimer = null;
+
+  const DIFF_GENERATED_PATH_RE =
+    /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|Gemfile\.lock|poetry\.lock|uv\.lock|composer\.lock|go\.sum|Podfile\.lock|[^/]+\.lock|[^/]+\.min\.(?:js|css)|[^/]+\.(?:js|css)\.map|dsh\/client\.js|src\/ui\/braid-board\.(?:js|css))$|(?:^|\/)(?:dist|build|\.next|coverage)\//iu;
+
+  function isGeneratedDiffSection(sec) {
+    const fp = String((sec && sec.path) || '').replaceAll('\\', '/');
+    if (!fp) return false;
+    if (DIFF_GENERATED_PATH_RE.test(fp)) return true;
+    const lines = Array.isArray(sec && sec.lines) ? sec.lines : [];
+    for (let i = 0; i < Math.min(6, lines.length); i += 1) {
+      if (/^[+ ]\/\/\s*Generated by |^[+ ]\/\*\s*Generated by /u.test(lines[i] || '')) return true;
+    }
+    return false;
+  }
+
+  function hydrateDraftStoreOnce() {
+    if (draftStoreHydrated) return;
+    draftStoreHydrated = true;
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return;
+      const raw = window.localStorage.getItem(DRAFTS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v && typeof v === 'object') braidDraftStoreMem.set(k, v);
+      }
+    } catch {
+      /* ignore storage read errors */
+    }
+  }
+
+  function flushDraftStoreNow() {
+    if (draftPersistTimer) {
+      clearTimeout(draftPersistTimer);
+      draftPersistTimer = null;
+    }
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return;
+      const entries = [...braidDraftStoreMem.entries()];
+      entries.sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0));
+      const bounded = Object.fromEntries(entries.slice(0, DRAFTS_MAX_ENTRIES));
+      window.localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(bounded));
+    } catch {
+      /* ignore storage quota / headless errors */
+    }
+  }
+
+  function scheduleDraftStoreFlush() {
+    if (draftPersistTimer) return;
+    draftPersistTimer = setTimeout(() => {
+      draftPersistTimer = null;
+      flushDraftStoreNow();
+    }, 250);
+  }
+
+  function isEmptyDraftRecord(rec) {
+    if (!rec || typeof rec !== 'object') return true;
+    const hasComments = Array.isArray(rec.diffComments) && rec.diffComments.length > 0;
+    const hasActive = Boolean(String(rec.activeCommentDraft || '').trim());
+    const hasFollowup = Boolean(String(rec.followupDraft || '').trim());
+    return !hasComments && !hasActive && !hasFollowup;
+  }
+
+  function loadJobDraft(jobId) {
+    if (!jobId) return null;
+    hydrateDraftStoreOnce();
+    return braidDraftStoreMem.get(jobId) || null;
+  }
+
+  function saveJobDraft(jobId, patch, immediate) {
+    if (!jobId) return;
+    hydrateDraftStoreOnce();
+    const prev = braidDraftStoreMem.get(jobId) || {};
+    const next = Object.assign({}, prev, patch, { updatedAt: Date.now() });
+    if (isEmptyDraftRecord(next)) braidDraftStoreMem.delete(jobId);
+    else braidDraftStoreMem.set(jobId, next);
+    if (immediate) flushDraftStoreNow();
+    else scheduleDraftStoreFlush();
+  }
+
+  function computeDiffSignature(diffObj) {
+    if (!diffObj || !diffObj.is_git) return '';
+    const text = String(diffObj.diff || '');
+    let h = 2166136261;
+    for (let i = 0; i < text.length; i += 1) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `${diffObj.base_head || ''}:${text.length}:${(h >>> 0).toString(16)}`;
+  }
+
   function annotateDiffSectionLines(lines) {
     const out = [];
     let oldNum = 0;
@@ -5461,6 +5647,7 @@ const BraidBoard = (function () {
     tr,
     adapter,
     trajectoryId,
+    root,
     render,
     onContinueLaunched,
     emitCmd,
@@ -5516,8 +5703,119 @@ const BraidBoard = (function () {
     if (d.truncated) wrap.appendChild(el('div', 'braid-ins-notice', tr.insDiffTruncated));
 
     if (!Array.isArray(st.diffComments)) st.diffComments = [];
+    const currentSig = computeDiffSignature(d);
+    const hasDraftedDiff =
+      st.diffComments.length > 0 || Boolean(String(st.activeCommentDraft || '').trim());
+    const isStaleDraft = Boolean(
+      hasDraftedDiff && st.diffDraftSignature && currentSig && st.diffDraftSignature !== currentSig
+    );
+    const persistDiffDraft = (sigOverride) => {
+      if (!st.job || !st.job.id) return;
+      const hasNow =
+        st.diffComments.length > 0 || Boolean(String(st.activeCommentDraft || '').trim());
+      const nextSig = hasNow ? sigOverride || st.diffDraftSignature || currentSig : '';
+      st.diffDraftSignature = nextSig;
+      st.diffDraftBaseHead = hasNow ? st.diffDraftBaseHead || d.base_head || '' : '';
+      saveJobDraft(st.job.id, {
+        diffComments: st.diffComments,
+        activeCommentKey: st.activeCommentKey,
+        activeCommentDraft: st.activeCommentDraft,
+        diffDraftSignature: st.diffDraftSignature,
+        diffDraftBaseHead: st.diffDraftBaseHead,
+      });
+    };
 
-    for (const sec of sections) {
+    if (isStaleDraft) {
+      const staleBox = el('div', 'braid-diff-stale-banner');
+      staleBox.setAttribute('data-diff-draft-stale', 'true');
+      staleBox.appendChild(el('span', 'braid-diff-stale-msg', tr.diffDraftStaleNotice));
+      const staleActs = el('div', 'braid-diff-stale-actions');
+      const keepBtn = el('button', 'braid-mini-btn', tr.diffDraftKeepBtn);
+      keepBtn.type = 'button';
+      keepBtn.addEventListener('click', () => {
+        st.diffDraftSignature = currentSig;
+        st.diffDraftBaseHead = d.base_head || '';
+        persistDiffDraft(currentSig);
+        render();
+      });
+      const discardBtn = el('button', 'braid-mini-btn is-danger', tr.diffDraftDiscardBtn);
+      discardBtn.type = 'button';
+      discardBtn.setAttribute('data-action', 'clear-stale-diff-draft');
+      discardBtn.addEventListener('click', () => {
+        st.diffComments = [];
+        st.activeCommentKey = null;
+        st.activeCommentDraft = '';
+        st.diffDraftSignature = '';
+        st.diffDraftBaseHead = '';
+        persistDiffDraft('');
+        render();
+      });
+      staleActs.appendChild(keepBtn);
+      staleActs.appendChild(discardBtn);
+      staleBox.appendChild(staleActs);
+      wrap.appendChild(staleBox);
+    }
+
+    const hideGenerated = st.hideGeneratedDiff !== false;
+    const generatedCount = sections.filter(isGeneratedDiffSection).length;
+    const filterQ = String(st.diffFilterQuery || '')
+      .trim()
+      .toLowerCase();
+    const visibleSections = sections.filter((sec) => {
+      if (hideGenerated && isGeneratedDiffSection(sec)) return false;
+      if (
+        filterQ &&
+        !String(sec.path || '')
+          .toLowerCase()
+          .includes(filterQ)
+      )
+        return false;
+      return true;
+    });
+
+    const filterBar = el('div', 'braid-diff-filter-bar');
+    const pathInp = el('input', 'braid-diff-filter-input');
+    pathInp.type = 'search';
+    pathInp.value = st.diffFilterQuery || '';
+    pathInp.placeholder = tr.diffFilterPlaceholder;
+    pathInp.setAttribute('data-diff-filter', 'path');
+    pathInp.addEventListener('input', (ev) => {
+      st.diffFilterQuery = (ev && ev.target && ev.target.value) || '';
+      render();
+      const liveHost = root || wrap.parentNode;
+      const nextInp = liveHost && liveHost.querySelector('[data-diff-filter="path"]');
+      if (nextInp && typeof nextInp.focus === 'function') {
+        nextInp.focus();
+        if (typeof nextInp.setSelectionRange === 'function') {
+          const len = nextInp.value.length;
+          nextInp.setSelectionRange(len, len);
+        }
+      }
+    });
+    filterBar.appendChild(pathInp);
+
+    if (generatedCount > 0) {
+      const toggleGen = el(
+        'button',
+        `braid-mini-btn${hideGenerated ? ' is-active' : ''}`,
+        hideGenerated ? tr.diffHiddenCount(generatedCount) : tr.diffHideGeneratedBtn
+      );
+      toggleGen.type = 'button';
+      toggleGen.setAttribute('data-action', 'toggle-hide-generated');
+      toggleGen.title = hideGenerated ? tr.diffShowGeneratedBtn : tr.diffHideGeneratedBtn;
+      toggleGen.addEventListener('click', () => {
+        st.hideGeneratedDiff = !hideGenerated;
+        render();
+      });
+      filterBar.appendChild(toggleGen);
+    }
+    wrap.appendChild(filterBar);
+
+    if (visibleSections.length === 0) {
+      wrap.appendChild(el('div', 'braid-ins-muted', tr.diffFilterEmpty));
+    }
+
+    for (const sec of visibleSections) {
       const card = el('div', 'braid-diff-file');
       const collapsed = st.collapsedDiffFiles.has(sec.path);
       const hdr = el('button', 'braid-diff-file-hdr');
@@ -5551,6 +5849,7 @@ const BraidBoard = (function () {
             gutter.addEventListener('click', () => {
               st.activeCommentKey = st.activeCommentKey === lineKey ? null : lineKey;
               st.activeCommentDraft = '';
+              persistDiffDraft();
               render();
             });
             row.appendChild(gutter);
@@ -5574,6 +5873,7 @@ const BraidBoard = (function () {
             rm.title = tr.deleteBtn;
             rm.addEventListener('click', () => {
               st.diffComments = st.diffComments.filter((x) => x.id !== c.id);
+              persistDiffDraft();
               render();
             });
             pill.appendChild(rm);
@@ -5588,6 +5888,7 @@ const BraidBoard = (function () {
             ta.value = st.activeCommentDraft || '';
             ta.addEventListener('input', (ev) => {
               st.activeCommentDraft = (ev && ev.target && ev.target.value) || '';
+              persistDiffDraft();
             });
             editor.appendChild(ta);
             const bar = el('div', 'braid-diff-comment-actions');
@@ -5606,6 +5907,7 @@ const BraidBoard = (function () {
               });
               st.activeCommentKey = null;
               st.activeCommentDraft = '';
+              persistDiffDraft(st.diffDraftSignature || currentSig);
               render();
             });
             const cancelBtn = el('button', 'braid-ins-btn', tr.diffCancelCommentBtn);
@@ -5613,6 +5915,7 @@ const BraidBoard = (function () {
             cancelBtn.addEventListener('click', () => {
               st.activeCommentKey = null;
               st.activeCommentDraft = '';
+              persistDiffDraft();
               render();
             });
             bar.appendChild(saveBtn);
@@ -5637,6 +5940,10 @@ const BraidBoard = (function () {
       clearBtn.addEventListener('click', () => {
         st.diffComments = [];
         st.activeCommentKey = null;
+        st.activeCommentDraft = '';
+        st.diffDraftSignature = '';
+        st.diffDraftBaseHead = '';
+        persistDiffDraft('');
         render();
       });
       const sendBtn = el(
@@ -5662,6 +5969,10 @@ const BraidBoard = (function () {
             if (res && res.ok) {
               st.diffComments = [];
               st.activeCommentKey = null;
+              st.activeCommentDraft = '';
+              st.diffDraftSignature = '';
+              st.diffDraftBaseHead = '';
+              persistDiffDraft('');
               showBraidToast(tr.diffReviewSentToast, 'ok');
               if (typeof onContinueLaunched === 'function') onContinueLaunched(res.job_id);
             } else {
@@ -6067,17 +6378,25 @@ const BraidBoard = (function () {
       approving: false,
       expandedBursts: new Set(),
       collapsedDiffFiles: new Set(),
+      hideGeneratedDiff: true,
+      diffFilterQuery: '',
       diffComments: [],
       activeCommentKey: null,
       activeCommentDraft: '',
+      diffDraftSignature: '',
+      diffDraftBaseHead: '',
       sendingReview: false,
       followupDraft: '',
+      followupDraftStamp: '',
+      exportingMd: false,
       dispatchingAction: false,
       deleteConfirm: false,
       deleteTimer: null,
       canceling: false,
       archiving: false,
       liveTimer: null,
+      sseDetailTimer: null,
+      lastSseDetailAt: 0,
       liveOpenKeys: new Set(),
     };
 
@@ -6241,6 +6560,16 @@ const BraidBoard = (function () {
           el('span', `braid-wb-dot is-${turn.status === 'running' ? 'running' : turn.status}`)
         );
         chip.appendChild(el('span', '', tr.insTurnChip(idx + 1, turns.length)));
+        if (turn.handed_off_from) {
+          const hoTag = el(
+            'span',
+            'braid-turn-handoff-tag',
+            tr.handoffFromShort(turn.handed_off_from_target)
+          );
+          hoTag.setAttribute('data-turn-handed-off-from', turn.handed_off_from);
+          hoTag.title = `${tr.handoffFromBadge(turn.handed_off_from_target)} (${turn.handed_off_from})`;
+          chip.appendChild(hoTag);
+        }
         chip.title = turn.prompt_preview || turn.id;
         chip.addEventListener('click', () => {
           if (!isActive && typeof onSelectJobId === 'function') onSelectJobId(turn.id);
@@ -6380,10 +6709,11 @@ const BraidBoard = (function () {
       );
       const stageKey = (waitingStage && waitingStage.key) || wf.waiting_stage || 'next';
       const bar = el('div', 'braid-approval-bar');
+      const head = el('div', 'braid-approval-head');
       const copy = el('div', 'braid-approval-copy');
       copy.appendChild(el('div', 'braid-approval-title', tr.approvalWaitingTitle(stageKey)));
       copy.appendChild(el('div', 'braid-ins-muted', tr.approvalWaitingSub));
-      bar.appendChild(copy);
+      head.appendChild(copy);
       if (adapter && adapter.approveWorkflowStage) {
         const btn = el(
           'button',
@@ -6394,7 +6724,74 @@ const BraidBoard = (function () {
         btn.disabled = st.approving;
         btn.setAttribute('data-approve-stage', stageKey);
         btn.addEventListener('click', () => void handleApproveStage(stageKey));
-        bar.appendChild(btn);
+        head.appendChild(btn);
+      }
+      bar.appendChild(head);
+
+      const ev = st.detail && st.detail.workflow_approval_evidence;
+      if (ev) {
+        const evBox = el('div', 'braid-approval-evidence');
+        evBox.setAttribute('data-approval-evidence', 'true');
+        const prev = ev.previous_stage;
+        if (prev) {
+          evBox.appendChild(
+            el('div', 'braid-approval-ev-title', tr.approvalPrevStageLabel(prev.title || prev.key))
+          );
+          if (Array.isArray(prev.tasks) && prev.tasks.length > 0) {
+            const tList = el('div', 'braid-approval-ev-tasks');
+            for (const tk of prev.tasks) {
+              const tRow = el('div', 'braid-approval-ev-task');
+              const tTop = el('div', 'braid-approval-ev-task-top');
+              if (tk.target) tTop.appendChild(brandIcon(tk.target, 13));
+              const labelBtn = el(
+                tk.job_id && typeof onSelectJobId === 'function' ? 'button' : 'span',
+                'braid-approval-ev-task-name braid-mono',
+                `${tk.task_key}${tk.model ? ` · ${shortModelLabel(tk.model)}` : ''}`
+              );
+              if (tk.job_id && typeof onSelectJobId === 'function') {
+                labelBtn.type = 'button';
+                labelBtn.addEventListener('click', () => onSelectJobId(tk.job_id));
+              }
+              tTop.appendChild(labelBtn);
+              tTop.appendChild(el('span', 'braid-pill-tag braid-mono', tk.status || 'done'));
+              if (tk.verification) {
+                const v = tk.verification;
+                const isStale = v.freshness === 'stale';
+                const tone = !v.ok ? 'is-fail' : isStale ? 'is-stale' : 'is-pass';
+                const vTxt = !v.ok
+                  ? tr.verifyFailedBadge
+                  : isStale
+                    ? tr.verifyStaleBadge
+                    : tr.verifyPassedBadge;
+                const vPill = el('span', `braid-verify-badge ${tone}`, vTxt);
+                vPill.title = v.command || '';
+                tTop.appendChild(vPill);
+              }
+              tRow.appendChild(tTop);
+              if (tk.summary_excerpt) {
+                tRow.appendChild(el('div', 'braid-approval-ev-excerpt', tk.summary_excerpt));
+              }
+              tList.appendChild(tRow);
+            }
+            evBox.appendChild(tList);
+          }
+          const files = Array.isArray(ev.changed_files) ? ev.changed_files : [];
+          if (files.length > 0) {
+            const totalFiles = Number(ev.changed_files_total) || files.length;
+            const fRow = el('div', 'braid-approval-ev-files');
+            fRow.appendChild(el('span', 'braid-ins-muted', tr.approvalChangedFilesLabel(totalFiles)));
+            for (const fp of files.slice(0, 8)) {
+              fRow.appendChild(el('span', 'braid-pill-tag braid-mono', fp));
+            }
+            if (totalFiles > 8) {
+              fRow.appendChild(el('span', 'braid-ins-muted', `+${totalFiles - 8}`));
+            }
+            evBox.appendChild(fRow);
+          }
+        } else {
+          evBox.appendChild(el('div', 'braid-ins-muted', tr.approvalNoPriorStage));
+        }
+        bar.appendChild(evBox);
       }
       return bar;
     }
@@ -6671,9 +7068,30 @@ const BraidBoard = (function () {
 
       const mdBtn = el('button', 'braid-ghost-btn', tr.insExportMd);
       mdBtn.type = 'button';
-      mdBtn.addEventListener('click', () => {
-        const md = buildJobMarkdownExport(st.job, st.detail);
-        void copyTextSafe(md).then((ok) => ok && showBraidToast(tr.copiedInline, 'ok'));
+      mdBtn.disabled = Boolean(st.exportingMd);
+      mdBtn.setAttribute('data-action', 'export-markdown');
+      mdBtn.addEventListener('click', async () => {
+        if (st.exportingMd) return;
+        let md = '';
+        if (adapter && typeof adapter.exportMarkdown === 'function') {
+          st.exportingMd = true;
+          render();
+          try {
+            const res = await adapter.exportMarkdown(st.job.id, {
+              trajectoryId: trajectoryId || undefined,
+              includeThread: true,
+            });
+            if (res && res.ok && typeof res.markdown === 'string') md = res.markdown;
+          } catch {
+            /* fall back to client-side redacted markdown */
+          } finally {
+            st.exportingMd = false;
+            if (!st.destroyed) render();
+          }
+        }
+        if (!md) md = buildJobMarkdownExport(st.job, st.detail);
+        const ok = await copyTextSafe(md);
+        if (ok) showBraidToast(tr.insExportMdToast || tr.copiedInline, 'ok');
       });
       acts.appendChild(mdBtn);
 
@@ -6766,6 +7184,31 @@ const BraidBoard = (function () {
       ) {
         return null;
       }
+      const wrap = el('div', 'braid-followup-wrap');
+      const curStamp = jobContentStamp(st.job);
+      const followupStale = Boolean(
+        String(st.followupDraft || '').trim() &&
+        st.followupDraftStamp &&
+        curStamp &&
+        st.followupDraftStamp !== curStamp
+      );
+      if (followupStale) {
+        const sBar = el('div', 'braid-followup-stale');
+        sBar.setAttribute('data-followup-draft-stale', 'true');
+        sBar.appendChild(el('span', '', tr.followupDraftStaleNotice));
+        const clr = el('button', 'braid-mini-btn', tr.diffClearCommentsBtn);
+        clr.type = 'button';
+        clr.addEventListener('click', () => {
+          st.followupDraft = '';
+          st.followupDraftStamp = '';
+          if (st.job && st.job.id) {
+            saveJobDraft(st.job.id, { followupDraft: '', followupDraftStamp: '' });
+          }
+          render();
+        });
+        sBar.appendChild(clr);
+        wrap.appendChild(sBar);
+      }
       const bar = el('div', 'braid-followup-bar');
       const ta = el('textarea', 'braid-followup-input');
       ta.rows = 1;
@@ -6784,6 +7227,8 @@ const BraidBoard = (function () {
           });
           if (res && res.ok) {
             st.followupDraft = '';
+            st.followupDraftStamp = '';
+            saveJobDraft(st.job.id, { followupDraft: '', followupDraftStamp: '' });
             showBraidToast(tr.quickFollowupSentToast, 'ok');
             if (typeof onChanged === 'function') onChanged(res.job_id);
           } else {
@@ -6796,6 +7241,17 @@ const BraidBoard = (function () {
       };
       ta.addEventListener('input', (ev) => {
         st.followupDraft = (ev && ev.target && ev.target.value) || '';
+        if (st.followupDraft.trim() && !st.followupDraftStamp) {
+          st.followupDraftStamp = curStamp;
+        } else if (!st.followupDraft.trim()) {
+          st.followupDraftStamp = '';
+        }
+        if (st.job && st.job.id) {
+          saveJobDraft(st.job.id, {
+            followupDraft: st.followupDraft,
+            followupDraftStamp: st.followupDraftStamp,
+          });
+        }
       });
       ta.addEventListener('keydown', (ev) => {
         if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
@@ -6810,7 +7266,8 @@ const BraidBoard = (function () {
       btn.addEventListener('click', () => void sendFollowup());
       bar.appendChild(ta);
       bar.appendChild(btn);
-      return bar;
+      wrap.appendChild(bar);
+      return wrap;
     }
 
     function renderDiffTab(tr) {
@@ -6819,6 +7276,7 @@ const BraidBoard = (function () {
         tr,
         adapter,
         trajectoryId,
+        root,
         render,
         emitCmd,
         onContinueLaunched: (newJobId) => {
@@ -7034,6 +7492,19 @@ const BraidBoard = (function () {
       const turns =
         st.detail && Array.isArray(st.detail.thread_job_ids) ? st.detail.thread_job_ids.length : 1;
       if (turns > 1) addKv(tr.insMetaTurns, tr.threadBadge(turns));
+      if (st.job.handed_off_from) {
+        const hoMeta = st.detail && st.detail.handed_off_from_meta;
+        const hoLabel =
+          hoMeta && hoMeta.target
+            ? `${hoMeta.target} · ${st.job.handed_off_from}`
+            : st.job.handed_off_from;
+        addKv(
+          tr.insMetaHandedOffFrom,
+          hoLabel,
+          true,
+          typeof onSelectJobId === 'function' ? () => onSelectJobId(st.job.handed_off_from) : null
+        );
+      }
       addKv(tr.insMetaDuration, formatClockDuration(st.job.elapsed_ms), true);
       addKv(tr.insMetaJobId, st.job.id, true, () => {
         void copyTextSafe(st.job.id).then((ok) => ok && showBraidToast(tr.copiedInline, 'ok'));
@@ -7162,6 +7633,21 @@ const BraidBoard = (function () {
       );
       topLeft.appendChild(agentCrumb);
       if (st.job.readonly) topLeft.appendChild(el('span', 'braid-pill-tag', tr.readOnly));
+      if (st.job.handed_off_from) {
+        const hoMeta = st.detail && st.detail.handed_off_from_meta;
+        const hoTag = el(
+          typeof onSelectJobId === 'function' ? 'button' : 'span',
+          'braid-pill-tag braid-handoff-pill',
+          tr.handoffFromBadge(hoMeta && hoMeta.target)
+        );
+        hoTag.setAttribute('data-handed-off-from', st.job.handed_off_from);
+        hoTag.title = st.job.handed_off_from;
+        if (typeof onSelectJobId === 'function') {
+          hoTag.type = 'button';
+          hoTag.addEventListener('click', () => onSelectJobId(st.job.handed_off_from));
+        }
+        topLeft.appendChild(hoTag);
+      }
       if (st.job.archived_at) topLeft.appendChild(el('span', 'braid-pill-tag', tr.archivedBadge));
       topbar.appendChild(topLeft);
 
@@ -7336,16 +7822,22 @@ const BraidBoard = (function () {
       if (prevScroll > 0) main.scrollTop = prevScroll;
     }
 
-    // While a job runs, re-fetch detail so the events.jsonl timeline streams in live. The
-    // render path preserves scrollTop and collapsed `<details>` state across refreshes.
+    function isDocVisible() {
+      if (st.destroyed) return false;
+      if (typeof document !== 'undefined' && document.hidden === true) return false;
+      return true;
+    }
+
+    // While a job runs, re-fetch detail so the events.jsonl timeline streams in live. Pause
+    // polling while hidden so background tabs stay quiet, and resume immediately on visibility.
     function startLivePoll() {
       stopLivePoll();
-      if (st.destroyed || !st.job) return;
+      if (!isDocVisible() || !st.job) return;
       const status = String(st.job.status || '');
       if (status !== 'running' && status !== 'queued') return;
       st.liveTimer = setTimeout(() => {
         st.liveTimer = null;
-        if (st.destroyed || !st.job) return;
+        if (!isDocVisible() || !st.job) return;
         void ensureDetail(false, true).finally(() => startLivePoll());
       }, LIVE_DETAIL_POLL_MS);
     }
@@ -7355,6 +7847,74 @@ const BraidBoard = (function () {
         clearTimeout(st.liveTimer);
         st.liveTimer = null;
       }
+      if (st.sseDetailTimer) {
+        clearTimeout(st.sseDetailTimer);
+        st.sseDetailTimer = null;
+      }
+    }
+
+    function onInspectorVis() {
+      if (st.destroyed) return;
+      if (!isDocVisible()) {
+        stopLivePoll();
+      } else if (st.job) {
+        const status = String(st.job.status || '');
+        if (status === 'running' || status === 'queued') {
+          st.detailStamp = '';
+          void ensureDetail(false, true).finally(() => startLivePoll());
+        }
+      }
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onInspectorVis);
+    }
+
+    function hydrateJobDraft(jobId) {
+      const saved = jobId ? loadJobDraft(jobId) : null;
+      st.diffComments =
+        saved && Array.isArray(saved.diffComments) ? saved.diffComments.map((c) => ({ ...c })) : [];
+      st.activeCommentKey = (saved && saved.activeCommentKey) || null;
+      st.activeCommentDraft = (saved && saved.activeCommentDraft) || '';
+      st.diffDraftSignature = (saved && saved.diffDraftSignature) || '';
+      st.diffDraftBaseHead = (saved && saved.diffDraftBaseHead) || '';
+      st.followupDraft = (saved && saved.followupDraft) || '';
+      st.followupDraftStamp = (saved && saved.followupDraftStamp) || '';
+    }
+
+    function flushJobDraft(jobId) {
+      if (!jobId) return;
+      saveJobDraft(
+        jobId,
+        {
+          diffComments: st.diffComments,
+          activeCommentKey: st.activeCommentKey,
+          activeCommentDraft: st.activeCommentDraft,
+          diffDraftSignature: st.diffDraftSignature,
+          diffDraftBaseHead: st.diffDraftBaseHead,
+          followupDraft: st.followupDraft,
+          followupDraftStamp: st.followupDraftStamp,
+        },
+        true
+      );
+    }
+
+    function scheduleThrottledSseDetailRefresh() {
+      if (!isDocVisible() || !st.job) return;
+      const now = Date.now();
+      const wait = Math.max(0, SSE_DETAIL_THROTTLE_MS - (now - st.lastSseDetailAt));
+      if (st.sseDetailTimer) return;
+      st.sseDetailTimer = setTimeout(() => {
+        st.sseDetailTimer = null;
+        if (!isDocVisible() || !st.job) return;
+        st.lastSseDetailAt = Date.now();
+        st.detailStamp = '';
+        void ensureDetail(false, true);
+        if (st.activeTab === 'diff') {
+          st.diffStamp = '';
+          void ensureDiff(true);
+        }
+      }, wait);
     }
 
     return {
@@ -7362,6 +7922,7 @@ const BraidBoard = (function () {
         const prevId = st.job && st.job.id;
         const nextId = job && job.id;
         const prevStamp = jobContentStamp(st.job);
+        if (prevId && prevId !== nextId) flushJobDraft(prevId);
         st.job = job || null;
         const nextStamp = jobContentStamp(st.job);
         if (initialTab) st.activeTab = initialTab;
@@ -7383,11 +7944,9 @@ const BraidBoard = (function () {
           st.execExpanded = false;
           st.expandedBursts.clear();
           st.collapsedDiffFiles.clear();
-          st.diffComments = [];
-          st.activeCommentKey = null;
-          st.activeCommentDraft = '';
-          st.followupDraft = '';
+          st.diffFilterQuery = '';
           st.liveOpenKeys.clear();
+          hydrateJobDraft(nextId);
         }
         render();
         if (st.job) {
@@ -7400,6 +7959,12 @@ const BraidBoard = (function () {
         } else {
           stopLivePoll();
         }
+      },
+      notifyBoardEvent(payload) {
+        if (!isDocVisible() || !st.job) return;
+        const evJobId = payload && typeof payload.jobId === 'string' ? payload.jobId : '';
+        if (evJobId && evJobId !== st.job.id && st.job.target !== 'flow') return;
+        scheduleThrottledSseDetailRefresh();
       },
       refresh() {
         if (st.job) {
@@ -7418,9 +7983,13 @@ const BraidBoard = (function () {
         }
       },
       destroy() {
+        if (st.job && st.job.id) flushJobDraft(st.job.id);
         st.destroyed = true;
         stopLivePoll();
         clearDelTimer();
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('visibilitychange', onInspectorVis);
+        }
         container.textContent = '';
       },
     };
@@ -7694,6 +8263,7 @@ const BraidBoard = (function () {
         if (!st.destroyed && res && res.ok) {
           st.targets = res.targets || st.targets;
           st.contracts = res.contracts || {};
+          st.dshConfigDrift = res.dsh_config_drift || null;
           showBraidToast(t().setScanDone, 'ok');
         }
       } catch (err) {
@@ -7838,6 +8408,34 @@ const BraidBoard = (function () {
       }
     }
 
+    async function archiveTrajJobs(trajId, ids, archived) {
+      if (!adapter || typeof adapter.archiveJobs !== 'function' || !ids.length) return;
+      try {
+        const res = await adapter.archiveJobs({
+          ids,
+          trajectoryId: trajId,
+          includeThread: true,
+          archived: archived !== false,
+        });
+        if (res && res.ok) {
+          const updated = Array.isArray(res.updated) ? res.updated : ids;
+          const sel = st.selectedJobs.get(trajId);
+          if (sel) for (const id of updated) sel.delete(id);
+          showBraidToast(
+            archived !== false
+              ? t().batchArchivedToast(updated.length)
+              : t().batchUnarchivedToast(updated.length),
+            'ok'
+          );
+          await Promise.all([loadTrajectoryJobs(trajId), loadTrajectories()]);
+        } else {
+          showBraidToast((res && res.error) || t().diffReviewErrToast, 'error');
+        }
+      } catch (err) {
+        showBraidToast((err && err.message) || t().diffReviewErrToast, 'error');
+      }
+    }
+
     async function deleteWorkspaceRecord(traj) {
       if (!adapter || typeof adapter.deleteTrajectory !== 'function' || !traj || !traj.id) return;
       const includeExtras = Boolean(
@@ -7904,6 +8502,24 @@ const BraidBoard = (function () {
         gRow.appendChild(refModelsBtn);
       }
       frag.appendChild(gRow);
+
+      if (
+        st.dshConfigDrift &&
+        !st.dshConfigDrift.ok &&
+        Array.isArray(st.dshConfigDrift.findings) &&
+        st.dshConfigDrift.findings.length > 0
+      ) {
+        const driftCard = el('div', 'braid-set-card braid-set-drift-card');
+        driftCard.setAttribute('data-dsh-config-drift', 'true');
+        driftCard.appendChild(el('div', 'braid-set-drift-title', tr.setDshDriftTitle));
+        for (const f of st.dshConfigDrift.findings) {
+          const item = el('div', 'braid-set-drift-item');
+          item.appendChild(el('div', 'braid-set-drift-msg', f.message || f.code));
+          if (f.hint) item.appendChild(el('div', 'braid-ins-muted braid-mono', f.hint));
+          driftCard.appendChild(item);
+        }
+        frag.appendChild(driftCard);
+      }
 
       const slotMap = {};
       const savedSlotMap = {};
@@ -8124,6 +8740,20 @@ const BraidBoard = (function () {
         const canSupportWsDel = Boolean(adapter && typeof adapter.deleteTrajectory === 'function');
         const bulkWrap = el('div', 'braid-set-traj-actions');
         if (expanded && trajJobs.length > 0) {
+          const canArchive = Boolean(adapter && typeof adapter.archiveJobs === 'function');
+          const unarchivedDoneIds = trajJobs
+            .filter((j) => !j.archived_at && (j.status === 'done' || j.status === 'canceled'))
+            .map((j) => j.id);
+          if (canArchive && unarchivedDoneIds.length > 0) {
+            const archDoneBtn = el('button', 'braid-mini-btn', tr.setSessionsArchiveDone);
+            archDoneBtn.type = 'button';
+            archDoneBtn.setAttribute('data-action', 'settings-archive-done');
+            archDoneBtn.addEventListener(
+              'click',
+              () => void archiveTrajJobs(traj.id, unarchivedDoneIds, true)
+            );
+            bulkWrap.appendChild(archDoneBtn);
+          }
           const finishedIds = trajJobs
             .filter((j) => j.status === 'done' || j.status === 'canceled')
             .map((j) => j.id);
@@ -8137,6 +8767,20 @@ const BraidBoard = (function () {
             bulkWrap.appendChild(cleanBtn);
           }
           if (selSet.size > 0) {
+            if (canArchive) {
+              const archSelBtn = el(
+                'button',
+                'braid-mini-btn',
+                tr.setSessionsBatchArchive(selSet.size)
+              );
+              archSelBtn.type = 'button';
+              archSelBtn.setAttribute('data-action', 'settings-batch-archive');
+              archSelBtn.addEventListener(
+                'click',
+                () => void archiveTrajJobs(traj.id, [...selSet], true)
+              );
+              bulkWrap.appendChild(archSelBtn);
+            }
             const delSelBtn = el(
               'button',
               'braid-mini-btn is-danger',
@@ -8958,8 +9602,13 @@ const BraidBoard = (function () {
       enabledAgents: defaultEnabledAgents(),
       uiPrefs: { groupThreads: true, notifyOnFinish: false, soundOnFinish: 'off' },
       selectedId: null,
+      selectMode: false,
+      selectedThreadIds: new Set(),
+      batchArchiving: false,
       filter: 'all',
       query: '',
+      sseConnected: false,
+      sseRefreshTimer: null,
       pollTimer: null,
       inFlight: false,
       queuedRefresh: false,
@@ -8994,16 +9643,58 @@ const BraidBoard = (function () {
         clearTimeout(st.pollTimer);
         st.pollTimer = null;
       }
+      if (st.sseRefreshTimer) {
+        clearTimeout(st.sseRefreshTimer);
+        st.sseRefreshTimer = null;
+      }
     }
 
     function schedulePoll() {
-      stopPoll();
+      if (st.pollTimer) {
+        clearTimeout(st.pollTimer);
+        st.pollTimer = null;
+      }
       if (!isVisible()) return;
       const hasRunning = st.jobs.some((j) => j.status === 'running');
-      st.pollTimer = setTimeout(
-        () => void refreshBoard(),
-        hasRunning ? RUNNING_POLL_MS : IDLE_POLL_MS
-      );
+      const delay = st.sseConnected
+        ? hasRunning
+          ? SSE_RUNNING_POLL_MS
+          : SSE_IDLE_POLL_MS
+        : hasRunning
+          ? RUNNING_POLL_MS
+          : IDLE_POLL_MS;
+      st.pollTimer = setTimeout(() => void refreshBoard(), delay);
+    }
+
+    async function runBatchArchive(ids, archived) {
+      if (!adapter || typeof adapter.archiveJobs !== 'function' || st.batchArchiving) return;
+      const cleanIds = [...new Set((ids || []).filter(Boolean))];
+      if (cleanIds.length === 0) return;
+      const tr = t();
+      st.batchArchiving = true;
+      renderSidebar();
+      try {
+        const res = await adapter.archiveJobs({
+          ids: cleanIds,
+          includeThread: true,
+          archived: Boolean(archived),
+        });
+        if (res && res.ok) {
+          const count = Array.isArray(res.updated) ? res.updated.length : cleanIds.length;
+          st.selectMode = false;
+          st.selectedThreadIds.clear();
+          showBraidToast(
+            archived ? tr.batchArchivedToast(count) : tr.batchUnarchivedToast(count),
+            'ok'
+          );
+          void refreshBoard();
+        } else {
+          showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+        }
+      } finally {
+        st.batchArchiving = false;
+        if (!st.destroyed) renderSidebar();
+      }
     }
 
     function toggleSidebar() {
@@ -9215,15 +9906,69 @@ const BraidBoard = (function () {
         const treeHdr = el('div', 'braid-wb-tree-hdr');
         const projLabel = st.projectName || projectShortName(st.workspace, tr.setProjShortFallback);
         treeHdr.appendChild(el('span', 'braid-wb-tree-ws', `${tr.scopeWorkspace} · ${projLabel}`));
+        const groups = collectVisibleThreads();
+        const visibleHeadIds = [];
+        for (const g of groups) {
+          for (const th of g.threads) visibleHeadIds.push(th.head_job_id);
+        }
+        const treeActs = el('div', 'braid-wb-tree-acts');
+        const canBatchArchive = Boolean(
+          adapter &&
+          typeof adapter.archiveJobs === 'function' &&
+          (st.nav === 'completed' || st.nav === 'needs_you' || st.nav === 'ledger') &&
+          visibleHeadIds.length > 0
+        );
+        if (canBatchArchive && st.nav === 'completed' && !st.selectMode) {
+          const archAllBtn = el('button', 'braid-mini-btn', tr.wbArchiveAllDoneBtn);
+          archAllBtn.type = 'button';
+          archAllBtn.disabled = Boolean(st.batchArchiving);
+          archAllBtn.setAttribute('data-action', 'archive-all-completed');
+          archAllBtn.addEventListener('click', () => void runBatchArchive(visibleHeadIds, true));
+          treeActs.appendChild(archAllBtn);
+        }
+        if (canBatchArchive) {
+          const selBtn = el(
+            'button',
+            `braid-mini-btn${st.selectMode ? ' is-active' : ''}`,
+            st.selectMode ? tr.wbBatchCancelBtn : tr.wbBatchSelectBtn
+          );
+          selBtn.type = 'button';
+          selBtn.setAttribute('data-action', 'toggle-batch-select');
+          selBtn.addEventListener('click', () => {
+            st.selectMode = !st.selectMode;
+            if (!st.selectMode) st.selectedThreadIds.clear();
+            renderSidebar();
+          });
+          treeActs.appendChild(selBtn);
+        }
         const refBtn = el('button', 'braid-ins-icon-btn', '↻');
         refBtn.type = 'button';
         refBtn.title = tr.refreshTip;
         refBtn.addEventListener('click', () => void refreshBoard());
-        treeHdr.appendChild(refBtn);
+        treeActs.appendChild(refBtn);
+        treeHdr.appendChild(treeActs);
         sidebar.appendChild(treeHdr);
 
+        if (st.selectMode && canBatchArchive) {
+          const bBar = el('div', 'braid-wb-batch-bar');
+          const isLedger = st.nav === 'ledger';
+          const selectedVisible = visibleHeadIds.filter((id) => st.selectedThreadIds.has(id));
+          const actBtn = el(
+            'button',
+            'braid-ins-btn is-primary',
+            isLedger
+              ? tr.wbBatchUnarchiveBtn(selectedVisible.length)
+              : tr.wbBatchArchiveBtn(selectedVisible.length)
+          );
+          actBtn.type = 'button';
+          actBtn.disabled = selectedVisible.length === 0 || Boolean(st.batchArchiving);
+          actBtn.setAttribute('data-action', 'wb-batch-archive');
+          actBtn.addEventListener('click', () => void runBatchArchive(selectedVisible, !isLedger));
+          bBar.appendChild(actBtn);
+          sidebar.appendChild(bBar);
+        }
+
         const scroll = el('div', 'braid-wb-list-scroll');
-        const groups = collectVisibleThreads();
         if (groups.length === 0) {
           const emptyText =
             st.nav === 'needs_you'
@@ -9269,6 +10014,22 @@ const BraidBoard = (function () {
                 card.type = 'button';
                 card.setAttribute('data-job-id', th.head_job_id);
                 const top = el('div', 'braid-wb-card-top');
+                if (st.selectMode) {
+                  const chk = el('input', 'braid-wb-card-chk');
+                  chk.type = 'checkbox';
+                  chk.checked = st.selectedThreadIds.has(th.head_job_id);
+                  chk.setAttribute('data-batch-select-job', th.head_job_id);
+                  chk.addEventListener(
+                    'click',
+                    (ev) => ev && ev.stopPropagation && ev.stopPropagation()
+                  );
+                  chk.addEventListener('change', () => {
+                    if (chk.checked) st.selectedThreadIds.add(th.head_job_id);
+                    else st.selectedThreadIds.delete(th.head_job_id);
+                    renderSidebar();
+                  });
+                  top.appendChild(chk);
+                }
                 const dotCls = th.waiting_approval
                   ? 'is-waiting'
                   : th.status === 'running' || th.status === 'queued'
@@ -9303,7 +10064,18 @@ const BraidBoard = (function () {
                 meta.appendChild(mLeft);
                 meta.appendChild(el('span', '', formatTimeTag(th.latest_at, tr)));
                 card.appendChild(meta);
-                card.addEventListener('click', () => selectJob(th.head_job_id));
+                card.addEventListener('click', () => {
+                  if (st.selectMode) {
+                    if (st.selectedThreadIds.has(th.head_job_id)) {
+                      st.selectedThreadIds.delete(th.head_job_id);
+                    } else {
+                      st.selectedThreadIds.add(th.head_job_id);
+                    }
+                    renderSidebar();
+                    return;
+                  }
+                  selectJob(th.head_job_id);
+                });
                 kids.appendChild(card);
               }
               sBox.appendChild(kids);
@@ -9346,6 +10118,8 @@ const BraidBoard = (function () {
     }
 
     function switchNav(next) {
+      st.selectMode = false;
+      st.selectedThreadIds.clear();
       st.nav =
         next === 'settings'
           ? 'settings'
@@ -9539,9 +10313,24 @@ const BraidBoard = (function () {
 
     const unsubEvents =
       adapter && typeof adapter.subscribeEvents === 'function'
-        ? adapter.subscribeEvents(() => {
-            if (!st.destroyed && isVisible()) void refreshBoard();
-          })
+        ? adapter.subscribeEvents(
+            (payload) => {
+              if (st.destroyed || !isVisible()) return;
+              if (inspectorCtrl && typeof inspectorCtrl.notifyBoardEvent === 'function') {
+                inspectorCtrl.notifyBoardEvent(payload);
+              }
+              if (!st.sseRefreshTimer) {
+                st.sseRefreshTimer = setTimeout(() => {
+                  st.sseRefreshTimer = null;
+                  if (!st.destroyed && isVisible()) void refreshBoard();
+                }, 150);
+              }
+            },
+            (connected) => {
+              st.sseConnected = Boolean(connected);
+              if (!st.destroyed) schedulePoll();
+            }
+          )
         : null;
 
     switchNav('tasks');

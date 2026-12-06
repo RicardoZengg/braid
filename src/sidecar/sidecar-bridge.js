@@ -166,6 +166,13 @@
         else if (currentWorkspace) q.set('workspace', currentWorkspace);
         return fetchJson(`/api/diff?${q.toString()}`, { headers: buildHeaders() });
       },
+      exportMarkdown(jobId, opts) {
+        const q = new URLSearchParams({ id: jobId });
+        if (opts && opts.trajectoryId) q.set('trajectoryId', opts.trajectoryId);
+        else if (currentWorkspace) q.set('workspace', currentWorkspace);
+        if (opts && opts.includeThread === false) q.set('includeThread', '0');
+        return fetchJson(`/api/export-markdown?${q.toString()}`, { headers: buildHeaders() });
+      },
       runDoctor() {
         return fetchJson('/api/doctor', { headers: buildHeaders() });
       },
@@ -318,7 +325,7 @@
           }),
         });
       },
-      subscribeEvents(onChange) {
+      subscribeEvents(onChange, onStatus) {
         if (typeof window.EventSource !== 'function' || typeof onChange !== 'function') {
           return () => {};
         }
@@ -328,11 +335,27 @@
         let es = null;
         try {
           es = new window.EventSource(`/api/events?${q.toString()}`);
-          es.addEventListener('board_changed', () => onChange());
+          es.addEventListener('ready', () => {
+            if (typeof onStatus === 'function') onStatus(true);
+          });
+          es.addEventListener('open', () => {
+            if (typeof onStatus === 'function') onStatus(true);
+          });
+          es.addEventListener('error', () => {
+            if (typeof onStatus === 'function') onStatus(false);
+          });
+          es.addEventListener('board_changed', (ev) => {
+            let payload = null;
+            try {
+              payload = ev && ev.data ? JSON.parse(ev.data) : null;
+            } catch {}
+            onChange(payload);
+          });
         } catch {
           return () => {};
         }
         return () => {
+          if (typeof onStatus === 'function') onStatus(false);
           try {
             if (es) es.close();
           } catch {}

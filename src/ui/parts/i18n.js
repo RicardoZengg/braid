@@ -1,11 +1,16 @@
 const RUNNING_POLL_MS = 2000;
 const IDLE_POLL_MS = 8000;
+const SSE_RUNNING_POLL_MS = 10000;
+const SSE_IDLE_POLL_MS = 25000;
+const SSE_DETAIL_THROTTLE_MS = 350;
 const TICK_MS = 1000;
 const LIVE_DETAIL_POLL_MS = 1500;
 const DELETE_CONFIRM_MS = 3200;
 const LANG_STORAGE_KEY = 'braid-board-lang';
 const PALETTE_STORAGE_KEY = 'braid-board-palette';
 const THEME_STORAGE_KEY = 'braid-board-theme';
+const DRAFTS_STORAGE_KEY = 'braid-ui-drafts-v1';
+const DRAFTS_MAX_ENTRIES = 30;
 const BRAID_PALETTES = [
   {
     id: 'claude',
@@ -451,6 +456,33 @@ const I18N = {
     setUsageHideCost: '订阅制静默费用显示',
     setUsageHideCostHint: '使用包月订阅时隐藏美元成本估算',
     setUsageEmpty: '暂无近 30 天用量统计。',
+    diffHideGeneratedBtn: '隐藏 lockfile / 生成产物',
+    diffShowGeneratedBtn: '显示全部文件',
+    diffHiddenCount: (n) => `已隐藏 ${n} 个生成/锁文件`,
+    diffFilterPlaceholder: '按文件路径筛选…',
+    diffFilterEmpty: '没有匹配当前筛选条件的变更文件。',
+    diffDraftStaleNotice: '底层工作区或 Diff 已发生变化，当前保留的行级批注草稿可能已过时。',
+    diffDraftKeepBtn: '继续保留',
+    diffDraftDiscardBtn: '清空过时草稿',
+    followupDraftStaleNotice: '任务状态已更新，当前保留的续问草稿可能已过时。',
+    handoffFromBadge: (target) => (target ? `交接自 ${target}` : '跨 Agent 交接'),
+    handoffFromShort: (target) => (target ? `↪ ${target}` : '↪ 交接'),
+    insMetaHandedOffFrom: '交接来源',
+    wbBatchSelectBtn: '批量',
+    wbBatchCancelBtn: '取消',
+    wbBatchArchiveBtn: (n) => `归档 (${n})`,
+    wbBatchUnarchiveBtn: (n) => `恢复 (${n})`,
+    wbArchiveAllDoneBtn: '全部归档',
+    setSessionsBatchArchive: (n) => `批量归档 (${n})`,
+    setSessionsArchiveDone: '归档已完成',
+    batchArchivedToast: (n) => `已批量归档 ${n} 条任务`,
+    batchUnarchivedToast: (n) => `已恢复 ${n} 条任务`,
+    approvalPrevStageLabel: (title) => `上一阶段产出 · ${title}`,
+    approvalChangedFilesLabel: (n) => `变更文件 (${n})`,
+    approvalVerifyLabel: '验证实证',
+    approvalNoPriorStage: '即将启动首个需要审批的阶段。',
+    setDshDriftTitle: '检测到 DSH desktop 与 headless 配置漂移',
+    insExportMdToast: '已复制脱敏复盘 Markdown',
   },
   en: {
     capSub: 'Cross-harness delegation',
@@ -780,5 +812,34 @@ const I18N = {
     setUsageHideCost: 'Hide cost figures (subscription mode)',
     setUsageHideCostHint: 'Hide estimated USD cost when using flat-rate plans',
     setUsageEmpty: 'No usage recorded in the last 30 days.',
+    diffHideGeneratedBtn: 'Hide lockfiles / generated',
+    diffShowGeneratedBtn: 'Show all files',
+    diffHiddenCount: (n) => `${n} generated/lockfile${n === 1 ? '' : 's'} hidden`,
+    diffFilterPlaceholder: 'Filter files by path…',
+    diffFilterEmpty: 'No changed files match the current filter.',
+    diffDraftStaleNotice:
+      'Workspace diff has changed since these inline comments were drafted; review before sending.',
+    diffDraftKeepBtn: 'Keep',
+    diffDraftDiscardBtn: 'Clear stale draft',
+    followupDraftStaleNotice:
+      'Task state updated since this follow-up draft was written; review before sending.',
+    handoffFromBadge: (target) => (target ? `Handed off from ${target}` : 'Handed off'),
+    handoffFromShort: (target) => (target ? `↪ ${target}` : '↪ handoff'),
+    insMetaHandedOffFrom: 'Handed off from',
+    wbBatchSelectBtn: 'Select',
+    wbBatchCancelBtn: 'Cancel',
+    wbBatchArchiveBtn: (n) => `Archive (${n})`,
+    wbBatchUnarchiveBtn: (n) => `Restore (${n})`,
+    wbArchiveAllDoneBtn: 'Archive all',
+    setSessionsBatchArchive: (n) => `Archive (${n})`,
+    setSessionsArchiveDone: 'Archive done',
+    batchArchivedToast: (n) => `Archived ${n} task${n === 1 ? '' : 's'}`,
+    batchUnarchivedToast: (n) => `Restored ${n} task${n === 1 ? '' : 's'}`,
+    approvalPrevStageLabel: (title) => `Prior stage output · ${title}`,
+    approvalChangedFilesLabel: (n) => `Changed files (${n})`,
+    approvalVerifyLabel: 'Verification',
+    approvalNoPriorStage: 'Ready to launch the gated stage.',
+    setDshDriftTitle: 'DSH desktop vs headless provider config drift detected',
+    insExportMdToast: 'Copied redacted Markdown debrief',
   },
 };
