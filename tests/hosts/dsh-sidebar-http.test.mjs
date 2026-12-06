@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { apply as applyDshPlugin } from '../../dsh/index.mjs';
+import { workspaceTrajectoryDir } from '../../src/config.mjs';
 import { cancelBoardJob, listWorkspaceBoard } from '../../src/sidebar-state.mjs';
 import { ROOT_DIR } from '../helpers/paths.mjs';
 import { loadDshClientModule, runBraidInHome, withTempWorkspaces } from '../helpers/sidebar.mjs';
 
 function mountConnectionFetch(services = {}) {
-  let registered = null;
+  const routes = new Map();
   let disposed = false;
   let effectDispose = null;
   applyDshPlugin({
@@ -19,7 +20,7 @@ function mountConnectionFetch(services = {}) {
         connection: {
           fetch: {
             register(route) {
-              registered = route;
+              routes.set(route.path, route);
               return () => {
                 disposed = true;
               };
@@ -33,9 +34,50 @@ function mountConnectionFetch(services = {}) {
     },
   });
   return {
-    route: registered,
+    // Keep `route` on `/api/braid/ctl` so every pre-existing ctl test stays untouched.
+    route: routes.get('/api/braid/ctl'),
+    routes,
     dispose: () => effectDispose?.(),
     isDisposed: () => disposed,
+  };
+}
+
+function parseSseFrame(raw) {
+  const event = /^event: (.+)$/mu.exec(raw);
+  const data = /^data: (.+)$/mu.exec(raw);
+  if (!event) return null;
+  return { event: event[1], data: JSON.parse(data ? data[1] : 'null') };
+}
+
+function createSseReader(response) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const readChunk = (timeoutMs) => {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('SSE read timeout')), timeoutMs);
+    });
+    return Promise.race([reader.read(), timeout]).finally(() => clearTimeout(timer));
+  };
+  return {
+    async next(timeoutMs = 5000, predicate = () => true) {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        let idx = buffer.indexOf('\n\n');
+        while (idx >= 0) {
+          const frame = parseSseFrame(buffer.slice(0, idx));
+          buffer = buffer.slice(idx + 2);
+          if (frame && predicate(frame)) return frame;
+          idx = buffer.indexOf('\n\n');
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error('SSE frame timeout');
+        const chunk = await readChunk(remaining);
+        if (chunk.done) throw new Error('SSE stream closed');
+        buffer += decoder.decode(chunk.value, { stream: true });
+      }
+    },
   };
 }
 
@@ -152,6 +194,89 @@ test('DSH /api/braid/ctl registers via connection.fetch and isolates sessions', 
     } finally {
       await cancelBoardJob(repoA, jobA);
       await cancelBoardJob(repoB, jobB);
+    }
+  });
+});
+
+test('DSH /api/braid/events streams SSE, isolates sessions, and pushes mutations', async () => {
+  await withTempWorkspaces(1, async ({ repos: [repoA], home }) => {
+    const jobA = launchHangingJob(repoA, home, 'sess-a');
+    const mounted = mountConnectionFetch({
+      sessions: new Map([['sess-a', { id: 'sess-a', header: { cwd: repoA } }]]),
+    });
+    try {
+      assert.equal(mounted.route.path, '/api/braid/ctl');
+      const events = mounted.routes.get('/api/braid/events');
+      assert.equal(events.path, '/api/braid/events');
+      assert.deepEqual(events.methods, ['GET']);
+
+      const eventsUrl = 'http://127.0.0.1/api/braid/events';
+      // Strict session isolation: no valid selector never leaks another workspace.
+      const missing = await events.fetch(new Request(eventsUrl));
+      assert.equal(missing.status, 400);
+      const unknownSession = await events.fetch(new Request(`${eventsUrl}?sessionId=nope`));
+      assert.equal(unknownSession.status, 404);
+      assert.equal((await unknownSession.json()).ok, false);
+      const unknownTrajectory = await events.fetch(new Request(`${eventsUrl}?trajectoryId=nope`));
+      assert.equal(unknownTrajectory.status, 404);
+
+      const abort = new AbortController();
+      const streamRes = await events.fetch(
+        new Request(`${eventsUrl}?sessionId=sess-a`, {
+          signal: abort.signal,
+        })
+      );
+      assert.equal(streamRes.status, 200);
+      assert.match(streamRes.headers.get('content-type'), /^text\/event-stream/u);
+      assert.equal(streamRes.headers.get('cache-control'), 'no-cache, no-store, no-transform');
+      assert.equal(streamRes.headers.get('x-accel-buffering'), 'no');
+
+      const reader = createSseReader(streamRes);
+      const ready = await reader.next();
+      assert.equal(ready.event, 'ready');
+      assert.equal(ready.data.ok, true);
+
+      // A mutating ctl action pushes board_changed without waiting for polling.
+      const cancelRes = await postJson(mounted.route, {
+        sessionId: 'sess-a',
+        action: 'cancel',
+        id: jobA,
+      });
+      assert.equal(cancelRes.status, 200);
+      const mutated = await reader.next(5000, (frame) => frame.data?.reason === 'cancel');
+      assert.equal(mutated.event, 'board_changed');
+
+      // Live `jobs/` writes carry the extracted jobId hint.
+      const jobsDir = path.join(workspaceTrajectoryDir(repoA), 'jobs');
+      fs.mkdirSync(jobsDir, { recursive: true });
+      fs.writeFileSync(path.join(jobsDir, 'codex-abc123.events.jsonl'), '{}\n');
+      const jobFrame = await reader.next(5000, (frame) => frame.data?.jobId === 'codex-abc123');
+      assert.equal(jobFrame.event, 'board_changed');
+      assert.equal(jobFrame.data.file, 'codex-abc123.events.jsonl');
+
+      // Abort removes the client and closes the stream immediately.
+      abort.abort();
+      await assert.rejects(() => reader.next(2000, () => false), /closed|timeout/u);
+
+      // fallbackLatest streams too, and plugin unload disposes the hub cleanly.
+      const fallbackAbort = new AbortController();
+      const fallbackRes = await events.fetch(
+        new Request(`${eventsUrl}?fallbackLatest=1`, {
+          signal: fallbackAbort.signal,
+        })
+      );
+      assert.equal(fallbackRes.status, 200);
+      const fallbackReader = createSseReader(fallbackRes);
+      assert.equal((await fallbackReader.next()).event, 'ready');
+      fallbackAbort.abort();
+      await assert.rejects(() => fallbackReader.next(2000, () => false), /closed|timeout/u);
+
+      assert.equal(mounted.isDisposed(), false);
+      mounted.dispose();
+      assert.equal(mounted.isDisposed(), true);
+    } finally {
+      mounted.dispose();
+      await cancelBoardJob(repoA, jobA);
     }
   });
 });

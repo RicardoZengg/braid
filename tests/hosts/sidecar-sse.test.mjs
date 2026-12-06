@@ -1,0 +1,210 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
+import { workspaceTrajectoryDir } from '../../src/config.mjs';
+import { registerRepoTrajectory } from '../../src/repo-family.mjs';
+import { createSidecarSseHub } from '../../src/sidecar/sse.mjs';
+import { withTempWorkspaces } from '../helpers/sidebar.mjs';
+
+function initGitCommit(repo) {
+  spawnSync('git', ['config', 'user.email', 'test@braid.local'], { cwd: repo, windowsHide: true });
+  spawnSync('git', ['config', 'user.name', 'Braid Test'], { cwd: repo, windowsHide: true });
+  fs.writeFileSync(path.join(repo, 'README.md'), 'init\n', 'utf8');
+  spawnSync('git', ['add', 'README.md'], { cwd: repo, windowsHide: true });
+  const commit = spawnSync('git', ['commit', '-m', 'init'], {
+    cwd: repo,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(commit.status, 0, commit.stderr || 'git commit failed');
+}
+
+function addSiblingWorktree(repo, home) {
+  const wtPath = path.join(home, 'sibling-worktree');
+  const added = spawnSync('git', ['worktree', 'add', '-b', 'braid/sse-sibling', wtPath], {
+    cwd: repo,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(added.status, 0, added.stderr || 'git worktree add failed');
+  return fs.realpathSync.native(wtPath);
+}
+
+function parseSseFrame(raw) {
+  const event = /^event: (.+)$/mu.exec(raw);
+  const data = /^data: (.+)$/mu.exec(raw);
+  if (!event) return null;
+  return { event: event[1], data: JSON.parse(data ? data[1] : 'null') };
+}
+
+function createFakeSseClient() {
+  const req = new EventEmitter();
+  const waiters = new Set();
+  let buffer = '';
+  let statusCode = 0;
+  const flush = () => {
+    for (const waiter of [...waiters]) waiter();
+  };
+  const res = {
+    writableEnded: false,
+    destroyed: false,
+    writeHead(status) {
+      statusCode = status;
+    },
+    write(chunk) {
+      buffer += chunk;
+      flush();
+    },
+    end() {
+      this.writableEnded = true;
+    },
+    on() {},
+  };
+  function next(timeoutMs = 5000, predicate = () => true) {
+    return new Promise((resolve, reject) => {
+      const attempt = () => {
+        let idx = buffer.indexOf('\n\n');
+        while (idx >= 0) {
+          const frame = parseSseFrame(buffer.slice(0, idx));
+          buffer = buffer.slice(idx + 2);
+          if (frame && predicate(frame)) {
+            clearTimeout(timer);
+            waiters.delete(attempt);
+            resolve(frame);
+            return;
+          }
+          idx = buffer.indexOf('\n\n');
+        }
+      };
+      const timer = setTimeout(() => {
+        waiters.delete(attempt);
+        reject(new Error('SSE frame timeout'));
+      }, timeoutMs);
+      waiters.add(attempt);
+      attempt();
+    });
+  }
+  return {
+    req,
+    res,
+    status: () => statusCode,
+    next,
+    disconnect: () => req.emit('close'),
+  };
+}
+
+test('sidecar SSE watches repo-family sibling worktree jobs and extracts jobId', async () => {
+  await withTempWorkspaces(1, async ({ repos: [repo], home }) => {
+    initGitCommit(repo);
+    const sibling = addSiblingWorktree(repo, home);
+    const siblingJobs = path.join(workspaceTrajectoryDir(sibling), 'jobs');
+    fs.mkdirSync(siblingJobs, { recursive: true });
+    assert.ok(registerRepoTrajectory(sibling), 'sibling worktree should register in repo-index');
+
+    const hub = createSidecarSseHub({ heartbeatMs: 60_000, debounceMs: 20 });
+    const client = createFakeSseClient();
+    try {
+      hub.handleRequest(client.req, client.res, { workspace: repo });
+      assert.equal(client.status(), 200);
+      assert.equal((await client.next()).event, 'ready');
+      // primary + sibling trajectory dirs, each with its `jobs/` subdir.
+      assert.ok(hub.watcherCount() >= 4, `expected family watchers, got ${hub.watcherCount()}`);
+
+      fs.writeFileSync(path.join(siblingJobs, 'codex-wt123.events.jsonl'), '{}\n');
+      const frame = await client.next(5000, (f) => f.data?.jobId === 'codex-wt123');
+      assert.equal(frame.event, 'board_changed');
+      assert.equal(frame.data.file, 'codex-wt123.events.jsonl');
+      assert.equal(frame.data.type, 'board_changed');
+      assert.equal(typeof frame.data.ts, 'number');
+    } finally {
+      hub.close();
+    }
+  });
+});
+
+test('sidecar SSE picks up new sibling worktrees and reference-counts watchers', async () => {
+  await withTempWorkspaces(1, async ({ repos: [repo], home }) => {
+    initGitCommit(repo);
+    const hub = createSidecarSseHub({ heartbeatMs: 60_000, debounceMs: 20 });
+    const first = createFakeSseClient();
+    const second = createFakeSseClient();
+    try {
+      hub.handleRequest(first.req, first.res, { workspace: repo });
+      hub.handleRequest(second.req, second.res, { workspace: repo });
+      await first.next();
+      await second.next();
+      const baseline = hub.watcherCount();
+      assert.ok(baseline >= 2, `expected primary watchers, got ${baseline}`);
+
+      // A sibling worktree created AFTER the clients connected is discovered via repo-index.
+      const sibling = addSiblingWorktree(repo, home);
+      const siblingJobs = path.join(workspaceTrajectoryDir(sibling), 'jobs');
+      fs.mkdirSync(siblingJobs, { recursive: true });
+      assert.ok(registerRepoTrajectory(sibling));
+
+      const jobFile = path.join(siblingJobs, 'flow-xyz789.progress.json');
+      const both = Promise.all([
+        first.next(10_000, (f) => f.data?.jobId === 'flow-xyz789'),
+        second.next(10_000, (f) => f.data?.jobId === 'flow-xyz789'),
+      ]);
+      const writer = setInterval(() => {
+        try {
+          fs.writeFileSync(jobFile, '{}\n');
+        } catch {}
+      }, 100);
+      try {
+        const [firstFrame, secondFrame] = await both;
+        assert.equal(firstFrame.data.jobId, 'flow-xyz789');
+        assert.equal(secondFrame.data.jobId, 'flow-xyz789');
+      } finally {
+        clearInterval(writer);
+      }
+      assert.ok(hub.watcherCount() > baseline, 'sibling watchers must be added after connect');
+
+      // Disconnecting one of two clients keeps the shared watchers alive.
+      first.disconnect();
+      assert.equal(hub.clientCount(), 1);
+      const watching = hub.watcherCount();
+      fs.writeFileSync(jobFile, '{}\n');
+      const alive = await second.next(5000, (f) => f.data?.jobId === 'flow-xyz789');
+      assert.equal(alive.event, 'board_changed');
+      assert.equal(hub.watcherCount(), watching);
+
+      // Disconnecting the last client releases every directory watcher.
+      second.disconnect();
+      assert.equal(hub.clientCount(), 0);
+      assert.equal(hub.watcherCount(), 0);
+    } finally {
+      hub.close();
+    }
+  });
+});
+
+test('sidecar SSE releaseDirWatcher closes dir and jobs handles immediately', async () => {
+  await withTempWorkspaces(1, async ({ repos: [repo] }) => {
+    const hub = createSidecarSseHub({ heartbeatMs: 60_000, debounceMs: 20 });
+    const client = createFakeSseClient();
+    try {
+      hub.handleRequest(client.req, client.res, { workspace: repo });
+      await client.next();
+      const trajDir = workspaceTrajectoryDir(repo);
+      assert.equal(fs.existsSync(path.join(trajDir, 'jobs')), true);
+      const before = hub.watcherCount();
+      assert.ok(before >= 2);
+
+      hub.releaseDirWatcher(trajDir);
+      assert.equal(hub.watcherCount(), before - 2);
+      assert.doesNotThrow(() =>
+        fs.rmSync(trajDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      );
+      assert.equal(fs.existsSync(trajDir), false);
+      // Releasing a watched directory must not drop the still-connected client.
+      assert.equal(hub.clientCount(), 1);
+    } finally {
+      hub.close();
+    }
+  });
+});

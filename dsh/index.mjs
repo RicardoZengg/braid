@@ -9,6 +9,7 @@ import {
   listAllTrajectories,
   resolveTrajectoryWorkspaceById,
 } from '../src/job-manage.mjs';
+import { createSidecarSseHub } from '../src/sidecar/sse.mjs';
 
 const DSH_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(DSH_DIR, '..');
@@ -287,7 +288,33 @@ function resolveLatestWorkspaceCwd(ctx) {
   return null;
 }
 
-async function handleBraidCtlFetch(connCtx, req) {
+const PUSH_CONTROL_ACTIONS = new Set([
+  'cancel',
+  'delete',
+  'archive',
+  'continue',
+  'restart',
+  'handoff',
+  'worktree:cleanup',
+  'workflow:approve',
+  'settings:patch',
+  'config',
+]);
+
+// DSH UI refreshes instantly from `/api/braid/events` instead of polling after each mutation.
+function pushControlChange(sseHub, cwd, action, res) {
+  if (!res.ok) return;
+  if (action === 'trajectory:delete') {
+    if (res.body?.trajectory_dir) sseHub.releaseDirWatcher(res.body.trajectory_dir);
+    sseHub.notifyTrajectoriesChanged('trajectory:delete');
+    return;
+  }
+  if (!PUSH_CONTROL_ACTIONS.has(action)) return;
+  if (cwd) sseHub.notifyWorkspace(cwd, action);
+  else sseHub.notifyTrajectoriesChanged(action);
+}
+
+async function handleBraidCtlFetch(connCtx, sseHub, req) {
   let payload;
   try {
     payload = await req.json();
@@ -302,6 +329,7 @@ async function handleBraidCtlFetch(connCtx, req) {
   if (GLOBAL_CONTROL_ACTIONS.has(action)) {
     const cwd = sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null;
     const res = await runCtlAction(cwd, sessionId || null, payload);
+    pushControlChange(sseHub, cwd, action, res);
     return ctlHttpJson(res.body, res.status);
   }
   const liveTitles = collectLiveDshTitles(connCtx);
@@ -314,6 +342,7 @@ async function handleBraidCtlFetch(connCtx, req) {
       return ctlHttpJson({ ok: false, error: 'Unknown or invalid trajectoryId.' }, 404);
     }
     const res = await runCtlAction(trajCwd, sessionId || null, payload, liveTitles);
+    pushControlChange(sseHub, trajCwd, action, res);
     return ctlHttpJson(res.body, res.status);
   }
   if (!sessionId) {
@@ -325,6 +354,7 @@ async function handleBraidCtlFetch(connCtx, req) {
       return ctlHttpJson({ ok: true, workspace: '', jobs: [], session_titles: {} }, 200);
     }
     const res = await runCtlAction(fallbackCwd, null, payload, liveTitles);
+    pushControlChange(sseHub, fallbackCwd, action, res);
     return ctlHttpJson(res.body, res.status);
   }
   const cwd = await resolveRecordedSessionCwd(connCtx, sessionId);
@@ -332,21 +362,62 @@ async function handleBraidCtlFetch(connCtx, req) {
     return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
   }
   const res = await runCtlAction(cwd, sessionId, payload, liveTitles);
+  pushControlChange(sseHub, cwd, action, res);
   return ctlHttpJson(res.body, res.status);
 }
 
+// Same session-isolation rules as `/api/braid/ctl`: never stream another session's workspace.
+async function handleBraidEventsFetch(connCtx, sseHub, req) {
+  const url = new URL(req.url || '/api/braid/events', 'http://127.0.0.1');
+  const trajectoryId = String(url.searchParams.get('trajectoryId') || '').trim();
+  if (trajectoryId) {
+    const trajCwd = resolveTrajectoryWorkspaceById(trajectoryId);
+    if (!trajCwd) {
+      return ctlHttpJson({ ok: false, error: 'Unknown or invalid trajectoryId.' }, 404);
+    }
+    return sseHub.createWebStreamResponse({ workspace: trajCwd, signal: req.signal });
+  }
+  const sessionId = String(url.searchParams.get('sessionId') || '').trim();
+  if (sessionId) {
+    const cwd = await resolveRecordedSessionCwd(connCtx, sessionId);
+    if (!cwd) {
+      return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
+    }
+    return sseHub.createWebStreamResponse({ workspace: cwd, signal: req.signal });
+  }
+  const fallbackLatest = url.searchParams.get('fallbackLatest');
+  if (fallbackLatest !== '1' && fallbackLatest !== 'true') {
+    return ctlHttpJson({ ok: false, error: 'Missing sessionId.' }, 400);
+  }
+  const fallbackCwd = resolveLatestWorkspaceCwd(connCtx);
+  if (!fallbackCwd) {
+    return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
+  }
+  return sseHub.createWebStreamResponse({ workspace: fallbackCwd, signal: req.signal });
+}
+
 function registerBraidCtlApi(connCtx) {
-  if (typeof connCtx.connection?.fetch?.register !== 'function') return;
-  connCtx.effect(
-    () =>
-      connCtx.connection.fetch.register({
-        path: '/api/braid/ctl',
-        methods: ['POST'],
-        requestBody: 'buffered',
-        fetch: (req) => handleBraidCtlFetch(connCtx, req),
-      }),
-    'braid: sidebar control API'
-  );
+  const fetchApi = connCtx.connection?.fetch;
+  if (typeof fetchApi?.register !== 'function') return;
+  const sseHub = createSidecarSseHub();
+  connCtx.effect(() => {
+    const disposeCtl = fetchApi.register({
+      path: '/api/braid/ctl',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: (req) => handleBraidCtlFetch(connCtx, sseHub, req),
+    });
+    const disposeEvents = fetchApi.register({
+      path: '/api/braid/events',
+      methods: ['GET'],
+      fetch: (req) => handleBraidEventsFetch(connCtx, sseHub, req),
+    });
+    return () => {
+      disposeCtl?.();
+      disposeEvents?.();
+      sseHub.close();
+    };
+  }, 'braid: sidebar control API');
 }
 
 function registerBraidCtlCommand(cmdCtx) {
