@@ -22,6 +22,16 @@ import {
   resolveBoardWorkspace,
 } from './sidebar-state.mjs';
 import { discoverAllTargets } from './targets.mjs';
+import {
+  deleteTrajectoryById,
+  inspectTrajectoryDeletion,
+  inspectTrajectorySummaryMeta,
+  readTrajectoryStateStrict,
+  readTrajectoryWorkspaceMeta,
+  resolveSafeTrajectoryDir,
+} from './trajectory-manage.mjs';
+
+export { deleteTrajectoryById, inspectTrajectoryDeletion };
 
 const MAX_DIFF_VIEW_BYTES = 64 * 1024;
 const MAX_UNTRACKED_PREVIEW_BYTES = 16 * 1024;
@@ -145,6 +155,7 @@ export async function deleteWorkspaceJobs(
           continue;
         }
         unlinkJobArtifacts(job);
+        if (state.sessions) delete state.sessions[job.id];
         gone.push(job.id);
       }
       state.jobs = kept;
@@ -228,11 +239,11 @@ function measureDirBytes(dirPath) {
   return total;
 }
 
-function summarizeTrajectoryDir(dirName, trajDir, activeCanonical) {
-  const jobs = loadTrajectoryJobs(trajDir);
+function summarizeTrajectoryDir(dirName, trajDir, activeWorkspace) {
+  const stateRes = readTrajectoryStateStrict(trajDir);
+  const jobs = stateRes.ok ? stateRes.state.jobs : loadTrajectoryJobs(trajDir);
   const counts = { total: jobs.length, running: 0, done: 0, error: 0, canceled: 0, attention: 0 };
   let lastActivityAt = null;
-  let workspaceRoot = null;
   for (const job of jobs) {
     const st = liveJobStatus(job);
     if (st === 'running') counts.running += 1;
@@ -241,26 +252,20 @@ function summarizeTrajectoryDir(dirName, trajDir, activeCanonical) {
     else if (st === 'attention') counts.attention += 1;
     else counts.error += 1;
     const stamp = job.finished_at || job.started_at || null;
-    if (stamp && (!lastActivityAt || stamp > lastActivityAt)) {
-      lastActivityAt = stamp;
-      if (job.cwd) workspaceRoot = job.cwd;
-    }
-    if (!workspaceRoot && job.cwd) workspaceRoot = job.cwd;
+    if (stamp && (!lastActivityAt || stamp > lastActivityAt)) lastActivityAt = stamp;
   }
-  let isActive = false;
-  if (activeCanonical && workspaceRoot) {
-    try {
-      isActive = realpathNative(workspaceRoot) === activeCanonical;
-    } catch {
-      isActive = path.resolve(workspaceRoot) === activeCanonical;
-    }
-  }
+  const meta = inspectTrajectorySummaryMeta(trajDir, stateRes, activeWorkspace);
   return {
     id: dirName,
     trajectory_dir: trajDir,
-    workspace_root: workspaceRoot,
-    project: deriveProjectKey(workspaceRoot),
-    is_active: isActive,
+    workspace_root: meta.workspace_root,
+    workspace_exists: meta.workspace_exists,
+    project: deriveProjectKey(meta.workspace_root),
+    is_active: meta.is_active,
+    has_config: meta.has_config,
+    extra_files: meta.extra_files,
+    can_delete: meta.can_delete,
+    delete_block_reason: meta.delete_block_reason,
     bytes: measureDirBytes(trajDir),
     last_activity_at: lastActivityAt,
     archived: jobs.filter((j) => Boolean(j.archived_at)).length,
@@ -271,12 +276,12 @@ function summarizeTrajectoryDir(dirName, trajDir, activeCanonical) {
 export function listAllTrajectories({ activeWorkspace = null } = {}) {
   const rootDir = path.join(braidHomeDir(), 'trajectories');
   if (!fs.existsSync(rootDir)) return [];
-  let activeCanonical = null;
+  let activeResolved = null;
   if (activeWorkspace) {
     try {
-      activeCanonical = realpathNative(resolveBoardWorkspace(activeWorkspace));
+      activeResolved = realpathNative(resolveBoardWorkspace(activeWorkspace));
     } catch {
-      activeCanonical = path.resolve(activeWorkspace);
+      activeResolved = path.resolve(activeWorkspace);
     }
   }
   const items = [];
@@ -284,7 +289,7 @@ export function listAllTrajectories({ activeWorkspace = null } = {}) {
     if (!entry.isDirectory()) continue;
     const trajDir = path.join(rootDir, entry.name);
     if (!fs.existsSync(path.join(trajDir, 'state.json'))) continue;
-    items.push(summarizeTrajectoryDir(entry.name, trajDir, activeCanonical));
+    items.push(summarizeTrajectoryDir(entry.name, trajDir, activeResolved));
   }
   items.sort((a, b) => {
     if (a.is_active !== b.is_active) return a.is_active ? -1 : 1;
@@ -294,10 +299,9 @@ export function listAllTrajectories({ activeWorkspace = null } = {}) {
 }
 
 export function resolveTrajectoryDirById(trajectoryId) {
-  const id = typeof trajectoryId === 'string' ? trajectoryId.trim() : '';
-  if (!id || id === '.' || id === '..' || id.includes('/') || id.includes('\\')) return null;
-  const trajDir = path.join(braidHomeDir(), 'trajectories', id);
-  return fs.existsSync(path.join(trajDir, 'state.json')) ? trajDir : null;
+  const safe = resolveSafeTrajectoryDir(trajectoryId);
+  if (!safe.ok) return null;
+  return fs.existsSync(path.join(safe.trajDir, 'state.json')) ? safe.trajDir : null;
 }
 
 export function hasTrajectoryById(trajectoryId) {
@@ -307,11 +311,7 @@ export function hasTrajectoryById(trajectoryId) {
 export function resolveTrajectoryWorkspaceById(trajectoryId) {
   const trajDir = resolveTrajectoryDirById(trajectoryId);
   if (!trajDir) return null;
-  const jobs = loadTrajectoryJobs(trajDir);
-  for (let i = jobs.length - 1; i >= 0; i -= 1) {
-    if (jobs[i]?.cwd) return jobs[i].cwd;
-  }
-  return null;
+  return readTrajectoryWorkspaceMeta(trajDir).workspace_root;
 }
 
 function readJsonQuiet(filePath) {

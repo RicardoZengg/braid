@@ -276,6 +276,7 @@ async function serveGetRoute(res, url, workspaceFallback) {
 const POST_ROUTE_ACTIONS = {
   '/api/cancel': 'cancel',
   '/api/delete': 'delete',
+  '/api/trajectory/delete': 'trajectory:delete',
   '/api/archive': 'archive',
   '/api/continue': 'continue',
   '/api/restart': 'restart',
@@ -287,11 +288,30 @@ const POST_ROUTE_ACTIONS = {
   '/api/open-config': 'open-config',
 };
 
+async function serveTrajectoryDeletePost(res, url, body, workspaceFallback, sseHub) {
+  const activeWs = body.workspace || url.searchParams.get('workspace') || workspaceFallback || '';
+  const out = await executeControlAction({
+    action: 'trajectory:delete',
+    workspace: activeWs || null,
+    payload: body,
+    currentHost: 'agy',
+  });
+  if (out.ok && sseHub) {
+    if (out.body?.trajectory_dir) sseHub.releaseDirWatcher(out.body.trajectory_dir);
+    sseHub.notifyTrajectoriesChanged('trajectory:delete');
+  }
+  sendJson(res, out.status, out.body);
+  return true;
+}
+
 async function servePostRoute(req, res, url, workspaceFallback, sseHub) {
   const action = POST_ROUTE_ACTIONS[url.pathname];
   if (!action) return false;
   const body = await readPostJson(req, res);
   if (!body) return true;
+  if (action === 'trajectory:delete') {
+    return serveTrajectoryDeletePost(res, url, body, workspaceFallback, sseHub);
+  }
   const traj = typeof body.trajectoryId === 'string' ? body.trajectoryId.trim() : '';
   const resolved = resolveControlWorkspace({
     workspace: body.workspace || url.searchParams.get('workspace') || '',

@@ -87,6 +87,16 @@ function buildLaunchBaseMeta(opts, { driver, effectivePermissions, resolvedCfg, 
   };
 }
 
+function buildCallerAttribution(opts, prior, flowMeta) {
+  return resolveJobAttribution(
+    opts.callerHost ?? null,
+    opts.callerSessionId ?? null,
+    flowMeta,
+    opts.attributionPrior || prior,
+    opts.callerSessionTitle ?? null
+  );
+}
+
 export function launchDetachedJob(opts) {
   const {
     target,
@@ -96,13 +106,10 @@ export function launchDetachedJob(opts) {
     model,
     effort,
     prior = null,
-    attributionPrior = null,
     conversationId = null,
     continuedFrom = null,
     restartedFrom = null,
     handedOffFrom = null,
-    callerHost = null,
-    callerSessionId = null,
     env = null,
     flowMeta = null,
     jobId = null,
@@ -117,12 +124,7 @@ export function launchDetachedJob(opts) {
   const resolvedCfg = resolveJobModelAndEffort({ driver, model, effort, config, prior });
   const id = jobId || makeJobId(driver.id);
   const paths = buildJobArtifactPaths(path.join(workspaceStateDir(root), 'jobs'), id);
-  const attr = resolveJobAttribution(
-    callerHost,
-    callerSessionId,
-    flowMeta,
-    attributionPrior || prior
-  );
+  const attr = buildCallerAttribution(opts, prior, flowMeta);
   const baseMeta = buildLaunchBaseMeta(opts, {
     driver,
     effectivePermissions,

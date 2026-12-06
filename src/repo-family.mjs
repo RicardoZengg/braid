@@ -125,6 +125,73 @@ export function clearRepoFamilyCaches() {
   registeredTrajectories.clear();
 }
 
+function sameNormalizedPath(a, b) {
+  if (!a || !b) return false;
+  const normA = canonicalizeExistingPath(a);
+  const normB = canonicalizeExistingPath(b);
+  return process.platform === 'win32'
+    ? normA.toLowerCase() === normB.toLowerCase()
+    : normA === normB;
+}
+
+export function lookupWorkspaceRootInRepoIndex(trajDir) {
+  if (!trajDir) return null;
+  const indexDir = path.join(braidHomeDir(), 'repo-index');
+  let entries;
+  try {
+    entries = fs.readdirSync(indexDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+    const parsed = readRepoIndex(path.join(indexDir, ent.name));
+    for (const item of parsed.trajectories) {
+      if (item?.workspace_root && sameNormalizedPath(item.trajectory_dir, trajDir)) {
+        return item.workspace_root;
+      }
+    }
+  }
+  return null;
+}
+
+export function removeTrajectoryFromRepoIndex(trajDir) {
+  if (!trajDir) return 0;
+  const indexDir = path.join(braidHomeDir(), 'repo-index');
+  let entries;
+  try {
+    entries = fs.readdirSync(indexDir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+    const indexFile = path.join(indexDir, ent.name);
+    const parsed = readRepoIndex(indexFile);
+    const next = parsed.trajectories.filter(
+      (item) => !item || !sameNormalizedPath(item.trajectory_dir, trajDir)
+    );
+    if (next.length === parsed.trajectories.length) continue;
+    removed += parsed.trajectories.length - next.length;
+    try {
+      if (next.length === 0) {
+        fs.unlinkSync(indexFile);
+      } else {
+        const tmpFile = `${indexFile}.tmp-${process.pid}`;
+        fs.writeFileSync(
+          tmpFile,
+          JSON.stringify({ common_git_dir: parsed.common_git_dir, trajectories: next }, null, 2) +
+            '\n'
+        );
+        replaceFile(tmpFile, indexFile);
+      }
+    } catch {}
+  }
+  clearRepoFamilyCaches();
+  return removed;
+}
+
 export function resolveFamilyTrajectories(workspaceRoot) {
   const primaryRoot = canonicalizeExistingPath(workspaceRoot);
   const primaryTrajDir = workspaceTrajectoryDir(primaryRoot);

@@ -67,7 +67,13 @@ const FLOW_ATTR_MAP = [
   ['owner_identity', 'ownerIdentity'],
 ];
 
-export function resolveJobAttribution(callerHost, callerSessionId, flowMeta = null, prior = null) {
+export function resolveJobAttribution(
+  callerHost,
+  callerSessionId,
+  flowMeta = null,
+  prior = null,
+  callerTitle = null
+) {
   const attr = {
     caller_host: firstTruthy(callerHost, process.env.BRAID_CALLER_HOST),
     caller_session_id: firstTruthy(
@@ -76,7 +82,14 @@ export function resolveJobAttribution(callerHost, callerSessionId, flowMeta = nu
       process.env.ANTIGRAVITY_CONVERSATION_ID
     ),
   };
-  setIfTruthy(attr, 'caller_session_title', process.env.BRAID_CALLER_SESSION_TITLE);
+  // A shell/terminal dispatch has no host-injected session id; record it as `cli` so the
+  // session tree groups it accurately instead of dumping it into the legacy bucket.
+  if (!attr.caller_host && !attr.caller_session_id) attr.caller_host = 'cli';
+  setIfTruthy(
+    attr,
+    'caller_session_title',
+    firstTruthy(callerTitle, process.env.BRAID_CALLER_SESSION_TITLE)
+  );
   const rootCaller = deriveRootCaller(prior, attr);
   if (rootCaller) attr.root_caller = rootCaller;
   setIfTruthy(attr, 'thread_id', firstTruthy(prior?.thread_id, prior?.id));

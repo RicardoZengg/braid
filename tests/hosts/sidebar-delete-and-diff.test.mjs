@@ -5,8 +5,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseCliArgs } from '../../src/cli-args.mjs';
 import { installForAgyHost } from '../../src/installer.mjs';
-import { deleteWorkspaceJobs, listAllTrajectories } from '../../src/job-manage.mjs';
-import { updateState } from '../../src/job-store.mjs';
+import { pruneExpiredJobs } from '../../src/doctor-hygiene.mjs';
+import {
+  deleteTrajectoryById,
+  deleteWorkspaceJobs,
+  listAllTrajectories,
+} from '../../src/job-manage.mjs';
+import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { listWorkspaceBoard, readBoardJobDetail } from '../../src/sidebar-state.mjs';
 import { isWhatwgBadPort, startSidecarServer } from '../../src/sidecar/server.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
@@ -310,5 +315,160 @@ test('sidecar Phase 3/3.5 guards bad ports, flow_trace, and worktree isolation',
       mainJson.jobs.some((j) => j.id === 'wt-iso-job-1'),
       false
     );
+  });
+});
+
+test('trajectory deletion guards unsafe paths and works via Sidecar', async () => {
+  await withSidecarWorkspace(async ({ repo, home, sidecar }) => {
+    const ghostDir = path.join(home, 'ghost-cospan');
+    fs.mkdirSync(ghostDir, { recursive: true });
+    updateState((st) => {
+      st.jobs.push({
+        id: 'ghost-job-1',
+        target: 'codex',
+        status: 'done',
+        started_at: '2026-12-04T09:00:00.000Z',
+        finished_at: '2026-12-04T09:00:05.000Z',
+        cwd: ghostDir,
+      });
+      st.sessions['ghost-job-1'] = 'sess-ghost';
+    }, ghostDir);
+
+    const delJobRes = await deleteWorkspaceJobs(ghostDir, { ids: ['ghost-job-1'] });
+    assert.deepEqual(delJobRes.deleted, ['ghost-job-1']);
+    const ghostTrajDir = workspaceStateDir(ghostDir);
+    const ghostState = JSON.parse(fs.readFileSync(path.join(ghostTrajDir, 'state.json'), 'utf8'));
+    assert.equal(ghostState.jobs.length, 0);
+    assert.equal(ghostState.sessions['ghost-job-1'], undefined);
+    assert.ok(ghostState.workspace_root);
+
+    fs.rmSync(ghostDir, { recursive: true, force: true });
+
+    const trajRoot = path.join(home, 'trajectories');
+    const legacyId = 'legacy-empty-1234';
+    fs.mkdirSync(path.join(trajRoot, legacyId), { recursive: true });
+    fs.writeFileSync(path.join(trajRoot, legacyId, 'state.json'), '{"jobs":[]}\n');
+
+    const corruptId = 'corrupt-traj-5678';
+    fs.mkdirSync(path.join(trajRoot, corruptId), { recursive: true });
+    fs.writeFileSync(path.join(trajRoot, corruptId, 'state.json'), '{not-json');
+
+    const activeTrajDir = workspaceStateDir(repo);
+    updateState((st) => {
+      st.jobs = [];
+    }, repo);
+    const activeId = path.basename(activeTrajDir);
+    const ghostId = path.basename(ghostTrajDir);
+
+    const listed = listAllTrajectories({ activeWorkspace: repo });
+    const ghostItem = listed.find((t) => t.id === ghostId);
+    assert.equal(ghostItem.workspace_exists, false);
+    assert.equal(ghostItem.can_delete, true);
+    const legacyItem = listed.find((t) => t.id === legacyId);
+    assert.equal(legacyItem.workspace_root, null);
+    assert.equal(legacyItem.workspace_exists, null);
+    assert.equal(listed.find((t) => t.id === activeId).delete_block_reason, 'active_workspace');
+    assert.equal(listed.find((t) => t.id === corruptId).delete_block_reason, 'corrupt_state');
+
+    assert.equal(deleteTrajectoryById('../outside').code, 'invalid_id');
+    const externalDir = path.join(home, 'outside-target');
+    fs.mkdirSync(externalDir, { recursive: true });
+    const linkId = 'symlink-traj-9999';
+    const linkPath = path.join(trajRoot, linkId);
+    fs.symlinkSync(externalDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(deleteTrajectoryById(linkId).code, 'unsafe_path');
+    assert.equal(fs.existsSync(externalDir), true);
+    fs.unlinkSync(linkPath);
+    assert.equal(
+      deleteTrajectoryById(activeId, { activeWorkspace: repo }).reason_code,
+      'active_workspace'
+    );
+    assert.equal(deleteTrajectoryById(corruptId).reason_code, 'corrupt_state');
+
+    const scDel = await sidecarFetch(`${sidecar.url}/api/trajectory/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'del-tok' },
+      body: JSON.stringify({ trajectoryId: ghostId, workspace: repo }),
+    });
+    assert.equal(scDel.status, 200);
+    assert.equal((await scDel.json()).deleted, true);
+    assert.equal(fs.existsSync(ghostTrajDir), false);
+  });
+});
+
+test('CLI prune handles empty workspaces, config guard, and flow protection', async () => {
+  await withSidecarWorkspace(async ({ repo, home }) => {
+    const trajRoot = path.join(home, 'trajectories');
+    const legacyId = 'legacy-empty-cli-1234';
+    fs.mkdirSync(path.join(trajRoot, legacyId), { recursive: true });
+    fs.writeFileSync(path.join(trajRoot, legacyId, 'state.json'), '{"jobs":[]}\n');
+
+    const cfgId = 'with-config-cli-9012';
+    fs.mkdirSync(path.join(trajRoot, cfgId), { recursive: true });
+    fs.writeFileSync(path.join(trajRoot, cfgId, 'state.json'), '{"jobs":[]}\n');
+    fs.writeFileSync(path.join(trajRoot, cfgId, 'config.json'), '{"timeouts":{}}\n');
+
+    updateState((st) => {
+      st.jobs = [];
+    }, repo);
+    assert.equal(deleteTrajectoryById(cfgId).reason_code, 'has_config');
+
+    const pruneDry = runBraidInHome(
+      ['prune', '--all', '--empty-workspaces', '--dry-run', '--json'],
+      { cwd: repo, home }
+    );
+    assert.equal(pruneDry.code, 0, pruneDry.stderr);
+    assert.deepEqual(
+      JSON.parse(pruneDry.stdout).matched.map((m) => m.id),
+      [legacyId]
+    );
+
+    const pruneRun = runBraidInHome(['prune', '--all', '--empty-workspaces', '--json'], {
+      cwd: repo,
+      home,
+    });
+    assert.equal(pruneRun.code, 0, pruneRun.stderr);
+    assert.deepEqual(JSON.parse(pruneRun.stdout).deleted, [legacyId]);
+    assert.equal(fs.existsSync(path.join(trajRoot, legacyId)), false);
+    assert.equal(fs.existsSync(path.join(trajRoot, cfgId)), true);
+
+    const forceRes = runBraidInHome(['prune', '--trajectory', cfgId, '--force', '--json'], {
+      cwd: repo,
+      home,
+    });
+    assert.equal(forceRes.code, 0, forceRes.stderr);
+    assert.equal(fs.existsSync(path.join(trajRoot, cfgId)), false);
+
+    const oldIso = '2025-01-01T00:00:00.000Z';
+    updateState((st) => {
+      st.jobs.push(
+        {
+          id: 'flow-wait-1',
+          target: 'flow',
+          status: 'attention',
+          started_at: oldIso,
+          finished_at: oldIso,
+          workflow: { phase: 'waiting_approval' },
+        },
+        {
+          id: 'flow-child-1',
+          target: 'codex',
+          status: 'done',
+          started_at: oldIso,
+          finished_at: oldIso,
+          workflow_task: { flow_id: 'flow-wait-1' },
+        },
+        {
+          id: 'plain-old-1',
+          target: 'codex',
+          status: 'done',
+          started_at: oldIso,
+          finished_at: oldIso,
+        }
+      );
+    }, repo);
+    const expRes = pruneExpiredJobs(repo, { olderThan: '1d', dryRun: true });
+    assert.deepEqual(expRes.matched_ids, ['plain-old-1']);
+    assert.equal(expRes.protected_count, 2);
   });
 });

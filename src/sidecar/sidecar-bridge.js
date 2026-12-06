@@ -185,6 +185,19 @@
         const q = new URLSearchParams({ trajectoryId });
         return fetchJson(`/api/board?${q.toString()}`, { headers: buildHeaders() });
       },
+      deleteTrajectory(opts) {
+        const p = opts || {};
+        return fetchJson('/api/trajectory/delete', {
+          method: 'POST',
+          headers: buildHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            trajectoryId: p.trajectoryId || p.id || '',
+            workspace: currentWorkspace || undefined,
+            includeExtras: Boolean(p.includeExtras),
+            dryRun: Boolean(p.dryRun),
+          }),
+        });
+      },
       openConfig() {
         return fetchJson('/api/open-config', {
           method: 'POST',

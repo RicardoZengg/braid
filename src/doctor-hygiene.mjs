@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { die, durationToMs } from './cli-args.mjs';
 import {
+  collectActiveFlowIds,
+  isJobProtectedFromPrune,
   liveJobStatus,
   loadState,
   pidAlive,
@@ -10,6 +12,7 @@ import {
   updateState,
   workspaceStateDir,
 } from './job-store.mjs';
+import { deleteTrajectoryById, pruneEmptyTrajectories } from './trajectory-manage.mjs';
 import { listManagedWorktrees } from './worktree.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -80,14 +83,6 @@ export function inspectLocalHygiene(workspaceRoot = process.cwd()) {
   };
 }
 
-function isProtectedFromPrune(job) {
-  if (liveJobStatus(job) === 'running') return true;
-  if (job.archived_at) return true;
-  const wfPhase = job.workflow?.phase;
-  if (wfPhase && wfPhase !== 'done' && wfPhase !== 'failed') return true;
-  return false;
-}
-
 export function pruneExpiredJobs(
   workspaceRoot = process.cwd(),
   { olderThan = '30d', dryRun = false } = {}
@@ -108,8 +103,9 @@ export function pruneExpiredJobs(
   const evalList = (jobs) => {
     matched.length = 0;
     protectedCount = 0;
+    const activeFlowIds = collectActiveFlowIds(jobs);
     for (const j of jobs || []) {
-      if (isProtectedFromPrune(j)) {
+      if (isJobProtectedFromPrune(j, activeFlowIds)) {
         protectedCount += 1;
         continue;
       }
@@ -155,7 +151,59 @@ export function pruneExpiredJobs(
   };
 }
 
+function printPruneEmptyWorkspaces(res, json) {
+  if (json) {
+    process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    return;
+  }
+  const verb = res.dry_run ? 'Would remove' : 'Removed';
+  const count = res.dry_run ? res.matched.length : res.deleted.length;
+  process.stdout.write(
+    `${verb} ${count} empty workspace trajectory record(s) (skipped ${res.skipped.length}).\n`
+  );
+  for (const item of res.skipped) {
+    if (item.reason === 'has_config' || item.reason === 'has_extra_files') {
+      process.stdout.write(`  skipped ${item.id}: ${item.error}\n`);
+    }
+  }
+}
+
+function runPruneSingleTrajectory(opts) {
+  if (typeof opts.trajectory !== 'string' || !opts.trajectory.trim()) {
+    die('`braid prune --trajectory <id>` requires a trajectory id.');
+  }
+  const res = deleteTrajectoryById(opts.trajectory.trim(), {
+    activeWorkspace: repoRoot(process.cwd()),
+    includeExtras: Boolean(opts.force),
+    dryRun: Boolean(opts.dryRun),
+  });
+  if (!res.ok) die(res.error || 'Prune trajectory failed');
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    return;
+  }
+  const verb = res.dry_run ? 'Would remove' : 'Removed';
+  process.stdout.write(`${verb} workspace trajectory "${res.id}".\n`);
+}
+
 export function cmdPrune(opts) {
+  if (opts.trajectory !== undefined) {
+    runPruneSingleTrajectory(opts);
+    return;
+  }
+  if (opts.emptyWorkspaces) {
+    if (!opts.all) {
+      die(
+        '`braid prune --empty-workspaces` requires `--all` to confirm scanning all trajectories.'
+      );
+    }
+    const res = pruneEmptyTrajectories({
+      activeWorkspace: repoRoot(process.cwd()),
+      dryRun: Boolean(opts.dryRun),
+    });
+    printPruneEmptyWorkspaces(res, Boolean(opts.json));
+    return;
+  }
   const res = pruneExpiredJobs(process.cwd(), {
     olderThan: opts.olderThan || '30d',
     dryRun: Boolean(opts.dryRun),

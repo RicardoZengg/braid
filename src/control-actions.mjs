@@ -8,6 +8,7 @@ import {
 import { resumeStagedFlowWorker } from './flow/staged-runner.mjs';
 import {
   archiveWorkspaceJobs,
+  deleteTrajectoryById,
   deleteWorkspaceJobs,
   hasTrajectoryById,
   listAllTrajectories,
@@ -36,6 +37,7 @@ export const GLOBAL_CONTROL_ACTIONS = new Set([
   'models',
   'config',
   'trajectories:list',
+  'trajectory:delete',
   'doctor',
   'usage',
   'open-config',
@@ -256,6 +258,20 @@ function handleTrajectoriesList({ workspace, liveTitles }) {
   };
 }
 
+function handleTrajectoryDelete({ workspace, payload }) {
+  const trajectoryId = String(payload?.trajectoryId || payload?.id || '').trim();
+  if (!trajectoryId) {
+    return { ok: false, status: 400, body: { ok: false, error: 'Missing trajectoryId.' } };
+  }
+  const activeWs = workspace ? resolveBoardWorkspace(workspace) : null;
+  const res = deleteTrajectoryById(trajectoryId, {
+    activeWorkspace: activeWs,
+    includeExtras: Boolean(payload?.includeExtras),
+    dryRun: Boolean(payload?.dryRun),
+  });
+  return { ok: res.ok, status: res.status || (res.ok ? 200 : 400), body: res };
+}
+
 const CONTROL_ACTION_HANDLERS = {
   list: handleListAction,
   'trajectory:jobs': handleListAction,
@@ -282,6 +298,7 @@ const CONTROL_ACTION_HANDLERS = {
   'settings:get': ({ workspace, payload }) => handleSettingsGet(workspace, payload),
   'settings:patch': ({ workspace, payload }) => handleSettingsPatch(workspace, payload),
   'trajectories:list': handleTrajectoriesList,
+  'trajectory:delete': handleTrajectoryDelete,
   doctor: () => ({ ok: true, status: 200, body: runEnvironmentDoctor() }),
   usage: ({ workspace, payload }) => ({
     ok: true,

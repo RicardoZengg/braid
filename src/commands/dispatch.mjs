@@ -85,6 +85,9 @@ export async function cmdSend(opts) {
     worktreeMeta,
     verifyCmd: opts.verify || null,
     cwd: targetCwd,
+    callerHost: opts.callerHost || null,
+    callerSessionId: opts.callerSession || null,
+    callerSessionTitle: opts.callerTitle || null,
   });
 
   const access = record.readonly ? 'readonly' : 'writable';
@@ -429,6 +432,9 @@ export async function cmdContinue(opts) {
     conversationId: prev.conversation_id,
     continuedFrom: prev.id,
     cwd: targetCwd,
+    callerHost: opts.callerHost || null,
+    callerSessionId: opts.callerSession || null,
+    callerSessionTitle: opts.callerTitle || null,
   });
 
   const detail = `continuing ${prev.id} on ${record.target}, session=${record.conversation_id}`;

@@ -63,9 +63,12 @@ const VALUE_FLAGS = new Set([
   '--verify',
   '--days',
   '--older-than',
+  '--caller-host',
+  '--caller-session',
+  '--caller-title',
 ]);
 
-const OPTIONAL_VALUE_FLAGS = new Set(['--worktree']);
+const OPTIONAL_VALUE_FLAGS = new Set(['--worktree', '--trajectory']);
 
 const BOOL_FLAGS = new Set([
   '--readonly',
@@ -84,7 +87,7 @@ const BOOL_FLAGS = new Set([
   '--init',
   '--global',
   '--workspace',
-  '--trajectory',
+  '--empty-workspaces',
   '--no-codex-cli',
   '--no-open',
   '--dry-run',
@@ -108,6 +111,7 @@ const BOOL_FLAG_ALIASES = {
   '--no-codex-cli': 'noCodexCli',
   '--no-open': 'noOpen',
   '--dry-run': 'dryRun',
+  '--empty-workspaces': 'emptyWorkspaces',
   '--mirror-env': 'mirrorEnv',
   '--full-access': 'unrestricted',
   '--unrestricted': 'unrestricted',
@@ -117,6 +121,9 @@ const VALUE_FLAG_ALIASES = {
   '--prompt-file': 'promptFile',
   '--job': 'id',
   '--older-than': 'olderThan',
+  '--caller-host': 'callerHost',
+  '--caller-session': 'callerSession',
+  '--caller-title': 'callerTitle',
 };
 
 function assignBoolFlag(opts, token) {
@@ -267,12 +274,14 @@ export function printHelp() {
     '  braid send --to <agy|codex|claude|dsh|grok> [--readonly] [--restricted|--unrestricted]',
     '    [--worktree [name]] [--mirror-env] [--verify <cmd>] [--wait] [--raw] [--model <id>]',
     '    [--effort <low|medium|high|xhigh|max>] [--timeout <dur>] [--config <path>]',
+    '    [--caller-host <host>] [--caller-session <id>] [--caller-title <title>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
     '  braid ask  --to <agy|codex|claude|dsh|grok> [--restricted|--unrestricted]',
     '    [--model <id>] [--effort <lvl>] [--timeout <dur>] [--config <path>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
     '  braid continue (--id <job-id> | --last [--to <target>]) [--wait]',
     '    [--restricted|--unrestricted] [--timeout <dur>] [--model <id>] [--effort <lvl>]',
+    '    [--caller-host <host>] [--caller-session <id>] [--caller-title <title>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
     '  braid wait [<job-id>...] [--timeout <dur>]',
     '  braid observe [<job-id>]',
@@ -297,7 +306,8 @@ export function printHelp() {
     '    [--config <path>] [--json]',
     '  braid doctor [--check] [--ping] [--offline] [--json]',
     '  braid usage [--days <n>] [--all] [--json]',
-    '  braid prune [--older-than <dur>] [--dry-run] [--json]',
+    '  braid prune [--older-than <dur>] [--all --empty-workspaces | --trajectory <id>]',
+    '    [--force] [--dry-run] [--json]',
     '  braid install [--host all|agy|codex|dsh|claude|grok] [--dry-run] [--force] [--json]',
     '  braid uninstall [--host all|agy|codex|dsh|claude|grok] [--dry-run] [--json]',
     '  braid ui [--port <n>] [--no-open] [--json]',

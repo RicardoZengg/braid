@@ -87,10 +87,13 @@ export function refreshJobs(state) {
 function unlinkFlowRosterArtifacts(old) {
   if (old.target !== 'flow' || !old.spec_file || !old.id) return;
   const jobsDir = path.dirname(old.spec_file);
-  const prefix = `${old.id}-`;
+  const rosterPrefix = `${old.id}-`;
+  const stagePrefix = `${old.id}.`;
   try {
     for (const name of fs.readdirSync(jobsDir)) {
-      if (name.startsWith(prefix) && name.endsWith('.roster.json')) {
+      const isRoster = name.startsWith(rosterPrefix) && name.endsWith('.roster.json');
+      const isStageResult = name.startsWith(stagePrefix) && name.endsWith('.result.json');
+      if (isRoster || isStageResult) {
         try {
           fs.unlinkSync(path.join(jobsDir, name));
         } catch {}
@@ -145,26 +148,32 @@ function resolveMaxRetainedJobs(root) {
   return MAX_RETAINED_JOBS;
 }
 
-function isProtectedFromPrune(job, activeFlowIds) {
+export function collectActiveFlowIds(jobs) {
+  const activeFlowIds = new Set();
+  for (const job of Array.isArray(jobs) ? jobs : []) {
+    const p = job?.workflow?.phase;
+    if (job?.id && (p === 'running' || p === 'waiting_approval')) activeFlowIds.add(job.id);
+  }
+  return activeFlowIds;
+}
+
+export function isJobProtectedFromPrune(job, activeFlowIds = new Set()) {
   if (!job) return false;
   if (liveJobStatus(job) === 'running') return true;
   if (job.archived_at) return true;
   const wfPhase = job.workflow?.phase;
-  if (wfPhase === 'running' || wfPhase === 'waiting_approval') return true;
+  if (wfPhase && wfPhase !== 'done' && wfPhase !== 'failed') return true;
   if (job.workflow_task?.flow_id && activeFlowIds.has(job.workflow_task.flow_id)) return true;
+  if (job.parent_job_id && activeFlowIds.has(job.parent_job_id)) return true;
   return false;
 }
 
 function pruneOldJobs(jobs, maxRetained = MAX_RETAINED_JOBS) {
   if (!Array.isArray(jobs)) return [];
-  const activeFlowIds = new Set();
-  for (const job of jobs) {
-    const p = job?.workflow?.phase;
-    if (job?.id && (p === 'running' || p === 'waiting_approval')) activeFlowIds.add(job.id);
-  }
+  const activeFlowIds = collectActiveFlowIds(jobs);
   const terminal = [];
   for (let i = 0; i < jobs.length; i++) {
-    if (!isProtectedFromPrune(jobs[i], activeFlowIds)) {
+    if (!isJobProtectedFromPrune(jobs[i], activeFlowIds)) {
       terminal.push({
         job: jobs[i],
         idx: i,
@@ -189,6 +198,9 @@ export function updateState(mutator, root = repoRoot()) {
     const state = loadState(root);
     state.jobs ||= [];
     state.sessions ||= {};
+    if (root && typeof root === 'string') {
+      state.workspace_root = path.normalize(path.resolve(root));
+    }
     const result = mutator(state);
     state.jobs = pruneOldJobs(state.jobs, maxRetained);
     const tmp = `${file}.tmp-${process.pid}`;
