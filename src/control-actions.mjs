@@ -19,7 +19,7 @@ import {
   resolveTrajectoryWorkspaceById,
   runEnvironmentDoctor,
 } from './job-manage.mjs';
-import { discoverAllModels } from './model-catalog.mjs';
+import { discoverAllModelsAsync } from './model-catalog.mjs';
 import {
   cancelBoardJob,
   listWorkspaceBoard,
@@ -28,7 +28,7 @@ import {
 } from './sidebar-state.mjs';
 import { launchHandoffJob } from './handoff.mjs';
 import { collectUsageLedger } from './usage-ledger.mjs';
-import { discoverAllTargets } from './targets.mjs';
+import { discoverAllTargetsAsync } from './targets.mjs';
 import { continueJobFromControl, restartJobFromControl } from './sidecar/exec-actions.mjs';
 import { cleanupManagedWorktree, listManagedWorktrees } from './worktree.mjs';
 
@@ -44,16 +44,42 @@ export const GLOBAL_CONTROL_ACTIONS = new Set([
   'open-config',
 ]);
 
+const TARGETS_CACHE_TTL_MS = 30_000;
+let targetsCache = { at: 0, value: null };
+let targetsInFlight = null;
+
+async function getCachedTargetsAsync() {
+  const now = Date.now();
+  if (targetsCache.value && now - targetsCache.at < TARGETS_CACHE_TTL_MS) {
+    return targetsCache.value;
+  }
+  if (!targetsInFlight) {
+    targetsInFlight = discoverAllTargetsAsync()
+      .then((value) => {
+        targetsCache = { at: Date.now(), value };
+        return value;
+      })
+      .finally(() => {
+        targetsInFlight = null;
+      });
+  }
+  return targetsInFlight;
+}
+
 function extractJobId(payload) {
   return String(payload?.id || payload?.jobId || '').trim();
 }
 
-function readEffectiveDefaults(workspace) {
+function readEffectiveModelConfig(workspace) {
   try {
     const opts = workspace ? { workspaceRoot: resolveBoardWorkspace(workspace) } : {};
-    return loadEffectiveConfig(opts).config.defaults || {};
+    const loaded = loadEffectiveConfig(opts);
+    return {
+      defaults: loaded.config.defaults || {},
+      mappings: loaded.config.mappings || {},
+    };
   } catch {
-    return {};
+    return { defaults: {}, mappings: {} };
   }
 }
 
@@ -74,7 +100,7 @@ export function resolveControlWorkspace({ workspace, trajectoryId, fallback = nu
   return { ok: true, workspace: ws, trajectoryDir: null };
 }
 
-function handleSettingsGet(workspace, payload) {
+async function handleSettingsGet(workspace, payload) {
   const opts = workspace ? { workspaceRoot: resolveBoardWorkspace(workspace) } : {};
   const loaded = loadEffectiveConfig(opts);
   const body = {
@@ -84,7 +110,7 @@ function handleSettingsGet(workspace, payload) {
     enabled_agents: enabledAgentsMap(loaded.config),
     config_path: globalConfigFilePath(),
   };
-  if (payload?.includeTargets) body.targets = discoverAllTargets();
+  if (payload?.includeTargets) body.targets = await getCachedTargetsAsync();
   return { ok: true, status: 200, body };
 }
 
@@ -137,16 +163,18 @@ function handleConfigSet(payload) {
   }
 }
 
-function handleModels(workspace, payload) {
+async function handleModels(workspace, payload) {
   const target = typeof payload?.target === 'string' ? payload.target.trim() : '';
-  const result = discoverAllModels({
+  const result = await discoverAllModelsAsync({
     targets: target ? [target] : undefined,
     refresh: Boolean(payload?.refresh),
+    fast: Boolean(payload?.fast),
   });
+  const { defaults, mappings } = readEffectiveModelConfig(workspace);
   return {
     ok: true,
     status: 200,
-    body: { ok: true, ...result, defaults: readEffectiveDefaults(workspace) },
+    body: { ok: true, ...result, defaults, mappings },
   };
 }
 

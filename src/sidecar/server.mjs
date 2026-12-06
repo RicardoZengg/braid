@@ -229,6 +229,7 @@ async function buildSimpleGetAction(url, ws) {
       payload: {
         target: url.searchParams.get('target') || '',
         refresh: parseBoolParam(url.searchParams.get('refresh')),
+        fast: parseBoolParam(url.searchParams.get('fast')),
       },
       currentHost: 'agy',
     };

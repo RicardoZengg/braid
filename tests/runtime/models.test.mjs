@@ -4,9 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  MODEL_TARGETS,
+  MODELS_CACHE_TTL_MS,
   MODELS_CACHE_VERSION,
+  MODELS_DEGRADED_CACHE_TTL_MS,
   discoverAllModels,
+  discoverAllModelsAsync,
   discoverTargetModels,
+  discoverTargetModelsAsync,
   effortsForTarget,
   parseAgyModels,
   parseCodexModelsCache,
@@ -91,17 +96,31 @@ function withDshHome(root, fn) {
   }
 }
 
-function withTempHome(fn) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-test-'));
-  const prevHome = process.env.BRAID_HOME;
-  process.env.BRAID_HOME = home;
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-'));
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   try {
-    return fn(home);
-  } finally {
-    if (prevHome === undefined) delete process.env.BRAID_HOME;
-    else process.env.BRAID_HOME = prevHome;
-    fs.rmSync(home, { recursive: true, force: true });
+    const res = fn(dir, path.join(dir, 'models-cache.json'));
+    if (res && typeof res.then === 'function') return res.finally(cleanup);
+    cleanup();
+    return res;
+  } catch (err) {
+    cleanup();
+    throw err;
   }
+}
+
+function withTempHome(fn) {
+  return withTempDir((home) => {
+    const prevHome = process.env.BRAID_HOME;
+    process.env.BRAID_HOME = home;
+    try {
+      return fn(home);
+    } finally {
+      if (prevHome === undefined) delete process.env.BRAID_HOME;
+      else process.env.BRAID_HOME = prevHome;
+    }
+  });
 }
 
 test('parseAgyModels collapses per-effort variants into families', () => {
@@ -141,32 +160,27 @@ test('parseCodexModelsCache skips entries codex hides from its picker', () => {
   );
 });
 
-test('discoverTargetModels re-reads codex catalogs instead of caching them', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-codex-live-'));
-  try {
+test('discoverTargetModels re-reads codex catalogs instead of caching them', () =>
+  withTempDir((home, cachePath) => {
     const codexHome = path.join(home, '.codex');
     fs.mkdirSync(codexHome, { recursive: true });
     const file = path.join(codexHome, 'models_cache.json');
     const write = (slugs) =>
       fs.writeFileSync(file, JSON.stringify({ models: slugs.map((slug) => ({ slug })) }));
-    const cachePath = path.join(home, 'models-cache.json');
     write(['group/first']);
     const first = discoverTargetModels('codex', { cachePath, deps: { home } });
     assert.deepEqual(
-      first.models.map((model) => model.id),
+      first.models.map((m) => m.id),
       ['group/first']
     );
     write(['group/second']);
     const second = discoverTargetModels('codex', { cachePath, deps: { home } });
     assert.equal(second.cached, false);
     assert.deepEqual(
-      second.models.map((model) => model.id),
+      second.models.map((m) => m.id),
       ['group/second']
     );
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
-});
+  }));
 
 test('parseDshProfileModels prefixes the provider and keeps declared efforts', () => {
   const { models } = parseDshProfileModels(DSH_YAML);
@@ -182,8 +196,7 @@ test('parseDshProfileModels prefixes the provider and keeps declared efforts', (
 });
 
 test('discoverTargetModels merges every dsh profile and provider', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-dsh-'));
-  try {
+  withTempDir((home) => {
     const root = path.join(home, '.dsh');
     const files = new Map([
       [path.join(root, 'profiles', 'desktop', 'cordis.patch.yml'), DSH_YAML],
@@ -213,14 +226,11 @@ test('discoverTargetModels merges every dsh profile and provider', () => {
     assert.ok(ids.includes('aidock/deepseek-v4-1-flash-261017'), ids.join(','));
     assert.ok(ids.includes('deepseek-official/deepseek-flash'), ids.join(','));
     assert.match(result.source, /2 files/u);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  });
 });
 
 test('discoverTargetModels falls back to builtin dsh providers', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-dsh-builtin-'));
-  try {
+  withTempDir((home) => {
     const result = withDshHome(path.join(home, '.dsh'), () =>
       discoverTargetModels('dsh', {
         cachePath: path.join(home, 'models-cache.json'),
@@ -241,14 +251,11 @@ test('discoverTargetModels falls back to builtin dsh providers', () => {
     assert.ok(ids.includes('deepseek-official/deepseek-flash'), ids.join(','));
     assert.ok(ids.includes('deepseek-official/deepseek-v4-pro'), ids.join(','));
     assert.match(result.warning, /builtin/u);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  });
 });
 
 test('discoverTargetModels reads claude settings and keeps the aliases', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-claude-'));
-  try {
+  withTempDir((home) => {
     const result = discoverTargetModels('claude', {
       cachePath: path.join(home, 'models-cache.json'),
       deps: {
@@ -272,14 +279,11 @@ test('discoverTargetModels reads claude settings and keeps the aliases', () => {
     assert.ok(ids.includes('claude-sonnet-5-5'), ids.join(','));
     assert.ok(ids.includes('fable'), ids.join(','));
     assert.equal(result.source, 'claude settings');
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  });
 });
 
 test('discoverTargetModels caches and honours refresh', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-cache-'));
-  try {
+  withTempDir((home) => {
     const cachePath = path.join(home, 'models-cache.json');
     let calls = 0;
     const deps = {
@@ -300,14 +304,11 @@ test('discoverTargetModels caches and honours refresh', () => {
     const refreshed = discoverTargetModels('agy', { cachePath, deps, now: 3000, refresh: true });
     assert.equal(refreshed.cached, false);
     assert.equal(calls, 2);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  });
 });
 
 test('discoverTargetModels treats the agy probe as authoritative over aliases', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-agy-live-'));
-  try {
+  withTempDir((home) => {
     const result = discoverTargetModels('agy', {
       cachePath: path.join(home, 'models-cache.json'),
       deps: {
@@ -324,14 +325,11 @@ test('discoverTargetModels treats the agy probe as authoritative over aliases', 
       result.models.map((model) => model.id),
       ['gemini-4-carbon']
     );
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  });
 });
 
 test('discoverTargetModels ignores a cache written by an older braid', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-cache-version-'));
-  try {
+  withTempDir((home) => {
     const cachePath = path.join(home, 'models-cache.json');
     fs.writeFileSync(
       cachePath,
@@ -363,14 +361,11 @@ test('discoverTargetModels ignores a cache written by an older braid', () => {
     assert.equal(calls, 1);
     assert.ok(!result.models.some((model) => model.id === 'gemini-3.8-flash'));
     assert.equal(JSON.parse(fs.readFileSync(cachePath, 'utf8')).version, MODELS_CACHE_VERSION);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  });
 });
 
 test('discoverTargetModels degrades to a warning instead of throwing', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-degrade-'));
-  try {
+  withTempDir((home) => {
     const cachePath = path.join(home, 'models-cache.json');
     const result = discoverTargetModels('agy', {
       cachePath,
@@ -386,14 +381,11 @@ test('discoverTargetModels degrades to a warning instead of throwing', () => {
     const ids = result.models.map((model) => model.id);
     assert.ok(ids.includes('gemini-4-neon'));
     assert.match(result.warning, /agy models failed/u);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  });
 });
 
 test('discoverTargetModels reads the codex catalog plus the configured model', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-codex-'));
-  try {
+  withTempDir((home) => {
     const codexHome = path.join(home, '.codex');
     fs.mkdirSync(codexHome, { recursive: true });
     fs.writeFileSync(
@@ -412,14 +404,11 @@ test('discoverTargetModels reads the codex catalog plus the configured model', (
     assert.ok(ids.includes('group/gpt-6.2-sol'));
     assert.ok(ids.includes('group/only-in-config'));
     assert.ok(result.source.endsWith('models_cache.json'));
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  });
 });
 
 test('discoverTargetModels keeps builtin codex ids when no catalog exists', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-codex-none-'));
-  try {
+  withTempDir((home) => {
     const result = discoverTargetModels('codex', {
       cachePath: path.join(home, 'models-cache.json'),
       deps: { home, resolveBinary: () => null },
@@ -427,45 +416,156 @@ test('discoverTargetModels keeps builtin codex ids when no catalog exists', () =
     const ids = result.models.map((model) => model.id);
     assert.ok(ids.includes('gpt-6.2-sol'));
     assert.match(result.warning, /no codex model catalog/u);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+  });
 });
 
-test('discoverTargetModels only caches probe-based targets', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-policy-'));
-  try {
-    const cachePath = path.join(home, 'models-cache.json');
+test('discoverTargetModels only caches probe-based targets', () =>
+  withTempDir((home, cachePath) => {
     const deps = { home, resolveBinary: () => null, run: () => ({ status: 1, stdout: '' }) };
-    for (const target of ['codex', 'dsh', 'claude']) {
+    for (const target of ['codex', 'dsh', 'claude', 'grok']) {
       discoverTargetModels(target, { cachePath, deps });
-      const again = discoverTargetModels(target, { cachePath, deps });
-      assert.equal(again.cached, false, `${target} must be read live`);
+      assert.equal(discoverTargetModels(target, { cachePath, deps }).cached, false);
     }
     discoverTargetModels('agy', { cachePath, deps });
     assert.equal(discoverTargetModels('agy', { cachePath, deps }).cached, true);
-    const stored = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-    assert.deepEqual(Object.keys(stored.targets), ['agy']);
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
-});
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(cachePath, 'utf8')).targets), ['agy']);
+  }));
 
-test('discoverAllModels returns an envelope with every requested target', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-models-all-'));
-  try {
+test('discoverAllModels returns an envelope with every requested target', () =>
+  withTempDir((home, cachePath) => {
     const result = discoverAllModels({
       targets: ['claude'],
-      cachePath: path.join(home, 'models-cache.json'),
+      cachePath,
       deps: { home, resolveBinary: () => null, run: () => ({ status: 0, stdout: '' }) },
     });
     assert.equal(result.ok, true);
-    assert.ok(result.targets.claude);
-    assert.ok(result.targets.claude.models.some((model) => model.id === 'sonnet'));
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true });
-  }
+    assert.ok(result.targets.claude?.models.some((model) => model.id === 'sonnet'));
+  }));
+
+test('discoverTargetModels supports grok settings and builtin models', () => {
+  assert.ok(MODEL_TARGETS.includes('grok'));
+  assert.deepEqual(effortsForTarget('grok'), ['low', 'medium', 'high']);
+  withTempDir((home, cachePath) => {
+    const deps = { home, resolveBinary: () => null };
+    const fallback = discoverTargetModels('grok', { cachePath, deps });
+    assert.equal(fallback.source, 'grok aliases');
+    assert.ok(fallback.models.some((m) => m.id === 'grok-4.7'));
+    assert.ok(fallback.models.some((m) => m.id === 'grok-4.7-build-fast'));
+
+    const grokDir = path.join(home, '.grok');
+    fs.mkdirSync(grokDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(grokDir, 'settings.json'),
+      JSON.stringify({ model: 'grok-custom', availableModels: ['grok-extra'] })
+    );
+    fs.writeFileSync(
+      path.join(grokDir, 'config.json'),
+      JSON.stringify({ availableModels: ['grok-cfg'] })
+    );
+    const live = discoverTargetModels('grok', { cachePath, deps });
+    const ids = live.models.map((m) => m.id);
+    assert.equal(live.source, 'grok settings');
+    for (const id of ['grok-custom', 'grok-extra', 'grok-cfg', 'grok-4.7']) {
+      assert.ok(ids.includes(id), ids.join(','));
+    }
+  });
 });
+
+test('degraded agy cache expires after MODELS_DEGRADED_CACHE_TTL_MS while healthy lasts 6h', () =>
+  withTempDir((home, cachePath) => {
+    let calls = 0;
+    let healthy = false;
+    const deps = {
+      home,
+      resolveBinary: () => '/fake/agy',
+      run: () => {
+        calls += 1;
+        return healthy ? { status: 0, stdout: AGY_OUTPUT } : { status: 1, stdout: '' };
+      },
+    };
+    const t0 = 1000;
+    const first = discoverTargetModels('agy', { cachePath, deps, now: t0 });
+    assert.equal(first.cached, false);
+    assert.match(first.warning, /agy models failed/u);
+    const soon = discoverTargetModels('agy', {
+      cachePath,
+      deps,
+      now: t0 + MODELS_DEGRADED_CACHE_TTL_MS - 1,
+    });
+    assert.equal(soon.cached, true);
+    assert.equal(calls, 1);
+
+    healthy = true;
+    const t1 = t0 + MODELS_DEGRADED_CACHE_TTL_MS;
+    const recovered = discoverTargetModels('agy', { cachePath, deps, now: t1 });
+    assert.equal(recovered.cached, false);
+    assert.equal(recovered.warning, undefined);
+    assert.equal(calls, 2);
+
+    const freshNow = t1 + MODELS_DEGRADED_CACHE_TTL_MS * 10;
+    assert.equal(discoverTargetModels('agy', { cachePath, deps, now: freshNow }).cached, true);
+    assert.equal(calls, 2);
+
+    const expiredNow = t1 + MODELS_CACHE_TTL_MS;
+    assert.equal(discoverTargetModels('agy', { cachePath, deps, now: expiredNow }).cached, false);
+    assert.equal(calls, 3);
+  }));
+
+test('discoverTargetModelsAsync deduplicates in-flight probes and fast warms cache', () =>
+  withTempDir(async (home) => {
+    let calls = 0;
+    let release;
+    const makeDeps = () => ({
+      home,
+      resolveBinary: () => '/fake/agy',
+      runAsync: () => {
+        calls += 1;
+        return new Promise((resolve) => {
+          release = () => resolve({ status: 0, stdout: AGY_OUTPUT });
+        });
+      },
+    });
+    const cacheA = path.join(home, 'cache-a.json');
+    const depsA = makeDeps();
+    const p1 = discoverTargetModelsAsync('agy', { cachePath: cacheA, deps: depsA, now: 1000 });
+    const p2 = discoverTargetModelsAsync('agy', { cachePath: cacheA, deps: depsA, now: 1000 });
+    assert.equal(calls, 1);
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(calls, 1);
+    assert.equal(r1.source, 'agy models');
+    assert.equal(r2.source, 'agy models');
+
+    calls = 0;
+    const cacheB = path.join(home, 'cache-b.json');
+    const depsB = makeDeps();
+    const fastRes = await discoverAllModelsAsync({
+      targets: ['agy', 'grok'],
+      fast: true,
+      cachePath: cacheB,
+      deps: depsB,
+      now: 1000,
+    });
+    assert.equal(fastRes.ok, true);
+    assert.equal(fastRes.targets.grok.pending_probe, undefined);
+    assert.ok(fastRes.targets.grok.models.some((m) => m.id === 'grok-4.7'));
+    assert.equal(fastRes.targets.agy.pending_probe, true);
+    assert.equal(fastRes.targets.agy.cached, false);
+    assert.equal(fastRes.targets.agy.source, 'agy aliases');
+    assert.equal(calls, 1);
+
+    const optsB = { cachePath: cacheB, deps: depsB, now: 1000 };
+    const joined = discoverTargetModelsAsync('agy', { ...optsB, refresh: true });
+    assert.equal(calls, 1);
+    release();
+    assert.equal((await joined).source, 'agy models');
+
+    const warmed = await discoverTargetModelsAsync('agy', { ...optsB, fast: true, now: 2000 });
+    assert.equal(warmed.cached, true);
+    assert.equal(warmed.pending_probe, undefined);
+    assert.equal(warmed.source, 'agy models');
+    assert.equal(calls, 1);
+  }));
 
 test('setGlobalConfigValue merges sparsely, deletes on null, and keeps a backup', () => {
   withTempHome((home) => {

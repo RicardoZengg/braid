@@ -3,10 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BUILTIN_CONFIG, braidHomeDir } from './config.mjs';
-import { resolveTargetBinary } from './targets.mjs';
+import { buildSpawnCommand, resolveTargetBinary, runSpawnCommandAsync } from './targets.mjs';
 
-export const MODEL_TARGETS = ['agy', 'codex', 'dsh', 'claude'];
+export const MODEL_TARGETS = ['agy', 'codex', 'dsh', 'claude', 'grok'];
 export const MODELS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+export const MODELS_DEGRADED_CACHE_TTL_MS = 60 * 1000;
 export const MODELS_PROBE_TIMEOUT_MS = 20 * 1000;
 export const MODELS_CACHE_VERSION = 2;
 
@@ -15,10 +16,18 @@ const EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'
 const CODEX_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const DSH_FALLBACK_EFFORTS = ['off', 'low', 'high', 'max'];
+const GROK_EFFORTS = ['low', 'medium', 'high'];
 // Where a target's model list comes from decides whether it may be cached: a network probe
 // costs seconds, while local config is cheap to re-read and the owning app can rewrite it
 // under us (magpie regenerates the codex catalog in place), so those are always read live.
-const MODEL_SOURCES = { agy: 'probe', codex: 'files', dsh: 'files', claude: 'files' };
+const MODEL_SOURCES = {
+  agy: 'probe',
+  codex: 'files',
+  dsh: 'files',
+  claude: 'files',
+  grok: 'files',
+};
+const inFlightProbes = new Map();
 
 export function modelsCachePath() {
   return path.join(braidHomeDir(), 'models-cache.json');
@@ -196,16 +205,23 @@ export function effortsForTarget(target, modelId) {
   if (target === 'codex') return [...CODEX_EFFORTS];
   if (target === 'claude') return [...CLAUDE_EFFORTS];
   if (target === 'dsh') return [...DSH_FALLBACK_EFFORTS];
+  if (target === 'grok') return [...GROK_EFFORTS];
   return [];
 }
 
 function defaultRun(bin, args) {
-  const res = spawnSync(bin, args, {
+  const spawnCmd = buildSpawnCommand(bin, args);
+  const res = spawnSync(spawnCmd.cmd, spawnCmd.args, {
     encoding: 'utf8',
     timeout: MODELS_PROBE_TIMEOUT_MS,
     windowsHide: true,
+    windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
   });
   return { status: res.status, stdout: res.stdout || '', stderr: res.stderr || '' };
+}
+
+function defaultRunAsync(bin, args) {
+  return runSpawnCommandAsync(bin, args, MODELS_PROBE_TIMEOUT_MS);
 }
 
 function dshHomeDir(home) {
@@ -306,34 +322,60 @@ function claudeManagedSettingsPath(platform = process.platform) {
   return '/etc/claude-code/managed-settings.json';
 }
 
-function builtinClaudeModels() {
+function builtinMappedModels(target, efforts) {
   const models = [];
-  for (const id of new Set(Object.values(BUILTIN_CONFIG.mappings?.claude || {}))) {
-    if (!id) continue;
-    models.push({ id, label: id, efforts: [...CLAUDE_EFFORTS] });
+  for (const id of new Set(Object.values(BUILTIN_CONFIG.mappings?.[target] || {}))) {
+    if (id) models.push({ id, label: id, efforts: [...efforts] });
   }
   return models;
+}
+
+function probeJsonSettingsModels(files, efforts, builtin, labelPrefix, readFile) {
+  const declared = [];
+  let current = null;
+  for (const file of files) {
+    try {
+      const settings = JSON.parse(readFile(file));
+      if (Array.isArray(settings?.availableModels)) declared.push(...settings.availableModels);
+      if (!current && typeof settings?.model === 'string' && settings.model.trim()) {
+        current = settings.model.trim();
+      }
+    } catch {}
+  }
+  const fromSettings = declared
+    .filter((id) => typeof id === 'string' && id.trim())
+    .map((id) => ({ id: id.trim(), label: id.trim(), efforts: [...efforts] }));
+  if (current) fromSettings.push({ id: current, label: current, efforts: [...efforts] });
+  const models = mergeModelLists([fromSettings, builtin]);
+  return {
+    source: fromSettings.length ? `${labelPrefix} settings` : `${labelPrefix} aliases`,
+    models,
+  };
 }
 
 // Claude Code ships no model listing command: it takes aliases plus whatever
 // `availableModels` permits in settings, so read those and keep the known aliases.
 function probeClaudeModels(deps, readFile) {
   const files = [claudeManagedSettingsPath(), path.join(deps.home, '.claude', 'settings.json')];
-  const declared = [];
-  let current = null;
-  for (const file of files) {
-    try {
-      const settings = JSON.parse(readFile(file));
-      if (Array.isArray(settings.availableModels)) declared.push(...settings.availableModels);
-      if (!current && typeof settings.model === 'string') current = settings.model;
-    } catch {}
-  }
-  const fromSettings = declared
-    .filter((id) => typeof id === 'string' && id.trim())
-    .map((id) => ({ id: id.trim(), label: id.trim(), efforts: [...CLAUDE_EFFORTS] }));
-  if (current) fromSettings.push({ id: current, label: current, efforts: [...CLAUDE_EFFORTS] });
-  const models = mergeModelLists([fromSettings, builtinClaudeModels()]);
-  return { source: fromSettings.length ? 'claude settings' : 'claude aliases', models };
+  return probeJsonSettingsModels(
+    files,
+    CLAUDE_EFFORTS,
+    builtinMappedModels('claude', CLAUDE_EFFORTS),
+    'claude',
+    readFile
+  );
+}
+
+function builtinGrokModels() {
+  return builtinMappedModels('grok', GROK_EFFORTS);
+}
+
+function probeGrokModels(deps, readFile) {
+  const files = [
+    path.join(deps.home, '.grok', 'settings.json'),
+    path.join(deps.home, '.grok', 'config.json'),
+  ];
+  return probeJsonSettingsModels(files, GROK_EFFORTS, builtinGrokModels(), 'grok', readFile);
 }
 
 // agy lists every variant it can run; when the probe cannot reach the service keep the
@@ -359,63 +401,74 @@ function readCodexConfiguredModel(codexHome, readFile) {
   }
 }
 
-function builtinCodexModels() {
-  const models = [];
-  for (const id of new Set(Object.values(BUILTIN_CONFIG.mappings?.codex || {}))) {
-    if (!id) continue;
-    models.push({ id, label: id, efforts: [...CODEX_EFFORTS] });
+function parseAgyProbeResult(res) {
+  const live = res?.status === 0 ? parseAgyModels(res.stdout) : [];
+  if (!live.length) {
+    return { source: 'agy aliases', models: builtinAgyModels(), warning: 'agy models failed' };
   }
-  return models;
+  // The probe is authoritative: merging braid's alias families back in keeps
+  // advertising families agy has already retired, which is exactly the drift the
+  // picker must not show. The alias list is only a fallback for an unreachable probe.
+  return { source: 'agy models', models: live };
+}
+
+function probeCodexModels(home, readFile) {
+  const codexHome = path.join(home, '.codex');
+  const configured = readCodexConfiguredModel(codexHome, readFile);
+  const current = configured
+    ? [{ id: configured, label: configured, efforts: [...CODEX_EFFORTS] }]
+    : [];
+  const candidates = [
+    resolveCodexCatalogFile(codexHome, readFile),
+    path.join(codexHome, 'models_cache.json'),
+  ].filter(Boolean);
+  for (const file of candidates) {
+    try {
+      const models = parseCodexModelsCache(readFile(file));
+      if (!models.length) continue;
+      return { source: file, models: mergeModelLists([models, current]) };
+    } catch {}
+  }
+  const builtin = builtinMappedModels('codex', CODEX_EFFORTS);
+  if (builtin.length) {
+    return {
+      source: 'codex aliases',
+      models: mergeModelLists([current, builtin]),
+      warning: 'no codex model catalog found',
+    };
+  }
+  return { source: 'missing', models: current, warning: 'no codex model catalog found' };
 }
 
 function probeTarget(target, deps) {
   const { home, resolveBinary, run, readFile } = deps;
-  const binary = resolveBinary(target);
   if (target === 'agy') {
-    const fallback = builtinAgyModels();
+    const binary = resolveBinary(target);
     if (!binary) {
-      return { source: 'agy aliases', models: fallback, warning: 'agy binary not found' };
+      return { source: 'agy aliases', models: builtinAgyModels(), warning: 'agy binary not found' };
     }
-    const res = run(binary, ['models']);
-    const live = res.status === 0 ? parseAgyModels(res.stdout) : [];
-    if (!live.length) {
-      return { source: 'agy aliases', models: fallback, warning: 'agy models failed' };
-    }
-    // The probe is authoritative: merging braid's alias families back in keeps
-    // advertising families agy has already retired, which is exactly the drift the
-    // picker must not show. The alias list is only a fallback for an unreachable probe.
-    return { source: 'agy models', models: live };
+    return parseAgyProbeResult(run(binary, ['models']));
   }
-  if (target === 'codex') {
-    const codexHome = path.join(home, '.codex');
-    const configured = readCodexConfiguredModel(codexHome, readFile);
-    const current = configured
-      ? [{ id: configured, label: configured, efforts: [...CODEX_EFFORTS] }]
-      : [];
-    const candidates = [
-      resolveCodexCatalogFile(codexHome, readFile),
-      path.join(codexHome, 'models_cache.json'),
-    ].filter(Boolean);
-    for (const file of candidates) {
-      try {
-        const models = parseCodexModelsCache(readFile(file));
-        if (!models.length) continue;
-        return { source: file, models: mergeModelLists([models, current]) };
-      } catch {}
-    }
-    const builtin = builtinCodexModels();
-    if (builtin.length) {
-      return {
-        source: 'codex aliases',
-        models: mergeModelLists([current, builtin]),
-        warning: 'no codex model catalog found',
-      };
-    }
-    return { source: 'missing', models: current, warning: 'no codex model catalog found' };
-  }
+  if (target === 'codex') return probeCodexModels(home, readFile);
   if (target === 'dsh') return probeDshModels(deps, readFile);
   if (target === 'claude') return probeClaudeModels(deps, readFile);
+  if (target === 'grok') return probeGrokModels(deps, readFile);
   return { source: 'unknown', models: [], warning: `unknown target "${target}"` };
+}
+
+async function probeTargetAsync(target, deps) {
+  if (target !== 'agy') return probeTarget(target, deps);
+  const binary = deps.resolveBinary(target);
+  if (!binary) {
+    return { source: 'agy aliases', models: builtinAgyModels(), warning: 'agy binary not found' };
+  }
+  let res;
+  try {
+    res = await deps.runAsync(binary, ['models']);
+  } catch {
+    res = { status: 1, stdout: '', stderr: '' };
+  }
+  return parseAgyProbeResult(res);
 }
 
 function readCacheFile(cachePath, readFile) {
@@ -428,48 +481,78 @@ function readCacheFile(cachePath, readFile) {
   }
 }
 
+function isCacheHitFresh(hit, now) {
+  if (!hit) return false;
+  const ttl = hit.warning ? MODELS_DEGRADED_CACHE_TTL_MS : MODELS_CACHE_TTL_MS;
+  return now - Number(hit.fetched_at || 0) < ttl;
+}
+
+function writeProbeCache(cachePath, cached, target, result, now) {
+  // Drop entries a previous version may have cached for file-based targets.
+  const kept = Object.fromEntries(
+    Object.entries(cached?.targets || {}).filter(([id]) => MODEL_SOURCES[id] === 'probe')
+  );
+  const next = {
+    version: MODELS_CACHE_VERSION,
+    updated_at: new Date(now).toISOString(),
+    targets: { ...kept, [target]: result },
+  };
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    fs.writeFileSync(cachePath, JSON.stringify(next, null, 2) + '\n');
+  } catch {}
+}
+
 function resolveDeps(deps) {
   return {
     home: deps.home || os.homedir(),
     resolveBinary: deps.resolveBinary || resolveTargetBinary,
     run: deps.run || defaultRun,
+    runAsync:
+      deps.runAsync ||
+      (deps.run ? (bin, args) => Promise.resolve(deps.run(bin, args)) : defaultRunAsync),
     readFile: deps.readFile || ((p) => fs.readFileSync(p, 'utf8')),
     readdir: deps.readdir || ((p, o) => fs.readdirSync(p, o)),
   };
 }
 
-export function discoverTargetModels(target, options = {}) {
+function resolveDiscoveryContext(target, options = {}) {
   const {
     refresh = false,
-    now = Date.now(),
+    fast = false,
     cachePath = modelsCachePath(),
     writeCache = true,
     deps = {},
   } = options;
+  const hasExplicitNow = options.now !== undefined;
+  const now = hasExplicitNow ? options.now : Date.now();
   const resolved = resolveDeps(deps);
   const useCache = MODEL_SOURCES[target] === 'probe';
   const cached = useCache ? readCacheFile(cachePath, resolved.readFile) : null;
   const hit = cached?.targets?.[target];
-  if (!refresh && hit && now - Number(hit.fetched_at || 0) < MODELS_CACHE_TTL_MS) {
-    return { target, ...hit, cached: true };
+  return {
+    refresh,
+    fast,
+    cachePath,
+    writeCache,
+    hasExplicitNow,
+    now,
+    resolved,
+    useCache,
+    cached,
+    hit,
+  };
+}
+
+export function discoverTargetModels(target, options = {}) {
+  const ctx = resolveDiscoveryContext(target, options);
+  if (!ctx.refresh && isCacheHitFresh(ctx.hit, ctx.now)) {
+    return { target, ...ctx.hit, cached: true };
   }
-  const probed = probeTarget(target, resolved);
-  const result = { target, ...probed, fetched_at: now, cached: false };
-  if (writeCache && useCache) {
-    // Drop entries a previous version may have cached for file-based targets.
-    const kept = Object.fromEntries(
-      Object.entries(cached?.targets || {}).filter(([id]) => MODEL_SOURCES[id] === 'probe')
-    );
-    const next = {
-      version: MODELS_CACHE_VERSION,
-      updated_at: new Date(now).toISOString(),
-      targets: { ...kept },
-    };
-    next.targets[target] = result;
-    try {
-      fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-      fs.writeFileSync(cachePath, JSON.stringify(next, null, 2) + '\n');
-    } catch {}
+  const probed = probeTarget(target, ctx.resolved);
+  const result = { target, ...probed, fetched_at: ctx.now, cached: false };
+  if (ctx.writeCache && ctx.useCache) {
+    writeProbeCache(ctx.cachePath, ctx.cached, target, result, ctx.now);
   }
   return result;
 }
@@ -479,4 +562,54 @@ export function discoverAllModels(options = {}) {
   const discovered = {};
   for (const target of targets) discovered[target] = discoverTargetModels(target, options);
   return { ok: true, generatedAt: new Date().toISOString(), targets: discovered };
+}
+
+function startProbeFlight(target, ctx) {
+  const flightKey = `${ctx.cachePath}::${target}`;
+  const existing = inFlightProbes.get(flightKey);
+  if (existing) return existing;
+  const promise = (async () => {
+    const probed = await probeTargetAsync(target, ctx.resolved);
+    const fetchedAt = ctx.hasExplicitNow ? ctx.now : Date.now();
+    const result = { target, ...probed, fetched_at: fetchedAt, cached: false };
+    if (ctx.writeCache) {
+      const latestCached = readCacheFile(ctx.cachePath, ctx.resolved.readFile);
+      writeProbeCache(ctx.cachePath, latestCached, target, result, fetchedAt);
+    }
+    return result;
+  })().finally(() => {
+    if (inFlightProbes.get(flightKey) === promise) inFlightProbes.delete(flightKey);
+  });
+  inFlightProbes.set(flightKey, promise);
+  return promise;
+}
+
+export async function discoverTargetModelsAsync(target, options = {}) {
+  const ctx = resolveDiscoveryContext(target, options);
+  if (!ctx.refresh && isCacheHitFresh(ctx.hit, ctx.now)) {
+    return { target, ...ctx.hit, cached: true };
+  }
+  if (ctx.useCache) {
+    const flight = startProbeFlight(target, ctx);
+    if (ctx.fast && !ctx.refresh) {
+      flight.catch(() => {});
+      return {
+        target,
+        ...(ctx.hit || { source: 'agy aliases', models: builtinAgyModels() }),
+        cached: Boolean(ctx.hit),
+        pending_probe: true,
+      };
+    }
+    return flight;
+  }
+  const probed = await probeTargetAsync(target, ctx.resolved);
+  return { target, ...probed, fetched_at: ctx.now, cached: false };
+}
+
+export async function discoverAllModelsAsync(options = {}) {
+  const targets = options.targets || MODEL_TARGETS;
+  const entries = await Promise.all(
+    targets.map(async (target) => [target, await discoverTargetModelsAsync(target, options)])
+  );
+  return { ok: true, generatedAt: new Date().toISOString(), targets: Object.fromEntries(entries) };
 }

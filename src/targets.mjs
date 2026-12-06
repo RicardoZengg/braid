@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { braidHomeDir, targetsFilePath } from './config.mjs';
 import { replaceFile, withStateLock } from './state-lock.mjs';
 
@@ -280,6 +280,59 @@ export function probeTargetVersion(binary) {
   }
 }
 
+export function runSpawnCommandAsync(binary, args, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      const spawnCmd = buildSpawnCommand(binary, args);
+      child = spawn(spawnCmd.cmd, spawnCmd.args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
+      });
+    } catch (err) {
+      resolve({ status: null, stdout: '', stderr: err?.message || '' });
+      return;
+    }
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      } catch {}
+      finish({ status: null, stdout, stderr: stderr || 'probe timeout' });
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.once('error', (err) => finish({ status: null, stdout, stderr: err?.message || '' }));
+    child.once('close', (code) => finish({ status: code, stdout, stderr }));
+  });
+}
+
+export async function probeTargetVersionAsync(binary) {
+  if (!binary) return null;
+  const res = await runSpawnCommandAsync(binary, ['--version'], 3000);
+  if (res.status !== 0) return null;
+  const text = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+  return text.split('\n')[0]?.trim() || null;
+}
+
 export function discoverAllTargets() {
   const result = {};
   for (const [id, spec] of Object.entries(CANDIDATE_SPECS)) {
@@ -295,4 +348,26 @@ export function discoverAllTargets() {
     };
   }
   return result;
+}
+
+export async function discoverAllTargetsAsync() {
+  const entries = await Promise.all(
+    Object.entries(CANDIDATE_SPECS).map(async ([id, spec]) => {
+      const binary = resolveTargetBinary(id);
+      const installed = !!binary && isExecutableFile(binary);
+      const version = installed ? await probeTargetVersionAsync(binary) : null;
+      return [
+        id,
+        {
+          id,
+          phase: spec.phase,
+          driverReady: spec.phase === 1,
+          installed,
+          binary: installed ? binary : null,
+          version,
+        },
+      ];
+    })
+  );
+  return Object.fromEntries(entries);
 }
