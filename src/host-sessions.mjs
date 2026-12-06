@@ -190,35 +190,74 @@ function pickLiveTitle(liveTitles, host, sessionId) {
   return cleanTitle(liveTitles[sessionId]);
 }
 
+function probeDshSessionTitle(host, sid, ctx) {
+  const perFile = readDshSingleSessionTitle(sid, ctx.dshHome, ctx.fresh);
+  if (perFile) {
+    return {
+      title: perFile,
+      source: 'dsh_projcache',
+      host: host || 'dsh',
+      session_id: sid,
+      has_title: true,
+    };
+  }
+  const agg = ctx.getDshAgg().get(sid) || null;
+  if (agg) {
+    return {
+      title: agg,
+      source: 'dsh_projcache_agg',
+      host: host || 'dsh',
+      session_id: sid,
+      has_title: true,
+    };
+  }
+  return null;
+}
+
 function resolveSingleSession(ref, ctx) {
   const host = normalizeHostId(ref.host);
   const sid = typeof ref.sessionId === 'string' ? ref.sessionId.trim() : '';
   const snap = cleanTitle(ref.titleSnapshot);
   if (!sid) return null;
 
-  const live = pickLiveTitle(ctx.liveTitles, host, sid);
-  if (live) return { title: live, source: 'live', host, session_id: sid, has_title: true };
-
-  if (host === 'dsh') {
-    const perFile = readDshSingleSessionTitle(sid, ctx.dshHome, ctx.fresh);
-    if (perFile) {
-      return { title: perFile, source: 'dsh_projcache', host, session_id: sid, has_title: true };
-    }
-    const agg = ctx.getDshAgg().get(sid) || null;
-    if (agg) {
-      return { title: agg, source: 'dsh_projcache_agg', host, session_id: sid, has_title: true };
-    }
+  const liveHost = host || normalizeHostId(ctx.currentHost);
+  const live = pickLiveTitle(ctx.liveTitles, liveHost, sid);
+  if (live) {
+    return { title: live, source: 'live', host: liveHost, session_id: sid, has_title: true };
   }
 
-  if (host === 'agy') {
+  if (!host || host === 'dsh') {
+    const dshHit = probeDshSessionTitle(host, sid, ctx);
+    if (dshHit) return dshHit;
+  }
+
+  if (!host || host === 'agy') {
     const ann = readAgyAnnotationTitle(sid, ctx.agyDir, ctx.fresh);
     if (ann) {
-      return { title: ann, source: 'agy_annotation', host, session_id: sid, has_title: true };
+      return {
+        title: ann,
+        source: 'agy_annotation',
+        host: host || 'agy',
+        session_id: sid,
+        has_title: true,
+      };
     }
   }
 
   if (snap) return { title: snap, source: 'snapshot', host, session_id: sid, has_title: true };
   return { title: null, source: 'none', host, session_id: sid, has_title: false };
+}
+
+function recordResolvedSession(byKey, flat, key, resolved) {
+  byKey[key] = resolved;
+  const resolvedKey = makeParentSessionKey(resolved.host, resolved.session_id);
+  if (resolvedKey !== key && !byKey[resolvedKey]?.has_title) {
+    byKey[resolvedKey] = resolved;
+  }
+  if (!resolved.title) return;
+  flat[key] = resolved.title;
+  if (resolvedKey !== key && !flat[resolvedKey]) flat[resolvedKey] = resolved.title;
+  if (!flat[resolved.session_id]) flat[resolved.session_id] = resolved.title;
 }
 
 function pushJobSessionRefs(job, refs) {
@@ -246,7 +285,13 @@ export function extractSessionRefsFromJobs(jobs) {
 
 export function resolveHostSessions(
   refs,
-  { liveTitles = {}, dshHome = defaultDshHome(), agyDir = defaultAgyDir(), fresh = false } = {}
+  {
+    liveTitles = {},
+    dshHome = defaultDshHome(),
+    agyDir = defaultAgyDir(),
+    fresh = false,
+    currentHost = null,
+  } = {}
 ) {
   const byKey = {};
   const flat = {};
@@ -256,6 +301,7 @@ export function resolveHostSessions(
     dshHome,
     agyDir,
     fresh: Boolean(fresh),
+    currentHost: normalizeHostId(currentHost),
     getDshAgg() {
       if (!aggLoaded) aggLoaded = loadDshAggregateMap(dshHome, Boolean(fresh));
       return aggLoaded;
@@ -267,11 +313,7 @@ export function resolveHostSessions(
     if (byKey[key] && byKey[key].has_title) continue;
     const resolved = resolveSingleSession(ref, ctx);
     if (!resolved) continue;
-    byKey[key] = resolved;
-    if (resolved.title) {
-      flat[key] = resolved.title;
-      if (!flat[resolved.session_id]) flat[resolved.session_id] = resolved.title;
-    }
+    recordResolvedSession(byKey, flat, key, resolved);
   }
   return { byKey, flat };
 }

@@ -40,21 +40,32 @@ export function resolveJobRootCaller(job) {
   return { host, sessionId, titleSnapshot };
 }
 
+function isCurrentParentSession(job, sessionId, effectiveHost, currentSessionId, curNormHost) {
+  if (job.caller_match) return true;
+  if (!currentSessionId || sessionId !== currentSessionId) return false;
+  return !curNormHost || !effectiveHost || curNormHost === effectiveHost;
+}
+
 function classifyParentSession(job, hostSessionsByKey, currentSessionId, currentHost) {
   const { host, sessionId, titleSnapshot } = resolveJobRootCaller(job);
   const key = makeParentSessionKey(host, sessionId);
   const curNormHost = normalizeHostId(currentHost);
-  if (host && sessionId) {
+  if (sessionId) {
     const hit = hostSessionsByKey?.[key] || null;
+    const effectiveHost = host || normalizeHostId(hit?.host) || null;
+    const effectiveKey = makeParentSessionKey(effectiveHost, sessionId);
     const title = hit?.title || titleSnapshot || null;
-    const isCurrent = Boolean(
-      job.caller_match ||
-      (currentSessionId && sessionId === currentSessionId && (!curNormHost || curNormHost === host))
+    const isCurrent = isCurrentParentSession(
+      job,
+      sessionId,
+      effectiveHost,
+      currentSessionId,
+      curNormHost
     );
     return {
-      key,
+      key: effectiveKey,
       kind: 'session',
-      host,
+      host: effectiveHost,
       session_id: sessionId,
       title,
       title_source: hit?.source || (titleSnapshot ? 'snapshot' : 'none'),

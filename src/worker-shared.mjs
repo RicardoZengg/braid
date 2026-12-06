@@ -74,13 +74,12 @@ export function resolveJobAttribution(
   prior = null,
   callerTitle = null
 ) {
+  const explicitSessionId = firstTruthy(callerSessionId, process.env.BRAID_CALLER_SESSION_ID);
+  const inferredAgyHost =
+    !explicitSessionId && process.env.ANTIGRAVITY_CONVERSATION_ID ? 'agy' : null;
   const attr = {
-    caller_host: firstTruthy(callerHost, process.env.BRAID_CALLER_HOST),
-    caller_session_id: firstTruthy(
-      callerSessionId,
-      process.env.BRAID_CALLER_SESSION_ID,
-      process.env.ANTIGRAVITY_CONVERSATION_ID
-    ),
+    caller_host: firstTruthy(callerHost, process.env.BRAID_CALLER_HOST, inferredAgyHost),
+    caller_session_id: firstTruthy(explicitSessionId, process.env.ANTIGRAVITY_CONVERSATION_ID),
   };
   // A shell/terminal dispatch has no host-injected session id; record it as `cli` so the
   // session tree groups it accurately instead of dumping it into the legacy bucket.

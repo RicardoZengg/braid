@@ -7,11 +7,13 @@ import { parseCliArgs } from '../../src/cli-args.mjs';
 import {
   clearHostSessionsCache,
   decodePbtxtTitle,
+  extractSessionRefsFromJobs,
   resolveHostSessions,
 } from '../../src/host-sessions.mjs';
 import { archiveWorkspaceJobs } from '../../src/job-manage.mjs';
 import { loadState, updateState } from '../../src/job-store.mjs';
 import { buildSessionTree } from '../../src/session-tree.mjs';
+import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
 import { resolveJobAttribution } from '../../src/worker-shared.mjs';
 import { withTempWorkspace } from '../helpers/sidebar.mjs';
 
@@ -291,6 +293,227 @@ test('archiveWorkspaceJobs soft-archives and protects archived jobs from prune',
     } finally {
       if (savedCfg === undefined) delete process.env.BRAID_CONFIG_DIR;
       else process.env.BRAID_CONFIG_DIR = savedCfg;
+      if (savedHome === undefined) delete process.env.BRAID_HOME;
+      else process.env.BRAID_HOME = savedHome;
+    }
+  });
+});
+
+test('resolveJobAttribution infers caller_host agy from ANTIGRAVITY_CONVERSATION_ID', () => {
+  const keys = [
+    'BRAID_CALLER_HOST',
+    'BRAID_CALLER_SESSION_ID',
+    'ANTIGRAVITY_CONVERSATION_ID',
+    'BRAID_CALLER_SESSION_TITLE',
+    'ANTIGRAVITY_AGENT',
+  ];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) delete process.env[k];
+  try {
+    process.env.ANTIGRAVITY_CONVERSATION_ID = 'agy-conv-uuid-1';
+    const inferred = resolveJobAttribution(null, null);
+    assert.equal(inferred.caller_host, 'agy');
+    assert.equal(inferred.caller_session_id, 'agy-conv-uuid-1');
+    assert.deepEqual(inferred.root_caller, { host: 'agy', session_id: 'agy-conv-uuid-1' });
+
+    // Explicit caller host wins over inferred agy host.
+    const explicitHost = resolveJobAttribution('dsh', null);
+    assert.equal(explicitHost.caller_host, 'dsh');
+    assert.equal(explicitHost.caller_session_id, 'agy-conv-uuid-1');
+
+    // Explicit BRAID_CALLER_SESSION_ID suppresses agy host inference.
+    process.env.BRAID_CALLER_SESSION_ID = 'env-sess';
+    const explicitSess = resolveJobAttribution(null, null);
+    assert.equal(explicitSess.caller_host, null);
+    assert.equal(explicitSess.caller_session_id, 'env-sess');
+
+    // ANTIGRAVITY_AGENT alone must not infer agy host without ANTIGRAVITY_CONVERSATION_ID.
+    delete process.env.BRAID_CALLER_SESSION_ID;
+    delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+    process.env.ANTIGRAVITY_AGENT = '1';
+    const cli = resolveJobAttribution(null, null);
+    assert.equal(cli.caller_host, 'cli');
+    assert.equal(cli.caller_session_id, null);
+  } finally {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+});
+
+test('resolveHostSessions recovers title and infers host for hostless session refs', () => {
+  clearHostSessionsCache();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-hostless-sess-'));
+  try {
+    const dshHome = path.join(tmp, 'dsh');
+    const agyDir = path.join(tmp, 'agy');
+    fs.mkdirSync(path.join(dshHome, 'storages', 'session_projcache', 'sessions'), {
+      recursive: true,
+    });
+    fs.mkdirSync(path.join(agyDir, 'annotations'), { recursive: true });
+    fs.writeFileSync(
+      path.join(agyDir, 'annotations', 'conv-legacy-agy.pbtxt'),
+      'title:"历史 Antigravity 会话标题"\n'
+    );
+    fs.writeFileSync(
+      path.join(dshHome, 'storages', 'session_projcache', 'sessions', 'dsh-legacy-1.json'),
+      JSON.stringify({ record: { rows: { title: { val: '历史 DSH 会话标题' } } } })
+    );
+
+    const res = resolveHostSessions(
+      [
+        { host: null, sessionId: 'conv-legacy-agy' },
+        { host: null, sessionId: 'dsh-legacy-1' },
+        { host: null, sessionId: 'live-only-1' },
+      ],
+      {
+        dshHome,
+        agyDir,
+        liveTitles: { 'live-only-1': '当前实时会话' },
+        currentHost: 'agy',
+        fresh: true,
+      }
+    );
+
+    for (const key of ['unknown:conv-legacy-agy', 'agy:conv-legacy-agy']) {
+      assert.equal(res.byKey[key].title, '历史 Antigravity 会话标题');
+      assert.equal(res.byKey[key].source, 'agy_annotation');
+      assert.equal(res.byKey[key].host, 'agy');
+      assert.equal(res.byKey[key].has_title, true);
+    }
+    for (const key of ['unknown:dsh-legacy-1', 'dsh:dsh-legacy-1']) {
+      assert.equal(res.byKey[key].title, '历史 DSH 会话标题');
+      assert.equal(res.byKey[key].source, 'dsh_projcache');
+      assert.equal(res.byKey[key].host, 'dsh');
+    }
+    for (const key of ['unknown:live-only-1', 'agy:live-only-1']) {
+      assert.equal(res.byKey[key].title, '当前实时会话');
+      assert.equal(res.byKey[key].source, 'live');
+      assert.equal(res.byKey[key].host, 'agy');
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('buildSessionTree merges pre-fix host:null and post-fix host:agy jobs into agy:<sid>', () => {
+  clearHostSessionsCache();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-merge-sess-'));
+  try {
+    const dshHome = path.join(tmp, 'dsh');
+    const agyDir = path.join(tmp, 'agy');
+    fs.mkdirSync(path.join(agyDir, 'annotations'), { recursive: true });
+    fs.writeFileSync(
+      path.join(agyDir, 'annotations', 'conv-merge-1.pbtxt'),
+      'title:"合并后的 AGY 会话"\n'
+    );
+
+    const jobs = [
+      {
+        id: 'j-old',
+        target: 'codex',
+        status: 'done',
+        caller_host: null,
+        caller_session_id: 'conv-merge-1',
+        started_at: '2026-12-04T10:00:00Z',
+        prompt_preview: 'Pre-fix job',
+      },
+      {
+        id: 'j-new',
+        target: 'dsh',
+        status: 'done',
+        caller_host: 'agy',
+        caller_session_id: 'conv-merge-1',
+        started_at: '2026-12-05T10:00:00Z',
+        prompt_preview: 'Post-fix job',
+      },
+      {
+        id: 'j-orphan',
+        target: 'codex',
+        status: 'done',
+        caller_host: null,
+        caller_session_id: 'orphan-sid',
+        started_at: '2026-12-03T10:00:00Z',
+        prompt_preview: 'Hostless without annotation',
+      },
+    ];
+
+    const resolved = resolveHostSessions(extractSessionRefsFromJobs(jobs), {
+      dshHome,
+      agyDir,
+      fresh: true,
+    });
+    const tree = buildSessionTree(jobs, {
+      hostSessionsByKey: resolved.byKey,
+      currentSessionId: 'conv-merge-1',
+      currentHost: 'agy',
+    });
+
+    assert.equal(
+      tree.sessions.find((s) => s.key === '__legacy__'),
+      undefined
+    );
+    const merged = tree.sessions.find((s) => s.key === 'agy:conv-merge-1');
+    assert.ok(merged, 'expected merged agy:conv-merge-1 session');
+    assert.equal(merged.kind, 'session');
+    assert.equal(merged.host, 'agy');
+    assert.equal(merged.session_id, 'conv-merge-1');
+    assert.equal(merged.title, '合并后的 AGY 会话');
+    assert.equal(merged.title_source, 'agy_annotation');
+    assert.equal(merged.is_current, true);
+    assert.deepEqual(merged.threads.map((t) => t.head_job_id).sort(), ['j-new', 'j-old']);
+
+    const orphan = tree.sessions.find((s) => s.key === 'unknown:orphan-sid');
+    assert.ok(orphan, 'expected hostless session to stay out of __legacy__');
+    assert.equal(orphan.kind, 'session');
+    assert.equal(orphan.host, null);
+    assert.equal(orphan.is_current, false);
+
+    const orphanCurrentTree = buildSessionTree(jobs, {
+      hostSessionsByKey: resolved.byKey,
+      currentSessionId: 'orphan-sid',
+      currentHost: 'agy',
+    });
+    assert.equal(
+      orphanCurrentTree.sessions.find((s) => s.key === 'unknown:orphan-sid')?.is_current,
+      true
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('listWorkspaceBoard forwards currentHost so hostless live sessions resolve host', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const savedHome = process.env.BRAID_HOME;
+    process.env.BRAID_HOME = home;
+    try {
+      updateState((st) => {
+        st.jobs.push({
+          id: 'j-live-hostless',
+          target: 'codex',
+          status: 'done',
+          caller_host: null,
+          caller_session_id: 'conv-live-1',
+          started_at: '2026-12-05T12:00:00Z',
+        });
+      }, repo);
+      const board = listWorkspaceBoard(repo, {
+        callerSessionId: 'conv-live-1',
+        currentHost: 'agy',
+        liveTitles: { 'conv-live-1': '实时 AGY 标题' },
+      });
+      const sess = board.session_tree.sessions.find((s) => s.key === 'agy:conv-live-1');
+      assert.ok(sess, 'expected agy:conv-live-1 session');
+      assert.equal(sess.host, 'agy');
+      assert.equal(sess.title, '实时 AGY 标题');
+      assert.equal(sess.is_current, true);
+      assert.equal(
+        board.session_tree.sessions.find((s) => s.key === '__legacy__'),
+        undefined
+      );
+    } finally {
       if (savedHome === undefined) delete process.env.BRAID_HOME;
       else process.env.BRAID_HOME = savedHome;
     }

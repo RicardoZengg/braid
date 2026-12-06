@@ -350,7 +350,10 @@ export function listWorkspaceBoard(
     };
   });
   jobs.sort(compareBoardJobs);
-  const resolved = resolveHostSessions(extractSessionRefsFromJobs(jobs), { liveTitles });
+  const resolved = resolveHostSessions(extractSessionRefsFromJobs(jobs), {
+    liveTitles,
+    currentHost,
+  });
   const sessionTree = buildSessionTree(jobs, {
     hostSessionsByKey: resolved.byKey,
     currentSessionId: normalizedCaller,
