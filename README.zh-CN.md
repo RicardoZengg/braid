@@ -77,6 +77,15 @@
 > （用 curl 拉取原文，不要只看摘要），按里面的步骤为当前客户端安装并验证 Braid，最后用中文告诉我结果。
 > ```
 
+### npm 全局安装
+
+```bash
+npm install -g @ricardozengg/braid
+braid --help
+```
+
+_（npm 包名为 `@ricardozengg/braid`，因为非作用域的 `braid` 已被占用。安装后即可使用 `braid` 命令，并同时支持 `braid/flow` 与 `@ricardozengg/braid/flow` 两种导入写法。）_
+
 ### DeepSeek Harness (`dsh`)
 
 ```bash
@@ -203,6 +212,8 @@ export default async ({ prompt }) => {
     : session.continue('运行全量测试并总结改动。', { stage: 'verify' });
 };
 ```
+
+> **导入兼容性**：`braid/flow` 与 `@ricardozengg/braid/flow` 指向同一组原语，既有 `.mjs` 工作流无需改动，通过 npm 安装的项目也可以使用作用域包名。
 
 ---
 

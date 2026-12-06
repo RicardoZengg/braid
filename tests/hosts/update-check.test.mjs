@@ -9,6 +9,7 @@ import {
   checkForUpdate,
   compareSemver,
   consumeCachedUpdateNotice,
+  DEFAULT_UPDATE_URL,
   detectStaleConfigOverrides,
   PACKAGE_VERSION,
   readUpdateCache,
@@ -38,6 +39,14 @@ function startJsonServer(handler) {
   });
 }
 
+function startPayloadServer(payload, capture = {}) {
+  return startJsonServer((req, res) => {
+    capture.headers = req.headers;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  });
+}
+
 test('all plugin manifests share the exact PACKAGE_VERSION', () => {
   const manifestPaths = [
     'package.json',
@@ -50,6 +59,68 @@ test('all plugin manifests share the exact PACKAGE_VERSION', () => {
   for (const rel of manifestPaths) {
     const data = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8'));
     assert.equal(data.version, PACKAGE_VERSION, `${rel} version must match package.json`);
+  }
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+  assert.equal(pkg.name, '@ricardozengg/braid');
+  assert.equal(pkg.publishConfig?.access, 'public');
+  assert.equal(pkg.dependencies, undefined);
+});
+
+test('DEFAULT_UPDATE_URL targets the official GitHub Releases API', () => {
+  assert.equal(
+    DEFAULT_UPDATE_URL,
+    'https://api.github.com/repos/RicardoZengg/braid/releases/latest'
+  );
+});
+
+test('checkForUpdate parses GitHub Release tags and package.json version fallback', async () => {
+  const { base, home } = makeTempEnv();
+  const cachePath = (name) => path.join(home, name);
+  try {
+    const release = {};
+    const gh = await startPayloadServer({ tag_name: 'v9.9.9', draft: false }, release);
+    try {
+      const result = await checkForUpdate({ url: gh.url, cachePath: cachePath('gh.json') });
+      assert.equal(result.ok, true);
+      assert.equal(result.latest_version, '9.9.9');
+      assert.equal(result.update_available, true);
+      assert.equal(release.headers.accept, 'application/vnd.github+json, application/json');
+      assert.equal(release.headers['user-agent'], `braid/${PACKAGE_VERSION}`);
+    } finally {
+      gh.server.close();
+    }
+
+    const npm = await startPayloadServer({ name: 'braid', version: '9.9.8' });
+    try {
+      const result = await checkForUpdate({ url: npm.url, cachePath: cachePath('npm.json') });
+      assert.equal(result.ok, true);
+      assert.equal(result.latest_version, '9.9.8');
+    } finally {
+      npm.server.close();
+    }
+
+    const draft = await startPayloadServer({ tag_name: 'v9.9.9', draft: true });
+    try {
+      const result = await checkForUpdate({ url: draft.url, cachePath: cachePath('draft.json') });
+      assert.equal(result.ok, false);
+      assert.match(result.error, /missing valid version/);
+    } finally {
+      draft.server.close();
+    }
+
+    const draftFallback = await startPayloadServer({ draft: true, version: '9.9.7' });
+    try {
+      const result = await checkForUpdate({
+        url: draftFallback.url,
+        cachePath: cachePath('draft-fallback.json'),
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.latest_version, '9.9.7');
+    } finally {
+      draftFallback.server.close();
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

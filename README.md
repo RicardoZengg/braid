@@ -77,6 +77,15 @@ Pure ESM (`Node >= 20.6`) with **zero runtime dependencies**, native host plugin
 > (curl it — do not work from a summary) and follow it to install and verify Braid for the harness you are running in.
 > ```
 
+### npm (global CLI)
+
+```bash
+npm install -g @ricardozengg/braid
+braid --help
+```
+
+_(The package is scoped because the unscoped `braid` name is already taken on npmjs.org. This installs the `braid` binary and both `braid/flow` / `@ricardozengg/braid/flow` import specifiers.)_
+
 ### DeepSeek Harness (`dsh`)
 
 ```bash
@@ -203,6 +212,8 @@ export default async ({ prompt }) => {
     : session.continue('Run tests and summarize changes.', { stage: 'verify' });
 };
 ```
+
+> **Import compatibility:** both `braid/flow` and `@ricardozengg/braid/flow` resolve to the same primitives, so existing `.mjs` flows keep working while npm-installed projects can use the scoped specifier.
 
 ---
 

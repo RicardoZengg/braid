@@ -8,8 +8,7 @@ import { BUILTIN_CONFIG, braidHomeDir } from './config.mjs';
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SELF_DIR, '..');
 const DEFAULT_BRAID_BIN = path.join(REPO_ROOT, 'bin', 'braid.mjs');
-export const DEFAULT_UPDATE_URL =
-  'https://raw.githubusercontent.com/RicardoZengg/braid/main/package.json';
+export const DEFAULT_UPDATE_URL = 'https://api.github.com/repos/RicardoZengg/braid/releases/latest';
 export const DEFAULT_UPDATE_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_NOTIFY_COOLDOWN_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_FETCH_TIMEOUT_MS = 1500;
@@ -127,18 +126,34 @@ function buildUpdateResult({
   };
 }
 
+function normalizeRemoteVersion(raw) {
+  const clean = String(raw || '')
+    .trim()
+    .replace(/^v/i, '');
+  return parseSemver(clean) ? clean : '';
+}
+
+// GitHub Releases uses `tag_name` (and flags drafts); npm/`package.json` uses `version`.
+function versionFromRemotePayload(data) {
+  const tag = typeof data?.tag_name === 'string' ? data.tag_name.trim() : '';
+  if (tag) return data.draft === true ? '' : normalizeRemoteVersion(tag);
+  return normalizeRemoteVersion(data?.version);
+}
+
 async function fetchRemoteVersion(url, timeoutMs, fetchImpl) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetchImpl(url, {
       signal: controller.signal,
-      headers: { Accept: 'application/json', 'User-Agent': `braid/${PACKAGE_VERSION}` },
+      headers: {
+        Accept: 'application/vnd.github+json, application/json',
+        'User-Agent': `braid/${PACKAGE_VERSION}`,
+      },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const version = typeof data?.version === 'string' ? data.version.trim() : '';
-    if (!parseSemver(version)) throw new Error('missing valid version in remote package.json');
+    const version = versionFromRemotePayload(await res.json());
+    if (!version) throw new Error('missing valid version in remote release metadata');
     return version;
   } finally {
     clearTimeout(timer);

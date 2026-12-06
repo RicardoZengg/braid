@@ -147,6 +147,25 @@ grok plugin update braid
 
 Restart Grok Build afterwards so the bundled `skills/` and `braid` MCP server load cleanly into the active session.
 
+## 2f. npm (`@ricardozengg/braid`) — Global CLI Install / Upgrade
+
+The published npm package is scoped (`@ricardozengg/braid`) because the unscoped `braid` name is already taken on npmjs.org.
+
+**Install:**
+
+```bash
+npm install -g @ricardozengg/braid
+braid --help
+```
+
+**Upgrade** an existing global install:
+
+```bash
+npm install -g @ricardozengg/braid@latest
+```
+
+This puts the `braid` binary on `PATH`. Workflow scripts may import either `braid/flow` or `@ricardozengg/braid/flow` — both resolve to the same `agent` / `synthesize` / `orchestrate` / `refine` primitives.
+
 ## 3. Verification & Optional Smoke Test
 
 1. **Zero-token CLI & contract verification (run this automatically):**
@@ -155,6 +174,8 @@ Restart Grok Build afterwards so the bundled `skills/` and `braid` MCP server lo
    ```bash
    node "<braid-root>/bin/braid.mjs" doctor --check
    ```
+
+   For an npm global install (`npm install -g @ricardozengg/braid`), run `braid doctor --check` directly.
 
    This probes installed peer binaries and verifies `--help` CLI flag contracts without spending any model tokens.
    - If a peer CLI shows `NOT FOUND` even though it is installed in a non-standard path, tell the user they can set `AGY_BIN` / `CODEX_BIN` / `CLAUDE_BIN` / `DSH_BIN` / `GROK_BIN` or pin binaries via `braid install`.
@@ -169,7 +190,7 @@ Restart Grok Build afterwards so the bundled `skills/` and `braid` MCP server lo
 - **Permissions**: Tool-using `send` runs `unrestricted` by default so builds, tests, and local sockets do not stall. Pass `--readonly` (or `readonly: true`) for inspection/review, and `--restricted` (or `"permissions": "restricted"` in `config.json`) when OS sandboxing is wanted.
 - **Layered config**: Effective settings merge built-ins → `~/.braid/config.json` → `~/.braid/trajectories/<repo-hash>/config.json` → `<workspace>/.braid/config.json`. Run `braid config` to inspect active defaults and override provenance, or `braid config --init --global` to create a starter override file.
 - **Out-of-tree state**: Job logs, diffs, and trajectories live under `~/.braid/trajectories/` so the target repository's `git status` stays clean.
-- **Programmable workflows (`braid-flow`)**: Store multi-step `.mjs` workflows in `<workspace>/.braid/flows/<name>/flow.mjs` (or `<name>.mjs`) or `~/.braid/flows/`; invoke via `/braid-flow` / `/braid:flow` / `$braid:flow` (`braid_flow` MCP or `braid flow` CLI) and inspect stage profiles with `braid flow trace`.
+- **Programmable workflows (`braid-flow`)**: Store multi-step `.mjs` workflows in `<workspace>/.braid/flows/<name>/flow.mjs` (or `<name>.mjs`) or `~/.braid/flows/`; invoke via `/braid-flow` / `/braid:flow` / `$braid:flow` (`braid_flow` MCP or `braid flow` CLI) and inspect stage profiles with `braid flow trace`. Imports work as either `braid/flow` or `@ricardozengg/braid/flow`.
 
 ## 5. Report Back
 

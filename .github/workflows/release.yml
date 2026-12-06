@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to verify and (re)publish, for example v1.0.1
+        required: false
+        type: string
+      dry_run:
+        description: Verify and test only; skip the GitHub Release and npm publish
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify-version:
+    name: Verify version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Verify tag, manifests, and package contents
+        run: |
+          node --input-type=module - <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import fs from 'node:fs';
+
+          const fail = (message) => {
+            throw new Error(message);
+          };
+          const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+          const version = readJson('package.json').version;
+          const tag = process.env.TAG || '';
+          if (tag !== `v${version}`) fail(`tag ${tag} does not match package.json ${version}`);
+
+          const manifests = [
+            'package.json',
+            '.antigravity-plugin/plugin.json',
+            '.claude-plugin/plugin.json',
+            '.codex-plugin/plugin.json',
+            '.grok-plugin/plugin.json',
+            'dsh/package.json',
+          ];
+          for (const file of manifests) {
+            if (readJson(file).version !== version) fail(`${file} version != ${version}`);
+          }
+          const lock = readJson('package-lock.json');
+          if (lock.version !== version) fail('package-lock.json version mismatch');
+          if (lock.packages[''].version !== version) fail('package-lock.json packages[""] mismatch');
+
+          for (const file of ['src/mcp/braid-mcp.mjs', 'src/update-check.mjs']) {
+            const literals = fs.readFileSync(file, 'utf8').match(/\b\d+\.\d+\.\d+\b/g) || [];
+            if (literals.length === 0) fail(`${file} has no version fallback literal`);
+            for (const literal of literals) {
+              if (literal !== version) fail(`${file} fallback literal ${literal} != ${version}`);
+            }
+          }
+
+          const pkg = readJson('package.json');
+          if (pkg.name !== '@ricardozengg/braid') fail(`unexpected package name ${pkg.name}`);
+          if (Object.keys(pkg.dependencies || {}).length > 0) fail('runtime dependencies forbidden');
+
+          const packed = JSON.parse(
+            execFileSync('npm', ['pack', '--dry-run', '--json'], { encoding: 'utf8' })
+          );
+          // npm >= 11 returns an object keyed by package id; older npm returns an array.
+          const entry = Array.isArray(packed) ? packed[0] : Object.values(packed)[0];
+          const files = (entry?.files || []).map((file) => file.path);
+          const leaked = files.filter(
+            (file) => file.startsWith('tests/') || file.startsWith('node_modules/')
+          );
+          if (files.length === 0) fail('npm pack produced an empty file list');
+          if (leaked.length > 0) fail(`npm pack leaked: ${leaked.join(', ')}`);
+          console.log(`Verified ${tag} across all version locations and package contents`);
+          NODE
+
+  test:
+    name: Test (${{ matrix.os }})
+    needs: verify-version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
+      - run: node tests/run.mjs --test-concurrency=4 --test-timeout=240000
+
+  publish:
+    name: Publish release
+    needs: [verify-version, test]
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Create or update GitHub Release
+        run: |
+          notes_args=()
+          if [ -f "docs/releases/$TAG.md" ]; then
+            sed \
+              -e "s#\]\(releases/assets/#](https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${TAG}/releases/assets/#g" \
+              -e "s#\]\(\.\./\.\./#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/#g" \
+              -e "s#\]\(\.\./#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/#g" \
+              "docs/releases/$TAG.md" > "$RUNNER_TEMP/release-notes.md"
+            notes_args=(--notes-file "$RUNNER_TEMP/release-notes.md")
+          fi
+          pre_args=()
+          case "$TAG" in *-*) pre_args=(--prerelease) ;; esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Braid $TAG" "${pre_args[@]}" "${notes_args[@]}"
+          else
+            if [ "${#notes_args[@]}" -eq 0 ]; then notes_args=(--generate-notes); fi
+            gh release create "$TAG" --title "Braid $TAG" --verify-tag \
+              "${pre_args[@]}" "${notes_args[@]}"
+          fi
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "NPM_TOKEN is not configured; skipped npm publish. The GitHub Release is still published." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > "$HOME/.npmrc"
+          case "$TAG" in
+            *-*) npm publish --access public --tag next ;;
+            *) npm publish --access public ;;
+          esac
