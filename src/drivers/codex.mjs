@@ -163,11 +163,12 @@ function finalizeCodexStream({
   if (turnCompleted || (typeof lastAgentMessage === 'string' && lastAgentMessage.length > 0)) {
     return {
       payload: { response: lastAgentMessage ?? '', conversation_id: threadId, usage },
+      completed: Boolean(turnCompleted),
       streamFailure: null,
       native,
     };
   }
-  return { payload: null, streamFailure: null, native };
+  return { payload: null, completed: false, streamFailure: null, native };
 }
 
 export const codexDriver = {

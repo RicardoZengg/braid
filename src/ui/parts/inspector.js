@@ -372,6 +372,7 @@ function createInspectorController(container, opts) {
     diffStamp: '',
     diffLoading: false,
     rawReply: false,
+    rawDiagOpen: false,
     showEnvelope: false,
     promptExpanded: false,
     showRetryMenu: false,
@@ -1041,8 +1042,16 @@ function createInspectorController(container, opts) {
       box.appendChild(el('div', 'braid-ins-muted', tr.noReplyYet));
       return box;
     }
+    const failure = !st.rawReply ? parseJobFailureReply(replyText) : null;
     if (st.rawReply) {
       box.appendChild(el('pre', 'braid-ins-raw braid-mono', replyText));
+    } else if (failure) {
+      box.appendChild(
+        buildFailureCallout(failure, tr, Boolean(st.rawDiagOpen), () => {
+          st.rawDiagOpen = !st.rawDiagOpen;
+          render();
+        })
+      );
     } else {
       const mdWrap = el('div', 'braid-ins-md');
       mdWrap.appendChild(
@@ -1983,6 +1992,7 @@ function createInspectorController(container, opts) {
         st.diffJobId = null;
         st.diffStamp = '';
         st.rawReply = false;
+        st.rawDiagOpen = false;
         st.showEnvelope = false;
         st.promptExpanded = false;
         st.showRetryMenu = false;

@@ -187,11 +187,12 @@ function finalizeClaudeStream({
         conversation_id: resultEvent?.session_id || sessionId,
         usage: resultEvent?.usage || null,
       },
+      completed: Boolean(resultEvent),
       streamFailure: null,
       native,
     };
   }
-  return { payload: null, streamFailure: null, native };
+  return { payload: null, completed: false, streamFailure: null, native };
 }
 
 export const claudeDriver = {

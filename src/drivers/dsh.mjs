@@ -83,11 +83,12 @@ function finalizeDshStreamState({
   if (turnCompleted || resolvedText !== null) {
     return {
       payload: { response: resolvedText ?? '', conversation_id: sessionId, usage },
+      completed: Boolean(turnCompleted),
       streamFailure: null,
       native,
     };
   }
-  return { payload: null, streamFailure: null, native };
+  return { payload: null, completed: false, streamFailure: null, native };
 }
 
 function pickDshErrorText(candidates, fallback = 'DeepSeek Harness turn ended with error.') {

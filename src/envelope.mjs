@@ -4,16 +4,30 @@ const MAX_DIRTY_STATUS_LINES = 100;
 const MAX_DIRTY_STATUS_BYTES = 16 * 1024;
 export const FOOTER_WARNING_HEADER = '[braid warning]';
 export const FOOTER_DELTA_HEADER = '[braid workspace delta]';
+const FOOTER_VERIFICATION_PREFIX = '[braid verification:';
+const FOOTER_FLOW_PROFILE_PREFIX = '[braid flow profile:';
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-const DELIVERABLE_FOOTER_RE = new RegExp(
-  `\\n\\n---\\n(?:${escapeRegex(FOOTER_DELTA_HEADER)}|` +
-    `${escapeRegex(FOOTER_WARNING_HEADER)})[\\s\\S]*$`,
-  'u'
-);
+const buildFooterRe = (headers) =>
+  new RegExp(
+    `(?:^|\\r?\\n)\\r?\\n?---\\r?\\n(?:${headers.map(escapeRegex).join('|')})[\\s\\S]*$`,
+    'u'
+  );
+const DELIVERABLE_FOOTER_RE = buildFooterRe([
+  FOOTER_DELTA_HEADER,
+  FOOTER_WARNING_HEADER,
+  FOOTER_VERIFICATION_PREFIX,
+  FOOTER_FLOW_PROFILE_PREFIX,
+]);
+const DELIVERABLE_MACHINE_FOOTER_RE = buildFooterRe([
+  FOOTER_DELTA_HEADER,
+  FOOTER_VERIFICATION_PREFIX,
+  FOOTER_FLOW_PROFILE_PREFIX,
+]);
 
-export function stripDeliverableFooter(rawText) {
+export function stripDeliverableFooter(rawText, { keepWarning = false } = {}) {
+  const re = keepWarning ? DELIVERABLE_MACHINE_FOOTER_RE : DELIVERABLE_FOOTER_RE;
   return String(rawText || '')
-    .replace(DELIVERABLE_FOOTER_RE, '')
+    .replace(re, '')
     .trim();
 }
 

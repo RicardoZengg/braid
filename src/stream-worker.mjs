@@ -108,9 +108,13 @@ function evaluateFinalizedStream({
     throw Object.assign(streamError, { reason: 'stream_error', native: finalized.native });
 
   let nextStderr = stderr;
-  const hasResponse =
-    typeof finalized.payload?.response === 'string' && Boolean(finalized.payload.response.trim());
-  if (reason === 'hard_timeout' && hasResponse) {
+  // Only deliver on hard_timeout if the driver actually completed the turn (e.g. hung during
+  // teardown) — never promote a mid-turn narration fragment from a killed run to `done`.
+  const hasCompletedResponse =
+    finalized.completed !== false &&
+    typeof finalized.payload?.response === 'string' &&
+    Boolean(finalized.payload.response.trim());
+  if (reason === 'hard_timeout' && hasCompletedResponse) {
     const warning =
       'Worker hard execution limit reached after a response was received; ' +
       'delivering the response with a cleanup warning.';

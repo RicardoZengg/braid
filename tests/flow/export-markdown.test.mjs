@@ -271,3 +271,19 @@ test('BUG-13 export never leaks the absolute repo or worktree path', async () =>
     assert.match(exported.markdown, /- Worktree: wt-checkout/u);
   });
 });
+
+test('export strips machine workspace-delta and verification footers from Reply', async () => {
+  await withTempWorkspace(({ repo }) => {
+    const job = saveJob(repo, 'footer-1', { workspace_delta: [' M src/app.mjs'] });
+    fs.writeFileSync(
+      job.result_file,
+      'Summary ready.\n\n---\n[braid workspace delta]\n- M src/app.mjs\n' +
+        '\n---\n[braid verification: PASS in 0.4s] `npm test`\n'
+    );
+    const exported = buildRedactedMarkdownExport(repo, job.id);
+    assert.equal(exported.ok, true);
+    assert.match(exported.markdown, /### Reply\nSummary ready\./u);
+    assert.doesNotMatch(exported.markdown, /\[braid workspace delta\]/u);
+    assert.doesNotMatch(exported.markdown, /\[braid verification:/u);
+  });
+});

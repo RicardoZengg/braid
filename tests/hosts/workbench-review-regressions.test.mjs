@@ -277,3 +277,49 @@ test('B3 settings deletes an empty trajectory that only holds config.json', asyn
     ctrl.destroy();
   });
 });
+
+test('Inspector collapses Job needs attention diagnostic JSON into a callout', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const payload = {
+      job_id: 'dsh-timeout-1',
+      status: 'attention',
+      model: 'deepseek-v4.1-flash',
+      effort: 'max',
+      elapsed_seconds: 3600,
+      recovery: { continue: 'braid continue --id dsh-timeout-1 --prompt "Resume"' },
+    };
+    const rawReply =
+      `Job needs attention:\nWorker hard execution limit reached.\n\n` +
+      `${JSON.stringify(payload, null, 2)}\n`;
+    const job = {
+      id: 'dsh-timeout-1',
+      target: 'dsh',
+      status: 'attention',
+      reason: 'hard_timeout',
+      model: 'deepseek-v4.1-flash',
+      effort: 'max',
+      conversation_id: 'sess-timeout-1',
+      started_at: '2026-12-06T12:00:00Z',
+      prompt_preview: 'Run long audit',
+    };
+    const adapter = makeAdapter([job], {
+      fetchDetail: async () => Object.assign(makeDetail(job), { result_text: rawReply }),
+    });
+    const ctrl = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('.braid-wb-card').click();
+    await flushMicrotasks();
+
+    const callout = container.querySelector('[data-braid-error="true"]');
+    assert.ok(callout, 'Inspector must render structured error callout');
+    assert.match(collectText(callout), /Worker hard execution limit reached\./u);
+    assert.equal(callout.querySelectorAll('.braid-err-raw').length, 0);
+
+    callout.querySelector('[data-action="raw-diagnostics"]').click();
+    await flushMicrotasks();
+    const rawPre = container.querySelector('.braid-err-raw');
+    assert.ok(rawPre, 'raw diagnostics should expand on toggle');
+    assert.match(collectText(rawPre), /"job_id": "dsh-timeout-1"/u);
+    ctrl.destroy();
+  });
+});

@@ -312,6 +312,7 @@ function finalizeGrokStream(state, exitCode) {
       conversation_id: state.endEvent?.sessionId || state.endEvent?.session_id || state.sessionId,
       usage: state.usage,
     },
+    completed: true,
     streamFailure: null,
     native,
   };

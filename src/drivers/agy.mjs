@@ -187,7 +187,7 @@ export const agyDriver = {
               usage: resultPayload.stats || resultPayload.usage || null,
             }
           : null;
-        return { payload, streamFailure: null, native };
+        return { payload, completed: Boolean(resultPayload), streamFailure: null, native };
       },
     };
   },

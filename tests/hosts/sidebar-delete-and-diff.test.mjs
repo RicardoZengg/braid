@@ -472,3 +472,35 @@ test('CLI prune handles empty workspaces, config guard, and flow protection', as
     assert.equal(expRes.protected_count, 2);
   });
 });
+
+test('readBoardJobDetail strips machine footers while keeping readonly warn', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const jobsDir = path.join(workspaceStateDir(repo), 'jobs');
+    const cleanFile = path.join(jobsDir, 'dsh-clean.result.md');
+    const warnFile = path.join(jobsDir, 'dsh-warn.result.md');
+    const rawClean =
+      'Clean assistant reply.\n\n---\n[braid workspace delta]\n- M src/a.mjs\n- ?? tmp.log\n' +
+      '\n---\n[braid verification: PASS in 1.0s] `npm test`\n';
+    const rawWarn =
+      'Readonly reply.\n\n---\n[braid warning] Job ran with --readonly, ' +
+      'but working-tree changes were detected:\n- M src/a.mjs\n' +
+      '\n---\n[braid verification: PASS in 0.5s] `npm test`\n';
+    fs.writeFileSync(cleanFile, rawClean);
+    fs.writeFileSync(warnFile, rawWarn);
+    updateState((st) => {
+      st.jobs.push(
+        { id: 'dsh-clean', target: 'dsh', status: 'done', cwd: repo, result_file: cleanFile },
+        { id: 'dsh-warn', target: 'dsh', status: 'done', cwd: repo, result_file: warnFile }
+      );
+    }, repo);
+
+    const dClean = readBoardJobDetail(repo, 'dsh-clean');
+    assert.equal(dClean.result_text, 'Clean assistant reply.');
+    assert.match(fs.readFileSync(cleanFile, 'utf8'), /\[braid workspace delta\]/u);
+
+    const dWarn = readBoardJobDetail(repo, 'dsh-warn');
+    assert.match(dWarn.result_text, /Readonly reply\./u);
+    assert.match(dWarn.result_text, /\[braid warning\]/u);
+    assert.doesNotMatch(dWarn.result_text, /\[braid verification:/u);
+  });
+});

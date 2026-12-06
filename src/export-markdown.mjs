@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { stripDeliverableFooter } from './envelope.mjs';
 import { detectSensitiveMatches, redactSensitiveText } from './guardrails.mjs';
 import { formatDuration, renderTraceMarkdown, shortModelLabel } from './flow/trace-render.mjs';
 import { loadFlowTrace, traceFilePath } from './flow/trace.mjs';
@@ -111,7 +112,7 @@ function renderTurn(job, index, redact) {
     redact(jobPrompt(job)) || '(Prompt unavailable.)',
     '',
     '### Reply',
-    redact(readArtifact(job.result_file)) || '(Reply unavailable.)',
+    redact(stripDeliverableFooter(readArtifact(job.result_file))) || '(Reply unavailable.)',
   ].join('\n');
 }
 
@@ -159,7 +160,11 @@ function renderFlow(job, root, allJobs, redact) {
     lines.push(...children.map((child) => redact(verificationLine(child))));
     if (!children.length) lines.push('No child verification recorded.');
   }
-  lines.push('', '## Result', redact(readArtifact(job.result_file)) || '(Result unavailable.)');
+  lines.push(
+    '',
+    '## Result',
+    redact(stripDeliverableFooter(readArtifact(job.result_file))) || '(Result unavailable.)'
+  );
   return lines.join('\n');
 }
 

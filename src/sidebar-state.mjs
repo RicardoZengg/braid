@@ -8,6 +8,7 @@ import {
   cancelTrajectoryJobTree,
   hasRunningDescendants,
 } from './commands/lifecycle.mjs';
+import { stripDeliverableFooter } from './envelope.mjs';
 import { diagnosticPacket, readTail } from './job-diagnostics.mjs';
 import { buildWorkflowApprovalEvidence } from './flow/approval-evidence.mjs';
 import { readFlowTraceSummary } from './flow/trace.mjs';
@@ -68,7 +69,7 @@ function readJsonSafe(filePath) {
   }
 }
 
-function readHeadBounded(filePath, byteLimit) {
+function readHeadBounded(filePath, byteLimit, { stripFooter = false } = {}) {
   if (!filePath) return { text: '', truncated: false };
   let fd;
   try {
@@ -78,7 +79,10 @@ function readHeadBounded(filePath, byteLimit) {
     const readCap = Math.min(size, byteLimit * 4);
     const buf = Buffer.alloc(readCap);
     fs.readSync(fd, buf, 0, readCap, 0);
-    const ex = excerpt(buf.toString('utf8'), byteLimit);
+    const raw = buf.toString('utf8');
+    // Machine footers (workspace delta / verify / flow profile) have dedicated UI panels.
+    const text = stripFooter ? stripDeliverableFooter(raw, { keepWarning: true }) : raw;
+    const ex = excerpt(text, byteLimit);
     return { text: ex.text, truncated: ex.truncated || size > readCap };
   } catch {
     return { text: '', truncated: false };
@@ -362,15 +366,7 @@ export function listWorkspaceBoard(
   const normalizedCaller =
     typeof callerSessionId === 'string' && callerSessionId.trim() ? callerSessionId.trim() : null;
   const { entries: familyEntries, primaryDir } = trajectoryDir
-    ? {
-        entries: loadTrajectoryJobs(trajectoryDir)
-          .filter((j) => j && j.id)
-          .map((job) => ({
-            job,
-            entry: { workspace_root: job.cwd || workspace, is_primary: true },
-          })),
-        primaryDir: trajectoryDir,
-      }
+    ? { entries: collectTrajectoryEntries(trajectoryDir, workspace), primaryDir: trajectoryDir }
     : collectFamilyJobs(workspace);
   const rawJobs = familyEntries.map((item) => item.job);
   const threadSizes = buildThreadSizeIndex(rawJobs);
@@ -510,7 +506,8 @@ export function readBoardJobDetail(
   const { combinedEnv, promptEx, envelopeEx } = extractPromptAndEnvelope(spec, full);
   const resultEx = readHeadBounded(
     rawJob.result_file,
-    full ? RESULT_FULL_MAX_BYTES : RESULT_MAX_BYTES
+    full ? RESULT_FULL_MAX_BYTES : RESULT_MAX_BYTES,
+    { stripFooter: true }
   );
   const { workspaceDelta } = enrichTerminalFields(rawJob, item.status);
   if (!item.branch && combinedEnv) {

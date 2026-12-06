@@ -4,7 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { claudeDriver } from '../../src/drivers/claude.mjs';
+import { codexDriver } from '../../src/drivers/codex.mjs';
 import { dshDriver } from '../../src/drivers/dsh.mjs';
+import { runStreaming } from '../../src/stream-worker.mjs';
 import { BRAID_BIN as BIN, FAKE_FILES } from '../helpers/paths.mjs';
 import { rmTree } from '../helpers/windows.mjs';
 
@@ -137,5 +140,81 @@ test('dsh runtime ask and send->wait fail when CLI exits 0 with final error', ()
   } finally {
     rmTree(repo);
     rmTree(`${repo}-braid-cfg`);
+  }
+});
+
+test('dsh/codex/claude finalize distinguishes completed turns from mid-turn narration', () => {
+  const dshPartial = dshDriver.createStreamSession();
+  dshPartial.acceptEvent({ type: 'text', text: '**B4 sidecar watcher-release test:**' });
+  assert.equal(dshPartial.finalize(1).completed, false);
+
+  const dshDone = dshDriver.createStreamSession();
+  dshDone.acceptEvent({ type: 'final', text: 'All done.' });
+  assert.equal(dshDone.finalize(0).completed, true);
+
+  const codexPartial = codexDriver.createStreamSession();
+  codexPartial.acceptEvent({
+    type: 'item.completed',
+    item: { type: 'agent_message', text: 'Inspecting files...' },
+  });
+  assert.equal(codexPartial.finalize(1).completed, false);
+  codexPartial.acceptEvent({ type: 'turn.completed' });
+  assert.equal(codexPartial.finalize(0).completed, true);
+
+  const claudePartial = claudeDriver.createStreamSession();
+  claudePartial.acceptEvent({
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: 'Working...' }] },
+  });
+  assert.equal(claudePartial.finalize(1).completed, false);
+  claudePartial.acceptEvent({ type: 'result', result: 'Finished.' });
+  assert.equal(claudePartial.finalize(0).completed, true);
+});
+
+test('hard_timeout rejects mid-turn narration and only delivers completed turns', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-timeout-'));
+  const makeJob = (name) => ({
+    id: name,
+    events_file: path.join(tmp, `${name}.events.jsonl`),
+    progress_file: path.join(tmp, `${name}.progress.json`),
+  });
+  try {
+    const partialScript =
+      'process.stdout.write(JSON.stringify({type:"text",sessionId:"s-mid",' +
+      'text:"**mid-turn narration:**"})+"\\n"); setInterval(()=>{}, 10000);';
+    await assert.rejects(
+      () =>
+        runStreaming({
+          driver: dshDriver,
+          binary: process.execPath,
+          args: ['-e', partialScript],
+          cwd: tmp,
+          job: makeJob('mid-timeout'),
+          budget: 350,
+          signal: new AbortController().signal,
+          update() {},
+          conversation() {},
+        }),
+      (err) => err?.reason === 'hard_timeout'
+    );
+
+    const doneScript =
+      'process.stdout.write(JSON.stringify({type:"final",sessionId:"s-ok",' +
+      'text:"Completed answer"})+"\\n"); setInterval(()=>{}, 10000);';
+    const ok = await runStreaming({
+      driver: dshDriver,
+      binary: process.execPath,
+      args: ['-e', doneScript],
+      cwd: tmp,
+      job: makeJob('teardown-timeout'),
+      budget: 350,
+      signal: new AbortController().signal,
+      update() {},
+      conversation() {},
+    });
+    assert.equal(ok.payload.response, 'Completed answer');
+    assert.match(ok.stderr, /hard execution limit reached after a response/u);
+  } finally {
+    rmTree(tmp);
   }
 });

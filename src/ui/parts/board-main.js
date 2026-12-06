@@ -280,8 +280,44 @@ function parseJobFailureReply(text) {
   const model = [payload.model, payload.effort].filter(Boolean).join(' · ');
   pushChip('model', model);
   const recovery = payload.recovery;
-  const hint = recovery && typeof recovery === 'object' ? String(recovery.restart || '') : '';
+  const hint =
+    recovery && typeof recovery === 'object'
+      ? String(recovery.continue || recovery.restart || '')
+      : '';
   return { headline, chips, hint, payloadText: match[3].trim() };
+}
+
+function buildFailureCallout(failure, tr, rawOpen, onToggleRaw) {
+  const box = el('div', 'braid-err-callout');
+  box.setAttribute('data-braid-error', 'true');
+  box.appendChild(el('div', 'braid-err-headline', failure.headline));
+  if (failure.chips.length > 0) {
+    const chipRow = el('div', 'braid-err-chips');
+    for (const chip of failure.chips) {
+      const chipEl = el('span', 'braid-err-chip');
+      chipEl.appendChild(el('span', 'braid-err-chip-key', chip.label));
+      chipEl.appendChild(el('span', 'braid-err-chip-val braid-mono', chip.value));
+      chipRow.appendChild(chipEl);
+    }
+    box.appendChild(chipRow);
+  }
+  if (failure.hint) {
+    box.appendChild(el('div', 'braid-err-hint braid-mono', failure.hint));
+  }
+  const rawBtn = el('button', 'braid-link-btn braid-err-raw-toggle');
+  rawBtn.type = 'button';
+  rawBtn.dataset.action = 'raw-diagnostics';
+  rawBtn.setAttribute('aria-expanded', String(rawOpen));
+  rawBtn.textContent = rawOpen ? tr.errRawDiagnosticsHide : tr.errRawDiagnosticsShow;
+  rawBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    onToggleRaw();
+  });
+  box.appendChild(rawBtn);
+  if (rawOpen) {
+    box.appendChild(el('pre', 'braid-err-raw braid-mono', failure.payloadText));
+  }
+  return box;
 }
 
 const HOST_DISPLAY_NAMES = {
@@ -1071,39 +1107,6 @@ function mount(container, adapter) {
       }
       qaRec.textSig = renderKey;
     }
-  }
-
-  function buildFailureCallout(failure, tr, rawOpen, onToggleRaw) {
-    const box = el('div', 'braid-err-callout');
-    box.setAttribute('data-braid-error', 'true');
-    box.appendChild(el('div', 'braid-err-headline', failure.headline));
-    if (failure.chips.length > 0) {
-      const chipRow = el('div', 'braid-err-chips');
-      for (const chip of failure.chips) {
-        const chipEl = el('span', 'braid-err-chip');
-        chipEl.appendChild(el('span', 'braid-err-chip-key', chip.label));
-        chipEl.appendChild(el('span', 'braid-err-chip-val braid-mono', chip.value));
-        chipRow.appendChild(chipEl);
-      }
-      box.appendChild(chipRow);
-    }
-    if (failure.hint) {
-      box.appendChild(el('div', 'braid-err-hint braid-mono', failure.hint));
-    }
-    const rawBtn = el('button', 'braid-link-btn braid-err-raw-toggle');
-    rawBtn.type = 'button';
-    rawBtn.dataset.action = 'raw-diagnostics';
-    rawBtn.setAttribute('aria-expanded', String(rawOpen));
-    rawBtn.textContent = rawOpen ? tr.errRawDiagnosticsHide : tr.errRawDiagnosticsShow;
-    rawBtn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      onToggleRaw();
-    });
-    box.appendChild(rawBtn);
-    if (rawOpen) {
-      box.appendChild(el('pre', 'braid-err-raw braid-mono', failure.payloadText));
-    }
-    return box;
   }
 
   function createDetailRecord(jobId) {
