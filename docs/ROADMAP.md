@@ -31,34 +31,34 @@
 
 ---
 
-## 1. 近期计划 · `v1.1`（收口发布 → 体验收尾 → 开箱分发）
+## 1. 近期计划 · `v1.1`（已完成落地，待正式发版打标）
 
-### 前置收口 · 整理提交与基线发版
+### 前置收口 · 整理提交与基线 CI ✅
 
-- 将当前工作区已落地的 `v1.0.1` 与 `v1.1 Wave 1 (Part 1)` 改动按清晰提交粒度收口，通过全量离线测试与三平台 CI，同步更新已安装宿主插件包并打标发布。
+- 已将原 51 个工作区改动按清晰提交粒度收口推送至 `main`，并通过三平台离线 CI。
 
-### Wave 1 剩余项 · 日常可信体验收尾
+### Wave 1 剩余项 · 日常可信体验收尾 ✅
 
 - **实时刷新闭环收尾**：
-  - Sidecar SSE 补齐 repo-family 兄弟 worktree 监听与按选中任务节流刷新；
-  - 对齐 DSH 宿主事件刷新与可见态降级策略，进一步减少后台无效轮询。
+  - Sidecar SSE 补齐 repo-family 兄弟 worktree 与动态 `repo-index` 监听、事件 `jobId` 提示与按选中任务节流刷新；
+  - DSH 宿主新增 `GET /api/braid/events` 事件流与写操作推送，双端对齐可见态降级与 SSE 活跃降频轮询策略。
 - **Diff 审查筛选与草稿持久化**：
-  - 补齐**按文件筛选**（一键隐藏 lockfile / 生成产物）；
-  - 持久化逐行批注与续问草稿（切任务不丢失），底层工作区变更导致草稿过时时给出明确提示。
-- **交接链路可见性**：在详情与轮次条补全 `handed_off_from` 元数据与视觉标注，清晰展示跨 Harness 交接脉络。
+  - 补齐按路径搜索与一键隐藏 lockfile / 生成产物开关；
+  - 持久化逐行批注与续问草稿（切任务不丢失），底层工作区或 Diff 变更导致草稿过时时展示明确过时提示与操作。
+- **交接链路可见性**：详情顶栏、元数据侧栏与轮次条补全可点击的 `handed_off_from` 交接徽标。
 - **批量归档与窄范围可预览 `doctor --fix`**：
-  - 补齐工作台/设置页批量归档（降低全功能 `Ctrl/Cmd+K` 命令面板优先级）；
-  - `braid doctor --fix` 默认支持 `--dry-run` 预览，仅自动修复安全空轨迹、陈旧锁与失效 `repo-index`（**跳过有效配置、未知文件与 worktree 强删**）；新增 **DSH `desktop` 与 `headless` 供应商配置漂移提醒**，陈旧全局模型覆盖改为清晰引导而非静默改写。
+  - 补齐工作台侧栏（含已完成一键全归档）与设置页批量归档；
+  - 新增 `braid doctor --fix [--dry-run]`（仅自动修复安全空轨迹、当前工作区陈旧锁与失效 `repo-index`，跳过有效配置、未知文件与 worktree，不静默改写陈旧全局模型覆盖）与 DSH `desktop` / `headless` 供应商配置漂移提醒（CLI + 设置页体检）。
 
-### Wave 2 · 开箱即用与分发自动化
+### Wave 2 · 开箱即用与分发自动化 ✅
 
 - **npm 公共包分发与契约对齐**：
-  - 发版前先拍板最终包名（`braid` vs `@ricardozengg/braid`）及 `braid/flow` 公开导入兼容策略，避免普通 Node 项目导入断裂。
-  - 新增 GitHub Actions Release Workflow：推送 `v*` 标签自动校验全部清单版本号一致、通过三平台全量测试并发布 npm 与 GitHub Release；同步将 `update-check` 改为检查正式发布渠道而非 `main` 分支源码。
+  - 敲定包名 `@ricardozengg/braid`（`publishConfig.access = "public"`），`src/flow/loader.mjs` 同时兼容 `'braid/flow'` 与 `'@ricardozengg/braid/flow'` 导入；
+  - 新增 `.github/workflows/release.yml`（校验全部 9 处清单版本号、3 平台全量测试、幂等 GitHub Release 与配置 `NPM_TOKEN` 时自动 `npm publish`）；`src/update-check.mjs` 切至 GitHub Releases API（`releases/latest`）。
 - **分段工作流审批依据与内置模板**：
-  - 在审批暂停卡片直接展示上一阶段关键产出、变更文件清单与 `--verify` 验证状态，支持一键「批准进入下一阶段」（将“附意见打回重跑某阶段”延后为独立 attempt 状态机演进，避免原地覆写已有证据与重放副作用）。
-  - 新增 `braid flow init <template>`，首批内置 2 个可读、可直接修改的 `.mjs` 模板：`pr-review`（双模型只读交叉评审）与 `bugfix-tdd`（带明确验证命令的修复闭环）。
-- **一键导出脱敏 Markdown 复盘**：复用现有 Mermaid 阶段图与耗时渲染，将多轮委派或 `braid-flow` 执行脉络导出为脱敏 Markdown 摘要，便于直接贴入 PR / Issue。
+  - 审批暂停卡片与 CLI 输出直接展示上一阶段关键产出、变更文件清单与 `--verify` 验证状态，支持一键「批准进入下一阶段」；
+  - 新增 `braid flow init <pr-review|bugfix-tdd>` 内置 2 个可直接修改的 `.mjs` 模板。
+- **一键导出脱敏 Markdown 复盘**：新增 `src/export-markdown.mjs`，复用 `redactSensitiveText` 与 Mermaid 阶段/轮次图渲染，统一打通工作台导出按钮、Sidecar `/api/export-markdown`、DSH `export-markdown` 与 CLI `braid result --markdown`。
 
 ---
 
