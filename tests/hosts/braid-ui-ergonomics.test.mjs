@@ -8,6 +8,24 @@ import { loadDshClientModule } from '../helpers/sidebar.mjs';
 
 const ALL_ENABLED = { agy: true, codex: true, claude: true, dsh: true, grok: true, flow: true };
 
+const mOpt = (id, efforts = ['low'], label) => ({ id, efforts, ...(label ? { label } : {}) });
+const makeJob = (id, extra = {}) => ({
+  id,
+  target: 'dsh',
+  status: 'done',
+  started_at: '2026-12-06T01:00:00Z',
+  ...extra,
+});
+
+const makeSettingsRes = (enabled = ALL_ENABLED, extra = {}) => ({
+  ok: true,
+  config: { ui: {}, timeouts: {}, maxRetainedJobs: 50 },
+  config_path: '/home/.braid/config.json',
+  enabled_agents: enabled,
+  targets: {},
+  ...extra,
+});
+
 function buildFailureReply() {
   const payload = {
     job_id: 'dsh-err-1',
@@ -19,65 +37,62 @@ function buildFailureReply() {
     effort: 'high',
     recovery: { restart: 'braid restart dsh-err-1' },
   };
-  const headline = 'no adapter registered for provider "mini"';
-  const body = JSON.stringify(payload, null, 2);
-  return `Job failed:\n${headline}\n\n${body}\n`;
+  const head = 'no adapter registered for provider "mini"';
+  return `Job failed:\n${head}\n\n${JSON.stringify(payload, null, 2)}\n`;
 }
 
-function createSettingsFixture(enabledAgents) {
-  const state = { patches: [], enabled: { ...enabledAgents } };
+function createSettingsFixture(enabledAgents, overrides = {}) {
+  const state = { patches: [], saves: [], enabled: { ...enabledAgents } };
+  const dshModels = [
+    mOpt('minimax-m4', ['low', 'medium', 'high'], 'MiniMax M4'),
+    mOpt('deepseek-v4', ['low', 'high'], 'DeepSeek V4'),
+  ];
   const adapter = {
     host: 'dsh',
-    getSettings: async () => ({
-      ok: true,
-      config: { ui: {}, timeouts: {}, maxRetainedJobs: 50 },
-      config_path: '/home/.braid/config.json',
-      enabled_agents: state.enabled,
-      targets: {},
-    }),
+    getSettings: async () => makeSettingsRes(state.enabled),
     patchSettings: async (patch) => {
       state.patches.push(patch);
       for (const [id, cfg] of Object.entries((patch && patch.agents) || {})) {
         state.enabled[id] = cfg.enabled;
       }
-      return {
-        ok: true,
-        config: { ui: {}, timeouts: {} },
-        enabled_agents: { ...state.enabled },
-      };
+      return { ok: true, config: { ui: {}, timeouts: {} }, enabled_agents: { ...state.enabled } };
     },
     listModels: async () => ({
       ok: true,
-      targets: {
-        dsh: {
-          models: [
-            { id: 'minimax-m4', label: 'MiniMax M4', efforts: ['low', 'medium', 'high'] },
-            { id: 'deepseek-v4', label: 'DeepSeek V4', efforts: ['low', 'high'] },
-          ],
-        },
-      },
+      targets: { dsh: { models: dshModels } },
       defaults: { dsh: { model: 'minimax-m4', effort: 'low' } },
     }),
-    saveConfig: async () => ({ ok: true }),
+    saveConfig: async (p) => (state.saves.push(p), { ok: true }),
+    ...overrides,
   };
   return { adapter, state };
 }
 
-function countPopovers(doc, container) {
-  const all = [...doc.body.querySelectorAll('.braid-model-popover')];
-  for (const node of container.querySelectorAll('.braid-model-popover')) {
-    if (!all.includes(node)) all.push(node);
-  }
-  return all.length;
+function createWorkbenchAdapter(jobs, overrides = {}) {
+  return {
+    host: 'agy',
+    fetchBoard: async () => ({ workspace: '/repo/braid', jobs, session_titles: {} }),
+    fetchDetail: async () => ({ ok: true, prompt: 'Task one', result_text: 'done' }),
+    getSettings: async () => makeSettingsRes(ALL_ENABLED, { config_path: '/cfg.json' }),
+    patchSettings: async () => ({ ok: true, config: { ui: {} }, enabled_agents: ALL_ENABLED }),
+    listModels: async () => ({ ok: true, targets: {}, defaults: {} }),
+    ...overrides,
+  };
 }
 
-function allPopovers(doc, container) {
-  const all = [...doc.body.querySelectorAll('.braid-model-popover')];
-  for (const node of container.querySelectorAll('.braid-model-popover')) {
-    if (!all.includes(node)) all.push(node);
-  }
-  return all;
-}
+const allPopovers = (doc, c) => [
+  ...new Set([
+    ...doc.body.querySelectorAll('.braid-model-popover'),
+    ...c.querySelectorAll('.braid-model-popover'),
+  ]),
+];
+const countPopovers = (doc, container) => allPopovers(doc, container).length;
+const slotTrig = (c, id) =>
+  c.querySelector(`[data-model-slot="${id}"]`)?.querySelector('.braid-model-select');
+const createDeferred = () => {
+  let resolve;
+  return { promise: new Promise((r) => (resolve = r)), resolve };
+};
 
 test('model picker never leaves an orphaned popover on re-entrant slider saves', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, doc, container }) => {
@@ -107,11 +122,7 @@ test('model picker never leaves an orphaned popover on re-entrant slider saves',
     slider.emit('pointerup', { clientX: 10, clientY: 10 });
     slider.emit('change');
     await flushMicrotasks();
-    assert.equal(
-      countPopovers(doc, container),
-      1,
-      'popover stays mounted and stable while adjusting'
-    );
+    assert.equal(countPopovers(doc, container), 1, 'popover stays stable while adjusting');
 
     slider.value = '1';
     slider.emit('change');
@@ -150,11 +161,7 @@ test('selecting any model option (including minimax-m4) always closes the popove
     assert.ok(selected);
     selected.click();
     await flushMicrotasks();
-    assert.equal(
-      countPopovers(doc, container),
-      0,
-      're-clicking the selected option closes the popover'
-    );
+    assert.equal(countPopovers(doc, container), 0, 're-clicking selected closes popover');
 
     // Clicking the trigger again toggles open, then a second click closes (no hover race).
     const trigger3 = container.querySelector('.braid-model-select');
@@ -194,11 +201,10 @@ test('saving a model renders the saved badge in a reserved slot', async () => {
     const badge = freshSlot.querySelector('.braid-model-saved-badge');
     assert.ok(badge, 'saved feedback renders inside the reserved slot');
     assert.equal(freshSlot.hidden, false);
-    assert.equal(
-      freshCard.querySelector('.braid-model-lines.is-inline-grid .braid-model-saved-badge'),
-      null,
-      'no badge appended under the model grid'
+    const gridBadge = freshCard.querySelector(
+      '.braid-model-lines.is-inline-grid .braid-model-saved-badge'
     );
+    assert.equal(gridBadge, null, 'no badge appended under the model grid');
     // The card gains no extra rows: the slot sits inside the existing header row.
     assert.equal(freshSlot.parentNode.className, 'braid-set-agent-row');
   });
@@ -237,34 +243,17 @@ test('settings folds disabled agents behind a toggle bar and re-enables them', a
     assert.deepEqual(state.patches.at(-1), { agents: { claude: { enabled: true } } });
     const freshClaude = container.querySelector('.braid-set-agent-card[data-agent-id="claude"]');
     assert.ok(freshClaude, 'claude card is still rendered after re-enabling');
-    assert.equal(
-      freshClaude.classList.contains('is-disabled'),
-      false,
-      're-enabled agent is no longer in the disabled group'
-    );
-    assert.match(
-      container.querySelector('[data-fold-disabled="true"]').textContent,
-      /收起 ▴|Collapse ▴/
-    );
-    assert.equal(
-      container.querySelectorAll('.braid-set-agent-card.is-disabled').length,
-      1,
-      'only grok remains disabled'
-    );
+    assert.equal(freshClaude.classList.contains('is-disabled'), false);
+    const foldText = container.querySelector('[data-fold-disabled="true"]').textContent;
+    assert.match(foldText, /收起 ▴|Collapse ▴/);
+    assert.equal(container.querySelectorAll('.braid-set-agent-card.is-disabled').length, 1);
   });
 });
 
 test('settings shows disabled agents directly when every agent is disabled', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
-    const { adapter } = createSettingsFixture({
-      agy: false,
-      codex: false,
-      claude: false,
-      dsh: false,
-      grok: false,
-      flow: false,
-    });
-    BraidBoard.mountSettings(container, adapter);
+    const allOff = Object.fromEntries(Object.keys(ALL_ENABLED).map((k) => [k, false]));
+    BraidBoard.mountSettings(container, createSettingsFixture(allOff).adapter);
     await flushMicrotasks();
     assert.equal(container.querySelector('[data-fold-disabled="true"]'), null);
     assert.equal(container.querySelectorAll('.braid-set-agent-card').length, 5);
@@ -291,15 +280,13 @@ test('sidebar board renders a compact error callout with raw diagnostics collaps
         workspace: '/ws',
         caller_session_id: 's1',
         jobs: [
-          {
-            id: 'dsh-err-1',
-            target: 'dsh',
+          makeJob('dsh-err-1', {
             status: 'error',
             caller_match: true,
             model: 'minimax-m4',
             effort: 'high',
             prompt_preview: 'Delegate to minimax',
-          },
+          }),
         ],
       }),
       fetchDetail: async () => ({
@@ -350,19 +337,16 @@ test('running jobs show live activity automatically and a status pill', async ()
         workspace: '/ws',
         caller_session_id: 's1',
         jobs: [
-          {
-            id: 'dsh-run-1',
-            target: 'dsh',
+          makeJob('dsh-run-1', {
             status: 'running',
             caller_match: true,
-            started_at: '2026-01-01T00:00:00Z',
             prompt_preview: 'Long running delegation',
             recent_activities: [
               { tool: 'read_file', detail: 'a.ts' },
               { tool: 'edit_file', detail: 'b.ts' },
             ],
             touched_files: ['/tmp/a.ts', '/tmp/b.ts'],
-          },
+          }),
         ],
       }),
       fetchDetail: async () => ({ ok: true, prompt: 'Long running delegation' }),
@@ -390,30 +374,9 @@ test('running jobs show live activity automatically and a status pill', async ()
 test('workbench always exposes an expand-sidebar toggle when collapsed', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const jobs = [
-      {
-        id: 'agy-1',
-        target: 'agy',
-        status: 'done',
-        caller_match: true,
-        prompt_preview: 'Task one',
-        started_at: '2026-12-04T10:00:00Z',
-      },
+      makeJob('agy-1', { target: 'agy', caller_match: true, prompt_preview: 'Task one' }),
     ];
-    const adapter = {
-      host: 'agy',
-      fetchBoard: async () => ({ workspace: '/repo/braid', jobs, session_titles: {} }),
-      fetchDetail: async () => ({ ok: true, prompt: 'Task one', result_text: 'done' }),
-      getSettings: async () => ({
-        ok: true,
-        config: { ui: {}, timeouts: {}, maxRetainedJobs: 50 },
-        config_path: '/cfg.json',
-        enabled_agents: ALL_ENABLED,
-        targets: {},
-      }),
-      patchSettings: async () => ({ ok: true, config: { ui: {} }, enabled_agents: ALL_ENABLED }),
-      listModels: async () => ({ ok: true, targets: {}, defaults: {} }),
-    };
-    const wbInst = BraidBoard.mountWorkbench(container, adapter);
+    const wbInst = BraidBoard.mountWorkbench(container, createWorkbenchAdapter(jobs));
     await flushMicrotasks();
 
     assert.equal(container.querySelector('[data-action="expand-sidebar"]'), null);
@@ -479,28 +442,12 @@ test('dsh client registers left-sidebar, main workbench and settings icon slots'
 
 test('workbench expand toggle is present with zero tasks', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
-    const adapter = {
-      host: 'agy',
-      fetchBoard: async () => ({ workspace: '/repo/braid', jobs: [], session_titles: {} }),
-      fetchDetail: async () => ({ ok: true }),
-      getSettings: async () => ({
-        ok: true,
-        config: { ui: {} },
-        config_path: '/cfg.json',
-        enabled_agents: ALL_ENABLED,
-        targets: {},
-      }),
-      listModels: async () => ({ ok: true, targets: {}, defaults: {} }),
-    };
-    const wbInst = BraidBoard.mountWorkbench(container, adapter);
+    const wbInst = BraidBoard.mountWorkbench(container, createWorkbenchAdapter([]));
     await flushMicrotasks();
     const sbHead = container.querySelector('.braid-wb-sb-head');
     sbHead.children[sbHead.children.length - 1].click();
     await flushMicrotasks();
-    assert.ok(
-      container.querySelector('[data-action="expand-sidebar"]'),
-      'empty task views still expose the expand toggle'
-    );
+    assert.ok(container.querySelector('[data-action="expand-sidebar"]'));
     wbInst.destroy();
   });
 });
@@ -508,36 +455,23 @@ test('workbench expand toggle is present with zero tasks', async () => {
 test('workbench separates running, needs_you, and completed buckets', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const jobs = [
-      {
-        id: 'dsh-done-1',
-        target: 'dsh',
+      makeJob('dsh-done-1', {
         model: 'mini/minimax-m4',
         effort: 'high',
-        status: 'done',
         prompt_preview: 'Finished task',
-        started_at: '2026-12-06T01:00:00Z',
         finished_at: '2026-12-06T01:05:00Z',
         caller_host: 'agy',
         caller_session_id: 'sess-1',
-      },
+      }),
     ];
-    const adapter = {
-      host: 'agy',
+    const adapter = createWorkbenchAdapter(jobs, {
       fetchBoard: async () => ({ workspace: 'D:\\CodeApp\\workSpace\\braid', jobs }),
       fetchDetail: async () => ({
         ok: true,
         prompt: Array.from({ length: 12 }, (_, i) => `- Line ${i + 1} with **bold**`).join('\n'),
         result_text: 'All done.',
       }),
-      getSettings: async () => ({
-        ok: true,
-        config: { ui: {} },
-        config_path: '/cfg.json',
-        enabled_agents: ALL_ENABLED,
-        targets: {},
-      }),
-      listModels: async () => ({ ok: true, targets: {}, defaults: {} }),
-    };
+    });
     const wbInst = BraidBoard.mountWorkbench(container, adapter);
     await flushMicrotasks();
     // Auto-landed on completed because running=0 and needs_you=0
@@ -575,14 +509,10 @@ test('braid-board.css defines .braid-mini-btn and short file pills work', async 
 
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const ws = 'D:\\CodeApp\\workSpace\\braid';
-    const job = {
-      id: 'dsh-files-1',
-      target: 'dsh',
-      status: 'done',
+    const job = makeJob('dsh-files-1', {
       prompt_preview: 'Check files',
-      started_at: '2026-12-06T01:00:00Z',
       touched_files: ['D:\\CodeApp\\workSpace\\braid\\src\\ui\\parts\\workbench.js'],
-    };
+    });
     const board = BraidBoard.mount(container, {
       host: 'agy',
       fetchBoard: async () => ({ workspace: ws, jobs: [job] }),
@@ -603,5 +533,153 @@ test('braid-board.css defines .braid-mini-btn and short file pills work', async 
     assert.equal(pills[0].textContent, 'src/ui/parts/workbench.js');
     assert.equal(pills[0].title, 'D:\\CodeApp\\workSpace\\braid\\src\\ui\\parts\\workbench.js');
     board.destroy();
+  });
+});
+
+test('model picker matches defaults, clears to inherit, and resets effort', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, state } = createSettingsFixture(ALL_ENABLED, {
+      listModels: async () => ({
+        ok: true,
+        targets: {
+          agy: { models: [mOpt('gemini-4-hydrogen', ['low', 'medium', 'high'])] },
+          codex: { models: [mOpt('m1', ['low', 'medium', 'high']), mOpt('m2', ['low', 'high'])] },
+          dsh: { models: [mOpt('minimax-m4', ['low', 'high'])] },
+          grok: { models: [mOpt('grok-4.7', ['low', 'high'])] },
+        },
+        defaults: {
+          agy: { model: 'gemini-4-hydrogen-medium', effort: 'medium' },
+          codex: { model: 'sol', effort: 'medium' },
+          dsh: { model: 'custom-wb', effort: 'high' },
+          grok: { model: 'grok-4.7', effort: 'high' },
+        },
+        mappings: { codex: { sol: 'm1' } },
+      }),
+    });
+    BraidBoard.mountSettings(container, adapter);
+    await flushMicrotasks();
+
+    assert.ok(slotTrig(container, 'grok'));
+    assert.equal(slotTrig(container, 'agy').dataset.value, 'gemini-4-hydrogen');
+    assert.equal(slotTrig(container, 'codex').dataset.value, 'm1');
+    const dshTrig = slotTrig(container, 'dsh');
+    assert.equal(dshTrig.dataset.value, 'custom-wb');
+    assert.equal(dshTrig.dataset.selected, 'true');
+
+    dshTrig.click();
+    await flushMicrotasks();
+    container.querySelector('.braid-model-option[data-value="inherit"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(state.saves.slice(0, 2), [
+      { target: 'dsh', key: 'model', value: 'inherit' },
+      { target: 'dsh', key: 'effort', value: 'inherit' },
+    ]);
+
+    slotTrig(container, 'codex').click();
+    await flushMicrotasks();
+    container.querySelector('.braid-model-option[data-value="m2"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(state.saves.slice(2, 4), [
+      { target: 'codex', key: 'model', value: 'm2' },
+      { target: 'codex', key: 'effort', value: 'inherit' },
+    ]);
+  });
+});
+
+test('model picker keeps dropdowns on refresh and applies pending_probe', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const probe = createDeferred();
+    const ref = createDeferred();
+    const calls = [];
+    const { adapter } = createSettingsFixture(ALL_ENABLED, {
+      listModels: (opts) => {
+        calls.push(opts);
+        if (opts.target === 'agy') return probe.promise;
+        if (opts.refresh) return ref.promise;
+        return Promise.resolve({
+          ok: true,
+          targets: { agy: { models: [mOpt('gem-fb')], pending_probe: true } },
+          defaults: {},
+        });
+      },
+    });
+    BraidBoard.mountSettings(container, adapter);
+    await flushMicrotasks();
+    assert.deepEqual(calls, [
+      { refresh: false, fast: true },
+      { target: 'agy', refresh: true },
+    ]);
+
+    probe.resolve({ ok: true, targets: { agy: { models: [mOpt('gem-live')] } } });
+    await flushMicrotasks();
+    slotTrig(container, 'agy').click();
+    await flushMicrotasks();
+    assert.ok(container.querySelector('.braid-model-option[data-value="gem-live"]'));
+    container.querySelector('.braid-model-option[aria-selected="true"]').click();
+    await flushMicrotasks();
+
+    container.querySelector('[data-action="settings-refresh-models"]').click();
+    await flushMicrotasks();
+    assert.ok(slotTrig(container, 'agy'));
+    assert.equal(container.querySelector('.braid-model-hint[data-state="loading"]'), null);
+    ref.resolve({ ok: true, targets: { agy: { models: [mOpt('gem-fresh')] } }, defaults: {} });
+    await flushMicrotasks();
+  });
+});
+
+test('settings keeps popover on loadSettings(true) and search focus on input', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc, container }) => {
+    const origCreate = doc.createElement;
+    doc.createElement = (tag) => {
+      const node = origCreate(tag);
+      node.focus = () => (doc.activeElement = node);
+      node.setSelectionRange = (s, e) => {
+        node.selectionStart = s;
+        node.selectionEnd = e;
+      };
+      return node;
+    };
+    const targets = createDeferred();
+    const { adapter } = createSettingsFixture(ALL_ENABLED, {
+      getSettings: ({ includeTargets } = {}) =>
+        includeTargets
+          ? targets.promise
+          : Promise.resolve(makeSettingsRes(ALL_ENABLED, { targets: null })),
+      listTrajectories: async () => ({
+        ok: true,
+        trajectories: [{ id: 't1', workspace_root: '/repo/a', total: 1, is_active: true }],
+      }),
+      fetchTrajectoryJobs: async () => ({
+        ok: true,
+        jobs: [makeJob('j1', { prompt_preview: 'abc task' })],
+      }),
+    });
+    BraidBoard.mountSettings(container, adapter);
+    await flushMicrotasks();
+
+    container.querySelector('.braid-model-select').click();
+    await flushMicrotasks();
+    assert.equal(countPopovers(doc, container), 1);
+
+    targets.resolve(
+      makeSettingsRes(ALL_ENABLED, { targets: { dsh: { installed: true, version: '2.0' } } })
+    );
+    await flushMicrotasks();
+    assert.equal(countPopovers(doc, container), 1);
+    container.querySelector('.braid-model-option[aria-selected="true"]').click();
+    await flushMicrotasks();
+    assert.equal(countPopovers(doc, container), 0);
+    assert.match(collectText(container), /2\.0/);
+
+    container.querySelector('[data-settings-tab="sessions"]').click();
+    await flushMicrotasks();
+    assert.ok(container.querySelector('[data-action="settings-refresh-sessions"]'));
+    const inp = container.querySelector('.braid-set-search');
+    inp.focus();
+    Object.assign(inp, { value: 'abc', selectionStart: 3, selectionEnd: 3 });
+    inp.emit('input', { target: inp });
+    const freshInp = container.querySelector('.braid-set-search');
+    assert.equal(doc.activeElement, freshInp);
+    assert.equal(freshInp.selectionStart, 3);
   });
 });

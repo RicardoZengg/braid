@@ -314,6 +314,14 @@ function pushControlChange(sseHub, cwd, action, res) {
   else sseHub.notifyTrajectoriesChanged(action);
 }
 
+async function handleGlobalCtlAction(connCtx, sseHub, action, sessionId, payload) {
+  const cwd = sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null;
+  const liveTitles = action === 'trajectories:list' ? collectLiveDshTitles(connCtx) : {};
+  const res = await runCtlAction(cwd, sessionId || null, payload, liveTitles);
+  pushControlChange(sseHub, cwd, action, res);
+  return ctlHttpJson(res.body, res.status);
+}
+
 async function handleBraidCtlFetch(connCtx, sseHub, req) {
   let payload;
   try {
@@ -327,10 +335,7 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
   const action = String(payload.action || 'list').trim();
   const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
   if (GLOBAL_CONTROL_ACTIONS.has(action)) {
-    const cwd = sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null;
-    const res = await runCtlAction(cwd, sessionId || null, payload);
-    pushControlChange(sseHub, cwd, action, res);
-    return ctlHttpJson(res.body, res.status);
+    return handleGlobalCtlAction(connCtx, sseHub, action, sessionId, payload);
   }
   const liveTitles = collectLiveDshTitles(connCtx);
   if (typeof payload.trajectoryId === 'string' && payload.trajectoryId.trim()) {

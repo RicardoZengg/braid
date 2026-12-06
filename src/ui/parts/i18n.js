@@ -116,7 +116,7 @@ function applyBraidAppearance(palette, themeMode, extraNode) {
   }
 }
 const AGENT_IDS = ['agy', 'codex', 'claude', 'dsh', 'grok', 'flow'];
-const MODEL_ORDER = ['agy', 'codex', 'dsh', 'claude'];
+const MODEL_ORDER = ['agy', 'codex', 'dsh', 'claude', 'grok'];
 const POPOVER_MIN_WIDTH = 288;
 const POPOVER_MAX_WIDTH = 380;
 const POPOVER_GAP = 6;
@@ -292,6 +292,7 @@ const I18N = {
     setTabSecurity: '执行与安全',
     setTabGeneral: '外观与通用',
     setRefreshModelsBtn: '刷新模型',
+    setSessionsRefreshBtn: '刷新',
     setFlowQuickHint: '在聊天框输入：/braid-flow 运行 review 流程审查当前分支改动',
     setProjShortFallback: '未命名项目',
     setSessionStandalone: '独立 / CLI 委派',
@@ -646,6 +647,7 @@ const I18N = {
     setTabSecurity: 'Safety',
     setTabGeneral: 'General',
     setRefreshModelsBtn: 'Refresh models',
+    setSessionsRefreshBtn: 'Refresh',
     setFlowQuickHint: 'Try in chat: /braid-flow Run review workflow on current branch changes',
     setProjShortFallback: 'Workspace',
     setSessionStandalone: 'Standalone / CLI',

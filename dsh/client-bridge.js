@@ -408,7 +408,7 @@ window.__ModuleLoader__.load({
         },
         async fetchUsage(opts) {
           return postBraidCtl(
-            getSid(),
+            resolveSid(),
             {
               action: 'usage',
               allWorkspaces: Boolean(opts && opts.all),
@@ -419,14 +419,14 @@ window.__ModuleLoader__.load({
         },
         async listTrajectories() {
           return postBraidCtl(
-            getSid(),
+            resolveSid(),
             { action: 'trajectories:list' },
             { allowSessionless: true }
           );
         },
         async fetchTrajectoryJobs(trajectoryId) {
           return postBraidCtl(
-            getSid(),
+            resolveSid(),
             { action: 'trajectory:jobs', trajectoryId },
             { allowSessionless: true }
           );
@@ -434,7 +434,7 @@ window.__ModuleLoader__.load({
         async deleteTrajectory(opts) {
           const p = opts || {};
           return postBraidCtl(
-            getSid(),
+            resolveSid(),
             {
               action: 'trajectory:delete',
               trajectoryId: p.trajectoryId || p.id || '',
@@ -586,30 +586,32 @@ window.__ModuleLoader__.load({
             ctlOpts(trajId)
           );
         },
-        async listModels({ refresh } = {}) {
-          return postBraidCtl(
-            getSid(),
-            { action: 'models', refresh: Boolean(refresh) },
-            { allowSessionless: true }
-          );
+        async listModels({ refresh, target, fast } = {}) {
+          const payload = {
+            action: 'models',
+            refresh: Boolean(refresh),
+            fast: Boolean(fast),
+          };
+          if (target) payload.target = target;
+          return postBraidCtl(resolveSid(), payload, { allowSessionless: true });
         },
         async saveConfig({ target, key, value }) {
           return postBraidCtl(
-            getSid(),
+            resolveSid(),
             { action: 'config', target, key, value },
             { allowSessionless: true }
           );
         },
         async getSettings(opts) {
           return postBraidCtl(
-            getSid(),
+            resolveSid(),
             { action: 'settings:get', includeTargets: Boolean(opts && opts.includeTargets) },
             { allowSessionless: true }
           );
         },
         async patchSettings(patch) {
           return postBraidCtl(
-            getSid(),
+            resolveSid(),
             { action: 'settings:patch', patch },
             { allowSessionless: true }
           );
@@ -722,7 +724,7 @@ window.__ModuleLoader__.load({
           if (!node || !BraidBoard || typeof BraidBoard.mountSettings !== 'function') {
             return undefined;
           }
-          const adapter = buildDshAdapter(null, null, null);
+          const adapter = buildDshAdapter(null, null, null, { allowFallbackLatest: true });
           const instance = BraidBoard.mountSettings(node, adapter);
           return () => instance.destroy();
         }, []);

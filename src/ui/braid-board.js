@@ -120,7 +120,7 @@ const BraidBoard = (function () {
     }
   }
   const AGENT_IDS = ['agy', 'codex', 'claude', 'dsh', 'grok', 'flow'];
-  const MODEL_ORDER = ['agy', 'codex', 'dsh', 'claude'];
+  const MODEL_ORDER = ['agy', 'codex', 'dsh', 'claude', 'grok'];
   const POPOVER_MIN_WIDTH = 288;
   const POPOVER_MAX_WIDTH = 380;
   const POPOVER_GAP = 6;
@@ -296,6 +296,7 @@ const BraidBoard = (function () {
       setTabSecurity: '执行与安全',
       setTabGeneral: '外观与通用',
       setRefreshModelsBtn: '刷新模型',
+      setSessionsRefreshBtn: '刷新',
       setFlowQuickHint: '在聊天框输入：/braid-flow 运行 review 流程审查当前分支改动',
       setProjShortFallback: '未命名项目',
       setSessionStandalone: '独立 / CLI 委派',
@@ -650,6 +651,7 @@ const BraidBoard = (function () {
       setTabSecurity: 'Safety',
       setTabGeneral: 'General',
       setRefreshModelsBtn: 'Refresh models',
+      setSessionsRefreshBtn: 'Refresh',
       setFlowQuickHint: 'Try in chat: /braid-flow Run review workflow on current branch changes',
       setProjShortFallback: 'Workspace',
       setSessionStandalone: 'Standalone / CLI',
@@ -2011,6 +2013,56 @@ const BraidBoard = (function () {
     return tr.sessLegacyOrigin;
   }
 
+  const ADAPTER_MODELS_CACHE = new WeakMap();
+  const MODELS_CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
+
+  function cloneModelDefaults(defaults) {
+    const out = {};
+    for (const [k, v] of Object.entries(defaults || {})) {
+      out[k] = v && typeof v === 'object' ? { ...v } : v;
+    }
+    return out;
+  }
+
+  function stripAgyEffortSuffix(modelId) {
+    return String(modelId || '').replace(/-(low|medium|high|xhigh)$/iu, '');
+  }
+
+  function matchModelChoice(targetId, choices, rawModel, targetMappings) {
+    const raw = String(rawModel || '').trim();
+    if (!raw || raw === 'inherit') return choices[0];
+    const findExact = (id) =>
+      id ? choices.find((c) => !c.isInherit && c.value === id) || null : null;
+    const findByBase = (id) => {
+      if (!id || id.includes('/')) return null;
+      const suffix = `/${id}`;
+      const hits = choices.filter((c) => !c.isInherit && c.value.endsWith(suffix));
+      return hits.length === 1 ? hits[0] : null;
+    };
+    const matchCandidate = (id) => {
+      const exact = findExact(id);
+      if (exact) return exact;
+      if (targetId === 'agy') {
+        const stripped = stripAgyEffortSuffix(id);
+        if (stripped && stripped !== id) {
+          const hit = findExact(stripped);
+          if (hit) return hit;
+        }
+      }
+      return findByBase(id);
+    };
+    const direct = matchCandidate(raw);
+    if (direct) return direct;
+    if (targetMappings && typeof targetMappings === 'object') {
+      const mapped = targetMappings[raw] || targetMappings[raw.toLowerCase()];
+      if (typeof mapped === 'string' && mapped.trim()) {
+        const mappedHit = matchCandidate(mapped.trim());
+        if (mappedHit) return mappedHit;
+      }
+    }
+    return null;
+  }
+
   function createModelPicker({
     state,
     adapter,
@@ -2022,6 +2074,8 @@ const BraidBoard = (function () {
     savedSlotMap,
     t,
     isTargetEnabled,
+    onMenuClosed,
+    onRefreshStateChange,
   }) {
     let activeSlots = slotMap || null;
     let activeSavedSlots = savedSlotMap || null;
@@ -2048,6 +2102,8 @@ const BraidBoard = (function () {
     let tearingDown = false;
     let teardownSeq = 0;
     let deferredDragRender = false;
+    let loadSeq = 0;
+    let hasFetchedThisMount = false;
     const ownedPopovers = new Set();
     const exitingPopovers = new Set();
     const confirmedModelDefaults = new Map();
@@ -2242,7 +2298,7 @@ const BraidBoard = (function () {
       syncModelMenuListeners();
       if (restoreFocus) pendingModelFocus = { kind: 'trigger', key: prevKey };
       bumpModelsRev();
-      renderModels();
+      if (!notifyMenuClosed()) renderModels();
     }
 
     function onModelMenuKeyDown(ev) {
@@ -2364,6 +2420,21 @@ const BraidBoard = (function () {
       }
     }
 
+    function notifyMenuClosed() {
+      if (typeof onMenuClosed === 'function') return Boolean(onMenuClosed());
+      return false;
+    }
+
+    function writeAdapterModelsCache(payload) {
+      if (!adapter || typeof adapter !== 'object' || !payload) return;
+      ADAPTER_MODELS_CACHE.set(adapter, {
+        targets: { ...(payload.targets || {}) },
+        defaults: cloneModelDefaults(payload.defaults),
+        mappings: payload.mappings ? { ...payload.mappings } : {},
+        ts: Date.now(),
+      });
+    }
+
     function seedConfirmedDefaults(defaults) {
       confirmedModelDefaults.clear();
       const map = defaults || {};
@@ -2375,6 +2446,18 @@ const BraidBoard = (function () {
             confirmedModelDefaults.set(`${targetId}:${key}`, { has: true, value: entry[key] });
           }
         }
+      }
+    }
+
+    if (!state.models && adapter && typeof adapter === 'object') {
+      const cached = ADAPTER_MODELS_CACHE.get(adapter);
+      if (cached && Date.now() - cached.ts < MODELS_CLIENT_CACHE_TTL_MS) {
+        state.models = {
+          targets: { ...(cached.targets || {}) },
+          defaults: cloneModelDefaults(cached.defaults),
+          mappings: cached.mappings ? { ...cached.mappings } : {},
+        };
+        seedConfirmedDefaults(state.models.defaults);
       }
     }
 
@@ -2418,26 +2501,92 @@ const BraidBoard = (function () {
       });
     }
 
+    async function refreshPendingTarget(targetId, mySeq) {
+      if (!adapter || typeof adapter.listModels !== 'function') return;
+      try {
+        const res = await adapter.listModels({ target: targetId, refresh: true });
+        if (state.destroyed || mySeq !== loadSeq) return;
+        if (!res || res.ok === false || !res.targets || !res.targets[targetId] || !state.models) {
+          return;
+        }
+        state.models.targets = {
+          ...state.models.targets,
+          [targetId]: res.targets[targetId],
+        };
+        if (res.defaults && res.defaults[targetId]) {
+          const curDef = {
+            ...((state.models.defaults && state.models.defaults[targetId]) || {}),
+          };
+          for (const [k, v] of Object.entries(res.defaults[targetId])) {
+            if (!modelSaveSeq.has(`${targetId}:${k}`)) {
+              curDef[k] = v;
+              confirmedModelDefaults.set(`${targetId}:${k}`, { has: true, value: v });
+            }
+          }
+          state.models.defaults = { ...(state.models.defaults || {}), [targetId]: curDef };
+        }
+        if (res.mappings && typeof res.mappings === 'object') {
+          state.models.mappings = { ...(state.models.mappings || {}), ...res.mappings };
+        }
+        writeAdapterModelsCache(state.models);
+        bumpModelsRev();
+        if (!state.openMenuKey) renderModels();
+      } catch {
+        /* ignore silent background probe errors */
+      }
+    }
+
     async function loadModels(refresh) {
       if (!adapter || typeof adapter.listModels !== 'function') return;
-      state.modelsLoading = true;
+      hasFetchedThisMount = true;
+      const mySeq = (loadSeq += 1);
+      const coldLoad = !state.models;
+      if (coldLoad) state.modelsLoading = true;
+      else state.modelsRefreshing = true;
       state.modelsError = '';
+      if (typeof onRefreshStateChange === 'function') onRefreshStateChange(true);
       bumpModelsRev();
-      renderModels();
+      if (coldLoad) renderModels();
       try {
-        const res = await adapter.listModels({ refresh });
+        const reqOpts = refresh ? { refresh: true } : { refresh: false, fast: true };
+        const res = await adapter.listModels(reqOpts);
+        if (state.destroyed || mySeq !== loadSeq) return;
         if (!res || res.ok === false) {
           throw new Error((res && (res.error || res.message)) || 'request failed');
         }
         const defaults = res.defaults || {};
-        state.models = { targets: res.targets || {}, defaults };
+        const targets = res.targets || {};
+        const mappings = res.mappings || {};
+        state.models = { targets, defaults, mappings };
+        if (state.modelsNoticeTone === 'error') {
+          state.modelsNotice = '';
+          state.modelsNoticeTone = '';
+        }
         seedConfirmedDefaults(defaults);
+        writeAdapterModelsCache(state.models);
+        if (!refresh) {
+          for (const targetId of Object.keys(targets)) {
+            if (targets[targetId] && targets[targetId].pending_probe) {
+              void refreshPendingTarget(targetId, mySeq);
+            }
+          }
+        }
       } catch (err) {
-        state.modelsError = `${t().modelsError}: ${err.message}`;
+        if (state.destroyed || mySeq !== loadSeq) return;
+        if (!state.models) {
+          state.modelsError = `${t().modelsError}: ${err.message}`;
+        } else {
+          state.modelsNotice = `${t().modelsError}: ${err.message}`;
+          state.modelsNoticeTone = 'error';
+        }
       } finally {
-        state.modelsLoading = false;
-        bumpModelsRev();
-        renderModels();
+        if (!state.destroyed && mySeq === loadSeq) {
+          state.modelsLoading = false;
+          state.modelsRefreshing = false;
+          if (typeof onRefreshStateChange === 'function') onRefreshStateChange(false);
+          bumpModelsRev();
+          if (coldLoad || !state.openMenuKey) renderModels();
+        }
       }
     }
 
@@ -2473,11 +2622,22 @@ const BraidBoard = (function () {
 
       try {
         const res = await adapter.saveConfig({ target: targetId, key, value });
-        if (state.destroyed || modelSaveSeq.get(fieldKey) !== seq) return;
+        if (modelSaveSeq.get(fieldKey) !== seq) return;
         if (!res || res.ok === false) {
           throw new Error((res && (res.error || res.message)) || 'request failed');
         }
+        const cached =
+          adapter && typeof adapter === 'object' ? ADAPTER_MODELS_CACHE.get(adapter) : null;
+        if (cached) {
+          cached.defaults = {
+            ...(cached.defaults || {}),
+            [targetId]: { ...((cached.defaults && cached.defaults[targetId]) || {}), [key]: value },
+          };
+          cached.ts = Date.now();
+        }
+        if (state.destroyed) return;
         confirmedModelDefaults.set(fieldKey, { has: true, value });
+        if (state.models) writeAdapterModelsCache(state.models);
         state.modelsNotice = t().modelSaved;
         state.modelsNoticeTone = 'ok';
         state.lastSavedTarget = targetId;
@@ -2861,7 +3021,7 @@ const BraidBoard = (function () {
       return effortBox;
     }
 
-    function buildModelLine(tr, targetId, kind, models, targetDefaults) {
+    function buildModelLine(tr, targetId, kind, models, targetDefaults, targetMappings) {
       const isAsk = kind === 'ask';
       const kindLabel = isAsk ? tr.askLabel : tr.sendLabel;
       const menuKey = `${targetId}:${kind}`;
@@ -2901,7 +3061,21 @@ const BraidBoard = (function () {
 
       const currentModel = (isAsk ? targetDefaults.askModel : targetDefaults.model) || 'inherit';
       const currentEffort = (isAsk ? targetDefaults.askEffort : targetDefaults.effort) || 'inherit';
-      const chosen = choices.find((choice) => choice.value === currentModel) || choices[0];
+      let chosen = matchModelChoice(targetId, choices, currentModel, targetMappings);
+      if (!chosen && currentModel && currentModel !== 'inherit') {
+        const syntheticLabel = formatPickerModelLabel({ id: currentModel, label: currentModel });
+        chosen = {
+          value: currentModel,
+          isInherit: false,
+          shortLabel: syntheticLabel,
+          primaryLabel: syntheticLabel,
+          secondaryLabel: currentModel,
+          fullTitle: currentModel,
+          efforts: [],
+        };
+        choices.splice(1, 0, chosen);
+      }
+      if (!chosen) chosen = choices[0];
       const effectiveModel = chosen.value;
       const efforts = chosen.efforts || [];
       const hasEfforts = efforts.length > 0;
@@ -3047,11 +3221,22 @@ const BraidBoard = (function () {
             detachPopoverNode(popover);
             syncModelMenuListeners();
             pendingModelFocus = { kind: 'trigger', key: menuKey };
-            if (nextValue !== effectiveModel) {
+            const shouldSaveModel =
+              nextValue !== effectiveModel || (nextValue === 'inherit' && currentModel !== 'inherit');
+            if (shouldSaveModel) {
+              const nextChoice = choices.find((c) => c.value === nextValue);
+              const nextEfforts = (nextChoice && nextChoice.efforts) || [];
+              const shouldResetEffort =
+                currentEffort !== 'inherit' &&
+                (nextValue === 'inherit' || !nextEfforts.includes(currentEffort));
               void saveModelDefault(targetId, isAsk ? 'askModel' : 'model', nextValue);
+              if (shouldResetEffort) {
+                void saveModelDefault(targetId, isAsk ? 'askEffort' : 'effort', 'inherit');
+              }
+              notifyMenuClosed();
             } else {
               bumpModelsRev();
-              renderModels();
+              if (!notifyMenuClosed()) renderModels();
             }
           }
         );
@@ -3141,6 +3326,7 @@ const BraidBoard = (function () {
     function renderInlineSlots(tr, animateOpen) {
       const discovered = (state.models && state.models.targets) || {};
       const defaults = (state.models && state.models.defaults) || {};
+      const mappings = (state.models && state.models.mappings) || {};
       for (const targetId of MODEL_ORDER) {
         const slot = activeSlots[targetId];
         if (!slot) continue;
@@ -3175,10 +3361,11 @@ const BraidBoard = (function () {
           continue;
         }
         const targetDefaults = defaults[targetId] || {};
+        const targetMappings = mappings[targetId] || null;
         const lines = el('div', 'braid-model-lines is-inline-grid');
         lines.append(
-          buildModelLine(tr, targetId, 'send', models, targetDefaults),
-          buildModelLine(tr, targetId, 'ask', models, targetDefaults)
+          buildModelLine(tr, targetId, 'send', models, targetDefaults, targetMappings),
+          buildModelLine(tr, targetId, 'ask', models, targetDefaults, targetMappings)
         );
         slot.appendChild(lines);
       }
@@ -3245,7 +3432,7 @@ const BraidBoard = (function () {
       const enabledSig = MODEL_ORDER.map((id) =>
         isTargetEnabled ? (isTargetEnabled(id) ? '1' : '0') : '1'
       ).join('');
-      const sig = `${state.lang}|${state.modelsExpanded}|${state.modelsLoading}|${state.modelsError}|${state.modelsNotice}|${state.modelsNoticeTone}|${state.openMenuKey || ''}|${state.modelsRenderRev}|${enabledSig}`;
+      const sig = `${state.lang}|${state.modelsExpanded}|${state.modelsLoading}|${Boolean(state.modelsRefreshing)}|${state.modelsError}|${state.modelsNotice}|${state.modelsNoticeTone}|${state.openMenuKey || ''}|${state.modelsRenderRev}|${enabledSig}`;
       if (!force && sig === lastModelsSig) return;
       lastModelsSig = sig;
 
@@ -3294,6 +3481,7 @@ const BraidBoard = (function () {
       }
       const discovered = (state.models && state.models.targets) || {};
       const defaults = (state.models && state.models.defaults) || {};
+      const mappings = (state.models && state.models.mappings) || {};
       let rendered = 0;
       for (const targetId of MODEL_ORDER) {
         if (isTargetEnabled && !isTargetEnabled(targetId)) continue;
@@ -3339,10 +3527,11 @@ const BraidBoard = (function () {
           modelBody.appendChild(row);
           continue;
         }
+        const targetMappings = mappings[targetId] || null;
         const lines = el('div', 'braid-model-lines');
         lines.append(
-          buildModelLine(tr, targetId, 'send', models, targetDefaults),
-          buildModelLine(tr, targetId, 'ask', models, targetDefaults)
+          buildModelLine(tr, targetId, 'send', models, targetDefaults, targetMappings),
+          buildModelLine(tr, targetId, 'ask', models, targetDefaults, targetMappings)
         );
         row.appendChild(lines);
         modelBody.appendChild(row);
@@ -3357,8 +3546,16 @@ const BraidBoard = (function () {
     }
 
     function ensureLoaded(refresh) {
-      if (!state.modelsLoading && (refresh || !state.models)) {
-        void loadModels(Boolean(refresh));
+      if (refresh) {
+        void loadModels(true);
+        return;
+      }
+      if (
+        !state.modelsLoading &&
+        !state.modelsRefreshing &&
+        (!state.models || !hasFetchedThisMount)
+      ) {
+        void loadModels(false);
       }
     }
 
@@ -3392,7 +3589,15 @@ const BraidBoard = (function () {
       syncModelMenuListeners();
     }
 
-    return { render: renderModels, ensureLoaded, setSlots, setSavedSlots, closeMenu, destroy };
+    return {
+      render: renderModels,
+      ensureLoaded,
+      setSlots,
+      setSavedSlots,
+      closeMenu,
+      hasOpenMenu: () => Boolean(state.openMenuKey),
+      destroy,
+    };
   }
 
   function readSavedLang() {
@@ -8167,6 +8372,7 @@ const BraidBoard = (function () {
       showConfigJson: false,
       usageLedger: null,
       usageLoading: false,
+      pendingRender: false,
     };
 
     const mpState = {
@@ -8174,6 +8380,7 @@ const BraidBoard = (function () {
       lang: st.lang,
       models: null,
       modelsLoading: false,
+      modelsRefreshing: false,
       modelsError: '',
       modelsExpanded: true,
       modelsNotice: '',
@@ -8184,6 +8391,8 @@ const BraidBoard = (function () {
       lastSavedSeq: 0,
     };
     let mpInstance = null;
+    let refModelsBtnRef = null;
+    let sessionSearchRef = null;
 
     const t = () => I18N[st.lang] || I18N.en;
 
@@ -8204,6 +8413,15 @@ const BraidBoard = (function () {
           savedSlotMap,
           t,
           isTargetEnabled: (id) => st.enabledAgents[id] !== false,
+          onMenuClosed: () => {
+            if (!st.pendingRender || st.destroyed) return false;
+            st.pendingRender = false;
+            render();
+            return true;
+          },
+          onRefreshStateChange: (busy) => {
+            if (refModelsBtnRef) refModelsBtnRef.disabled = Boolean(busy);
+          },
         });
         void mpInstance.ensureLoaded(false);
       } else {
@@ -8249,7 +8467,13 @@ const BraidBoard = (function () {
         /* ignore transient read error */
       } finally {
         st.loading = false;
-        if (!st.destroyed) render();
+        if (!st.destroyed) {
+          if (mpInstance && mpInstance.hasOpenMenu()) {
+            st.pendingRender = true;
+          } else {
+            render();
+          }
+        }
       }
       return res;
     }
@@ -8317,10 +8541,12 @@ const BraidBoard = (function () {
       render();
     }
 
-    async function loadTrajectories() {
+    async function loadTrajectories(opts) {
       if (!adapter || !adapter.listTrajectories || st.trajectoriesLoading) return;
+      const silent = Boolean(opts && opts.silent && st.trajectories);
+      const refreshExpanded = Boolean(opts && opts.refreshExpanded);
       st.trajectoriesLoading = true;
-      render();
+      if (!silent) render();
       try {
         const res = await adapter.listTrajectories();
         if (!st.destroyed && res && res.ok) {
@@ -8334,6 +8560,11 @@ const BraidBoard = (function () {
               st.expandedProjs.add(active.id);
               void loadTrajectoryJobs(active.id);
             }
+          } else if (refreshExpanded) {
+            const validIds = new Set(st.trajectories.map((x) => x.id));
+            for (const id of st.expandedProjs) {
+              if (validIds.has(id)) void loadTrajectoryJobs(id, { silent });
+            }
           }
         }
       } finally {
@@ -8342,10 +8573,11 @@ const BraidBoard = (function () {
       }
     }
 
-    async function loadTrajectoryJobs(trajId) {
+    async function loadTrajectoryJobs(trajId, opts) {
       if (!adapter || !adapter.fetchTrajectoryJobs || st.trajLoading.has(trajId)) return;
+      const silent = Boolean(opts && opts.silent && st.trajJobs.has(trajId));
       st.trajLoading.add(trajId);
-      render();
+      if (!silent) render();
       try {
         const res = await adapter.fetchTrajectoryJobs(trajId);
         if (!st.destroyed && res && res.ok) {
@@ -8496,9 +8728,12 @@ const BraidBoard = (function () {
       if (adapter && typeof adapter.listModels === 'function') {
         const refModelsBtn = el('button', 'braid-mini-btn', `↻ ${tr.setRefreshModelsBtn}`);
         refModelsBtn.type = 'button';
+        refModelsBtn.setAttribute('data-action', 'settings-refresh-models');
+        refModelsBtn.disabled = Boolean(mpState.modelsRefreshing || mpState.modelsLoading);
         refModelsBtn.addEventListener('click', () => {
           if (mpInstance) mpInstance.ensureLoaded(true);
         });
+        refModelsBtnRef = refModelsBtn;
         gRow.appendChild(refModelsBtn);
       }
       frag.appendChild(gRow);
@@ -8683,7 +8918,17 @@ const BraidBoard = (function () {
         st.sessionSearch = (ev && ev.target && ev.target.value) || '';
         render();
       });
+      sessionSearchRef = searchInput;
       sumBar.appendChild(searchInput);
+      const refSessBtn = el('button', 'braid-mini-btn', `↻ ${tr.setSessionsRefreshBtn}`);
+      refSessBtn.type = 'button';
+      refSessBtn.setAttribute('data-action', 'settings-refresh-sessions');
+      refSessBtn.title = tr.setSessionsRefreshBtn;
+      refSessBtn.disabled = Boolean(st.trajectoriesLoading);
+      refSessBtn.addEventListener('click', () => {
+        void loadTrajectories({ refreshExpanded: true });
+      });
+      sumBar.appendChild(refSessBtn);
       frag.appendChild(sumBar);
 
       if (trajs.length === 0) {
@@ -9380,6 +9625,19 @@ const BraidBoard = (function () {
 
     function render() {
       if (st.destroyed) return;
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      const keepSearchFocus = Boolean(sessionSearchRef && activeEl === sessionSearchRef);
+      const prevSelStart =
+        keepSearchFocus && typeof sessionSearchRef.selectionStart === 'number'
+          ? sessionSearchRef.selectionStart
+          : null;
+      const prevSelEnd =
+        keepSearchFocus && typeof sessionSearchRef.selectionEnd === 'number'
+          ? sessionSearchRef.selectionEnd
+          : null;
+      sessionSearchRef = null;
+      refModelsBtnRef = null;
+
       const tr = t();
       root.textContent = '';
 
@@ -9429,8 +9687,16 @@ const BraidBoard = (function () {
         btn.type = 'button';
         btn.setAttribute('data-settings-tab', def.id);
         btn.addEventListener('click', () => {
+          if (st.activeTab !== def.id && mpInstance && mpInstance.hasOpenMenu()) {
+            mpInstance.closeMenu();
+          }
           st.activeTab = def.id;
-          if (def.id === 'sessions' && !st.trajectories) void loadTrajectories();
+          if (def.id === 'sessions') {
+            void loadTrajectories({
+              silent: Boolean(st.trajectories),
+              refreshExpanded: Boolean(st.trajectories),
+            });
+          }
           if (
             def.id === 'runtime' &&
             !st.usageLedger &&
@@ -9461,10 +9727,26 @@ const BraidBoard = (function () {
       else if (st.activeTab === 'sessions') body.appendChild(renderSessionsTab(tr));
       else body.appendChild(renderRuntimeTab(tr));
       root.appendChild(body);
+
+      if (keepSearchFocus && sessionSearchRef) {
+        focusSafe(sessionSearchRef);
+        if (
+          prevSelStart !== null &&
+          prevSelEnd !== null &&
+          typeof sessionSearchRef.setSelectionRange === 'function'
+        ) {
+          try {
+            sessionSearchRef.setSelectionRange(prevSelStart, prevSelEnd);
+          } catch {
+            /* ignore unsupported input types */
+          }
+        }
+      }
     }
 
     applyBraidAppearance(st.palette, st.themeMode, root);
     render();
+    if (st.activeTab === 'sessions') void loadTrajectories();
     void loadSettings(false).then((res) => {
       if (!st.destroyed && !(res && res.targets)) void loadSettings(true);
     });
@@ -9474,13 +9756,22 @@ const BraidBoard = (function () {
         void loadSettings(true);
       },
       setTab(tabId) {
-        st.activeTab =
+        const nextTab =
           tabId === 'models'
             ? 'agents'
             : tabId === 'security' || tabId === 'general'
               ? 'runtime'
               : tabId;
-        if (st.activeTab === 'sessions' && !st.trajectories) void loadTrajectories();
+        if (st.activeTab !== nextTab && mpInstance && mpInstance.hasOpenMenu()) {
+          mpInstance.closeMenu();
+        }
+        st.activeTab = nextTab;
+        if (st.activeTab === 'sessions') {
+          void loadTrajectories({
+            silent: Boolean(st.trajectories),
+            refreshExpanded: Boolean(st.trajectories),
+          });
+        }
         render();
       },
       destroy() {

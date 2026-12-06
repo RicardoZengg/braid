@@ -1,3 +1,53 @@
+const ADAPTER_MODELS_CACHE = new WeakMap();
+const MODELS_CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function cloneModelDefaults(defaults) {
+  const out = {};
+  for (const [k, v] of Object.entries(defaults || {})) {
+    out[k] = v && typeof v === 'object' ? { ...v } : v;
+  }
+  return out;
+}
+
+function stripAgyEffortSuffix(modelId) {
+  return String(modelId || '').replace(/-(low|medium|high|xhigh)$/iu, '');
+}
+
+function matchModelChoice(targetId, choices, rawModel, targetMappings) {
+  const raw = String(rawModel || '').trim();
+  if (!raw || raw === 'inherit') return choices[0];
+  const findExact = (id) =>
+    id ? choices.find((c) => !c.isInherit && c.value === id) || null : null;
+  const findByBase = (id) => {
+    if (!id || id.includes('/')) return null;
+    const suffix = `/${id}`;
+    const hits = choices.filter((c) => !c.isInherit && c.value.endsWith(suffix));
+    return hits.length === 1 ? hits[0] : null;
+  };
+  const matchCandidate = (id) => {
+    const exact = findExact(id);
+    if (exact) return exact;
+    if (targetId === 'agy') {
+      const stripped = stripAgyEffortSuffix(id);
+      if (stripped && stripped !== id) {
+        const hit = findExact(stripped);
+        if (hit) return hit;
+      }
+    }
+    return findByBase(id);
+  };
+  const direct = matchCandidate(raw);
+  if (direct) return direct;
+  if (targetMappings && typeof targetMappings === 'object') {
+    const mapped = targetMappings[raw] || targetMappings[raw.toLowerCase()];
+    if (typeof mapped === 'string' && mapped.trim()) {
+      const mappedHit = matchCandidate(mapped.trim());
+      if (mappedHit) return mappedHit;
+    }
+  }
+  return null;
+}
+
 function createModelPicker({
   state,
   adapter,
@@ -9,6 +59,8 @@ function createModelPicker({
   savedSlotMap,
   t,
   isTargetEnabled,
+  onMenuClosed,
+  onRefreshStateChange,
 }) {
   let activeSlots = slotMap || null;
   let activeSavedSlots = savedSlotMap || null;
@@ -35,6 +87,8 @@ function createModelPicker({
   let tearingDown = false;
   let teardownSeq = 0;
   let deferredDragRender = false;
+  let loadSeq = 0;
+  let hasFetchedThisMount = false;
   const ownedPopovers = new Set();
   const exitingPopovers = new Set();
   const confirmedModelDefaults = new Map();
@@ -229,7 +283,7 @@ function createModelPicker({
     syncModelMenuListeners();
     if (restoreFocus) pendingModelFocus = { kind: 'trigger', key: prevKey };
     bumpModelsRev();
-    renderModels();
+    if (!notifyMenuClosed()) renderModels();
   }
 
   function onModelMenuKeyDown(ev) {
@@ -351,6 +405,21 @@ function createModelPicker({
     }
   }
 
+  function notifyMenuClosed() {
+    if (typeof onMenuClosed === 'function') return Boolean(onMenuClosed());
+    return false;
+  }
+
+  function writeAdapterModelsCache(payload) {
+    if (!adapter || typeof adapter !== 'object' || !payload) return;
+    ADAPTER_MODELS_CACHE.set(adapter, {
+      targets: { ...(payload.targets || {}) },
+      defaults: cloneModelDefaults(payload.defaults),
+      mappings: payload.mappings ? { ...payload.mappings } : {},
+      ts: Date.now(),
+    });
+  }
+
   function seedConfirmedDefaults(defaults) {
     confirmedModelDefaults.clear();
     const map = defaults || {};
@@ -362,6 +431,18 @@ function createModelPicker({
           confirmedModelDefaults.set(`${targetId}:${key}`, { has: true, value: entry[key] });
         }
       }
+    }
+  }
+
+  if (!state.models && adapter && typeof adapter === 'object') {
+    const cached = ADAPTER_MODELS_CACHE.get(adapter);
+    if (cached && Date.now() - cached.ts < MODELS_CLIENT_CACHE_TTL_MS) {
+      state.models = {
+        targets: { ...(cached.targets || {}) },
+        defaults: cloneModelDefaults(cached.defaults),
+        mappings: cached.mappings ? { ...cached.mappings } : {},
+      };
+      seedConfirmedDefaults(state.models.defaults);
     }
   }
 
@@ -405,26 +486,92 @@ function createModelPicker({
     });
   }
 
+  async function refreshPendingTarget(targetId, mySeq) {
+    if (!adapter || typeof adapter.listModels !== 'function') return;
+    try {
+      const res = await adapter.listModels({ target: targetId, refresh: true });
+      if (state.destroyed || mySeq !== loadSeq) return;
+      if (!res || res.ok === false || !res.targets || !res.targets[targetId] || !state.models) {
+        return;
+      }
+      state.models.targets = {
+        ...state.models.targets,
+        [targetId]: res.targets[targetId],
+      };
+      if (res.defaults && res.defaults[targetId]) {
+        const curDef = {
+          ...((state.models.defaults && state.models.defaults[targetId]) || {}),
+        };
+        for (const [k, v] of Object.entries(res.defaults[targetId])) {
+          if (!modelSaveSeq.has(`${targetId}:${k}`)) {
+            curDef[k] = v;
+            confirmedModelDefaults.set(`${targetId}:${k}`, { has: true, value: v });
+          }
+        }
+        state.models.defaults = { ...(state.models.defaults || {}), [targetId]: curDef };
+      }
+      if (res.mappings && typeof res.mappings === 'object') {
+        state.models.mappings = { ...(state.models.mappings || {}), ...res.mappings };
+      }
+      writeAdapterModelsCache(state.models);
+      bumpModelsRev();
+      if (!state.openMenuKey) renderModels();
+    } catch {
+      /* ignore silent background probe errors */
+    }
+  }
+
   async function loadModels(refresh) {
     if (!adapter || typeof adapter.listModels !== 'function') return;
-    state.modelsLoading = true;
+    hasFetchedThisMount = true;
+    const mySeq = (loadSeq += 1);
+    const coldLoad = !state.models;
+    if (coldLoad) state.modelsLoading = true;
+    else state.modelsRefreshing = true;
     state.modelsError = '';
+    if (typeof onRefreshStateChange === 'function') onRefreshStateChange(true);
     bumpModelsRev();
-    renderModels();
+    if (coldLoad) renderModels();
     try {
-      const res = await adapter.listModels({ refresh });
+      const reqOpts = refresh ? { refresh: true } : { refresh: false, fast: true };
+      const res = await adapter.listModels(reqOpts);
+      if (state.destroyed || mySeq !== loadSeq) return;
       if (!res || res.ok === false) {
         throw new Error((res && (res.error || res.message)) || 'request failed');
       }
       const defaults = res.defaults || {};
-      state.models = { targets: res.targets || {}, defaults };
+      const targets = res.targets || {};
+      const mappings = res.mappings || {};
+      state.models = { targets, defaults, mappings };
+      if (state.modelsNoticeTone === 'error') {
+        state.modelsNotice = '';
+        state.modelsNoticeTone = '';
+      }
       seedConfirmedDefaults(defaults);
+      writeAdapterModelsCache(state.models);
+      if (!refresh) {
+        for (const targetId of Object.keys(targets)) {
+          if (targets[targetId] && targets[targetId].pending_probe) {
+            void refreshPendingTarget(targetId, mySeq);
+          }
+        }
+      }
     } catch (err) {
-      state.modelsError = `${t().modelsError}: ${err.message}`;
+      if (state.destroyed || mySeq !== loadSeq) return;
+      if (!state.models) {
+        state.modelsError = `${t().modelsError}: ${err.message}`;
+      } else {
+        state.modelsNotice = `${t().modelsError}: ${err.message}`;
+        state.modelsNoticeTone = 'error';
+      }
     } finally {
-      state.modelsLoading = false;
-      bumpModelsRev();
-      renderModels();
+      if (!state.destroyed && mySeq === loadSeq) {
+        state.modelsLoading = false;
+        state.modelsRefreshing = false;
+        if (typeof onRefreshStateChange === 'function') onRefreshStateChange(false);
+        bumpModelsRev();
+        if (coldLoad || !state.openMenuKey) renderModels();
+      }
     }
   }
 
@@ -460,11 +607,22 @@ function createModelPicker({
 
     try {
       const res = await adapter.saveConfig({ target: targetId, key, value });
-      if (state.destroyed || modelSaveSeq.get(fieldKey) !== seq) return;
+      if (modelSaveSeq.get(fieldKey) !== seq) return;
       if (!res || res.ok === false) {
         throw new Error((res && (res.error || res.message)) || 'request failed');
       }
+      const cached =
+        adapter && typeof adapter === 'object' ? ADAPTER_MODELS_CACHE.get(adapter) : null;
+      if (cached) {
+        cached.defaults = {
+          ...(cached.defaults || {}),
+          [targetId]: { ...((cached.defaults && cached.defaults[targetId]) || {}), [key]: value },
+        };
+        cached.ts = Date.now();
+      }
+      if (state.destroyed) return;
       confirmedModelDefaults.set(fieldKey, { has: true, value });
+      if (state.models) writeAdapterModelsCache(state.models);
       state.modelsNotice = t().modelSaved;
       state.modelsNoticeTone = 'ok';
       state.lastSavedTarget = targetId;
@@ -848,7 +1006,7 @@ function createModelPicker({
     return effortBox;
   }
 
-  function buildModelLine(tr, targetId, kind, models, targetDefaults) {
+  function buildModelLine(tr, targetId, kind, models, targetDefaults, targetMappings) {
     const isAsk = kind === 'ask';
     const kindLabel = isAsk ? tr.askLabel : tr.sendLabel;
     const menuKey = `${targetId}:${kind}`;
@@ -888,7 +1046,21 @@ function createModelPicker({
 
     const currentModel = (isAsk ? targetDefaults.askModel : targetDefaults.model) || 'inherit';
     const currentEffort = (isAsk ? targetDefaults.askEffort : targetDefaults.effort) || 'inherit';
-    const chosen = choices.find((choice) => choice.value === currentModel) || choices[0];
+    let chosen = matchModelChoice(targetId, choices, currentModel, targetMappings);
+    if (!chosen && currentModel && currentModel !== 'inherit') {
+      const syntheticLabel = formatPickerModelLabel({ id: currentModel, label: currentModel });
+      chosen = {
+        value: currentModel,
+        isInherit: false,
+        shortLabel: syntheticLabel,
+        primaryLabel: syntheticLabel,
+        secondaryLabel: currentModel,
+        fullTitle: currentModel,
+        efforts: [],
+      };
+      choices.splice(1, 0, chosen);
+    }
+    if (!chosen) chosen = choices[0];
     const effectiveModel = chosen.value;
     const efforts = chosen.efforts || [];
     const hasEfforts = efforts.length > 0;
@@ -1034,11 +1206,22 @@ function createModelPicker({
           detachPopoverNode(popover);
           syncModelMenuListeners();
           pendingModelFocus = { kind: 'trigger', key: menuKey };
-          if (nextValue !== effectiveModel) {
+          const shouldSaveModel =
+            nextValue !== effectiveModel || (nextValue === 'inherit' && currentModel !== 'inherit');
+          if (shouldSaveModel) {
+            const nextChoice = choices.find((c) => c.value === nextValue);
+            const nextEfforts = (nextChoice && nextChoice.efforts) || [];
+            const shouldResetEffort =
+              currentEffort !== 'inherit' &&
+              (nextValue === 'inherit' || !nextEfforts.includes(currentEffort));
             void saveModelDefault(targetId, isAsk ? 'askModel' : 'model', nextValue);
+            if (shouldResetEffort) {
+              void saveModelDefault(targetId, isAsk ? 'askEffort' : 'effort', 'inherit');
+            }
+            notifyMenuClosed();
           } else {
             bumpModelsRev();
-            renderModels();
+            if (!notifyMenuClosed()) renderModels();
           }
         }
       );
@@ -1128,6 +1311,7 @@ function createModelPicker({
   function renderInlineSlots(tr, animateOpen) {
     const discovered = (state.models && state.models.targets) || {};
     const defaults = (state.models && state.models.defaults) || {};
+    const mappings = (state.models && state.models.mappings) || {};
     for (const targetId of MODEL_ORDER) {
       const slot = activeSlots[targetId];
       if (!slot) continue;
@@ -1162,10 +1346,11 @@ function createModelPicker({
         continue;
       }
       const targetDefaults = defaults[targetId] || {};
+      const targetMappings = mappings[targetId] || null;
       const lines = el('div', 'braid-model-lines is-inline-grid');
       lines.append(
-        buildModelLine(tr, targetId, 'send', models, targetDefaults),
-        buildModelLine(tr, targetId, 'ask', models, targetDefaults)
+        buildModelLine(tr, targetId, 'send', models, targetDefaults, targetMappings),
+        buildModelLine(tr, targetId, 'ask', models, targetDefaults, targetMappings)
       );
       slot.appendChild(lines);
     }
@@ -1232,7 +1417,7 @@ function createModelPicker({
     const enabledSig = MODEL_ORDER.map((id) =>
       isTargetEnabled ? (isTargetEnabled(id) ? '1' : '0') : '1'
     ).join('');
-    const sig = `${state.lang}|${state.modelsExpanded}|${state.modelsLoading}|${state.modelsError}|${state.modelsNotice}|${state.modelsNoticeTone}|${state.openMenuKey || ''}|${state.modelsRenderRev}|${enabledSig}`;
+    const sig = `${state.lang}|${state.modelsExpanded}|${state.modelsLoading}|${Boolean(state.modelsRefreshing)}|${state.modelsError}|${state.modelsNotice}|${state.modelsNoticeTone}|${state.openMenuKey || ''}|${state.modelsRenderRev}|${enabledSig}`;
     if (!force && sig === lastModelsSig) return;
     lastModelsSig = sig;
 
@@ -1281,6 +1466,7 @@ function createModelPicker({
     }
     const discovered = (state.models && state.models.targets) || {};
     const defaults = (state.models && state.models.defaults) || {};
+    const mappings = (state.models && state.models.mappings) || {};
     let rendered = 0;
     for (const targetId of MODEL_ORDER) {
       if (isTargetEnabled && !isTargetEnabled(targetId)) continue;
@@ -1326,10 +1512,11 @@ function createModelPicker({
         modelBody.appendChild(row);
         continue;
       }
+      const targetMappings = mappings[targetId] || null;
       const lines = el('div', 'braid-model-lines');
       lines.append(
-        buildModelLine(tr, targetId, 'send', models, targetDefaults),
-        buildModelLine(tr, targetId, 'ask', models, targetDefaults)
+        buildModelLine(tr, targetId, 'send', models, targetDefaults, targetMappings),
+        buildModelLine(tr, targetId, 'ask', models, targetDefaults, targetMappings)
       );
       row.appendChild(lines);
       modelBody.appendChild(row);
@@ -1344,8 +1531,16 @@ function createModelPicker({
   }
 
   function ensureLoaded(refresh) {
-    if (!state.modelsLoading && (refresh || !state.models)) {
-      void loadModels(Boolean(refresh));
+    if (refresh) {
+      void loadModels(true);
+      return;
+    }
+    if (
+      !state.modelsLoading &&
+      !state.modelsRefreshing &&
+      (!state.models || !hasFetchedThisMount)
+    ) {
+      void loadModels(false);
     }
   }
 
@@ -1379,5 +1574,13 @@ function createModelPicker({
     syncModelMenuListeners();
   }
 
-  return { render: renderModels, ensureLoaded, setSlots, setSavedSlots, closeMenu, destroy };
+  return {
+    render: renderModels,
+    ensureLoaded,
+    setSlots,
+    setSavedSlots,
+    closeMenu,
+    hasOpenMenu: () => Boolean(state.openMenuKey),
+    destroy,
+  };
 }

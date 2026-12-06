@@ -123,6 +123,7 @@ function mountSettings(container, adapter, opts) {
     showConfigJson: false,
     usageLedger: null,
     usageLoading: false,
+    pendingRender: false,
   };
 
   const mpState = {
@@ -130,6 +131,7 @@ function mountSettings(container, adapter, opts) {
     lang: st.lang,
     models: null,
     modelsLoading: false,
+    modelsRefreshing: false,
     modelsError: '',
     modelsExpanded: true,
     modelsNotice: '',
@@ -140,6 +142,8 @@ function mountSettings(container, adapter, opts) {
     lastSavedSeq: 0,
   };
   let mpInstance = null;
+  let refModelsBtnRef = null;
+  let sessionSearchRef = null;
 
   const t = () => I18N[st.lang] || I18N.en;
 
@@ -160,6 +164,15 @@ function mountSettings(container, adapter, opts) {
         savedSlotMap,
         t,
         isTargetEnabled: (id) => st.enabledAgents[id] !== false,
+        onMenuClosed: () => {
+          if (!st.pendingRender || st.destroyed) return false;
+          st.pendingRender = false;
+          render();
+          return true;
+        },
+        onRefreshStateChange: (busy) => {
+          if (refModelsBtnRef) refModelsBtnRef.disabled = Boolean(busy);
+        },
       });
       void mpInstance.ensureLoaded(false);
     } else {
@@ -205,7 +218,13 @@ function mountSettings(container, adapter, opts) {
       /* ignore transient read error */
     } finally {
       st.loading = false;
-      if (!st.destroyed) render();
+      if (!st.destroyed) {
+        if (mpInstance && mpInstance.hasOpenMenu()) {
+          st.pendingRender = true;
+        } else {
+          render();
+        }
+      }
     }
     return res;
   }
@@ -273,10 +292,12 @@ function mountSettings(container, adapter, opts) {
     render();
   }
 
-  async function loadTrajectories() {
+  async function loadTrajectories(opts) {
     if (!adapter || !adapter.listTrajectories || st.trajectoriesLoading) return;
+    const silent = Boolean(opts && opts.silent && st.trajectories);
+    const refreshExpanded = Boolean(opts && opts.refreshExpanded);
     st.trajectoriesLoading = true;
-    render();
+    if (!silent) render();
     try {
       const res = await adapter.listTrajectories();
       if (!st.destroyed && res && res.ok) {
@@ -290,6 +311,11 @@ function mountSettings(container, adapter, opts) {
             st.expandedProjs.add(active.id);
             void loadTrajectoryJobs(active.id);
           }
+        } else if (refreshExpanded) {
+          const validIds = new Set(st.trajectories.map((x) => x.id));
+          for (const id of st.expandedProjs) {
+            if (validIds.has(id)) void loadTrajectoryJobs(id, { silent });
+          }
         }
       }
     } finally {
@@ -298,10 +324,11 @@ function mountSettings(container, adapter, opts) {
     }
   }
 
-  async function loadTrajectoryJobs(trajId) {
+  async function loadTrajectoryJobs(trajId, opts) {
     if (!adapter || !adapter.fetchTrajectoryJobs || st.trajLoading.has(trajId)) return;
+    const silent = Boolean(opts && opts.silent && st.trajJobs.has(trajId));
     st.trajLoading.add(trajId);
-    render();
+    if (!silent) render();
     try {
       const res = await adapter.fetchTrajectoryJobs(trajId);
       if (!st.destroyed && res && res.ok) {
@@ -452,9 +479,12 @@ function mountSettings(container, adapter, opts) {
     if (adapter && typeof adapter.listModels === 'function') {
       const refModelsBtn = el('button', 'braid-mini-btn', `↻ ${tr.setRefreshModelsBtn}`);
       refModelsBtn.type = 'button';
+      refModelsBtn.setAttribute('data-action', 'settings-refresh-models');
+      refModelsBtn.disabled = Boolean(mpState.modelsRefreshing || mpState.modelsLoading);
       refModelsBtn.addEventListener('click', () => {
         if (mpInstance) mpInstance.ensureLoaded(true);
       });
+      refModelsBtnRef = refModelsBtn;
       gRow.appendChild(refModelsBtn);
     }
     frag.appendChild(gRow);
@@ -639,7 +669,17 @@ function mountSettings(container, adapter, opts) {
       st.sessionSearch = (ev && ev.target && ev.target.value) || '';
       render();
     });
+    sessionSearchRef = searchInput;
     sumBar.appendChild(searchInput);
+    const refSessBtn = el('button', 'braid-mini-btn', `↻ ${tr.setSessionsRefreshBtn}`);
+    refSessBtn.type = 'button';
+    refSessBtn.setAttribute('data-action', 'settings-refresh-sessions');
+    refSessBtn.title = tr.setSessionsRefreshBtn;
+    refSessBtn.disabled = Boolean(st.trajectoriesLoading);
+    refSessBtn.addEventListener('click', () => {
+      void loadTrajectories({ refreshExpanded: true });
+    });
+    sumBar.appendChild(refSessBtn);
     frag.appendChild(sumBar);
 
     if (trajs.length === 0) {
@@ -1336,6 +1376,19 @@ function mountSettings(container, adapter, opts) {
 
   function render() {
     if (st.destroyed) return;
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const keepSearchFocus = Boolean(sessionSearchRef && activeEl === sessionSearchRef);
+    const prevSelStart =
+      keepSearchFocus && typeof sessionSearchRef.selectionStart === 'number'
+        ? sessionSearchRef.selectionStart
+        : null;
+    const prevSelEnd =
+      keepSearchFocus && typeof sessionSearchRef.selectionEnd === 'number'
+        ? sessionSearchRef.selectionEnd
+        : null;
+    sessionSearchRef = null;
+    refModelsBtnRef = null;
+
     const tr = t();
     root.textContent = '';
 
@@ -1385,8 +1438,16 @@ function mountSettings(container, adapter, opts) {
       btn.type = 'button';
       btn.setAttribute('data-settings-tab', def.id);
       btn.addEventListener('click', () => {
+        if (st.activeTab !== def.id && mpInstance && mpInstance.hasOpenMenu()) {
+          mpInstance.closeMenu();
+        }
         st.activeTab = def.id;
-        if (def.id === 'sessions' && !st.trajectories) void loadTrajectories();
+        if (def.id === 'sessions') {
+          void loadTrajectories({
+            silent: Boolean(st.trajectories),
+            refreshExpanded: Boolean(st.trajectories),
+          });
+        }
         if (
           def.id === 'runtime' &&
           !st.usageLedger &&
@@ -1417,10 +1478,26 @@ function mountSettings(container, adapter, opts) {
     else if (st.activeTab === 'sessions') body.appendChild(renderSessionsTab(tr));
     else body.appendChild(renderRuntimeTab(tr));
     root.appendChild(body);
+
+    if (keepSearchFocus && sessionSearchRef) {
+      focusSafe(sessionSearchRef);
+      if (
+        prevSelStart !== null &&
+        prevSelEnd !== null &&
+        typeof sessionSearchRef.setSelectionRange === 'function'
+      ) {
+        try {
+          sessionSearchRef.setSelectionRange(prevSelStart, prevSelEnd);
+        } catch {
+          /* ignore unsupported input types */
+        }
+      }
+    }
   }
 
   applyBraidAppearance(st.palette, st.themeMode, root);
   render();
+  if (st.activeTab === 'sessions') void loadTrajectories();
   void loadSettings(false).then((res) => {
     if (!st.destroyed && !(res && res.targets)) void loadSettings(true);
   });
@@ -1430,13 +1507,22 @@ function mountSettings(container, adapter, opts) {
       void loadSettings(true);
     },
     setTab(tabId) {
-      st.activeTab =
+      const nextTab =
         tabId === 'models'
           ? 'agents'
           : tabId === 'security' || tabId === 'general'
             ? 'runtime'
             : tabId;
-      if (st.activeTab === 'sessions' && !st.trajectories) void loadTrajectories();
+      if (st.activeTab !== nextTab && mpInstance && mpInstance.hasOpenMenu()) {
+        mpInstance.closeMenu();
+      }
+      st.activeTab = nextTab;
+      if (st.activeTab === 'sessions') {
+        void loadTrajectories({
+          silent: Boolean(st.trajectories),
+          refreshExpanded: Boolean(st.trajectories),
+        });
+      }
       render();
     },
     destroy() {

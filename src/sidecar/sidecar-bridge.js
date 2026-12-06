@@ -329,42 +329,70 @@
         if (typeof window.EventSource !== 'function' || typeof onChange !== 'function') {
           return () => {};
         }
-        const q = new URLSearchParams();
-        if (currentWorkspace) q.set('workspace', currentWorkspace);
-        if (token) q.set('token', token);
         let es = null;
-        try {
-          es = new window.EventSource(`/api/events?${q.toString()}`);
-          es.addEventListener('ready', () => {
-            if (typeof onStatus === 'function') onStatus(true);
-          });
-          es.addEventListener('open', () => {
-            if (typeof onStatus === 'function') onStatus(true);
-          });
-          es.addEventListener('error', () => {
-            if (typeof onStatus === 'function') onStatus(false);
-          });
-          es.addEventListener('board_changed', (ev) => {
-            let payload = null;
-            try {
-              payload = ev && ev.data ? JSON.parse(ev.data) : null;
-            } catch {}
-            onChange(payload);
-          });
-        } catch {
-          return () => {};
-        }
-        return () => {
+        let closed = false;
+        let connectedWorkspace = null;
+
+        const closeEs = () => {
+          if (!es) return;
           if (typeof onStatus === 'function') onStatus(false);
           try {
-            if (es) es.close();
+            es.close();
           } catch {}
+          es = null;
+        };
+
+        const connectEs = () => {
+          closeEs();
+          if (closed) return;
+          connectedWorkspace = currentWorkspace;
+          const q = new URLSearchParams();
+          if (currentWorkspace) q.set('workspace', currentWorkspace);
+          if (token) q.set('token', token);
+          try {
+            es = new window.EventSource(`/api/events?${q.toString()}`);
+            es.addEventListener('ready', () => {
+              if (typeof onStatus === 'function') onStatus(true);
+            });
+            es.addEventListener('open', () => {
+              if (typeof onStatus === 'function') onStatus(true);
+            });
+            es.addEventListener('error', () => {
+              if (typeof onStatus === 'function') onStatus(false);
+            });
+            es.addEventListener('board_changed', (ev) => {
+              let payload = null;
+              try {
+                payload = ev && ev.data ? JSON.parse(ev.data) : null;
+              } catch {}
+              onChange(payload);
+            });
+          } catch {
+            closeEs();
+          }
+        };
+
+        const onWorkspacePatch = () => {
+          if (closed || currentWorkspace === connectedWorkspace) return;
+          connectEs();
+        };
+        listeners.add(onWorkspacePatch);
+        connectEs();
+
+        return () => {
+          closed = true;
+          listeners.delete(onWorkspacePatch);
+          const hadEs = Boolean(es);
+          closeEs();
+          if (!hadEs && typeof onStatus === 'function') onStatus(false);
         };
       },
-      listModels({ refresh } = {}) {
+      listModels({ refresh, target, fast } = {}) {
         const q = new URLSearchParams();
         if (currentWorkspace) q.set('workspace', currentWorkspace);
         if (refresh) q.set('refresh', '1');
+        if (target) q.set('target', target);
+        if (fast) q.set('fast', '1');
         return fetchJson(`/api/models?${q.toString()}`, { headers: buildHeaders() });
       },
       saveConfig({ target, key, value }) {
