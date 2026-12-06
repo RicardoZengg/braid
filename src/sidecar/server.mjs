@@ -364,7 +364,9 @@ export function startSidecarServer({
       ? String(token || '')
       : String(process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '');
   const enforceReadAuth = Boolean(strictReadAuth) || process.env.BRAID_UI_STRICT_READ_AUTH === '1';
-  const sseHub = createSidecarSseHub();
+  // Keep active SSE streams well below Chromium's 6-connection HTTP/1.1 per-origin limit
+  // so long-lived streams can never starve API fetches behind a local reverse proxy.
+  const sseHub = createSidecarSseHub({ maxClients: 2, evictOldest: true });
 
   const server = createServer(async (req, res) => {
     try {
@@ -386,8 +388,10 @@ export function startSidecarServer({
           trajectoryId: trajParam,
           fallback: workspaceFallback,
         });
+        const clientId = String(url.searchParams.get('clientId') || '').trim() || null;
         sseHub.handleRequest(req, res, {
           workspace: resolved.ok ? resolved.workspace : workspaceFallback,
+          clientId,
         });
         return;
       }

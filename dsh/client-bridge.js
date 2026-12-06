@@ -1,4 +1,4 @@
-/* global window, document, fetch */
+/* global window, document, fetch, setTimeout, clearTimeout */
 window.__ModuleLoader__.load({
   id: 'braid-dsh',
   factory: (require) => {
@@ -336,9 +336,19 @@ window.__ModuleLoader__.load({
           localEventListeners.add(onChange);
           let es = null;
           let closed = false;
+          let disabled = false;
           let errorStreak = 0;
+          let readyTimer = null;
+          const clientId = `dsh-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+          const clearReadyTimer = () => {
+            if (!readyTimer) return;
+            clearTimeout(readyTimer);
+            readyTimer = null;
+          };
 
           const closeEs = () => {
+            clearReadyTimer();
             if (typeof onStatus === 'function') onStatus(false);
             if (!es) return;
             try {
@@ -351,6 +361,8 @@ window.__ModuleLoader__.load({
             closeEs();
             if (
               closed ||
+              disabled ||
+              (typeof document !== 'undefined' && document.hidden === true) ||
               typeof window === 'undefined' ||
               typeof window.EventSource !== 'function'
             ) {
@@ -361,28 +373,39 @@ window.__ModuleLoader__.load({
             const q = new window.URLSearchParams();
             if (sid) q.set('sessionId', sid);
             else if (allowFallbackLatest) q.set('fallbackLatest', '1');
+            q.set('clientId', clientId);
             try {
-              es = new window.EventSource(`api/braid/events?${q.toString()}`);
-              es.addEventListener('ready', () => {
+              const nextEs = new window.EventSource(`api/braid/events?${q.toString()}`);
+              es = nextEs;
+              const markReady = () => {
+                if (es !== nextEs) return;
+                clearReadyTimer();
                 errorStreak = 0;
                 if (typeof onStatus === 'function') onStatus(true);
-              });
-              es.addEventListener('open', () => {
-                errorStreak = 0;
-                if (typeof onStatus === 'function') onStatus(true);
-              });
-              es.addEventListener('board_changed', (ev) => {
+              };
+              readyTimer = setTimeout(() => {
+                if (es !== nextEs) return;
+                disabled = true;
+                closeEs();
+              }, 4000);
+              nextEs.addEventListener('ready', markReady);
+              nextEs.addEventListener('board_changed', (ev) => {
+                markReady();
                 let data = null;
                 try {
                   data = ev && ev.data ? JSON.parse(ev.data) : null;
                 } catch {}
                 onChange(data);
               });
-              es.addEventListener('error', () => {
+              nextEs.addEventListener('error', () => {
+                if (es !== nextEs) return;
                 errorStreak += 1;
                 if (typeof onStatus === 'function') onStatus(false);
                 // Degrade cleanly to visibility-gated polling if host proxy doesn't stream SSE.
-                if (errorStreak >= 3) closeEs();
+                if (errorStreak >= 2) {
+                  disabled = true;
+                  closeEs();
+                }
               });
             } catch {
               closeEs();
@@ -390,16 +413,43 @@ window.__ModuleLoader__.load({
           };
 
           const onSessionPatch = () => {
+            if (closed || disabled) return;
             errorStreak = 0;
             connectEs();
           };
+          const onVisibilityChange = () => {
+            if (closed || disabled) return;
+            if (typeof document !== 'undefined' && document.hidden === true) closeEs();
+            else if (!es) connectEs();
+          };
+          const onPageUnload = () => {
+            closed = true;
+            closeEs();
+          };
           if (listenersRef && listenersRef.current) listenersRef.current.add(onSessionPatch);
+          if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            document.addEventListener('visibilitychange', onVisibilityChange);
+          }
+          if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('pagehide', onPageUnload);
+            window.addEventListener('beforeunload', onPageUnload);
+          }
           connectEs();
 
           return () => {
             closed = true;
             localEventListeners.delete(onChange);
             if (listenersRef && listenersRef.current) listenersRef.current.delete(onSessionPatch);
+            if (
+              typeof document !== 'undefined' &&
+              typeof document.removeEventListener === 'function'
+            ) {
+              document.removeEventListener('visibilitychange', onVisibilityChange);
+            }
+            if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+              window.removeEventListener('pagehide', onPageUnload);
+              window.removeEventListener('beforeunload', onPageUnload);
+            }
             closeEs();
           };
         },

@@ -208,3 +208,36 @@ test('sidecar SSE releaseDirWatcher closes dir and jobs handles immediately', as
     }
   });
 });
+
+test('sidecar SSE evicts duplicate clientId and oldest client to avoid pool deadlock', async () => {
+  await withTempWorkspaces(1, async ({ repos: [repo] }) => {
+    const hub = createSidecarSseHub({ maxClients: 2, evictOldest: true, heartbeatMs: 60_000 });
+    const a1 = createFakeSseClient();
+    const a2 = createFakeSseClient();
+    const b1 = createFakeSseClient();
+    const c1 = createFakeSseClient();
+    try {
+      hub.handleRequest(a1.req, a1.res, { workspace: repo, clientId: 'tab-a' });
+      assert.equal(hub.clientCount(), 1);
+      assert.equal(a1.res.writableEnded, false);
+
+      // Reconnecting with the same clientId immediately ends the prior stream.
+      hub.handleRequest(a2.req, a2.res, { workspace: repo, clientId: 'tab-a' });
+      assert.equal(a1.res.writableEnded, true);
+      assert.equal(a2.res.writableEnded, false);
+      assert.equal(hub.clientCount(), 1);
+
+      hub.handleRequest(b1.req, b1.res, { workspace: repo, clientId: 'tab-b' });
+      assert.equal(hub.clientCount(), 2);
+
+      // Exceeding maxClients with evictOldest closes the oldest stream instead of leaking sockets.
+      hub.handleRequest(c1.req, c1.res, { workspace: repo, clientId: 'tab-c' });
+      assert.equal(a2.res.writableEnded, true);
+      assert.equal(b1.res.writableEnded, false);
+      assert.equal(c1.res.writableEnded, false);
+      assert.equal(hub.clientCount(), 2);
+    } finally {
+      hub.close();
+    }
+  });
+});

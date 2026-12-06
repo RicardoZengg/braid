@@ -200,8 +200,9 @@ function createDirWatcherRegistry({ debounceMs, isClosed, broadcastToDir, refres
   };
 }
 
-function createNodeSseClient(res, workspace, dirKeys) {
+function createNodeSseClient(res, workspace, dirKeys, clientId = null) {
   return {
+    clientId,
     workspace,
     dirKeys,
     heartbeat: null,
@@ -222,12 +223,13 @@ function createNodeSseClient(res, workspace, dirKeys) {
   };
 }
 
-function createWebSseClient({ workspace, dirKeys, signal, attach, remove }) {
+function createWebSseClient({ workspace, dirKeys, clientId = null, signal, attach, remove }) {
   const encoder = new TextEncoder();
   let client = null;
   const stream = new ReadableStream({
     start(controller) {
       client = {
+        clientId,
         workspace,
         dirKeys,
         heartbeat: null,
@@ -256,8 +258,22 @@ function createWebSseClient({ workspace, dirKeys, signal, attach, remove }) {
   return new Response(stream, { status: 200, headers: SSE_HEADERS });
 }
 
+function evictMatchingOrOldest(clients, maxClients, evictOldest, clientId, removeClient) {
+  if (clientId) {
+    for (const existing of [...clients]) {
+      if (existing.clientId === clientId) removeClient(existing);
+    }
+  }
+  while (evictOldest && clients.size >= maxClients) {
+    const oldest = clients.values().next().value;
+    if (!oldest) break;
+    removeClient(oldest);
+  }
+}
+
 export function createSidecarSseHub({
   maxClients = DEFAULT_MAX_CLIENTS,
+  evictOldest = false,
   heartbeatMs = DEFAULT_HEARTBEAT_MS,
   debounceMs = DEFAULT_DEBOUNCE_MS,
 } = {}) {
@@ -312,23 +328,32 @@ export function createSidecarSseHub({
     client.heartbeat.unref?.();
   }
 
-  function handleRequest(req, res, { workspace } = {}) {
+  function handleRequest(req, res, { workspace, clientId = null } = {}) {
     if (closed) return writeSseError(res, 'Sidecar SSE hub is closed.');
+    const cid = typeof clientId === 'string' && clientId.trim() ? clientId.trim() : null;
+    evictMatchingOrOldest(clients, maxClients, evictOldest, cid, removeClient);
     if (clients.size >= maxClients) return writeSseError(res, 'Too many SSE subscribers.');
     const dirKeys = new Set(resolveFamilyDirKeys(workspace));
+    req.socket?.setNoDelay?.(true);
     res.writeHead(200, { ...SSE_HEADERS, Connection: 'keep-alive' });
-    const client = createNodeSseClient(res, workspace, dirKeys);
+    res.flushHeaders?.();
+    const client = createNodeSseClient(res, workspace, dirKeys, cid);
     attachClient(client);
-    req.on('close', () => removeClient(client));
-    res.on('error', () => removeClient(client));
+    const cleanup = () => removeClient(client);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
   }
 
-  function createWebStreamResponse({ workspace, signal } = {}) {
+  function createWebStreamResponse({ workspace, clientId = null, signal } = {}) {
     if (closed) return webSseError('Sidecar SSE hub is closed.');
+    const cid = typeof clientId === 'string' && clientId.trim() ? clientId.trim() : null;
+    evictMatchingOrOldest(clients, maxClients, evictOldest, cid, removeClient);
     if (clients.size >= maxClients) return webSseError('Too many SSE subscribers.');
     return createWebSseClient({
       workspace,
       dirKeys: new Set(resolveFamilyDirKeys(workspace)),
+      clientId: cid,
       signal,
       attach: attachClient,
       remove: removeClient,

@@ -374,13 +374,14 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
 // Same session-isolation rules as `/api/braid/ctl`: never stream another session's workspace.
 async function handleBraidEventsFetch(connCtx, sseHub, req) {
   const url = new URL(req.url || '/api/braid/events', 'http://127.0.0.1');
+  const clientId = String(url.searchParams.get('clientId') || '').trim() || null;
   const trajectoryId = String(url.searchParams.get('trajectoryId') || '').trim();
   if (trajectoryId) {
     const trajCwd = resolveTrajectoryWorkspaceById(trajectoryId);
     if (!trajCwd) {
       return ctlHttpJson({ ok: false, error: 'Unknown or invalid trajectoryId.' }, 404);
     }
-    return sseHub.createWebStreamResponse({ workspace: trajCwd, signal: req.signal });
+    return sseHub.createWebStreamResponse({ workspace: trajCwd, clientId, signal: req.signal });
   }
   const sessionId = String(url.searchParams.get('sessionId') || '').trim();
   if (sessionId) {
@@ -388,7 +389,7 @@ async function handleBraidEventsFetch(connCtx, sseHub, req) {
     if (!cwd) {
       return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
     }
-    return sseHub.createWebStreamResponse({ workspace: cwd, signal: req.signal });
+    return sseHub.createWebStreamResponse({ workspace: cwd, clientId, signal: req.signal });
   }
   const fallbackLatest = url.searchParams.get('fallbackLatest');
   if (fallbackLatest !== '1' && fallbackLatest !== 'true') {
@@ -398,13 +399,13 @@ async function handleBraidEventsFetch(connCtx, sseHub, req) {
   if (!fallbackCwd) {
     return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
   }
-  return sseHub.createWebStreamResponse({ workspace: fallbackCwd, signal: req.signal });
+  return sseHub.createWebStreamResponse({ workspace: fallbackCwd, clientId, signal: req.signal });
 }
 
 function registerBraidCtlApi(connCtx) {
   const fetchApi = connCtx.connection?.fetch;
   if (typeof fetchApi?.register !== 'function') return;
-  const sseHub = createSidecarSseHub();
+  const sseHub = createSidecarSseHub({ maxClients: 2, evictOldest: true });
   connCtx.effect(() => {
     const disposeCtl = fetchApi.register({
       path: '/api/braid/ctl',

@@ -1,4 +1,4 @@
-/* global window, document, fetch, URLSearchParams */
+/* global window, document, fetch, URLSearchParams, AbortSignal, setTimeout, clearTimeout */
 (function () {
   const params = new URLSearchParams(window.location.search);
   const token = params.get('token') || '';
@@ -106,8 +106,20 @@
     return headers;
   }
 
+  const FETCH_TIMEOUT_MS = 15_000;
+  const SSE_READY_TIMEOUT_MS = 4_000;
+  const sseClientId = `agy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
   async function fetchJson(url, options) {
-    const res = await fetch(url, options);
+    const reqOpts = Object.assign({}, options || {});
+    if (
+      !reqOpts.signal &&
+      typeof AbortSignal !== 'undefined' &&
+      typeof AbortSignal.timeout === 'function'
+    ) {
+      reqOpts.signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+    }
+    const res = await fetch(url, reqOpts);
     let data;
     try {
       data = await res.json();
@@ -331,9 +343,19 @@
         }
         let es = null;
         let closed = false;
+        let disabled = false;
+        let errorStreak = 0;
+        let readyTimer = null;
         let connectedWorkspace = null;
 
+        const clearReadyTimer = () => {
+          if (!readyTimer) return;
+          clearTimeout(readyTimer);
+          readyTimer = null;
+        };
+
         const closeEs = () => {
+          clearReadyTimer();
           if (!es) return;
           if (typeof onStatus === 'function') onStatus(false);
           try {
@@ -344,28 +366,46 @@
 
         const connectEs = () => {
           closeEs();
-          if (closed) return;
+          if (closed || disabled) return;
+          if (typeof document !== 'undefined' && document.hidden === true) return;
           connectedWorkspace = currentWorkspace;
           const q = new URLSearchParams();
           if (currentWorkspace) q.set('workspace', currentWorkspace);
           if (token) q.set('token', token);
+          q.set('clientId', sseClientId);
           try {
-            es = new window.EventSource(`/api/events?${q.toString()}`);
-            es.addEventListener('ready', () => {
+            const nextEs = new window.EventSource(`/api/events?${q.toString()}`);
+            es = nextEs;
+            const markReady = () => {
+              if (es !== nextEs) return;
+              clearReadyTimer();
+              errorStreak = 0;
               if (typeof onStatus === 'function') onStatus(true);
-            });
-            es.addEventListener('open', () => {
-              if (typeof onStatus === 'function') onStatus(true);
-            });
-            es.addEventListener('error', () => {
-              if (typeof onStatus === 'function') onStatus(false);
-            });
-            es.addEventListener('board_changed', (ev) => {
+            };
+            // If the host sidecar:// proxy buffers SSE streams instead of streaming, abort within
+            // 4s so the socket is freed and Chromium's 6-connection HTTP/1.1 pool never deadlocks.
+            readyTimer = setTimeout(() => {
+              if (es !== nextEs) return;
+              disabled = true;
+              closeEs();
+            }, SSE_READY_TIMEOUT_MS);
+            nextEs.addEventListener('ready', markReady);
+            nextEs.addEventListener('board_changed', (ev) => {
+              markReady();
               let payload = null;
               try {
                 payload = ev && ev.data ? JSON.parse(ev.data) : null;
               } catch {}
               onChange(payload);
+            });
+            nextEs.addEventListener('error', () => {
+              if (es !== nextEs) return;
+              errorStreak += 1;
+              if (typeof onStatus === 'function') onStatus(false);
+              if (errorStreak >= 2) {
+                disabled = true;
+                closeEs();
+              }
             });
           } catch {
             closeEs();
@@ -373,15 +413,41 @@
         };
 
         const onWorkspacePatch = () => {
-          if (closed || currentWorkspace === connectedWorkspace) return;
+          if (closed || disabled || currentWorkspace === connectedWorkspace) return;
           connectEs();
         };
+        const onVisibilityChange = () => {
+          if (closed || disabled) return;
+          if (typeof document !== 'undefined' && document.hidden === true) closeEs();
+          else if (!es) connectEs();
+        };
+        const onPageUnload = () => {
+          closed = true;
+          closeEs();
+        };
         listeners.add(onWorkspacePatch);
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisibilityChange);
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('pagehide', onPageUnload);
+          window.addEventListener('beforeunload', onPageUnload);
+        }
         connectEs();
 
         return () => {
           closed = true;
           listeners.delete(onWorkspacePatch);
+          if (
+            typeof document !== 'undefined' &&
+            typeof document.removeEventListener === 'function'
+          ) {
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+          }
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('pagehide', onPageUnload);
+            window.removeEventListener('beforeunload', onPageUnload);
+          }
           const hadEs = Boolean(es);
           closeEs();
           if (!hadEs && typeof onStatus === 'function') onStatus(false);
