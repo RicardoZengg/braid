@@ -1,7 +1,13 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { braidHomeDir, globalConfigFilePath, realpathNative } from './config.mjs';
+import {
+  braidHomeDir,
+  globalConfigFilePath,
+  loadEffectiveConfig,
+  realpathNative,
+} from './config.mjs';
+import { detectDshConfigDrift } from './dsh-config-drift.mjs';
 import { checkAllInstalledContracts } from './contract-check.mjs';
 import { gitBranch, sh } from './envelope.mjs';
 import { gitHeadSha, readGitDiff } from './flow/git-delta.mjs';
@@ -474,12 +480,14 @@ export function readJobWorkspaceDiff(workspaceInput, jobId) {
 export function runEnvironmentDoctor() {
   const targets = discoverAllTargets();
   const { allOk, contracts } = checkAllInstalledContracts(targets);
+  const loaded = loadEffectiveConfig({ workspaceRoot: repoRoot() });
   return {
     ok: true,
     all_contracts_ok: allOk,
     checked_at: new Date().toISOString(),
     targets,
     contracts,
+    dsh_config_drift: detectDshConfigDrift({ braidConfig: loaded.config }),
   };
 }
 

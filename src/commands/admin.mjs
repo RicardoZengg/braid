@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { checkAllInstalledContracts } from '../contract-check.mjs';
-import { inspectLocalHygiene } from '../doctor-hygiene.mjs';
+import { applyDoctorFixes, inspectLocalHygiene } from '../doctor-hygiene.mjs';
+import { detectDshConfigDrift, formatDshConfigDriftLines } from '../dsh-config-drift.mjs';
 import { getDriver, listActiveTargetIds } from '../drivers/index.mjs';
 import { INSTALLABLE_HOSTS, runInstall, runUninstall } from '../installer.mjs';
 import { excerpt } from '../observation.mjs';
@@ -134,6 +135,18 @@ function printStaleOverridesWarning(staleOverrides) {
   );
 }
 
+function printDoctorFixes(report) {
+  const verb = report.dry_run ? '[dry-run] Would fix' : 'Fixed';
+  const field = report.dry_run ? 'matched' : 'removed';
+  const entries = report.dry_run ? 'matched_entries' : 'removed_entries';
+  process.stdout.write(
+    `\n${verb} ${report.empty_trajectories[field].length} empty trajectories, ` +
+      `${report.stale_locks[field].length} stale locks, ` +
+      `${report.dead_repo_indexes[entries]} dead repo-index entries.\n`
+  );
+  for (const line of report.manual_guidance) process.stdout.write(`  ${line}\n`);
+}
+
 export async function cmdDoctor(opts) {
   const discovered = discoverAllTargets();
   const { config, overrides } = loadEffectiveConfig({
@@ -141,10 +154,16 @@ export async function cmdDoctor(opts) {
     explicitConfigPath: opts.config,
   });
   const staleOverrides = detectStaleConfigOverrides(overrides);
+  const dshDrift = detectDshConfigDrift({ braidConfig: config });
+  const fix = Boolean(opts.fix);
+  const fixReport = fix ? applyDoctorFixes(repoRoot(), { dryRun: Boolean(opts.dryRun) }) : null;
   const contractCheck = opts.check ? checkAllInstalledContracts(discovered) : null;
   if (contractCheck && !contractCheck.allOk) process.exitCode = 1;
 
-  const updateInfo = await checkForUpdate({ offline: Boolean(opts.offline), config });
+  const updateInfo = await checkForUpdate({
+    offline: Boolean(opts.offline || (opts.fix && opts.dryRun)),
+    config,
+  });
   const hygiene = inspectLocalHygiene(repoRoot());
   const pings = {};
   if (opts.ping) {
@@ -161,6 +180,8 @@ export async function cmdDoctor(opts) {
       update: updateInfo,
       hygiene,
       stale_overrides: staleOverrides,
+      dsh_config_drift: dshDrift,
+      ...(fixReport ? { fixes: fixReport } : {}),
       ...(contractCheck
         ? { contracts_ok: contractCheck.allOk, contracts: contractCheck.contracts }
         : {}),
@@ -183,6 +204,8 @@ export async function cmdDoctor(opts) {
       `lock=${hygiene.state_lock.stale ? 'STALE' : 'ok'} storage=${kb}KB\n`
   );
   printStaleOverridesWarning(staleOverrides);
+  if (!dshDrift.ok) process.stdout.write(`\n${formatDshConfigDriftLines(dshDrift).join('\n')}\n`);
+  if (fixReport) printDoctorFixes(fixReport);
 }
 
 function resolveInitConfigPath(opts, root) {

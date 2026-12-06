@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { die, durationToMs } from './cli-args.mjs';
+import { braidHomeDir, workspaceTrajectoryDir } from './config.mjs';
 import {
   collectActiveFlowIds,
   isJobProtectedFromPrune,
@@ -10,9 +12,17 @@ import {
   repoRoot,
   unlinkJobArtifacts,
   updateState,
-  workspaceStateDir,
 } from './job-store.mjs';
-import { deleteTrajectoryById, pruneEmptyTrajectories } from './trajectory-manage.mjs';
+import {
+  deleteTrajectoryById,
+  inspectTrajectorySummaryMeta,
+  pruneEmptyTrajectories,
+  readTrajectoryStateStrict,
+  resolveSafeTrajectoryDir,
+  trajectoriesRootDir,
+} from './trajectory-manage.mjs';
+import { clearRepoFamilyCaches } from './repo-family.mjs';
+import { replaceFile } from './state-lock.mjs';
 import { listManagedWorktrees } from './worktree.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -40,8 +50,11 @@ function inspectStaleStateLock(stateDir) {
   const lockDir = path.join(stateDir, 'state.lock');
   if (!fs.existsSync(lockDir)) return { present: false, stale: false, owner_pid: null };
   try {
+    if (fs.lstatSync(lockDir).isSymbolicLink()) {
+      return { present: true, stale: false, owner_pid: null };
+    }
     const entries = fs.readdirSync(lockDir);
-    const match = entries.length === 1 ? /^owner-(\d+)-/u.exec(entries[0]) : null;
+    const match = entries.length === 1 ? /^owner-(\d+)-[a-f0-9-]+$/u.exec(entries[0]) : null;
     const ownerPid = match ? Number(match[1]) : null;
     const stale = ownerPid !== null && ownerPid > 1 && !pidAlive(ownerPid);
     return { present: true, stale, owner_pid: ownerPid };
@@ -52,8 +65,10 @@ function inspectStaleStateLock(stateDir) {
 
 export function inspectLocalHygiene(workspaceRoot = process.cwd()) {
   const root = repoRoot(workspaceRoot);
-  const stateDir = workspaceStateDir(root);
-  const state = loadState(root);
+  const stateDir = workspaceTrajectoryDir(root);
+  const stateResult = readTrajectoryStateStrict(stateDir);
+  if (!stateResult.ok && stateResult.code !== 'no_state') throw new Error(stateResult.error);
+  const state = stateResult.state || {};
   const jobs = Array.isArray(state.jobs) ? state.jobs : [];
   let running = 0;
   let crashed = 0;
@@ -81,6 +96,157 @@ export function inspectLocalHygiene(workspaceRoot = process.cwd()) {
     state_lock: lock,
     managed_worktrees: wtSummary,
   };
+}
+
+export function inspectDeadRepoIndexes() {
+  const dir = path.join(braidHomeDir(), 'repo-index');
+  if (!fs.existsSync(dir)) return [];
+  const indexes = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const file = path.join(dir, entry.name);
+    try {
+      const raw = fs.readFileSync(file, 'utf8');
+      const data = JSON.parse(raw);
+      if (!Array.isArray(data?.trajectories)) continue;
+      const alive = data.trajectories.filter(
+        (item) => item?.trajectory_dir && fs.existsSync(item.trajectory_dir)
+      );
+      const dead = data.trajectories.length - alive.length;
+      if (dead) indexes.push({ path: file, raw, data, alive, dead });
+    } catch {}
+  }
+  return indexes;
+}
+
+function fixDeadRepoIndexes(dryRun) {
+  const report = { matched_entries: 0, removed_entries: 0, removed_files: [], updated_files: [] };
+  for (const index of inspectDeadRepoIndexes()) {
+    report.matched_entries += index.dead;
+    if (dryRun) continue;
+    // 保留扫描后被其他进程更新的索引。
+    if (fs.readFileSync(index.path, 'utf8') !== index.raw) continue;
+    if (index.alive.length === 0) {
+      fs.unlinkSync(index.path);
+      report.removed_files.push(index.path);
+    } else {
+      const tmp = `${index.path}.tmp-${randomUUID()}`;
+      try {
+        fs.writeFileSync(
+          tmp,
+          JSON.stringify({ ...index.data, trajectories: index.alive }, null, 2) + '\n',
+          { flag: 'wx' }
+        );
+        replaceFile(tmp, index.path);
+      } finally {
+        fs.rmSync(tmp, { force: true });
+      }
+      report.updated_files.push(index.path);
+    }
+    report.removed_entries += index.dead;
+  }
+  if (report.removed_entries) clearRepoFamilyCaches();
+  return report;
+}
+
+function fixCurrentStateLock(root, dryRun) {
+  const report = { matched: [], removed: [] };
+  const dir = workspaceTrajectoryDir(root);
+  const safe = resolveSafeTrajectoryDir(path.basename(dir));
+  if (!safe.ok) return report;
+  const lock = inspectStaleStateLock(safe.trajDir);
+  if (!lock.present || !lock.stale || !(lock.owner_pid > 1) || pidAlive(lock.owner_pid)) {
+    return report;
+  }
+  const lockPath = path.join(safe.trajDir, 'state.lock');
+  const owners = fs.readdirSync(lockPath);
+  const [owner] = owners;
+  if (owners.length !== 1 || !owner.startsWith(`owner-${lock.owner_pid}-`)) return report;
+  if (!fs.lstatSync(path.join(lockPath, owner)).isFile()) return report;
+  report.matched.push({ path: lockPath, owner_pid: lock.owner_pid });
+  if (!dryRun) {
+    fs.unlinkSync(path.join(lockPath, owner));
+    fs.rmdirSync(lockPath);
+    report.removed.push(lockPath);
+  }
+  return report;
+}
+
+function inspectDoctorTrajectory(id, root) {
+  const safe = resolveSafeTrajectoryDir(id);
+  if (!safe.ok) return { reason: safe.code, error: safe.error };
+  // 聚合 prune 会获取锁并回收旧锁；doctor 预览必须保持只读。
+  if (fs.existsSync(path.join(safe.trajDir, 'state.lock'))) {
+    return { reason: 'state_locked', error: 'Trajectory has a state.lock; skipped.' };
+  }
+  const state = readTrajectoryStateStrict(safe.trajDir);
+  const meta = inspectTrajectorySummaryMeta(safe.trajDir, state, root);
+  const reason = !meta.can_delete
+    ? meta.delete_block_reason
+    : meta.has_config
+      ? 'has_config'
+      : meta.extra_files.length
+        ? 'has_extra_files'
+        : null;
+  return { ...meta, reason };
+}
+
+function fixEmptyTrajectories(root, dryRun) {
+  const report = { matched: [], removed: [], skipped: [] };
+  const dir = trajectoriesRootDir();
+  if (!fs.existsSync(dir)) return report;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    const id = entry.name;
+    const check = inspectDoctorTrajectory(id, root);
+    if (check.reason) {
+      report.skipped.push({ id, ...check });
+      continue;
+    }
+    report.matched.push({ id, workspace_root: check.workspace_root });
+    if (dryRun) continue;
+    const result = deleteTrajectoryById(id, { activeWorkspace: root, includeExtras: false });
+    if (result.ok && result.deleted) report.removed.push(id);
+    else
+      report.skipped.push({
+        id,
+        reason: result.reason_code || 'delete_failed',
+        error: result.error,
+      });
+  }
+  return report;
+}
+
+export function applyDoctorFixes(workspaceRoot = process.cwd(), { dryRun = false } = {}) {
+  const root = repoRoot(workspaceRoot);
+  const deadRepoIndexes = fixDeadRepoIndexes(Boolean(dryRun));
+  const emptyTrajectories = fixEmptyTrajectories(root, Boolean(dryRun));
+  const staleLocks = fixCurrentStateLock(root, Boolean(dryRun));
+  return {
+    ok: true,
+    dry_run: Boolean(dryRun),
+    workspace: root,
+    empty_trajectories: emptyTrajectories,
+    stale_locks: staleLocks,
+    dead_repo_indexes: deadRepoIndexes,
+    total_fixable:
+      emptyTrajectories.matched.length +
+      staleLocks.matched.length +
+      deadRepoIndexes.matched_entries,
+    total_applied:
+      emptyTrajectories.removed.length +
+      staleLocks.removed.length +
+      deadRepoIndexes.removed_entries,
+    manual_guidance: [
+      'Managed worktrees (including dirty worktrees) require manual review and removal.',
+      'Trajectory config.json and unknown extra files are preserved; review skipped records.',
+      'Stale global model overrides require manual config changes; doctor never rewrites them.',
+    ],
+  };
+}
+
+export function planDoctorFixes(workspaceRoot = process.cwd()) {
+  return applyDoctorFixes(workspaceRoot, { dryRun: true });
 }
 
 export function pruneExpiredJobs(
