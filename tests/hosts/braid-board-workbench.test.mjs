@@ -48,8 +48,84 @@ function buildWorkbenchJobs() {
   ];
 }
 
+function buildFixtureTrajectories(deletedTrajectories) {
+  const list = [
+    {
+      id: 'traj-1',
+      workspace_root: '/repo/braid',
+      workspace_exists: true,
+      is_active: true,
+      can_delete: false,
+      delete_block_reason: 'active_workspace',
+      total: 3,
+      bytes: 2048,
+    },
+  ];
+  if (!deletedTrajectories.includes('traj-ghost-empty')) {
+    list.push({
+      id: 'traj-ghost-empty',
+      workspace_root: '/repo/cospan',
+      workspace_exists: false,
+      is_active: false,
+      can_delete: true,
+      delete_block_reason: null,
+      total: 0,
+      bytes: 413,
+    });
+  }
+  return list;
+}
+
+function buildFixtureDetail(jobs, id) {
+  return {
+    ok: true,
+    job_id: id,
+    job: jobs.find((x) => x.id === id) || jobs[0],
+    prompt: 'Inspect the repository carefully',
+    has_envelope: false,
+    envelope: '',
+    workspace_delta: ['M  src/demo.mjs'],
+    flow_trace: {
+      flow_name: 'review',
+      total_ms: 12000,
+      steps: [
+        {
+          stage: 'plan',
+          target: 'agy',
+          model: 'gemini-4-carbon',
+          status: 'done',
+          offset_ms: 0,
+          duration_ms: 5000,
+          job_id: 'agy-p2-1',
+        },
+      ],
+    },
+    diagnostics: { recovery: { hint: 'Retry or switch target' } },
+    progress: {
+      activities: [
+        { tool: 'read_file', detail: 'a.mjs' },
+        { tool: 'grep_search', detail: 'foo' },
+        { tool: 'read_file', detail: 'b.mjs' },
+        { tool: 'edit_file', detail: 'src/demo.mjs' },
+      ],
+      touched_files: ['src/demo.mjs'],
+    },
+    result_text:
+      '### Done\n以下基于 `https://github.com/org/repo`（默认分支 `main`）与 ' +
+      '[`adapter.mjs`](https://example.com) 核查完成。',
+    result_truncated: false,
+  };
+}
+
 function createWorkbenchFixture() {
-  const state = { patches: [], deletedBatches: [], prefilled: [], doctorRuns: 0, diffCalls: 0 };
+  const state = {
+    patches: [],
+    deletedBatches: [],
+    deletedTrajectories: [],
+    prefilled: [],
+    doctorRuns: 0,
+    diffCalls: 0,
+  };
   const jobs = buildWorkbenchJobs();
   const baseCfg = {
     permissions: 'unrestricted',
@@ -62,44 +138,7 @@ function createWorkbenchFixture() {
     host: 'agy',
     prefillInput: (text) => state.prefilled.push(text),
     fetchBoard: async () => ({ workspace: '/repo/braid', jobs, session_titles: {} }),
-    fetchDetail: async (id) => ({
-      ok: true,
-      job_id: id,
-      job: jobs.find((x) => x.id === id) || jobs[0],
-      prompt: 'Inspect the repository carefully',
-      has_envelope: false,
-      envelope: '',
-      workspace_delta: ['M  src/demo.mjs'],
-      flow_trace: {
-        flow_name: 'review',
-        total_ms: 12000,
-        steps: [
-          {
-            stage: 'plan',
-            target: 'agy',
-            model: 'gemini-4-carbon',
-            status: 'done',
-            offset_ms: 0,
-            duration_ms: 5000,
-            job_id: 'agy-p2-1',
-          },
-        ],
-      },
-      diagnostics: { recovery: { hint: 'Retry or switch target' } },
-      progress: {
-        activities: [
-          { tool: 'read_file', detail: 'a.mjs' },
-          { tool: 'grep_search', detail: 'foo' },
-          { tool: 'read_file', detail: 'b.mjs' },
-          { tool: 'edit_file', detail: 'src/demo.mjs' },
-        ],
-        touched_files: ['src/demo.mjs'],
-      },
-      result_text:
-        '### Done\n以下基于 `https://github.com/org/repo`（默认分支 `main`）与 ' +
-        '[`adapter.mjs`](https://example.com) 核查完成。',
-      result_truncated: false,
-    }),
+    fetchDetail: async (id) => buildFixtureDetail(jobs, id),
     fetchDiff: async (id) => {
       state.diffCalls += 1;
       if (id === 'agy-p2-1') {
@@ -152,10 +191,12 @@ function createWorkbenchFixture() {
     listTrajectories: async () => ({
       ok: true,
       session_titles: { 'sess-alpha': 'Braid 委派任务功能优化' },
-      trajectories: [
-        { id: 'traj-1', workspace_root: '/repo/braid', is_active: true, total: 3, bytes: 2048 },
-      ],
+      trajectories: buildFixtureTrajectories(state.deletedTrajectories),
     }),
+    deleteTrajectory: async (opts) => {
+      state.deletedTrajectories.push(opts.trajectoryId);
+      return { ok: true, deleted: true, id: opts.trajectoryId };
+    },
     fetchTrajectoryJobs: async () => ({
       ok: true,
       jobs,
@@ -186,6 +227,15 @@ test('BraidBoard mountSettings renders 3 dense tabs, sessions delete, and palett
     const sessGroup = container.querySelector('[data-session-group="sess-alpha"]');
     assert.ok(sessGroup);
     assert.match(collectText(sessGroup), /Braid 委派任务功能优化/);
+    assert.equal(container.querySelector('[data-delete-trajectory="traj-1"]').disabled, true);
+    const ghostDelBtn = container.querySelector('[data-delete-trajectory="traj-ghost-empty"]');
+    assert.ok(ghostDelBtn);
+    assert.equal(ghostDelBtn.disabled, false);
+    ghostDelBtn.click();
+    container.querySelector('[data-delete-trajectory="traj-ghost-empty"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(state.deletedTrajectories, ['traj-ghost-empty']);
+    assert.equal(container.querySelector('[data-project-id="traj-ghost-empty"]'), null);
     container.querySelector('[data-delete-session="sess-alpha"]').click();
     container.querySelector('[data-delete-session="sess-alpha"]').click();
     await flushMicrotasks();
@@ -222,10 +272,17 @@ test('BraidBoard mountWorkbench renders session tree, diff, recovery & waterfall
     const { adapter, state } = createWorkbenchFixture();
     const wbInst = BraidBoard.mountWorkbench(container, adapter);
     await flushMicrotasks();
+    assert.ok(container.querySelector('[data-wb-nav="completed"]'));
     assert.ok(container.querySelector('[data-wb-nav="ledger"]'));
+    // Fixture has 1 error job (needs_you) and 1 done job (completed), so auto-land picks needs_you;
+    // switching to completed exposes the finished agy:sess-alpha task cleanly.
+    assert.equal(container.querySelectorAll('.braid-wb-card').length, 1);
+    container.querySelector('[data-wb-nav="completed"]').click();
+    await flushMicrotasks();
     assert.ok(container.querySelector('[data-parent-session="agy:sess-alpha"]'));
-    assert.equal(container.querySelectorAll('.braid-wb-card').length, 2);
-    const mdPara = container.querySelector('.braid-md-p');
+    assert.equal(container.querySelectorAll('.braid-wb-card').length, 1);
+    const mdWrap = container.querySelector('.braid-ins-md');
+    const mdPara = mdWrap && mdWrap.querySelector('.braid-md-p');
     assert.ok(mdPara);
     assert.equal(
       collectText(mdPara),
@@ -241,7 +298,8 @@ test('BraidBoard mountWorkbench renders session tree, diff, recovery & waterfall
     await flushMicrotasks();
     assert.match(collectText(container.querySelector('.braid-ins-diff')), /Read-only|只读/);
 
-    container.querySelector('.braid-wb-filter-pill[data-wb-filter="attention"]').click();
+    container.querySelector('[data-wb-nav="needs_you"]').click();
+    await flushMicrotasks();
     assert.equal(container.querySelectorAll('.braid-wb-card').length, 1);
     container.querySelector('.braid-wb-card').click();
     await flushMicrotasks();

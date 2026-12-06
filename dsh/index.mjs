@@ -4,7 +4,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { callTool, TOOLS } from '../src/mcp/tools.mjs';
 import { CONFIGURABLE_AGENT_IDS, isAgentEnabled, loadEffectiveConfig } from '../src/config.mjs';
 import { executeControlAction, GLOBAL_CONTROL_ACTIONS } from '../src/control-actions.mjs';
-import { hasTrajectoryById, resolveTrajectoryWorkspaceById } from '../src/job-manage.mjs';
+import {
+  hasTrajectoryById,
+  listAllTrajectories,
+  resolveTrajectoryWorkspaceById,
+} from '../src/job-manage.mjs';
 
 const DSH_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(DSH_DIR, '..');
@@ -242,6 +246,47 @@ function ctlHttpJson(body, status = 200) {
   return Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
 }
 
+function sessionUpdatedAt(sess) {
+  const header = sess?.header;
+  const raw = sess?.updatedAt ?? sess?.updated_at ?? header?.updatedAt ?? header?.updated_at;
+  const ms = typeof raw === 'number' ? raw : Date.parse(String(raw || ''));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Sessionless fallback (DSH left sidebar `main` slot passes no `sessionId`): resolve the most
+ * recently updated live session cwd, then the sandbox workspace root, then the newest trajectory.
+ */
+function resolveLatestWorkspaceCwd(ctx) {
+  const liveMap = ctx?.get?.('sessions');
+  if (liveMap && typeof liveMap.values === 'function') {
+    let best = null;
+    let bestAt = -1;
+    for (const sess of liveMap.values()) {
+      const cwd = normalizeAbsoluteCwd(sess?.header?.cwd);
+      if (!cwd) continue;
+      const at = sessionUpdatedAt(sess);
+      if (at > bestAt) {
+        best = cwd;
+        bestAt = at;
+      }
+    }
+    if (best) return best;
+  }
+  const policyCwd = normalizeAbsoluteCwd(ctx?.get?.('sandboxPolicy')?.workspaceRoot);
+  if (policyCwd) return policyCwd;
+  try {
+    const trajs = listAllTrajectories();
+    const newest = [...trajs].sort((a, b) =>
+      String(b.last_activity_at || '').localeCompare(String(a.last_activity_at || ''))
+    )[0];
+    if (newest?.id) return resolveTrajectoryWorkspaceById(newest.id) || null;
+  } catch {
+    /* no trajectory storage yet */
+  }
+  return null;
+}
+
 async function handleBraidCtlFetch(connCtx, req) {
   let payload;
   try {
@@ -272,7 +317,15 @@ async function handleBraidCtlFetch(connCtx, req) {
     return ctlHttpJson(res.body, res.status);
   }
   if (!sessionId) {
-    return ctlHttpJson({ ok: false, error: 'Missing sessionId.' }, 400);
+    if (payload.fallbackLatest !== true) {
+      return ctlHttpJson({ ok: false, error: 'Missing sessionId.' }, 400);
+    }
+    const fallbackCwd = resolveLatestWorkspaceCwd(connCtx);
+    if (!fallbackCwd) {
+      return ctlHttpJson({ ok: true, workspace: '', jobs: [], session_titles: {} }, 200);
+    }
+    const res = await runCtlAction(fallbackCwd, null, payload, liveTitles);
+    return ctlHttpJson(res.body, res.status);
   }
   const cwd = await resolveRecordedSessionCwd(connCtx, sessionId);
   if (!cwd) {

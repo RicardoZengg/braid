@@ -134,6 +134,7 @@ test('DSH /api/braid/ctl registers via connection.fetch and isolates sessions', 
       // Malformed bodies return 400
       assert.equal((await postJson(mounted.route, 'not-json')).status, 400);
       assert.equal((await postJson(mounted.route, [])).status, 400);
+      // Strict: no sessionId AND no fallbackLatest must stay a 400.
       assert.equal((await postJson(mounted.route, { action: 'list' })).status, 400);
 
       // Same-workspace cancel succeeds
@@ -303,6 +304,28 @@ test('DSH /api/braid/ctl handles settings, skill filter, and workspace delete', 
       });
       assert.equal(diffBRes.status, 200);
       assert.equal((await diffBRes.json()).ok, true);
+
+      // DSH trajectory:delete rejects non-empty or active trajectory, deletes empty inactive ghost
+      const blockDel = await postJson(mounted.route, {
+        sessionId: 'sess-a',
+        action: 'trajectory:delete',
+        trajectoryId: trajB.id,
+      });
+      assert.equal(blockDel.status, 409);
+
+      const ghostId = 'dsh-empty-ghost-1234';
+      const ghostDir = path.join(home, 'trajectories', ghostId);
+      fs.mkdirSync(ghostDir, { recursive: true });
+      fs.writeFileSync(path.join(ghostDir, 'state.json'), '{"jobs":[]}\n');
+      const okTrajDel = await postJson(mounted.route, {
+        sessionId: 'sess-a',
+        action: 'trajectory:delete',
+        trajectoryId: ghostId,
+      });
+      assert.equal(okTrajDel.status, 200);
+      const okTrajDelJson = await okTrajDel.json();
+      assert.equal(okTrajDelJson.deleted, true);
+      assert.equal(fs.existsSync(ghostDir), false);
     } finally {
       await cancelBoardJob(repoA, jobA);
       await cancelBoardJob(repoB, jobB);
@@ -312,4 +335,103 @@ test('DSH /api/braid/ctl handles settings, skill filter, and workspace delete', 
       else process.env.BRAID_HOME = savedHome;
     }
   });
+});
+
+test('DSH /api/braid/ctl resolves fallbackLatest without a sessionId', async () => {
+  await withTempWorkspaces(2, async ({ repos: [repoA, repoB], home }) => {
+    const jobA = launchHangingJob(repoA, home, 'sess-a');
+    const mounted = mountConnectionFetch({
+      sessions: new Map([
+        ['sess-older', { id: 'sess-older', header: { cwd: repoB }, updatedAt: 1000 }],
+        ['sess-newer', { id: 'sess-newer', header: { cwd: repoA }, updatedAt: 2000 }],
+        ['sess-dirless', { id: 'sess-dirless', header: {}, updatedAt: 3000 }],
+      ]),
+      sandboxPolicy: { workspaceRoot: repoB },
+    });
+
+    try {
+      // Omitted fallbackLatest stays a strict 400.
+      assert.equal((await postJson(mounted.route, { action: 'list' })).status, 400);
+      assert.equal(
+        (await postJson(mounted.route, { action: 'list', fallbackLatest: false })).status,
+        400
+      );
+
+      // fallbackLatest resolves the most recently updated live session with a valid cwd.
+      const latest = await postJson(mounted.route, { action: 'list', fallbackLatest: true });
+      assert.equal(latest.status, 200);
+      const latestJson = await latest.json();
+      assert.ok(latestJson.jobs.some((j) => j.id === jobA));
+
+      // With no live sessions, the sandbox workspace root is used.
+      const policyOnly = mountConnectionFetch({
+        sessions: new Map(),
+        sandboxPolicy: { workspaceRoot: repoB },
+      });
+      const policyRes = await postJson(policyOnly.route, { action: 'list', fallbackLatest: true });
+      assert.equal(policyRes.status, 200);
+
+      // With no live sessions and no sandbox policy, the newest trajectory workspace is used.
+      const bare = mountConnectionFetch({});
+      const bareRes = await postJson(bare.route, { action: 'list', fallbackLatest: true });
+      assert.equal(bareRes.status, 200);
+      const bareJson = await bareRes.json();
+      assert.ok(bareJson.jobs.some((j) => j.id === jobA));
+    } finally {
+      await cancelBoardJob(repoA, jobA);
+    }
+  });
+});
+
+test('dsh/client.js registers DSH 0.2.2 slots and the unified BraidEmblem', () => {
+  const clientCode = fs.readFileSync(path.join(ROOT_DIR, 'dsh', 'client.js'), 'utf8');
+
+  // Scope the palette assertions to the BraidEmblem component only (target icons reuse
+  // some legacy colors, e.g. the flow glyph).
+  const emblemStart = clientCode.indexOf('function BraidEmblem');
+  const emblemEnd = clientCode.indexOf('function BraidTabTitle');
+  assert.ok(emblemStart > 0 && emblemEnd > emblemStart, 'expected a BraidEmblem definition');
+  const emblemCode = clientCode.slice(emblemStart, emblemEnd);
+
+  // Unified emblem: dark rounded square + 4 woven strands with knockout gaps.
+  assert.match(emblemCode, /#15192A/);
+  assert.match(emblemCode, /rotate\(45\)/);
+  for (const strand of ['#F07167', '#2EC4B6', '#4EA8DE', '#F4B942']) {
+    assert.ok(emblemCode.includes(strand), `expected strand color ${strand}`);
+  }
+  // The old blue/green/yellow pixel emblem must be gone from the emblem itself.
+  for (const legacy of ['#3B35B5', '#4C46CC', '#00C48C', '#00B4FF', '#FFE03D']) {
+    assert.equal(emblemCode.includes(legacy), false, `legacy emblem color ${legacy} still present`);
+  }
+  assert.equal(emblemCode.includes('shapeRendering'), false, 'pixel crispEdges emblem removed');
+
+  const loadedModule = loadDshClientModule(clientCode);
+  const slotMeta = [];
+  const slotComponents = new Map();
+  loadedModule.apply({
+    effect: (fn) => fn(),
+    sidebarRightTabs: { register: () => {} },
+    sidebarRight: {},
+    slots: {
+      inject: (_slot, cb) => cb(),
+      register: (meta, comp) => {
+        slotMeta.push(meta);
+        slotComponents.set(meta.name, comp);
+      },
+    },
+  });
+
+  const byName = (name) => slotMeta.find((m) => m.name === name);
+  assert.equal(byName('main').key, 'braid');
+  assert.equal(byName('sidebar.panellist').id, 'braid');
+  assert.equal(byName('sidebar.panellist').order, 18);
+  assert.equal(byName('sidebar.panellist').label(), 'Braid');
+  assert.equal(byName('settings.section.icon').id, 'braid');
+
+  // The panellist + settings icon renderers both produce the emblem honoring owner.size.
+  const panelRender = slotComponents.get('sidebar.panellist');
+  const emblem = panelRender({ size: 22 });
+  assert.equal(emblem.props.size, 22);
+  assert.equal(panelRender({}).props.size, 16);
+  assert.equal(slotComponents.get('settings.section.icon')({ size: 12 }).props.size, 12);
 });

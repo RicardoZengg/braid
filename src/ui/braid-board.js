@@ -5,6 +5,7 @@ const BraidBoard = (function () {
   const RUNNING_POLL_MS = 2000;
   const IDLE_POLL_MS = 8000;
   const TICK_MS = 1000;
+  const LIVE_DETAIL_POLL_MS = 1500;
   const DELETE_CONFIRM_MS = 3200;
   const LANG_STORAGE_KEY = 'braid-board-lang';
   const PALETTE_STORAGE_KEY = 'braid-board-palette';
@@ -120,10 +121,8 @@ const BraidBoard = (function () {
   const POPOVER_GAP = 6;
   const POPOVER_EDGE_PAD = 8;
   const POPOVER_EXIT_MS = 140;
-  const HOVER_OPEN_MS = 90;
   const HOVER_CLOSE_MS = 160;
   const HOVER_SUPPRESS_MS = 450;
-  const HOVER_PIN_CLICK_MS = 260;
   const EFFORT_RAIL_H = 26;
   const EFFORT_RAIL_HALF = EFFORT_RAIL_H / 2;
 
@@ -158,6 +157,8 @@ const BraidBoard = (function () {
       expandText: '展开阅读',
       expandPrompt: '展开完整指令',
       collapseText: '收起',
+      errRawDiagnosticsShow: '查看原始诊断 ▾',
+      errRawDiagnosticsHide: '收起原始诊断 ▴',
       copyText: '复制',
       copiedInline: '已复制',
       insertedInline: '已填入',
@@ -172,6 +173,12 @@ const BraidBoard = (function () {
           ? `执行过程 · ${steps} 步工具调用 · ${files} 个文件`
           : `执行过程 · ${steps} 步工具调用`,
       traceRunning: (cur, steps) => `正在执行 · ${cur} (${steps} 步)`,
+      traceFilesCount: (n) => `${n} 文件`,
+      traceMoreSteps: (n) => `… 其余 ${n} 步`,
+      statusRunning: '进行中',
+      statusDone: '已完成',
+      statusFailed: '失败',
+      statusCanceled: '已取消',
       continueCopy: '复制续接命令',
       continueInsert: '继续追问 · 填入输入框',
       traceCopy: '复制追踪命令',
@@ -260,6 +267,14 @@ const BraidBoard = (function () {
       insDiffNonGit: '当前目录不是 Git 仓库，仅展示任务触及的文件列表。',
       insDiffTruncated: '改动较大，已截断至 64 KiB 预览上限。',
       insTraceEmpty: '暂无记录的工具调用轨迹。',
+      liveStreamTitle: '实时流式输出',
+      liveStreamFooter: '实时流式输出中…',
+      liveThinkingLabel: '思考',
+      liveToolRunning: '执行中',
+      liveToolDone: '完成',
+      liveToolError: '失败',
+      liveStreamEmpty: '暂无实时输出。',
+      liveTimelineToggle: '查看完整执行脉络',
       insLogTailTitle: '原始输出日志尾部',
       quickDispatchTag: '派发:',
       setStatusDisabledCliReady: (v) => `已停用 · 本地已装${v ? ` ${v}` : ''}`,
@@ -313,6 +328,9 @@ const BraidBoard = (function () {
       setViewConfigBtn: '查看配置 JSON',
       setAgentsGroup: '目标 Agent 开关与健康状态',
       setAgentsDesc: '关闭后将在侧边栏、/braid-* 技能及底层派发中全面停用该 Agent。',
+      setAgentsFoldShow: (n) => `显示其余 ${n} 个 ▾`,
+      setAgentsFoldCollapse: '收起 ▴',
+      setAgentsFoldDisabledLabel: '已停用',
       setFlowGroup: '编排引擎',
       setFlowDesc: '启用跨 Agent 代码化多阶段工作流（/braid-flow）。',
       setStatusReady: '在线就绪',
@@ -345,11 +363,31 @@ const BraidBoard = (function () {
       setSessionsActiveBadge: '当前工作区',
       setSessionsClearWs: '清空本仓',
       setSessionsLoading: '加载任务列表中…',
+      setWsMissingBadge: '目录已删除',
+      setWsUnknownPathBadge: '路径未知',
+      setWsDeleteBtn: '删除记录',
+      setWsDeleteConfirm: '确认删除记录?',
+      setWsDeleteConfirmExtras: (files) => `确认含 ${files} 一并删除?`,
+      setWsDeleteScopeNote:
+        '仅删除 Braid 本地轨迹目录，绝不会删除项目代码目录、Git 分支或 worktree。',
+      setWsDeleteTipActive: '当前活动工作区不可删除',
+      setWsDeleteTipNotEmpty: '请先清空该工作区下的委派任务后再删除工作区记录',
+      setWsDeleteTipCorrupt: 'state.json 损坏，已阻止删除以防误删',
+      setWsDeleteTipBlocked: '当前状态暂不可删除该工作区记录',
+      setWsDeletedToast: '已删除工作区轨迹记录',
+      setWsDeleteErr: '删除工作区记录失败',
+      setSessionsDelPartial: (del, skipped, missing) =>
+        `已删除 ${del} 条${skipped > 0 ? `，跳过 ${skipped} 条运行中任务` : ''}${missing > 0 ? `，${missing} 条未找到` : ''}`,
+      setSessionsDelSkippedRunning: (skipped) => `${skipped} 条运行中任务未删除，请先停止任务`,
       setGeneralLang: '界面语言',
       setGeneralConfigPath: '全局配置文件',
       setGeneralConfigHint: '支持直接打开系统编辑器，或在下方预览只读配置快照。',
       wbNavActive: '进行中',
+      wbNavCompleted: '已完成',
       wbNavLedger: '台账归档',
+      wbNavNeedsYouTip: '需要人工介入的任务：工作流待审批、超时可续跑或执行失败',
+      wbRunningEmpty: '当前没有正在运行的委托任务。',
+      wbCompletedEmpty: '暂无已完成任务。',
       wbToggleSidebarTip: '折叠或展开侧栏',
       insToggleAsideTip: '显示或隐藏任务详情侧栏',
       insSplitToggle: '左右对照',
@@ -370,6 +408,7 @@ const BraidBoard = (function () {
         host ? `${host} 未命名会话 · ${shortId}` : `未命名会话 · ${shortId}`,
       sessUnidentified: (host) => `${host} 父会话未识别`,
       sessLegacyOrigin: '历史任务（来源未记录）',
+      sessCliOrigin: '命令行派发',
       sessStandaloneCli: '独立 CLI 委派',
       wtMissingBadge: '目录已删',
       wtNeedsCleanup: '待收尾',
@@ -447,6 +486,8 @@ const BraidBoard = (function () {
       expandText: 'Expand',
       expandPrompt: 'Expand full prompt',
       collapseText: 'Collapse',
+      errRawDiagnosticsShow: 'Raw diagnostics ▾',
+      errRawDiagnosticsHide: 'Hide raw diagnostics ▴',
       copyText: 'Copy',
       copiedInline: 'Copied',
       insertedInline: 'Inserted',
@@ -459,6 +500,12 @@ const BraidBoard = (function () {
       traceSummary: (steps, files) =>
         files > 0 ? `Trace · ${steps} tool calls · ${files} files` : `Trace · ${steps} tool calls`,
       traceRunning: (cur, steps) => `Running · ${cur} (${steps} steps)`,
+      traceFilesCount: (n) => `${n} file${n === 1 ? '' : 's'}`,
+      traceMoreSteps: (n) => `… ${n} more step${n === 1 ? '' : 's'}`,
+      statusRunning: 'Running',
+      statusDone: 'Done',
+      statusFailed: 'Failed',
+      statusCanceled: 'Canceled',
       continueCopy: 'Copy continue',
       continueInsert: 'Continue in input',
       traceCopy: 'Copy trace',
@@ -547,6 +594,14 @@ const BraidBoard = (function () {
       insDiffNonGit: 'Workspace is not a Git repo; showing touched file list only.',
       insDiffTruncated: 'Diff output truncated to 64 KiB preview cap.',
       insTraceEmpty: 'No tool activity recorded for this task.',
+      liveStreamTitle: 'Live stream',
+      liveStreamFooter: 'Streaming live…',
+      liveThinkingLabel: 'Thinking',
+      liveToolRunning: 'Running',
+      liveToolDone: 'Done',
+      liveToolError: 'Failed',
+      liveStreamEmpty: 'No live output yet.',
+      liveTimelineToggle: 'View full execution timeline',
       insLogTailTitle: 'Raw log tail',
       quickDispatchTag: 'Dispatch:',
       setStatusDisabledCliReady: (v) => `Disabled · CLI ready${v ? ` ${v}` : ''}`,
@@ -600,6 +655,9 @@ const BraidBoard = (function () {
       setViewConfigBtn: 'View config JSON',
       setAgentsGroup: 'Target agents & health',
       setAgentsDesc: 'Disabled agents are hidden from sidebars, skills, and dispatch.',
+      setAgentsFoldShow: (n) => `Show ${n} more ▾`,
+      setAgentsFoldCollapse: 'Collapse ▴',
+      setAgentsFoldDisabledLabel: 'Disabled',
       setFlowGroup: 'Orchestration engine',
       setFlowDesc: 'Enable programmable cross-harness workflows (/braid-flow).',
       setStatusReady: 'Ready',
@@ -632,12 +690,33 @@ const BraidBoard = (function () {
       setSessionsActiveBadge: 'Active',
       setSessionsClearWs: 'Clear repo',
       setSessionsLoading: 'Loading jobs…',
+      setWsMissingBadge: 'Missing on disk',
+      setWsUnknownPathBadge: 'Unknown path',
+      setWsDeleteBtn: 'Remove record',
+      setWsDeleteConfirm: 'Confirm remove?',
+      setWsDeleteConfirmExtras: (files) => `Remove with ${files}?`,
+      setWsDeleteScopeNote:
+        'Removes Braid local trajectory metadata only; never deletes project files, Git branches, or worktrees.',
+      setWsDeleteTipActive: 'Active workspace cannot be removed',
+      setWsDeleteTipNotEmpty: 'Clear jobs in this workspace before removing its record',
+      setWsDeleteTipCorrupt: 'Corrupted state.json; deletion blocked for safety',
+      setWsDeleteTipBlocked: 'Workspace record cannot be removed right now',
+      setWsDeletedToast: 'Workspace trajectory record removed',
+      setWsDeleteErr: 'Failed to remove workspace record',
+      setSessionsDelPartial: (del, skipped, missing) =>
+        `Deleted ${del}${skipped > 0 ? `, skipped ${skipped} running` : ''}${missing > 0 ? `, ${missing} not found` : ''}`,
+      setSessionsDelSkippedRunning: (skipped) =>
+        `Skipped ${skipped} running task(s); stop them before deleting`,
       setGeneralLang: 'Display language',
       setGeneralConfigPath: 'Global config file',
       setGeneralConfigHint:
         'Open in your system editor or inspect the read-only JSON snapshot below.',
-      wbNavActive: 'Active',
+      wbNavActive: 'Running',
+      wbNavCompleted: 'Completed',
       wbNavLedger: 'Archive',
+      wbNavNeedsYouTip: 'Tasks needing action: workflow approvals, resumable timeouts, or failures',
+      wbRunningEmpty: 'No running delegations right now.',
+      wbCompletedEmpty: 'No completed tasks yet.',
       wbToggleSidebarTip: 'Toggle sidebar',
       insToggleAsideTip: 'Toggle task details panel',
       insSplitToggle: 'Split',
@@ -658,6 +737,7 @@ const BraidBoard = (function () {
         host ? `${host} Untitled · ${shortId}` : `Untitled · ${shortId}`,
       sessUnidentified: (host) => `${host} Unidentified session`,
       sessLegacyOrigin: 'Legacy (unrecorded origin)',
+      sessCliOrigin: 'CLI Dispatches',
       sessStandaloneCli: 'Standalone CLI',
       wtMissingBadge: 'wt missing',
       wtNeedsCleanup: 'cleanup',
@@ -743,33 +823,23 @@ const BraidBoard = (function () {
   }
 
   const PIXEL_BRAID_SVG =
-    '<svg width="17" height="17" viewBox="0 0 20 20" fill="none" shape-rendering="crispEdges" aria-hidden="true">' +
-    '<g fill="#3B35B5"><rect x="3" y="1" width="14" height="1"/><rect x="2" y="2" width="16" height="1"/>' +
-    '<rect x="0" y="3" width="20" height="4"/><rect x="5" y="7" width="10" height="1"/>' +
-    '<rect x="7" y="8" width="6" height="1"/><rect x="8" y="9" width="4" height="1"/>' +
-    '<rect x="9" y="10" width="2" height="1"/><rect x="0" y="13" width="2" height="1"/>' +
-    '<rect x="18" y="13" width="2" height="1"/><rect x="0" y="14" width="4" height="1"/>' +
-    '<rect x="16" y="14" width="4" height="1"/><rect x="0" y="15" width="5" height="1"/>' +
-    '<rect x="15" y="15" width="5" height="1"/><rect x="0" y="16" width="6" height="1"/>' +
-    '<rect x="14" y="16" width="6" height="1"/><rect x="1" y="17" width="5" height="1"/>' +
-    '<rect x="14" y="17" width="5" height="1"/><rect x="2" y="18" width="5" height="1"/>' +
-    '<rect x="13" y="18" width="5" height="1"/><rect x="3" y="19" width="4" height="1"/>' +
-    '<rect x="13" y="19" width="4" height="1"/></g>' +
-    '<g fill="#4C46CC"><rect x="3" y="0" width="14" height="1"/><rect x="2" y="1" width="1" height="1"/>' +
-    '<rect x="17" y="1" width="1" height="1"/><rect x="1" y="2" width="1" height="1"/>' +
-    '<rect x="18" y="2" width="1" height="1"/></g>' +
-    '<g fill="#00C48C"><rect x="0" y="7" width="5" height="1"/><rect x="0" y="8" width="7" height="1"/>' +
-    '<rect x="0" y="9" width="8" height="1"/><rect x="0" y="10" width="9" height="1"/>' +
-    '<rect x="0" y="11" width="10" height="1"/><rect x="0" y="12" width="9" height="1"/>' +
-    '<rect x="2" y="13" width="6" height="1"/><rect x="4" y="14" width="4" height="1"/>' +
-    '<rect x="5" y="15" width="3" height="1"/><rect x="6" y="16" width="1" height="2"/></g>' +
-    '<g fill="#00B4FF"><rect x="15" y="7" width="5" height="1"/><rect x="13" y="8" width="7" height="1"/>' +
-    '<rect x="12" y="9" width="8" height="1"/><rect x="11" y="10" width="9" height="1"/>' +
-    '<rect x="10" y="11" width="10" height="1"/><rect x="11" y="12" width="9" height="1"/>' +
-    '<rect x="12" y="13" width="6" height="1"/><rect x="12" y="14" width="4" height="1"/>' +
-    '<rect x="12" y="15" width="3" height="1"/><rect x="13" y="16" width="1" height="2"/></g>' +
-    '<g fill="#FFE03D"><rect x="9" y="12" width="2" height="1"/><rect x="8" y="13" width="4" height="3"/>' +
-    '<rect x="7" y="16" width="6" height="4"/></g></svg>';
+    '<svg width="18" height="18" viewBox="0 0 64 64" fill="none" aria-hidden="true">' +
+    '<rect width="64" height="64" rx="15" fill="#15192A"/>' +
+    '<rect x="1" y="1" width="62" height="62" rx="14" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="2"/>' +
+    '<g transform="translate(32 32) rotate(45)">' +
+    '<line x1="-16.5" y1="-7.5" x2="16.5" y2="-7.5" stroke="#F07167" stroke-width="7.4" stroke-linecap="round"/>' +
+    '<line x1="-16.5" y1="7.5" x2="16.5" y2="7.5" stroke="#2EC4B6" stroke-width="7.4" stroke-linecap="round"/>' +
+    '<line x1="-7.5" y1="-16.5" x2="-7.5" y2="16.5" stroke="#4EA8DE" stroke-width="7.4" stroke-linecap="round"/>' +
+    '<line x1="7.5" y1="-16.5" x2="7.5" y2="16.5" stroke="#F4B942" stroke-width="7.4" stroke-linecap="round"/>' +
+    '<line x1="-13.5" y1="-7.5" x2="-1.5" y2="-7.5" stroke="#15192A" stroke-width="11.8" stroke-linecap="round"/>' +
+    '<line x1="-16.5" y1="-7.5" x2="1.5" y2="-7.5" stroke="#F07167" stroke-width="7.4" stroke-linecap="round"/>' +
+    '<line x1="7.5" y1="-13.5" x2="7.5" y2="-1.5" stroke="#15192A" stroke-width="11.8" stroke-linecap="round"/>' +
+    '<line x1="7.5" y1="-16.5" x2="7.5" y2="1.5" stroke="#F4B942" stroke-width="7.4" stroke-linecap="round"/>' +
+    '<line x1="1.5" y1="7.5" x2="13.5" y2="7.5" stroke="#15192A" stroke-width="11.8" stroke-linecap="round"/>' +
+    '<line x1="-1.5" y1="7.5" x2="16.5" y2="7.5" stroke="#2EC4B6" stroke-width="7.4" stroke-linecap="round"/>' +
+    '<line x1="-7.5" y1="1.5" x2="-7.5" y2="13.5" stroke="#15192A" stroke-width="11.8" stroke-linecap="round"/>' +
+    '<line x1="-7.5" y1="-1.5" x2="-7.5" y2="16.5" stroke="#4EA8DE" stroke-width="7.4" stroke-linecap="round"/>' +
+    '</g></svg>';
 
   const TARGET_PIXEL_SVGS = {
     agy:
@@ -1698,6 +1768,7 @@ const BraidBoard = (function () {
   /* Shared Parent-Session Tree Presentation Helpers (Workbench + Settings + Narrow Pane) */
   function formatParentSessionTitle(sessionNode, tr) {
     if (!sessionNode) return tr.sessLegacyOrigin;
+    if (sessionNode.kind === 'cli') return tr.sessCliOrigin;
     if (sessionNode.title) return sessionNode.title;
     const hostUpper = sessionNode.host ? String(sessionNode.host).toUpperCase() : '';
     if (sessionNode.kind === 'session') {
@@ -1705,7 +1776,6 @@ const BraidBoard = (function () {
       return tr.sessUnnamed(hostUpper, shortId);
     }
     if (sessionNode.kind === 'unidentified') return tr.sessUnidentified(hostUpper || 'HOST');
-    if (sessionNode.kind === 'cli') return tr.sessStandaloneCli;
     return tr.sessLegacyOrigin;
   }
 
@@ -1888,10 +1958,12 @@ const BraidBoard = (function () {
     scrollEl,
     mountHost,
     slotMap,
+    savedSlotMap,
     t,
     isTargetEnabled,
   }) {
     let activeSlots = slotMap || null;
+    let activeSavedSlots = savedSlotMap || null;
     let modelSection = null;
     let modelToggle = null;
     let modelChevron = null;
@@ -1906,12 +1978,16 @@ const BraidBoard = (function () {
     let openPopoverEl = null;
     let openMenuSource = null;
     let renderedMenuKey = null;
-    let openMenuOpenedAt = 0;
-    let hoverOpenTimer = null;
     let hoverCloseTimer = null;
     let hoverSuppressUntil = 0;
     let effortDragging = false;
     let menuListenersAttached = false;
+    let isRendering = false;
+    let needsRerender = false;
+    let tearingDown = false;
+    let teardownSeq = 0;
+    let deferredDragRender = false;
+    const ownedPopovers = new Set();
     const exitingPopovers = new Set();
     const confirmedModelDefaults = new Map();
     const modelSaveSeq = new Map();
@@ -1933,16 +2009,32 @@ const BraidBoard = (function () {
     function flushExitingPopovers() {
       for (const entry of exitingPopovers) {
         clearTimeout(entry.timer);
-        removeNodeSafe(entry.node);
+        detachPopoverNode(entry.node);
       }
       exitingPopovers.clear();
     }
 
-    function cancelHoverOpen() {
-      if (hoverOpenTimer) {
-        clearTimeout(hoverOpenTimer);
-        hoverOpenTimer = null;
+    // Detaching a focused <input type="range"> can fire `change` synchronously, which re-enters
+    // renderModels() while the outer pass is still tearing down. Suppress those phantom events.
+    function detachPopoverNode(node) {
+      if (!node) return;
+      ownedPopovers.delete(node);
+      teardownSeq += 1;
+      tearingDown = true;
+      try {
+        removeNodeSafe(node);
+      } finally {
+        tearingDown = false;
       }
+    }
+
+    // Every popover this instance created is tracked, so a stale one can never survive a re-render.
+    function sweepOwnedPopovers(keep) {
+      for (const node of [...ownedPopovers]) {
+        if (keep && node === keep) continue;
+        detachPopoverNode(node);
+      }
+      flushExitingPopovers();
     }
 
     function cancelHoverClose() {
@@ -1953,7 +2045,6 @@ const BraidBoard = (function () {
     }
 
     function clearMenuTimers() {
-      cancelHoverOpen();
       cancelHoverClose();
     }
 
@@ -1970,6 +2061,13 @@ const BraidBoard = (function () {
 
     function bumpModelsRev() {
       state.modelsRenderRev += 1;
+    }
+
+    function flushDeferredDragRender() {
+      if (!deferredDragRender) return;
+      deferredDragRender = false;
+      if (state.destroyed) return;
+      renderModels(true);
     }
 
     function canPortalPopover(trigger) {
@@ -2031,22 +2129,27 @@ const BraidBoard = (function () {
     }
 
     function removePopover(animate) {
-      if (openPopoverEl) {
-        const node = openPopoverEl;
-        openPopoverEl = null;
-        if (animate && node.dataset && node.dataset.portal === 'true' && canAnimateDom()) {
-          node.dataset.state = 'closing';
-          const entry = { node, timer: null };
-          entry.timer = setTimeout(() => {
-            exitingPopovers.delete(entry);
-            removeNodeSafe(node);
-          }, POPOVER_EXIT_MS);
-          exitingPopovers.add(entry);
-        } else {
-          removeNodeSafe(node);
-        }
-      }
+      const node = openPopoverEl;
+      openPopoverEl = null;
       openTriggerEl = null;
+      // Sweep first: any popover this instance ever mounted must go, animated or not.
+      for (const stale of [...ownedPopovers]) {
+        if (stale !== node) detachPopoverNode(stale);
+      }
+      if (!node) return;
+      if (animate && node.dataset && node.dataset.portal === 'true' && canAnimateDom()) {
+        // Hand off to the exiting set so the next render does not cut the animation short.
+        ownedPopovers.delete(node);
+        node.dataset.state = 'closing';
+        const entry = { node, timer: null };
+        entry.timer = setTimeout(() => {
+          exitingPopovers.delete(entry);
+          detachPopoverNode(node);
+        }, POPOVER_EXIT_MS);
+        exitingPopovers.add(entry);
+      } else {
+        detachPopoverNode(node);
+      }
     }
 
     function openModelMenu(menuKey, source, focusSpec) {
@@ -2055,7 +2158,6 @@ const BraidBoard = (function () {
       effortDragging = false;
       state.openMenuKey = menuKey;
       openMenuSource = source;
-      openMenuOpenedAt = Date.now();
       if (focusSpec) pendingModelFocus = focusSpec;
       syncModelMenuListeners();
       bumpModelsRev();
@@ -2569,6 +2671,22 @@ const BraidBoard = (function () {
         return { idx, level: efforts[idx] };
       };
 
+      // Events from a slider that teardown already detached are stale; never save from them.
+      const mountSeq = teardownSeq;
+      const isLive = () => !tearingDown && teardownSeq === mountSeq && ownedPopovers.size > 0;
+      // `change` and `pointerup` both follow a release; only the first one may save.
+      let lastSavedLevel = null;
+      const commitEffort = (level) => {
+        if (level === lastSavedLevel) return;
+        lastSavedLevel = level;
+        pendingModelFocus = { kind: 'effort-slider', key: effortKey };
+        void saveModelDefault(targetId, isAsk ? 'askEffort' : 'effort', level).then(
+          flushDeferredDragRender,
+          flushDeferredDragRender
+        );
+        flushDeferredDragRender();
+      };
+
       const onEscape = (ev) => {
         if (ev && ev.key === 'Escape') {
           if (typeof ev.preventDefault === 'function') ev.preventDefault();
@@ -2604,17 +2722,20 @@ const BraidBoard = (function () {
       };
 
       slider.addEventListener('input', () => {
-        if (dragging) return;
+        if (dragging || !isLive()) return;
         const { idx } = readSliderLevel();
         syncEffortVisual(idx, false);
       });
 
       slider.addEventListener('change', () => {
         pendingInheritPick = false;
+        if (!isLive()) return;
         const { level } = readSliderLevel();
-        if (level === effectiveEffort) return;
-        pendingModelFocus = { kind: 'effort-slider', key: effortKey };
-        void saveModelDefault(targetId, isAsk ? 'askEffort' : 'effort', level);
+        if (level === effectiveEffort) {
+          flushDeferredDragRender();
+          return;
+        }
+        commitEffort(level);
       });
       slider.addEventListener('keydown', onEscape);
 
@@ -2633,11 +2754,13 @@ const BraidBoard = (function () {
         dragging = false;
         effortDragging = false;
         track.dataset.dragging = 'false';
+        flushDeferredDragRender();
       });
       slider.addEventListener('pointerup', (ev) => {
         dragging = false;
         effortDragging = false;
         track.dataset.dragging = 'false';
+        if (!isLive()) return;
         const { idx, level } = readSliderLevel();
         syncEffortVisual(idx, false);
         if (
@@ -2660,8 +2783,11 @@ const BraidBoard = (function () {
         }
         if (!pendingInheritPick) return;
         pendingInheritPick = false;
-        pendingModelFocus = { kind: 'effort-slider', key: effortKey };
-        void saveModelDefault(targetId, isAsk ? 'askEffort' : 'effort', level);
+        if (level === effectiveEffort) {
+          flushDeferredDragRender();
+          return;
+        }
+        commitEffort(level);
       });
 
       effortBox.append(head, track);
@@ -2771,40 +2897,26 @@ const BraidBoard = (function () {
       caretEl.appendChild(svgNode(CHEVRON_DOWN_SVG));
       trigger.appendChild(caretEl);
 
+      // Cold hover never opens (it races the click that follows); hovering only switches menus
+      // while another one is already open.
       trigger.addEventListener('mouseenter', () => {
         if (state.destroyed) return;
         if (state.openMenuKey === menuKey) {
           cancelHoverClose();
           return;
         }
-        if (Date.now() < hoverSuppressUntil) return;
-        cancelHoverOpen();
+        if (!state.openMenuKey || Date.now() < hoverSuppressUntil) return;
         cancelHoverClose();
-        if (state.openMenuKey) {
-          openModelMenu(menuKey, 'hover', null);
-        } else {
-          hoverOpenTimer = setTimeout(() => {
-            hoverOpenTimer = null;
-            if (state.destroyed || state.openMenuKey === menuKey) return;
-            if (Date.now() < hoverSuppressUntil) return;
-            openModelMenu(menuKey, 'hover', null);
-          }, HOVER_OPEN_MS);
-        }
+        openModelMenu(menuKey, 'hover', null);
       });
 
       trigger.addEventListener('mouseleave', () => {
-        cancelHoverOpen();
         if (state.openMenuKey === menuKey) scheduleHoverClose();
       });
 
       trigger.addEventListener('click', () => {
-        cancelHoverOpen();
         cancelHoverClose();
         if (state.openMenuKey === menuKey) {
-          if (openMenuSource === 'hover' && Date.now() - openMenuOpenedAt < HOVER_PIN_CLICK_MS) {
-            openMenuSource = 'click';
-            return;
-          }
           closeModelMenu(true);
         } else {
           openModelMenu(menuKey, 'click', {
@@ -2870,6 +2982,8 @@ const BraidBoard = (function () {
             openMenuSource = null;
             renderedMenuKey = null;
             removePopover(true);
+            // Defensive: never let this option's own popover outlive the selection.
+            detachPopoverNode(popover);
             syncModelMenuListeners();
             pendingModelFocus = { kind: 'trigger', key: menuKey };
             if (nextValue !== effectiveModel) {
@@ -2911,6 +3025,7 @@ const BraidBoard = (function () {
           popover.dataset.portal = 'false';
           modelWrap.appendChild(popover);
         }
+        ownedPopovers.add(popover);
         openTriggerEl = trigger;
         openPopoverEl = popover;
       }
@@ -3005,16 +3120,49 @@ const BraidBoard = (function () {
           buildModelLine(tr, targetId, 'ask', models, targetDefaults)
         );
         slot.appendChild(lines);
-        if (state.lastSavedTarget === targetId && state.modelsNoticeTone === 'ok') {
-          const savedBadge = el('span', 'braid-model-saved-badge is-inline-saved', tr.modelSaved);
-          savedBadge.dataset.seq = String(state.lastSavedSeq);
-          slot.appendChild(savedBadge);
-        }
       }
       finalizeRenderedPopover(animateOpen);
     }
 
+    function renderSavedBadges(tr) {
+      if (!activeSavedSlots) return;
+      for (const targetId of MODEL_ORDER) {
+        const slot = activeSavedSlots[targetId];
+        if (!slot) continue;
+        slot.textContent = '';
+        const show = state.lastSavedTarget === targetId && state.modelsNoticeTone === 'ok';
+        slot.hidden = !show;
+        if (!show) continue;
+        const savedBadge = el('span', 'braid-model-saved-badge is-inline-saved', tr.modelSaved);
+        savedBadge.dataset.seq = String(state.lastSavedSeq);
+        slot.appendChild(savedBadge);
+      }
+    }
+
     function renderModels(force) {
+      // Nested sync events during DOM teardown must never mount a second popover: coalesce instead.
+      if (isRendering) {
+        needsRerender = true;
+        return;
+      }
+      isRendering = true;
+      try {
+        do {
+          needsRerender = false;
+          // Rebuilding mid-drag would detach the focused range input; defer until release.
+          if (effortDragging && openPopoverEl) {
+            deferredDragRender = true;
+            break;
+          }
+          renderModelsNow(force);
+          force = false;
+        } while (needsRerender && !state.destroyed);
+      } finally {
+        isRendering = false;
+      }
+    }
+
+    function renderModelsNow(force) {
       const tr = t();
       const available = Boolean(adapter && typeof adapter.listModels === 'function');
       if (activeSlots) {
@@ -3025,6 +3173,8 @@ const BraidBoard = (function () {
         removePopover(false);
         deferredFocusEl = null;
         renderInlineSlots(tr, animateOpen);
+        renderSavedBadges(tr);
+        sweepOwnedPopovers(openPopoverEl);
         return;
       }
       ensureModelSection();
@@ -3142,6 +3292,7 @@ const BraidBoard = (function () {
         modelBody.appendChild(emptyEl);
       }
       finalizeRenderedPopover(animateOpen);
+      sweepOwnedPopovers(openPopoverEl);
     }
 
     function ensureLoaded(refresh) {
@@ -3154,6 +3305,10 @@ const BraidBoard = (function () {
       activeSlots = nextSlots || null;
     }
 
+    function setSavedSlots(nextSlots) {
+      activeSavedSlots = nextSlots || null;
+    }
+
     function closeMenu() {
       clearMenuTimers();
       effortDragging = false;
@@ -3161,21 +3316,22 @@ const BraidBoard = (function () {
       openMenuSource = null;
       renderedMenuKey = null;
       removePopover(true);
+      sweepOwnedPopovers(null);
       syncModelMenuListeners();
     }
 
     function destroy() {
       clearMenuTimers();
-      flushExitingPopovers();
       effortDragging = false;
       state.openMenuKey = null;
       openMenuSource = null;
       renderedMenuKey = null;
       removePopover(false);
+      sweepOwnedPopovers(null);
       syncModelMenuListeners();
     }
 
-    return { render: renderModels, ensureLoaded, setSlots, closeMenu, destroy };
+    return { render: renderModels, ensureLoaded, setSlots, setSavedSlots, closeMenu, destroy };
   }
 
   function readSavedLang() {
@@ -3285,6 +3441,20 @@ const BraidBoard = (function () {
     return `…${sep}${parts.slice(-2).join(sep)}`;
   }
 
+  function formatShortFilePath(rawPath, workspace) {
+    const norm = String(rawPath || '').replaceAll('\\', '/');
+    if (!norm) return '';
+    const ws = String(workspace || '')
+      .replaceAll('\\', '/')
+      .replace(/\/+$/u, '');
+    if (ws && norm.toLowerCase().startsWith(`${ws.toLowerCase()}/`)) {
+      return norm.slice(ws.length + 1);
+    }
+    const parts = norm.split('/').filter(Boolean);
+    if (parts.length <= 3) return parts.join('/');
+    return parts.slice(-3).join('/');
+  }
+
   function formatActivityItem(act) {
     if (!act) return '';
     if (typeof act === 'string') return act.trim();
@@ -3335,6 +3505,38 @@ const BraidBoard = (function () {
   function isLongBlock(text, maxLines, maxChars) {
     if (!text) return false;
     return text.split(/\r?\n/u).length > maxLines || text.length > maxChars;
+  }
+
+  // Worker failure replies are "Job failed:\n<detail>\n\n{ ...40-line JSON... }". Split them so the
+  // sidebar can show a compact callout and keep the raw diagnostic payload collapsed.
+  function parseJobFailureReply(text) {
+    const raw = String(text || '');
+    const match =
+      /^(Job failed|Job needs attention):\r?\n([\s\S]*?)\r?\n\r?\n(\{[\s\S]*\})\s*$/u.exec(raw);
+    if (!match) return null;
+    let payload;
+    try {
+      payload = JSON.parse(match[3]);
+    } catch {
+      return null;
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const headline = match[2].trim();
+    const chips = [];
+    const pushChip = (label, value) => {
+      const v = String(value ?? '').trim();
+      if (v) chips.push({ label, value: v });
+    };
+    pushChip('status', payload.status);
+    pushChip('exit_code', payload.exit_code);
+    if (Number.isFinite(Number(payload.elapsed_seconds))) {
+      pushChip('elapsed', formatClockDuration(Number(payload.elapsed_seconds) * 1000));
+    }
+    const model = [payload.model, payload.effort].filter(Boolean).join(' · ');
+    pushChip('model', model);
+    const recovery = payload.recovery;
+    const hint = recovery && typeof recovery === 'object' ? String(recovery.restart || '') : '';
+    return { headline, chips, hint, payloadText: match[3].trim() };
   }
 
   const HOST_DISPLAY_NAMES = {
@@ -3416,6 +3618,9 @@ const BraidBoard = (function () {
       expandedBlocks: new Set(),
       expandedEnvelopes: new Set(),
       expandedTraces: new Set(),
+      collapsedTraces: new Set(),
+      expandedFiles: new Set(),
+      expandedDiagnostics: new Set(),
       rawReplyMode: new Set(),
       details: new Map(),
       detailLoading: new Set(),
@@ -3818,12 +4023,20 @@ const BraidBoard = (function () {
         [];
       const files =
         (detail && detail.progress && detail.progress.touched_files) || job.touched_files || [];
+      const timeline = detail && detail.timeline;
+      const toolTotal =
+        timeline && Number.isFinite(timeline.total_tool_calls)
+          ? timeline.total_tool_calls
+          : acts.length;
       const steps = collapseActivities(acts);
-      const visible = isRunning || steps.length > 0;
+      const visible = isRunning || steps.length > 0 || toolTotal > 0;
       detailRec.traceBox.hidden = !visible;
       if (!visible) return;
 
-      const isOpen = state.expandedTraces.has(job.id);
+      // Running jobs auto-show the latest activity so monitoring needs zero clicks; finished jobs
+      // stay collapsed unless the user opened them.
+      const isOpen =
+        state.expandedTraces.has(job.id) || (isRunning && !state.collapsedTraces.has(job.id));
       detailRec.traceBox.dataset.running = String(isRunning);
       detailRec.traceToggle.setAttribute('aria-expanded', String(isOpen));
       detailRec.traceSteps.hidden = !isOpen;
@@ -3832,24 +4045,44 @@ const BraidBoard = (function () {
           ? tr.traceRunning(steps[0].label, steps.length)
           : isRunning
             ? tr.liveWaiting
-            : tr.traceSummary(steps.length, files.length);
-      const nextSig = JSON.stringify([isRunning, isOpen, summaryText, steps]);
+            : tr.traceSummary(toolTotal, files.length);
+      const filesOpen = state.expandedFiles.has(job.id);
+      const nextSig = JSON.stringify([
+        isRunning,
+        isOpen,
+        filesOpen,
+        summaryText,
+        steps,
+        toolTotal,
+        files.length,
+        state.lang,
+      ]);
       if (detailRec.traceSig === nextSig) return;
       detailRec.traceSig = nextSig;
 
       detailRec.traceLabel.textContent = summaryText;
       detailRec.traceCaret.textContent = isOpen ? '▴' : '▾';
+      detailRec.traceMeta.textContent =
+        files.length > 0 ? `${tr.traceFilesCount(files.length)} ${filesOpen ? '▴' : '▾'}` : '';
+      detailRec.traceMeta.setAttribute('aria-expanded', String(filesOpen));
+      detailRec.traceMeta.hidden = files.length === 0;
       detailRec.traceSteps.textContent = '';
       if (steps.length === 0) {
         detailRec.traceSteps.appendChild(el('div', 'braid-trace-step', tr.liveWaiting));
       } else {
-        for (const step of steps) {
+        const shown = steps.slice(0, 6);
+        for (const step of shown) {
           const row = el('div', 'braid-trace-step');
           row.appendChild(el('span', 'braid-trace-step-label braid-mono', step.label));
           if (step.count > 1) {
             row.appendChild(el('span', 'braid-trace-step-count braid-mono', `×${step.count}`));
           }
           detailRec.traceSteps.appendChild(row);
+        }
+        if (steps.length > shown.length) {
+          detailRec.traceSteps.appendChild(
+            el('div', 'braid-trace-step is-more', tr.traceMoreSteps(steps.length - shown.length))
+          );
         }
       }
     }
@@ -3883,28 +4116,23 @@ const BraidBoard = (function () {
       const viewport = el('div', 'braid-qa-viewport');
       viewport.dataset.kind = kind;
 
+      // Single unified footer control: loads the full text when the server truncated it, and
+      // toggles expand/collapse once everything is loaded.
       const expBar = el('button', 'braid-expand-bar');
       expBar.type = 'button';
       expBar.hidden = true;
+      expBar.dataset.action = 'expand';
       expBar.addEventListener('click', (ev) => {
         ev.stopPropagation();
+        if (qaRec.truncSig === 'truncated') {
+          state.expandedBlocks.add(blockKey);
+          void loadDetail(jobId, true, { full: true });
+          return;
+        }
         if (state.expandedBlocks.has(blockKey)) state.expandedBlocks.delete(blockKey);
         else state.expandedBlocks.add(blockKey);
         renderCardById(jobId);
       });
-
-      const truncBar = el('div', 'braid-trunc-bar');
-      truncBar.hidden = true;
-      const truncHint = el('span', '');
-      const loadFullBtn = el('button', 'braid-link-btn');
-      loadFullBtn.type = 'button';
-      loadFullBtn.dataset.action = 'load-full';
-      loadFullBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        state.expandedBlocks.add(blockKey);
-        void loadDetail(jobId, true, { full: true });
-      });
-      truncBar.append(truncHint, loadFullBtn);
 
       const qaRec = {
         card,
@@ -3915,9 +4143,6 @@ const BraidBoard = (function () {
         envBox,
         viewport,
         expBar,
-        truncBar,
-        truncHint,
-        loadFullBtn,
         isReply,
         jobId,
         blockKey,
@@ -3955,8 +4180,8 @@ const BraidBoard = (function () {
 
       actions.append(auxBtn, copyBtn);
       head.append(badge, actions);
-      if (envBox) card.append(head, envBox, viewport, truncBar, expBar);
-      else card.append(head, viewport, truncBar, expBar);
+      if (envBox) card.append(head, envBox, viewport, expBar);
+      else card.append(head, viewport, expBar);
       return qaRec;
     }
 
@@ -4007,17 +4232,34 @@ const BraidBoard = (function () {
         }
       }
 
-      const long = qaRec.isReply ? isLongBlock(safeText, 8, 360) : isLongBlock(safeText, 5, 220);
+      const failure = qaRec.isReply && !isRawMode ? parseJobFailureReply(safeText) : null;
+      const long = failure
+        ? false
+        : qaRec.isReply
+          ? isLongBlock(safeText, 8, 360)
+          : isLongBlock(safeText, 5, 220);
       const isExp = state.expandedBlocks.has(qaRec.blockKey);
 
-      qaRec.expBar.hidden = !long;
-      if (long) {
+      const showTrunc = Boolean(
+        meta && meta.truncated && !meta.isFull && adapter && typeof adapter.fetchDetail === 'function'
+      );
+      const fullBusy = state.fullLoading.has(qaRec.jobId);
+      qaRec.truncSig = showTrunc ? 'truncated' : '';
+      qaRec.expBar.hidden = !(showTrunc || long);
+      if (showTrunc || long) {
         const expandWord = qaRec.isReply ? tr.expandText : tr.expandPrompt;
-        const nextExpLabel = isExp ? `${tr.collapseText} ▴` : `${expandWord} ▾`;
+        const nextExpLabel = fullBusy
+          ? tr.loadingFull
+          : showTrunc
+            ? `${tr.expandPrompt} ▾`
+            : isExp
+              ? `${tr.collapseText} ▴`
+              : `${expandWord} ▾`;
         if (qaRec.expLabel !== nextExpLabel) {
           qaRec.expBar.textContent = nextExpLabel;
           qaRec.expLabel = nextExpLabel;
         }
+        qaRec.expBar.disabled = fullBusy;
       }
 
       const copied = state.copiedKeys.has(qaRec.copyKey);
@@ -4034,21 +4276,6 @@ const BraidBoard = (function () {
         }
       }
 
-      const showTrunc = Boolean(
-        meta && meta.truncated && !meta.isFull && adapter && typeof adapter.fetchDetail === 'function'
-      );
-      const fullBusy = state.fullLoading.has(qaRec.jobId);
-      const nextTruncSig = `${showTrunc}:${fullBusy}:${state.lang}`;
-      if (qaRec.truncSig !== nextTruncSig) {
-        qaRec.truncSig = nextTruncSig;
-        qaRec.truncBar.hidden = !showTrunc;
-        if (showTrunc) {
-          qaRec.truncHint.textContent = tr.truncatedHint;
-          qaRec.loadFullBtn.disabled = fullBusy;
-          qaRec.loadFullBtn.textContent = fullBusy ? tr.loadingFull : tr.loadFullBtn;
-        }
-      }
-
       const nextState = !long ? 'short' : isExp ? 'expanded' : 'collapsed';
       if (qaRec.viewState !== nextState) {
         qaRec.viewport.dataset.state = nextState;
@@ -4058,18 +4285,31 @@ const BraidBoard = (function () {
         }
       }
 
+      const rawOpen = failure && state.expandedDiagnostics.has(qaRec.blockKey);
       const renderKey = qaRec.isReply
-        ? `${isRawMode ? 'raw' : 'md'}:${state.lang}:${safeText}`
+        ? `${isRawMode ? 'raw' : failure ? `err:${rawOpen}` : 'md'}:${state.lang}:${safeText}`
         : safeText;
       if (qaRec.textSig !== renderKey) {
         const prevTop = qaRec.viewport.scrollTop || 0;
         if (qaRec.isReply) {
-          const contentNode = isRawMode
-            ? el('pre', 'braid-md-raw', safeText)
-            : renderFormattedMarkdown(safeText, {
-                copyLabel: tr.copyText,
-                copiedLabel: tr.copiedInline,
-              });
+          let contentNode;
+          if (isRawMode) {
+            contentNode = el('pre', 'braid-md-raw', safeText);
+          } else if (failure) {
+            contentNode = buildFailureCallout(failure, tr, rawOpen, () => {
+              if (state.expandedDiagnostics.has(qaRec.blockKey)) {
+                state.expandedDiagnostics.delete(qaRec.blockKey);
+              } else {
+                state.expandedDiagnostics.add(qaRec.blockKey);
+              }
+              renderCardById(qaRec.jobId);
+            });
+          } else {
+            contentNode = renderFormattedMarkdown(safeText, {
+              copyLabel: tr.copyText,
+              copiedLabel: tr.copiedInline,
+            });
+          }
           if (typeof qaRec.viewport.replaceChildren === 'function') {
             qaRec.viewport.replaceChildren(contentNode);
           } else {
@@ -4086,6 +4326,39 @@ const BraidBoard = (function () {
       }
     }
 
+    function buildFailureCallout(failure, tr, rawOpen, onToggleRaw) {
+      const box = el('div', 'braid-err-callout');
+      box.setAttribute('data-braid-error', 'true');
+      box.appendChild(el('div', 'braid-err-headline', failure.headline));
+      if (failure.chips.length > 0) {
+        const chipRow = el('div', 'braid-err-chips');
+        for (const chip of failure.chips) {
+          const chipEl = el('span', 'braid-err-chip');
+          chipEl.appendChild(el('span', 'braid-err-chip-key', chip.label));
+          chipEl.appendChild(el('span', 'braid-err-chip-val braid-mono', chip.value));
+          chipRow.appendChild(chipEl);
+        }
+        box.appendChild(chipRow);
+      }
+      if (failure.hint) {
+        box.appendChild(el('div', 'braid-err-hint braid-mono', failure.hint));
+      }
+      const rawBtn = el('button', 'braid-link-btn braid-err-raw-toggle');
+      rawBtn.type = 'button';
+      rawBtn.dataset.action = 'raw-diagnostics';
+      rawBtn.setAttribute('aria-expanded', String(rawOpen));
+      rawBtn.textContent = rawOpen ? tr.errRawDiagnosticsHide : tr.errRawDiagnosticsShow;
+      rawBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        onToggleRaw();
+      });
+      box.appendChild(rawBtn);
+      if (rawOpen) {
+        box.appendChild(el('pre', 'braid-err-raw braid-mono', failure.payloadText));
+      }
+      return box;
+    }
+
     function createDetailRecord(jobId) {
       const wrap = el('div', 'braid-task-detail');
 
@@ -4094,23 +4367,40 @@ const BraidBoard = (function () {
 
       const traceBox = el('div', 'braid-trace-box');
       traceBox.hidden = true;
+      const traceHead = el('div', 'braid-trace-head');
       const traceToggle = el('button', 'braid-trace-toggle');
       traceToggle.type = 'button';
       const traceSummary = el('span', 'braid-trace-summary');
       const traceDot = el('span', 'braid-trace-dot');
       const traceLabel = el('span', '');
       traceSummary.append(traceDot, traceLabel);
-      const traceCaret = el('span', '', '▾');
+      const traceCaret = el('span', 'braid-trace-caret', '▾');
       traceToggle.append(traceSummary, traceCaret);
+      const traceMeta = el('button', 'braid-trace-meta braid-mono');
+      traceMeta.type = 'button';
+      traceMeta.hidden = true;
+      traceMeta.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (state.expandedFiles.has(jobId)) state.expandedFiles.delete(jobId);
+        else state.expandedFiles.add(jobId);
+        renderCardById(jobId);
+      });
+      traceHead.append(traceToggle, traceMeta);
       const traceSteps = el('div', 'braid-trace-steps');
       traceSteps.hidden = true;
       traceToggle.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        if (state.expandedTraces.has(jobId)) state.expandedTraces.delete(jobId);
-        else state.expandedTraces.add(jobId);
+        const currentlyOpen = state.expandedTraces.has(jobId) || !state.collapsedTraces.has(jobId);
+        if (currentlyOpen) {
+          state.expandedTraces.delete(jobId);
+          state.collapsedTraces.add(jobId);
+        } else {
+          state.collapsedTraces.delete(jobId);
+          state.expandedTraces.add(jobId);
+        }
         renderCardById(jobId);
       });
-      traceBox.append(traceToggle, traceSteps);
+      traceBox.append(traceHead, traceSteps);
 
       const filesList = el('div', 'braid-files-list');
       filesList.hidden = true;
@@ -4146,6 +4436,7 @@ const BraidBoard = (function () {
         traceBox,
         traceToggle,
         traceLabel,
+        traceMeta,
         traceCaret,
         traceSteps,
         replyCard,
@@ -4205,13 +4496,15 @@ const BraidBoard = (function () {
       updateTraceBox(detailRec, job, detail);
 
       const qText = (detail && detail.prompt) || job.prompt_preview || job.id;
+      const liveText =
+        (detail && detail.timeline && detail.timeline.streaming_text) ||
+        (detail && detail.progress && detail.progress.latest_text) ||
+        job.latest_text ||
+        '';
       const rText = isRunning
-        ? (detail && detail.progress && detail.progress.latest_text) ||
-          job.latest_text ||
-          tr.noReplyYet
+        ? liveText || tr.noReplyYet
         : (detail && detail.result_text) ||
-          (detail && detail.progress && detail.progress.latest_text) ||
-          job.latest_text ||
+          liveText ||
           (detail && detail.log_tail) ||
           (state.detailLoading.has(job.id) ? tr.loadingDetail : tr.noReplyYet);
 
@@ -4238,15 +4531,22 @@ const BraidBoard = (function () {
 
       const files =
         (detail && detail.progress && detail.progress.touched_files) || job.touched_files || [];
-      const visibleFiles = files.slice(0, 8);
-      detailRec.filesList.hidden = visibleFiles.length === 0;
-      if (visibleFiles.length > 0) {
-        const nextFilesSig = JSON.stringify(visibleFiles);
+      const visibleFiles = files.slice(0, 12);
+      const filesOpen = state.expandedFiles.has(job.id);
+      detailRec.filesList.hidden = visibleFiles.length === 0 || !filesOpen;
+      if (visibleFiles.length > 0 && filesOpen) {
+        const nextFilesSig = JSON.stringify([visibleFiles, state.workspace]);
         if (detailRec.filesSig !== nextFilesSig) {
           detailRec.filesSig = nextFilesSig;
           detailRec.filesList.textContent = '';
           for (const f of visibleFiles) {
-            detailRec.filesList.appendChild(el('span', 'braid-file-pill braid-mono', f));
+            const pill = el(
+              'span',
+              'braid-file-pill braid-mono',
+              formatShortFilePath(f, state.workspace)
+            );
+            pill.title = String(f);
+            detailRec.filesList.appendChild(pill);
           }
         }
       }
@@ -4427,7 +4727,8 @@ const BraidBoard = (function () {
       const main = el('div', 'braid-task-main');
       const top = el('div', 'braid-task-top');
       const roleEl = el('span', 'braid-task-role braid-mono');
-      top.append(roleEl);
+      const statusPill = el('span', 'braid-task-status');
+      top.append(roleEl, statusPill);
 
       const pillsWrap = el('div', 'braid-task-pills-row');
       const preview = el('div', 'braid-task-query-preview');
@@ -4467,6 +4768,7 @@ const BraidBoard = (function () {
         },
         iconBox,
         roleEl,
+        statusPill,
         pillsWrap,
         preview,
         timeEl,
@@ -4477,6 +4779,7 @@ const BraidBoard = (function () {
         },
         iconTarget: '',
         statusSig: '',
+        statusPillSig: '',
         pillsSig: '',
         rowDelSig: '',
         confirmSig: '',
@@ -4542,6 +4845,30 @@ const BraidBoard = (function () {
           : shortModelLabel(job.model, job.effort);
       const nextRole = `${targetId} · ${modelTag}`;
       if (rec.roleEl.textContent !== nextRole) rec.roleEl.textContent = nextRole;
+
+      const statusKey = String(job.status || 'done').toLowerCase();
+      const nextStatusSig = `${statusKey}:${state.lang}`;
+      if (rec.statusPillSig !== nextStatusSig) {
+        rec.statusPillSig = nextStatusSig;
+        const pillTone =
+          statusKey === 'running' || statusKey === 'queued'
+            ? 'is-running'
+            : statusKey === 'error' || statusKey === 'crashed' || statusKey === 'attention'
+              ? 'is-error'
+              : statusKey === 'canceled' || statusKey === 'cancelled'
+                ? 'is-canceled'
+                : 'is-done';
+        const pillText =
+          pillTone === 'is-running'
+            ? tr.statusRunning
+            : pillTone === 'is-error'
+              ? tr.statusFailed
+              : pillTone === 'is-canceled'
+                ? tr.statusCanceled
+                : tr.statusDone;
+        rec.statusPill.className = `braid-task-status ${pillTone}`;
+        rec.statusPill.textContent = pillText;
+      }
 
       const nextPillsSig = JSON.stringify([
         Boolean(job.caller_match),
@@ -5634,6 +5961,76 @@ const BraidBoard = (function () {
     return tr.insStepError;
   }
 
+  function resolveTimelineItems(detail) {
+    const tl = detail && detail.timeline;
+    return tl && Array.isArray(tl.items) ? tl.items : [];
+  }
+
+  function renderLiveToolRow(item, tr) {
+    const row = el('div', `braid-live-tool is-${item.status || 'running'}`);
+    const mark = item.status === 'error' ? '✗' : item.status === 'done' ? '✓' : '◌';
+    row.appendChild(el('span', 'braid-live-tool-mark braid-mono', mark));
+    row.appendChild(el('span', 'braid-live-tool-name braid-mono', item.tool || 'tool'));
+    const preview = item.input_preview || item.output_preview || '';
+    if (preview) row.appendChild(el('span', 'braid-live-tool-preview braid-mono', preview));
+    row.title =
+      item.status === 'error'
+        ? tr.liveToolError
+        : item.status === 'done'
+          ? tr.liveToolDone
+          : tr.liveToolRunning;
+    return row;
+  }
+
+  function renderLiveThinkingBlock(item, tr, key, openKeys, onToggle) {
+    const box = el('details', 'braid-live-thinking');
+    box.dataset.liveKey = key;
+    if (openKeys && openKeys.has(key)) box.open = true;
+    const summary = el('summary', 'braid-live-thinking-summary', tr.liveThinkingLabel);
+    box.appendChild(summary);
+    box.appendChild(el('div', 'braid-live-thinking-text', item.text || ''));
+    if (onToggle) box.addEventListener('toggle', () => onToggle(key, box.open));
+    return box;
+  }
+
+  function renderLiveStream(timeline, tr, isRunning, liveState) {
+    const box = el('div', 'braid-live-stream');
+    box.appendChild(el('div', 'braid-live-stream-title', tr.liveStreamTitle));
+    const items = resolveTimelineItems({ timeline });
+    const body = el('div', 'braid-live-stream-body');
+    const openKeys = liveState && liveState.openKeys;
+    const onToggle = liveState && liveState.onToggle;
+    if (items.length === 0) {
+      body.appendChild(el('div', 'braid-ins-muted', tr.liveStreamEmpty));
+    } else {
+      items.forEach((item, idx) => {
+        if (item.kind === 'thinking') {
+          body.appendChild(renderLiveThinkingBlock(item, tr, `t${idx}`, openKeys, onToggle));
+        } else if (item.kind === 'text') {
+          const md = el('div', 'braid-ins-md braid-live-text');
+          md.appendChild(
+            renderFormattedMarkdown(item.text || '', {
+              copyLabel: tr.copyText,
+              copiedLabel: tr.copiedInline,
+            })
+          );
+          body.appendChild(md);
+        } else if (item.kind === 'tool') body.appendChild(renderLiveToolRow(item, tr));
+        else if (item.kind === 'error') {
+          body.appendChild(el('div', 'braid-live-error', item.text || ''));
+        }
+      });
+    }
+    box.appendChild(body);
+    if (isRunning) {
+      const foot = el('div', 'braid-live-stream-foot');
+      foot.appendChild(el('span', 'braid-live-pulse'));
+      foot.appendChild(el('span', '', tr.liveStreamFooter));
+      box.appendChild(foot);
+    }
+    return box;
+  }
+
   function createInspectorController(container, opts) {
     const adapter = opts.adapter;
     const getLang = opts.getLang || (() => readSavedLang());
@@ -5664,6 +6061,7 @@ const BraidBoard = (function () {
       diffLoading: false,
       rawReply: false,
       showEnvelope: false,
+      promptExpanded: false,
       showRetryMenu: false,
       showHandoffMenu: false,
       approving: false,
@@ -5679,6 +6077,8 @@ const BraidBoard = (function () {
       deleteTimer: null,
       canceling: false,
       archiving: false,
+      liveTimer: null,
+      liveOpenKeys: new Set(),
     };
 
     let mainScrollEl = null;
@@ -5853,9 +6253,37 @@ const BraidBoard = (function () {
     function renderUserPromptBubble(tr) {
       const promptText = (st.detail && st.detail.prompt) || st.job.prompt_preview || '';
       const hasEnv = Boolean(st.detail && st.detail.has_envelope && st.detail.envelope);
+      const isLong = Boolean(promptText && isLongBlock(promptText, 7, 360));
+      const isCollapsed = isLong && !st.promptExpanded;
       const wrap = el('div', 'braid-msg-user-wrap');
 
-      const bubble = el('div', 'braid-msg-user', promptText || tr.loadingDetail);
+      const bubble = el('div', `braid-msg-user${isCollapsed ? ' is-collapsed' : ''}`);
+      const body = el('div', 'braid-msg-user-body');
+      if (promptText) {
+        body.appendChild(
+          renderFormattedMarkdown(promptText, {
+            copyLabel: tr.copyText,
+            copiedLabel: tr.copiedInline,
+          })
+        );
+      } else {
+        body.textContent = tr.loadingDetail;
+      }
+      bubble.appendChild(body);
+      if (isLong) {
+        const toggleBtn = el(
+          'button',
+          'braid-prompt-expand-btn',
+          st.promptExpanded ? `${tr.collapseText} ▴` : `${tr.expandPrompt} ▾`
+        );
+        toggleBtn.type = 'button';
+        toggleBtn.setAttribute('aria-expanded', String(st.promptExpanded));
+        toggleBtn.addEventListener('click', () => {
+          st.promptExpanded = !st.promptExpanded;
+          render();
+        });
+        bubble.appendChild(toggleBtn);
+      }
       wrap.appendChild(bubble);
 
       const meta = el('div', 'braid-msg-user-meta');
@@ -5893,11 +6321,17 @@ const BraidBoard = (function () {
       return wrap;
     }
 
-    function renderExecutionSummary(tr) {
+    function resolveToolCallCount() {
+      const tl = st.detail && st.detail.timeline;
+      if (tl && Number.isFinite(tl.total_tool_calls)) return tl.total_tool_calls;
       const acts =
         (st.detail && st.detail.progress && st.detail.progress.activities) ||
         (st.job && st.job.recent_activities) ||
         [];
+      return acts.length;
+    }
+
+    function renderExecutionSummary(tr) {
       const files =
         (st.detail && st.detail.workspace_delta && st.detail.workspace_delta.length) ||
         (st.detail &&
@@ -5905,8 +6339,9 @@ const BraidBoard = (function () {
           st.detail.progress.touched_files &&
           st.detail.progress.touched_files.length) ||
         0;
+      const steps = resolveToolCallCount();
       const dur = formatClockDuration(st.job.elapsed_ms);
-      const label = tr.insExecSummary(formatStatusWord(st.job.status, tr), dur, acts.length, files);
+      const label = tr.insExecSummary(formatStatusWord(st.job.status, tr), dur, steps, files);
 
       const wrap = el('div', 'braid-exec-summary');
       const btn = el('button', 'braid-exec-summary-btn');
@@ -5923,8 +6358,8 @@ const BraidBoard = (function () {
       if (st.execExpanded) {
         const box = el('div', 'braid-exec-detail');
         box.appendChild(buildLifecycleStepper(st.job, tr));
-        if (acts.length > 0) {
-          const jumpBtn = el('button', 'braid-ins-link-btn', tr.traceSummary(acts.length, files));
+        if (steps > 0) {
+          const jumpBtn = el('button', 'braid-ins-link-btn', tr.traceSummary(steps, files));
           jumpBtn.type = 'button';
           jumpBtn.addEventListener('click', () => {
             st.activeTab = 'trace';
@@ -6152,15 +6587,39 @@ const BraidBoard = (function () {
       return box;
     }
 
+    function hasLiveStream() {
+      const tl = st.detail && st.detail.timeline;
+      if (!tl) return false;
+      return Boolean(
+        (Array.isArray(tl.items) && tl.items.length > 0) ||
+        tl.streaming_text ||
+        (st.detail.progress && st.detail.progress.latest_text)
+      );
+    }
+
     function renderAssistantReply(tr) {
       const replyText = (st.detail && st.detail.result_text) || '';
       const box = el('div', 'braid-msg-assistant');
+      const isRunning = st.job.status === 'running' || st.job.status === 'queued';
 
       if (st.detailLoading && !st.detail) {
         box.appendChild(el('div', 'braid-ins-muted', tr.loadingDetail));
         return box;
       }
       if (!replyText) {
+        // A running job with recorded events must never sit on "waiting for output…".
+        if (hasLiveStream()) {
+          box.appendChild(
+            renderLiveStream(st.detail.timeline, tr, isRunning, {
+              openKeys: st.liveOpenKeys,
+              onToggle: (key, open) => {
+                if (open) st.liveOpenKeys.add(key);
+                else st.liveOpenKeys.delete(key);
+              },
+            })
+          );
+          return box;
+        }
         box.appendChild(el('div', 'braid-ins-muted', tr.noReplyYet));
         return box;
       }
@@ -6370,6 +6829,23 @@ const BraidBoard = (function () {
 
     function renderTraceTab(tr) {
       const wrap = el('div', 'braid-ins-trace');
+      const timelineItems = resolveTimelineItems(st.detail);
+      if (timelineItems.length > 0) {
+        // Full normalized timeline (thinking + intermediate text + all tool calls) beats the
+        // 5-activity progress.json cap.
+        timelineItems.forEach((item, idx) => {
+          if (item.kind === 'thinking') {
+            wrap.appendChild(renderLiveThinkingBlock(item, tr, `tt${idx}`, st.liveOpenKeys, null));
+          } else if (item.kind === 'tool') wrap.appendChild(renderLiveToolRow(item, tr));
+          else if (item.kind === 'text') {
+            wrap.appendChild(el('div', 'braid-trace-row is-step', item.text || ''));
+          } else if (item.kind === 'error') {
+            wrap.appendChild(el('div', 'braid-live-error', item.text || ''));
+          }
+        });
+        appendLogTail(wrap, tr);
+        return wrap;
+      }
       const acts =
         (st.detail && st.detail.progress && st.detail.progress.activities) ||
         (st.job && st.job.recent_activities) ||
@@ -6411,13 +6887,17 @@ const BraidBoard = (function () {
           }
         });
       }
+      appendLogTail(wrap, tr);
+      return wrap;
+    }
+
+    function appendLogTail(wrap, tr) {
       if (st.detail && st.detail.log_tail) {
         const det = el('details', 'braid-ins-log-details');
         det.appendChild(el('summary', 'braid-ins-log-summary', tr.insLogTailTitle));
         det.appendChild(el('pre', 'braid-ins-raw braid-mono', st.detail.log_tail));
         wrap.appendChild(det);
       }
-      return wrap;
     }
 
     function renderFlowWaterfallTab(tr) {
@@ -6856,6 +7336,27 @@ const BraidBoard = (function () {
       if (prevScroll > 0) main.scrollTop = prevScroll;
     }
 
+    // While a job runs, re-fetch detail so the events.jsonl timeline streams in live. The
+    // render path preserves scrollTop and collapsed `<details>` state across refreshes.
+    function startLivePoll() {
+      stopLivePoll();
+      if (st.destroyed || !st.job) return;
+      const status = String(st.job.status || '');
+      if (status !== 'running' && status !== 'queued') return;
+      st.liveTimer = setTimeout(() => {
+        st.liveTimer = null;
+        if (st.destroyed || !st.job) return;
+        void ensureDetail(false, true).finally(() => startLivePoll());
+      }, LIVE_DETAIL_POLL_MS);
+    }
+
+    function stopLivePoll() {
+      if (st.liveTimer) {
+        clearTimeout(st.liveTimer);
+        st.liveTimer = null;
+      }
+    }
+
     return {
       setJob(job, initialTab) {
         const prevId = st.job && st.job.id;
@@ -6876,6 +7377,7 @@ const BraidBoard = (function () {
           st.diffStamp = '';
           st.rawReply = false;
           st.showEnvelope = false;
+          st.promptExpanded = false;
           st.showRetryMenu = false;
           st.showHandoffMenu = false;
           st.execExpanded = false;
@@ -6885,6 +7387,7 @@ const BraidBoard = (function () {
           st.activeCommentKey = null;
           st.activeCommentDraft = '';
           st.followupDraft = '';
+          st.liveOpenKeys.clear();
         }
         render();
         if (st.job) {
@@ -6893,6 +7396,9 @@ const BraidBoard = (function () {
             void ensureDetail(false, silent);
             if (st.activeTab === 'diff') void ensureDiff(prevId === nextId && Boolean(st.diff));
           }
+          startLivePoll();
+        } else {
+          stopLivePoll();
         }
       },
       refresh() {
@@ -6913,6 +7419,7 @@ const BraidBoard = (function () {
       },
       destroy() {
         st.destroyed = true;
+        stopLivePoll();
         clearDelTimer();
         container.textContent = '';
       },
@@ -7080,6 +7587,7 @@ const BraidBoard = (function () {
         (adapter && adapter.getInitialState && adapter.getInitialState()?.sessionId) || null,
       expandedProjs: new Set(),
       expandedSessions: new Set(),
+      showDisabledAgents: false,
       trajJobs: new Map(),
       trajTrees: new Map(),
       trajLoading: new Set(),
@@ -7115,7 +7623,7 @@ const BraidBoard = (function () {
     container.textContent = '';
     container.appendChild(root);
 
-    function ensureModelPicker(slotMap) {
+    function ensureModelPicker(slotMap, savedSlotMap) {
       if (!mpInstance) {
         mpInstance = createModelPicker({
           state: mpState,
@@ -7124,12 +7632,14 @@ const BraidBoard = (function () {
           root,
           scrollEl: root,
           slotMap,
+          savedSlotMap,
           t,
           isTargetEnabled: (id) => st.enabledAgents[id] !== false,
         });
         void mpInstance.ensureLoaded(false);
       } else {
         mpInstance.setSlots(slotMap);
+        mpInstance.setSavedSlots(savedSlotMap);
       }
       mpState.lang = st.lang;
       mpInstance.render(true);
@@ -7302,9 +7812,23 @@ const BraidBoard = (function () {
           cancelRunning: Boolean(cancelRunning),
         });
         if (res && res.ok) {
+          const deletedIds = Array.isArray(res.deleted) ? res.deleted : [];
+          const skippedCount = Array.isArray(res.skipped_running) ? res.skipped_running.length : 0;
+          const missingCount = Array.isArray(res.not_found) ? res.not_found.length : 0;
           const sel = st.selectedJobs.get(trajId);
-          if (sel) for (const id of ids) sel.delete(id);
-          showBraidToast(`${t().deleteBtn} (${ids.length}) ✓`, 'ok');
+          if (sel) for (const id of deletedIds) sel.delete(id);
+          if (deletedIds.length > 0 && skippedCount === 0 && missingCount === 0) {
+            showBraidToast(`${t().deleteBtn} (${deletedIds.length}) ✓`, 'ok');
+          } else if (deletedIds.length > 0) {
+            showBraidToast(
+              t().setSessionsDelPartial(deletedIds.length, skippedCount, missingCount),
+              'ok'
+            );
+          } else if (skippedCount > 0) {
+            showBraidToast(t().setSessionsDelSkippedRunning(skippedCount), 'error');
+          } else {
+            showBraidToast((res && res.error) || 'Delete failed', 'error');
+          }
           await Promise.all([loadTrajectoryJobs(trajId), loadTrajectories()]);
         } else {
           showBraidToast((res && res.error) || 'Delete failed', 'error');
@@ -7312,6 +7836,45 @@ const BraidBoard = (function () {
       } catch (err) {
         showBraidToast((err && err.message) || 'Delete failed', 'error');
       }
+    }
+
+    async function deleteWorkspaceRecord(traj) {
+      if (!adapter || typeof adapter.deleteTrajectory !== 'function' || !traj || !traj.id) return;
+      const includeExtras = Boolean(
+        traj.has_config || (Array.isArray(traj.extra_files) && traj.extra_files.length > 0)
+      );
+      try {
+        const res = await adapter.deleteTrajectory({
+          trajectoryId: traj.id,
+          includeExtras,
+        });
+        if (st.destroyed) return;
+        if (res && res.ok && res.deleted) {
+          st.expandedProjs.delete(traj.id);
+          st.trajJobs.delete(traj.id);
+          st.trajTrees.delete(traj.id);
+          st.selectedJobs.delete(traj.id);
+          if (Array.isArray(st.trajectories)) {
+            st.trajectories = st.trajectories.filter((item) => item.id !== traj.id);
+          }
+          showBraidToast(t().setWsDeletedToast, 'ok');
+          render();
+          void loadTrajectories();
+        } else {
+          showBraidToast((res && res.error) || t().setWsDeleteErr, 'error');
+        }
+      } catch (err) {
+        showBraidToast((err && err.message) || t().setWsDeleteErr, 'error');
+      }
+    }
+
+    function formatWorkspaceBlockTip(reason, tr) {
+      if (reason === 'active_workspace') return tr.setWsDeleteTipActive;
+      if (reason === 'corrupt_state') return tr.setWsDeleteTipCorrupt;
+      if (reason === 'not_empty' || reason === 'has_running_jobs' || reason === 'active_workflow') {
+        return tr.setWsDeleteTipNotEmpty;
+      }
+      return tr.setWsDeleteTipBlocked;
     }
 
     function buildToggle(checked, label, onChange) {
@@ -7343,12 +7906,17 @@ const BraidBoard = (function () {
       frag.appendChild(gRow);
 
       const slotMap = {};
-      const listWrap = el('div', 'braid-set-agent-cards');
+      const savedSlotMap = {};
+      const enabledWrap = el('div', 'braid-set-agent-cards');
+      const disabledWrap = el('div', 'braid-set-agent-cards is-disabled-group');
+      let disabledCount = 0;
       for (const meta of SETTINGS_AGENT_META) {
         const enabled = st.enabledAgents[meta.id] !== false;
+        if (!enabled) disabledCount += 1;
         const tInfo = st.targets && st.targets[meta.id];
         const contract = st.contracts && st.contracts[meta.id];
         const card = el('div', `braid-set-card braid-set-agent-card${enabled ? '' : ' is-disabled'}`);
+        card.setAttribute('data-agent-id', meta.id);
         const row = el('div', 'braid-set-agent-row');
         const left = el('div', 'braid-set-agent-left');
         left.appendChild(brandIcon(meta.id, 18));
@@ -7390,6 +7958,11 @@ const BraidBoard = (function () {
         info.appendChild(subEl);
         left.appendChild(info);
         row.appendChild(left);
+        // Reserved, zero-height status slot: saving a model/effort never shifts the card.
+        const savedSlot = el('span', 'braid-model-saved-slot');
+        savedSlot.setAttribute('data-saved-slot', meta.id);
+        savedSlotMap[meta.id] = savedSlot;
+        row.appendChild(savedSlot);
         row.appendChild(
           buildToggle(enabled, meta.label, (next) => {
             st.enabledAgents[meta.id] = next;
@@ -7409,11 +7982,37 @@ const BraidBoard = (function () {
           slotMap[meta.id] = modelStrip;
           card.appendChild(modelStrip);
         }
-        listWrap.appendChild(card);
+        (enabled ? enabledWrap : disabledWrap).appendChild(card);
       }
-      frag.appendChild(listWrap);
 
-      if (Object.keys(slotMap).length > 0) ensureModelPicker(slotMap);
+      const hasEnabled = enabledWrap.children.length > 0;
+      // All-disabled workspaces show everything; otherwise disabled cards fold behind a toggle bar.
+      const foldDisabled = hasEnabled && disabledCount > 0;
+      const showDisabled = !foldDisabled || st.showDisabledAgents;
+      frag.appendChild(enabledWrap);
+      if (foldDisabled) {
+        const toggleBtn = el('button', 'braid-set-fold-toggle');
+        toggleBtn.type = 'button';
+        toggleBtn.setAttribute('data-fold-disabled', 'true');
+        toggleBtn.setAttribute('aria-expanded', String(showDisabled));
+        toggleBtn.textContent = showDisabled
+          ? tr.setAgentsFoldCollapse
+          : tr.setAgentsFoldShow(disabledCount);
+        toggleBtn.addEventListener('click', () => {
+          st.showDisabledAgents = !st.showDisabledAgents;
+          render();
+        });
+        frag.appendChild(toggleBtn);
+        if (showDisabled) {
+          frag.appendChild(el('div', 'braid-set-fold-label', tr.setAgentsFoldDisabledLabel));
+        }
+      }
+      if (showDisabled) {
+        disabledWrap.hidden = disabledWrap.children.length === 0;
+        frag.appendChild(disabledWrap);
+      }
+
+      if (Object.keys(slotMap).length > 0) ensureModelPicker(slotMap, savedSlotMap);
 
       const fHdr = el('div', 'braid-set-group-hdr');
       fHdr.appendChild(el('div', 'braid-set-group-title', tr.setFlowGroup));
@@ -7491,6 +8090,11 @@ const BraidBoard = (function () {
         if (traj.is_active) {
           toggleBtn.appendChild(el('span', 'braid-set-pill is-ok', tr.setSessionsActiveBadge));
         }
+        if (traj.workspace_exists === false) {
+          toggleBtn.appendChild(el('span', 'braid-set-pill is-warn', tr.setWsMissingBadge));
+        } else if (!traj.workspace_root) {
+          toggleBtn.appendChild(el('span', 'braid-set-pill is-neutral', tr.setWsUnknownPathBadge));
+        }
         toggleBtn.appendChild(
           el(
             'span',
@@ -7517,8 +8121,9 @@ const BraidBoard = (function () {
 
         const trajJobs = st.trajJobs.get(traj.id) || [];
         const selSet = st.selectedJobs.get(traj.id) || new Set();
+        const canSupportWsDel = Boolean(adapter && typeof adapter.deleteTrajectory === 'function');
+        const bulkWrap = el('div', 'braid-set-traj-actions');
         if (expanded && trajJobs.length > 0) {
-          const bulkWrap = el('div', 'braid-set-traj-actions');
           const finishedIds = trajJobs
             .filter((j) => j.status === 'done' || j.status === 'canceled')
             .map((j) => j.id);
@@ -7544,8 +8149,52 @@ const BraidBoard = (function () {
             );
             bulkWrap.appendChild(delSelBtn);
           }
-          hdr.appendChild(bulkWrap);
         }
+        if (canSupportWsDel) {
+          const wsCanDelete =
+            traj.can_delete !== undefined
+              ? Boolean(traj.can_delete)
+              : !traj.is_active && (traj.total || 0) === 0;
+          const wsKey = `ws:${traj.id}`;
+          const wsConfirm = st.deleteConfirmKey === wsKey;
+          const extrasList = Array.isArray(traj.extra_files) ? traj.extra_files : [];
+          const confirmLabel =
+            extrasList.length > 0
+              ? tr.setWsDeleteConfirmExtras(extrasList.slice(0, 2).join(', '))
+              : tr.setWsDeleteConfirm;
+          const delWsBtn = el(
+            'button',
+            `braid-mini-btn braid-set-ws-del${wsConfirm ? ' is-danger' : ''}`,
+            wsConfirm ? confirmLabel : tr.setWsDeleteBtn
+          );
+          delWsBtn.type = 'button';
+          delWsBtn.setAttribute('data-delete-trajectory', traj.id);
+          delWsBtn.disabled = !wsCanDelete;
+          delWsBtn.title = wsCanDelete
+            ? tr.setWsDeleteScopeNote
+            : formatWorkspaceBlockTip(
+                traj.delete_block_reason || (traj.is_active ? 'active_workspace' : 'not_empty'),
+                tr
+              );
+          delWsBtn.addEventListener('click', () => {
+            if (!wsCanDelete) return;
+            if (st.deleteConfirmKey === wsKey) {
+              clearDelConfirm();
+              void deleteWorkspaceRecord(traj);
+              return;
+            }
+            clearDelConfirm();
+            st.deleteConfirmKey = wsKey;
+            st.deleteConfirmTimer = setTimeout(() => {
+              st.deleteConfirmKey = null;
+              st.deleteConfirmTimer = null;
+              if (!st.destroyed) render();
+            }, DELETE_CONFIRM_MS);
+            render();
+          });
+          bulkWrap.appendChild(delWsBtn);
+        }
+        if (bulkWrap.children.length > 0) hdr.appendChild(bulkWrap);
         card.appendChild(hdr);
 
         if (expanded) {
@@ -7692,7 +8341,7 @@ const BraidBoard = (function () {
                     const isConfirm = st.deleteConfirmKey === cKey;
                     const delBtn = el(
                       'button',
-                      `braid-mini-btn${isConfirm ? ' is-danger' : ''}`,
+                      isConfirm ? 'braid-mini-btn is-danger' : 'braid-ins-icon-btn braid-set-row-del',
                       isConfirm ? tr.deleteConfirmInline : ''
                     );
                     delBtn.type = 'button';
@@ -8245,6 +8894,17 @@ const BraidBoard = (function () {
     );
   }
 
+  function isRunningThread(thread) {
+    if (!thread || thread.archived || isNeedsYouThread(thread)) return false;
+    const s = String(thread.status || '');
+    return s === 'running' || s === 'queued';
+  }
+
+  function isCompletedThread(thread) {
+    if (!thread || thread.archived || isNeedsYouThread(thread)) return false;
+    return !isRunningThread(thread);
+  }
+
   function threadMatchesFilter(thread, filter, query, sessionTitle) {
     const status = String(thread.status || '');
     if (
@@ -8285,6 +8945,7 @@ const BraidBoard = (function () {
       palette: readSavedPalette(),
       themeMode: readSavedThemeMode(),
       nav: 'tasks',
+      userPickedNav: false,
       sidebarCollapsed: false,
       workspace: initial.workspaceLabel || '',
       projectName: '',
@@ -8349,7 +9010,27 @@ const BraidBoard = (function () {
       st.sidebarCollapsed = !st.sidebarCollapsed;
       if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
       else sidebar.classList.remove('is-collapsed');
+      renderSidebarExpandAffordance();
       if (inspectorCtrl) inspectorCtrl.refresh();
+    }
+
+    // Always-recoverable: whenever the sidebar is collapsed, every view (tasks / needs_you /
+    // ledger / settings) shows a floating expand button in the stage.
+    function renderSidebarExpandAffordance() {
+      const existing = stage.querySelector('[data-action="expand-sidebar"]');
+      if (!st.sidebarCollapsed) {
+        if (existing) existing.remove();
+        return;
+      }
+      if (existing) return;
+      const expandBtn = el('button', 'braid-wb-expand-sidebar');
+      expandBtn.type = 'button';
+      expandBtn.setAttribute('data-action', 'expand-sidebar');
+      expandBtn.title = t().wbToggleSidebarTip;
+      expandBtn.setAttribute('aria-label', t().wbToggleSidebarTip);
+      expandBtn.appendChild(svgNode(SIDEBAR_LEFT_GLYPH_SVG));
+      expandBtn.addEventListener('click', toggleSidebar);
+      stage.appendChild(expandBtn);
     }
 
     function toggleQuickTheme() {
@@ -8373,31 +9054,44 @@ const BraidBoard = (function () {
       }
     }
 
-    function collectNeedsYouThreads() {
+    function collectBucketThreads(predicate) {
       const out = [];
       for (const sess of (st.sessionTree && st.sessionTree.sessions) || []) {
         for (const th of sess.threads || []) {
-          if (isNeedsYouThread(th)) out.push(th);
+          if (predicate(th)) out.push(th);
         }
       }
       out.sort((a, b) => String(b.latest_at || '').localeCompare(String(a.latest_at || '')));
       return out;
     }
 
+    function collectNeedsYouThreads() {
+      return collectBucketThreads(isNeedsYouThread);
+    }
+
     function collectVisibleThreads() {
       const isLedger = st.nav === 'ledger';
       const isNeedsYou = st.nav === 'needs_you';
+      const isCompleted = st.nav === 'completed';
       const tr = t();
       const groups = [];
       for (const sess of (st.sessionTree && st.sessionTree.sessions) || []) {
         const sTitle = formatParentSessionTitle(sess, tr);
         const threads = (sess.threads || []).filter((th) => {
+          if (isLedger) {
+            if (!th.archived) return false;
+            return threadMatchesFilter(th, st.filter, st.query, sTitle);
+          }
           if (isNeedsYou) {
             if (!isNeedsYouThread(th)) return false;
             return threadMatchesFilter(th, 'all', st.query, sTitle);
           }
-          if (isLedger ? !th.archived : th.archived) return false;
-          return threadMatchesFilter(th, st.filter, st.query, sTitle);
+          if (isCompleted) {
+            if (!isCompletedThread(th)) return false;
+            return threadMatchesFilter(th, 'all', st.query, sTitle);
+          }
+          if (!isRunningThread(th)) return false;
+          return threadMatchesFilter(th, 'all', st.query, sTitle);
         });
         if (threads.length > 0) groups.push({ sess, title: sTitle, threads });
       }
@@ -8429,17 +9123,26 @@ const BraidBoard = (function () {
       head.appendChild(colBtn);
       sidebar.appendChild(head);
 
-      // 2. Primary Claude-style nav list (Active / Needs You / Archive Ledger / Settings)
+      // 2. Primary Claude-style nav list (Running / Needs You / Completed / Archive / Settings)
+      const runningCount = collectBucketThreads(isRunningThread).length;
       const needsYouCount = collectNeedsYouThreads().length;
+      const completedCount = collectBucketThreads(isCompletedThread).length;
       const nav = el('nav', 'braid-wb-sb-nav');
       const navDefs = [
-        { id: 'tasks', label: tr.wbNavActive, icon: WB_TASKS_GLYPH_SVG, count: stats.active },
+        { id: 'tasks', label: tr.wbNavActive, icon: WB_TASKS_GLYPH_SVG, count: runningCount },
         {
           id: 'needs_you',
           label: tr.wbNavNeedsYou,
           icon: WB_TASKS_GLYPH_SVG,
           count: needsYouCount,
           urgent: needsYouCount > 0,
+          title: tr.wbNavNeedsYouTip,
+        },
+        {
+          id: 'completed',
+          label: tr.wbNavCompleted,
+          icon: CHECK_INLINE_SVG,
+          count: completedCount,
         },
         { id: 'ledger', label: tr.wbNavLedger, icon: ARCHIVE_GLYPH_SVG, count: stats.archived },
         { id: 'settings', label: tr.wbNavSettings, icon: SLIDERS_GLYPH_SVG, count: null },
@@ -8451,6 +9154,7 @@ const BraidBoard = (function () {
         );
         btn.type = 'button';
         btn.setAttribute('data-wb-nav', item.id);
+        if (item.title) btn.title = item.title;
         const left = el('span', 'braid-wb-nav-left');
         left.appendChild(svgNode(item.icon));
         left.appendChild(el('span', '', item.label));
@@ -8460,12 +9164,15 @@ const BraidBoard = (function () {
             el('span', `braid-wb-nav-badge${item.urgent ? ' is-urgent' : ''}`, String(item.count))
           );
         }
-        btn.addEventListener('click', () => switchNav(item.id));
+        btn.addEventListener('click', () => {
+          st.userPickedNav = true;
+          switchNav(item.id);
+        });
         nav.appendChild(btn);
       }
       sidebar.appendChild(nav);
 
-      // 3. Search + filters + Parent Session Tree (visible in tasks & ledger)
+      // 3. Search + optional filters + Parent Session Tree (visible outside settings)
       if (st.nav !== 'settings') {
         const searchWrap = el('div', 'braid-wb-search-wrap');
         searchWrap.appendChild(svgNode(SEARCH_GLYPH_SVG));
@@ -8481,28 +9188,29 @@ const BraidBoard = (function () {
         searchWrap.appendChild(inp);
         sidebar.appendChild(searchWrap);
 
-        const filters = el('div', 'braid-wb-filters');
-        const filterDefs = [
-          { id: 'all', label: tr.wbFilterAll },
-          { id: 'running', label: tr.wbFilterRunning },
-          { id: 'attention', label: tr.wbFilterAttention },
-          { id: 'done', label: tr.wbFilterDone },
-        ];
-        for (const f of filterDefs) {
-          const b = el(
-            'button',
-            `braid-wb-filter-pill${st.filter === f.id ? ' is-active' : ''}`,
-            f.label
-          );
-          b.type = 'button';
-          b.setAttribute('data-wb-filter', f.id);
-          b.addEventListener('click', () => {
-            st.filter = f.id;
-            renderSidebar();
-          });
-          filters.appendChild(b);
+        if (st.nav === 'ledger') {
+          const filters = el('div', 'braid-wb-filters');
+          const filterDefs = [
+            { id: 'all', label: tr.wbFilterAll },
+            { id: 'attention', label: tr.wbFilterAttention },
+            { id: 'done', label: tr.wbFilterDone },
+          ];
+          for (const f of filterDefs) {
+            const b = el(
+              'button',
+              `braid-wb-filter-pill${st.filter === f.id ? ' is-active' : ''}`,
+              f.label
+            );
+            b.type = 'button';
+            b.setAttribute('data-wb-filter', f.id);
+            b.addEventListener('click', () => {
+              st.filter = f.id;
+              renderSidebar();
+            });
+            filters.appendChild(b);
+          }
+          sidebar.appendChild(filters);
         }
-        sidebar.appendChild(filters);
 
         const treeHdr = el('div', 'braid-wb-tree-hdr');
         const projLabel = st.projectName || projectShortName(st.workspace, tr.setProjShortFallback);
@@ -8517,13 +9225,15 @@ const BraidBoard = (function () {
         const scroll = el('div', 'braid-wb-list-scroll');
         const groups = collectVisibleThreads();
         if (groups.length === 0) {
-          scroll.appendChild(
-            el(
-              'div',
-              'braid-ins-muted',
-              st.nav === 'needs_you' ? tr.wbNeedsYouEmpty : tr.emptyWorkspaceTitle
-            )
-          );
+          const emptyText =
+            st.nav === 'needs_you'
+              ? tr.wbNeedsYouEmpty
+              : st.nav === 'completed'
+                ? tr.wbCompletedEmpty
+                : st.nav === 'tasks'
+                  ? tr.wbRunningEmpty
+                  : tr.emptyWorkspaceTitle;
+          scroll.appendChild(el('div', 'braid-ins-muted', emptyText));
         } else {
           for (const { sess, title, threads } of groups) {
             const isOpen = !st.collapsedSessions.has(sess.key) || Boolean(st.query);
@@ -8632,6 +9342,7 @@ const BraidBoard = (function () {
       });
       foot.appendChild(langBtn);
       sidebar.appendChild(foot);
+      renderSidebarExpandAffordance();
     }
 
     function switchNav(next) {
@@ -8642,7 +9353,9 @@ const BraidBoard = (function () {
             ? 'ledger'
             : next === 'needs_you'
               ? 'needs_you'
-              : 'tasks';
+              : next === 'completed'
+                ? 'completed'
+                : 'tasks';
       if (inspectorCtrl) {
         inspectorCtrl.destroy();
         inspectorCtrl = null;
@@ -8661,8 +9374,6 @@ const BraidBoard = (function () {
           getLang: () => st.lang,
           getEnabledAgents: () => st.enabledAgents,
           getParentTitle: (job) => findParentSessionTitleForJob(st.sessionTree, job, t()),
-          getSidebarCollapsed: () => st.sidebarCollapsed,
-          onToggleSidebar: toggleSidebar,
           onSelectJobId: (id) => selectJob(id),
           onDeleted: () => {
             st.selectedId = null;
@@ -8676,12 +9387,10 @@ const BraidBoard = (function () {
         const visible = collectVisibleThreads();
         const firstId =
           visible[0] && visible[0].threads[0] ? visible[0].threads[0].head_job_id : null;
+        const visibleIds = new Set();
+        for (const g of visible) for (const th of g.threads) visibleIds.add(th.head_job_id);
         const selectedJob =
-          st.jobs.find(
-            (j) =>
-              j.id === st.selectedId &&
-              (st.nav === 'ledger' ? Boolean(j.archived_at) : !j.archived_at)
-          ) ||
+          (visibleIds.has(st.selectedId) ? st.jobs.find((j) => j.id === st.selectedId) : null) ||
           (firstId ? st.jobs.find((j) => j.id === firstId) : null) ||
           null;
         st.selectedId = selectedJob ? selectedJob.id : null;
@@ -8704,6 +9413,7 @@ const BraidBoard = (function () {
           },
         });
       }
+      renderSidebarExpandAffordance();
     }
 
     async function refreshBoard() {
@@ -8730,14 +9440,25 @@ const BraidBoard = (function () {
             notifyBraidJobFinished(job, st.uiPrefs, trNow);
           }
         }
+        // Smart initial landing: if the user hasn't picked a nav tab yet and nothing is running,
+        // land on the first non-empty bucket (needs_you -> completed) so the stage isn't blank.
+        if (!st.userPickedNav && st.nav !== 'settings') {
+          const runningCnt = collectBucketThreads(isRunningThread).length;
+          const needsCnt = collectNeedsYouThreads().length;
+          const completedCnt = collectBucketThreads(isCompletedThread).length;
+          const autoNav =
+            runningCnt > 0
+              ? 'tasks'
+              : needsCnt > 0
+                ? 'needs_you'
+                : completedCnt > 0
+                  ? 'completed'
+                  : 'tasks';
+          if (autoNav !== st.nav) st.nav = autoNav;
+        }
         if (!st.selectedId || !st.jobs.some((j) => j.id === st.selectedId)) {
           const vis = collectVisibleThreads();
-          st.selectedId =
-            vis[0] && vis[0].threads[0]
-              ? vis[0].threads[0].head_job_id
-              : st.jobs[0]
-                ? st.jobs[0].id
-                : null;
+          st.selectedId = vis[0] && vis[0].threads[0] ? vis[0].threads[0].head_job_id : null;
         }
         renderSidebar();
         if (st.nav !== 'settings' && inspectorCtrl) {
@@ -8841,7 +9562,10 @@ const BraidBoard = (function () {
 
     return {
       refresh: () => void refreshBoard(),
-      setNav: (navName) => switchNav(navName),
+      setNav: (navName) => {
+        st.userPickedNav = true;
+        switchNav(navName);
+      },
       destroy() {
         st.destroyed = true;
         stopPoll();

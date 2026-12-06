@@ -157,13 +157,24 @@ test('dsh client bundle has zero drift, exposes ./client, and runs /braid-ctl', 
       'sidebar.right.pane.tab',
       'sidebar.right.pane.tab.title',
       'conversation.session.header.actions',
+      'main',
+      'sidebar.panellist',
+      'settings.section.icon',
       'settings.section',
       'plugins.bundle.config',
     ]);
     const secMeta = slotMeta.find((m) => m.name === 'settings.section');
     const bundleMeta = slotMeta.find((m) => m.name === 'plugins.bundle.config');
+    const mainMeta = slotMeta.find((m) => m.name === 'main');
+    const panelMeta = slotMeta.find((m) => m.name === 'sidebar.panellist');
+    const secIconMeta = slotMeta.find((m) => m.name === 'settings.section.icon');
     assert.equal(secMeta.id, 'braid');
     assert.equal(bundleMeta.key, 'braid');
+    assert.equal(mainMeta.key, 'braid');
+    assert.equal(panelMeta.id, 'braid');
+    assert.equal(panelMeta.order, 18);
+    assert.equal(panelMeta.label(), 'Braid');
+    assert.equal(secIconMeta.id, 'braid');
 
     // 4. Verify dsh/index.mjs registers /braid-ctl and handles list / detail / cancel
     const registeredCommands = [];

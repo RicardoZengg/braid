@@ -10,6 +10,17 @@ function isNeedsYouThread(thread) {
   );
 }
 
+function isRunningThread(thread) {
+  if (!thread || thread.archived || isNeedsYouThread(thread)) return false;
+  const s = String(thread.status || '');
+  return s === 'running' || s === 'queued';
+}
+
+function isCompletedThread(thread) {
+  if (!thread || thread.archived || isNeedsYouThread(thread)) return false;
+  return !isRunningThread(thread);
+}
+
 function threadMatchesFilter(thread, filter, query, sessionTitle) {
   const status = String(thread.status || '');
   if (
@@ -50,6 +61,7 @@ function mountWorkbench(container, adapter) {
     palette: readSavedPalette(),
     themeMode: readSavedThemeMode(),
     nav: 'tasks',
+    userPickedNav: false,
     sidebarCollapsed: false,
     workspace: initial.workspaceLabel || '',
     projectName: '',
@@ -114,7 +126,27 @@ function mountWorkbench(container, adapter) {
     st.sidebarCollapsed = !st.sidebarCollapsed;
     if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
     else sidebar.classList.remove('is-collapsed');
+    renderSidebarExpandAffordance();
     if (inspectorCtrl) inspectorCtrl.refresh();
+  }
+
+  // Always-recoverable: whenever the sidebar is collapsed, every view (tasks / needs_you /
+  // ledger / settings) shows a floating expand button in the stage.
+  function renderSidebarExpandAffordance() {
+    const existing = stage.querySelector('[data-action="expand-sidebar"]');
+    if (!st.sidebarCollapsed) {
+      if (existing) existing.remove();
+      return;
+    }
+    if (existing) return;
+    const expandBtn = el('button', 'braid-wb-expand-sidebar');
+    expandBtn.type = 'button';
+    expandBtn.setAttribute('data-action', 'expand-sidebar');
+    expandBtn.title = t().wbToggleSidebarTip;
+    expandBtn.setAttribute('aria-label', t().wbToggleSidebarTip);
+    expandBtn.appendChild(svgNode(SIDEBAR_LEFT_GLYPH_SVG));
+    expandBtn.addEventListener('click', toggleSidebar);
+    stage.appendChild(expandBtn);
   }
 
   function toggleQuickTheme() {
@@ -138,31 +170,44 @@ function mountWorkbench(container, adapter) {
     }
   }
 
-  function collectNeedsYouThreads() {
+  function collectBucketThreads(predicate) {
     const out = [];
     for (const sess of (st.sessionTree && st.sessionTree.sessions) || []) {
       for (const th of sess.threads || []) {
-        if (isNeedsYouThread(th)) out.push(th);
+        if (predicate(th)) out.push(th);
       }
     }
     out.sort((a, b) => String(b.latest_at || '').localeCompare(String(a.latest_at || '')));
     return out;
   }
 
+  function collectNeedsYouThreads() {
+    return collectBucketThreads(isNeedsYouThread);
+  }
+
   function collectVisibleThreads() {
     const isLedger = st.nav === 'ledger';
     const isNeedsYou = st.nav === 'needs_you';
+    const isCompleted = st.nav === 'completed';
     const tr = t();
     const groups = [];
     for (const sess of (st.sessionTree && st.sessionTree.sessions) || []) {
       const sTitle = formatParentSessionTitle(sess, tr);
       const threads = (sess.threads || []).filter((th) => {
+        if (isLedger) {
+          if (!th.archived) return false;
+          return threadMatchesFilter(th, st.filter, st.query, sTitle);
+        }
         if (isNeedsYou) {
           if (!isNeedsYouThread(th)) return false;
           return threadMatchesFilter(th, 'all', st.query, sTitle);
         }
-        if (isLedger ? !th.archived : th.archived) return false;
-        return threadMatchesFilter(th, st.filter, st.query, sTitle);
+        if (isCompleted) {
+          if (!isCompletedThread(th)) return false;
+          return threadMatchesFilter(th, 'all', st.query, sTitle);
+        }
+        if (!isRunningThread(th)) return false;
+        return threadMatchesFilter(th, 'all', st.query, sTitle);
       });
       if (threads.length > 0) groups.push({ sess, title: sTitle, threads });
     }
@@ -194,17 +239,26 @@ function mountWorkbench(container, adapter) {
     head.appendChild(colBtn);
     sidebar.appendChild(head);
 
-    // 2. Primary Claude-style nav list (Active / Needs You / Archive Ledger / Settings)
+    // 2. Primary Claude-style nav list (Running / Needs You / Completed / Archive / Settings)
+    const runningCount = collectBucketThreads(isRunningThread).length;
     const needsYouCount = collectNeedsYouThreads().length;
+    const completedCount = collectBucketThreads(isCompletedThread).length;
     const nav = el('nav', 'braid-wb-sb-nav');
     const navDefs = [
-      { id: 'tasks', label: tr.wbNavActive, icon: WB_TASKS_GLYPH_SVG, count: stats.active },
+      { id: 'tasks', label: tr.wbNavActive, icon: WB_TASKS_GLYPH_SVG, count: runningCount },
       {
         id: 'needs_you',
         label: tr.wbNavNeedsYou,
         icon: WB_TASKS_GLYPH_SVG,
         count: needsYouCount,
         urgent: needsYouCount > 0,
+        title: tr.wbNavNeedsYouTip,
+      },
+      {
+        id: 'completed',
+        label: tr.wbNavCompleted,
+        icon: CHECK_INLINE_SVG,
+        count: completedCount,
       },
       { id: 'ledger', label: tr.wbNavLedger, icon: ARCHIVE_GLYPH_SVG, count: stats.archived },
       { id: 'settings', label: tr.wbNavSettings, icon: SLIDERS_GLYPH_SVG, count: null },
@@ -216,6 +270,7 @@ function mountWorkbench(container, adapter) {
       );
       btn.type = 'button';
       btn.setAttribute('data-wb-nav', item.id);
+      if (item.title) btn.title = item.title;
       const left = el('span', 'braid-wb-nav-left');
       left.appendChild(svgNode(item.icon));
       left.appendChild(el('span', '', item.label));
@@ -225,12 +280,15 @@ function mountWorkbench(container, adapter) {
           el('span', `braid-wb-nav-badge${item.urgent ? ' is-urgent' : ''}`, String(item.count))
         );
       }
-      btn.addEventListener('click', () => switchNav(item.id));
+      btn.addEventListener('click', () => {
+        st.userPickedNav = true;
+        switchNav(item.id);
+      });
       nav.appendChild(btn);
     }
     sidebar.appendChild(nav);
 
-    // 3. Search + filters + Parent Session Tree (visible in tasks & ledger)
+    // 3. Search + optional filters + Parent Session Tree (visible outside settings)
     if (st.nav !== 'settings') {
       const searchWrap = el('div', 'braid-wb-search-wrap');
       searchWrap.appendChild(svgNode(SEARCH_GLYPH_SVG));
@@ -246,28 +304,29 @@ function mountWorkbench(container, adapter) {
       searchWrap.appendChild(inp);
       sidebar.appendChild(searchWrap);
 
-      const filters = el('div', 'braid-wb-filters');
-      const filterDefs = [
-        { id: 'all', label: tr.wbFilterAll },
-        { id: 'running', label: tr.wbFilterRunning },
-        { id: 'attention', label: tr.wbFilterAttention },
-        { id: 'done', label: tr.wbFilterDone },
-      ];
-      for (const f of filterDefs) {
-        const b = el(
-          'button',
-          `braid-wb-filter-pill${st.filter === f.id ? ' is-active' : ''}`,
-          f.label
-        );
-        b.type = 'button';
-        b.setAttribute('data-wb-filter', f.id);
-        b.addEventListener('click', () => {
-          st.filter = f.id;
-          renderSidebar();
-        });
-        filters.appendChild(b);
+      if (st.nav === 'ledger') {
+        const filters = el('div', 'braid-wb-filters');
+        const filterDefs = [
+          { id: 'all', label: tr.wbFilterAll },
+          { id: 'attention', label: tr.wbFilterAttention },
+          { id: 'done', label: tr.wbFilterDone },
+        ];
+        for (const f of filterDefs) {
+          const b = el(
+            'button',
+            `braid-wb-filter-pill${st.filter === f.id ? ' is-active' : ''}`,
+            f.label
+          );
+          b.type = 'button';
+          b.setAttribute('data-wb-filter', f.id);
+          b.addEventListener('click', () => {
+            st.filter = f.id;
+            renderSidebar();
+          });
+          filters.appendChild(b);
+        }
+        sidebar.appendChild(filters);
       }
-      sidebar.appendChild(filters);
 
       const treeHdr = el('div', 'braid-wb-tree-hdr');
       const projLabel = st.projectName || projectShortName(st.workspace, tr.setProjShortFallback);
@@ -282,13 +341,15 @@ function mountWorkbench(container, adapter) {
       const scroll = el('div', 'braid-wb-list-scroll');
       const groups = collectVisibleThreads();
       if (groups.length === 0) {
-        scroll.appendChild(
-          el(
-            'div',
-            'braid-ins-muted',
-            st.nav === 'needs_you' ? tr.wbNeedsYouEmpty : tr.emptyWorkspaceTitle
-          )
-        );
+        const emptyText =
+          st.nav === 'needs_you'
+            ? tr.wbNeedsYouEmpty
+            : st.nav === 'completed'
+              ? tr.wbCompletedEmpty
+              : st.nav === 'tasks'
+                ? tr.wbRunningEmpty
+                : tr.emptyWorkspaceTitle;
+        scroll.appendChild(el('div', 'braid-ins-muted', emptyText));
       } else {
         for (const { sess, title, threads } of groups) {
           const isOpen = !st.collapsedSessions.has(sess.key) || Boolean(st.query);
@@ -397,6 +458,7 @@ function mountWorkbench(container, adapter) {
     });
     foot.appendChild(langBtn);
     sidebar.appendChild(foot);
+    renderSidebarExpandAffordance();
   }
 
   function switchNav(next) {
@@ -407,7 +469,9 @@ function mountWorkbench(container, adapter) {
           ? 'ledger'
           : next === 'needs_you'
             ? 'needs_you'
-            : 'tasks';
+            : next === 'completed'
+              ? 'completed'
+              : 'tasks';
     if (inspectorCtrl) {
       inspectorCtrl.destroy();
       inspectorCtrl = null;
@@ -426,8 +490,6 @@ function mountWorkbench(container, adapter) {
         getLang: () => st.lang,
         getEnabledAgents: () => st.enabledAgents,
         getParentTitle: (job) => findParentSessionTitleForJob(st.sessionTree, job, t()),
-        getSidebarCollapsed: () => st.sidebarCollapsed,
-        onToggleSidebar: toggleSidebar,
         onSelectJobId: (id) => selectJob(id),
         onDeleted: () => {
           st.selectedId = null;
@@ -441,12 +503,10 @@ function mountWorkbench(container, adapter) {
       const visible = collectVisibleThreads();
       const firstId =
         visible[0] && visible[0].threads[0] ? visible[0].threads[0].head_job_id : null;
+      const visibleIds = new Set();
+      for (const g of visible) for (const th of g.threads) visibleIds.add(th.head_job_id);
       const selectedJob =
-        st.jobs.find(
-          (j) =>
-            j.id === st.selectedId &&
-            (st.nav === 'ledger' ? Boolean(j.archived_at) : !j.archived_at)
-        ) ||
+        (visibleIds.has(st.selectedId) ? st.jobs.find((j) => j.id === st.selectedId) : null) ||
         (firstId ? st.jobs.find((j) => j.id === firstId) : null) ||
         null;
       st.selectedId = selectedJob ? selectedJob.id : null;
@@ -469,6 +529,7 @@ function mountWorkbench(container, adapter) {
         },
       });
     }
+    renderSidebarExpandAffordance();
   }
 
   async function refreshBoard() {
@@ -495,14 +556,25 @@ function mountWorkbench(container, adapter) {
           notifyBraidJobFinished(job, st.uiPrefs, trNow);
         }
       }
+      // Smart initial landing: if the user hasn't picked a nav tab yet and nothing is running,
+      // land on the first non-empty bucket (needs_you -> completed) so the stage isn't blank.
+      if (!st.userPickedNav && st.nav !== 'settings') {
+        const runningCnt = collectBucketThreads(isRunningThread).length;
+        const needsCnt = collectNeedsYouThreads().length;
+        const completedCnt = collectBucketThreads(isCompletedThread).length;
+        const autoNav =
+          runningCnt > 0
+            ? 'tasks'
+            : needsCnt > 0
+              ? 'needs_you'
+              : completedCnt > 0
+                ? 'completed'
+                : 'tasks';
+        if (autoNav !== st.nav) st.nav = autoNav;
+      }
       if (!st.selectedId || !st.jobs.some((j) => j.id === st.selectedId)) {
         const vis = collectVisibleThreads();
-        st.selectedId =
-          vis[0] && vis[0].threads[0]
-            ? vis[0].threads[0].head_job_id
-            : st.jobs[0]
-              ? st.jobs[0].id
-              : null;
+        st.selectedId = vis[0] && vis[0].threads[0] ? vis[0].threads[0].head_job_id : null;
       }
       renderSidebar();
       if (st.nav !== 'settings' && inspectorCtrl) {
@@ -606,7 +678,10 @@ function mountWorkbench(container, adapter) {
 
   return {
     refresh: () => void refreshBoard(),
-    setNav: (navName) => switchNav(navName),
+    setNav: (navName) => {
+      st.userPickedNav = true;
+      switchNav(navName);
+    },
     destroy() {
       st.destroyed = true;
       stopPoll();

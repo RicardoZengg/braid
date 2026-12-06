@@ -1,6 +1,7 @@
 const RUNNING_POLL_MS = 2000;
 const IDLE_POLL_MS = 8000;
 const TICK_MS = 1000;
+const LIVE_DETAIL_POLL_MS = 1500;
 const DELETE_CONFIRM_MS = 3200;
 const LANG_STORAGE_KEY = 'braid-board-lang';
 const PALETTE_STORAGE_KEY = 'braid-board-palette';
@@ -116,10 +117,8 @@ const POPOVER_MAX_WIDTH = 380;
 const POPOVER_GAP = 6;
 const POPOVER_EDGE_PAD = 8;
 const POPOVER_EXIT_MS = 140;
-const HOVER_OPEN_MS = 90;
 const HOVER_CLOSE_MS = 160;
 const HOVER_SUPPRESS_MS = 450;
-const HOVER_PIN_CLICK_MS = 260;
 const EFFORT_RAIL_H = 26;
 const EFFORT_RAIL_HALF = EFFORT_RAIL_H / 2;
 
@@ -154,6 +153,8 @@ const I18N = {
     expandText: '展开阅读',
     expandPrompt: '展开完整指令',
     collapseText: '收起',
+    errRawDiagnosticsShow: '查看原始诊断 ▾',
+    errRawDiagnosticsHide: '收起原始诊断 ▴',
     copyText: '复制',
     copiedInline: '已复制',
     insertedInline: '已填入',
@@ -168,6 +169,12 @@ const I18N = {
         ? `执行过程 · ${steps} 步工具调用 · ${files} 个文件`
         : `执行过程 · ${steps} 步工具调用`,
     traceRunning: (cur, steps) => `正在执行 · ${cur} (${steps} 步)`,
+    traceFilesCount: (n) => `${n} 文件`,
+    traceMoreSteps: (n) => `… 其余 ${n} 步`,
+    statusRunning: '进行中',
+    statusDone: '已完成',
+    statusFailed: '失败',
+    statusCanceled: '已取消',
     continueCopy: '复制续接命令',
     continueInsert: '继续追问 · 填入输入框',
     traceCopy: '复制追踪命令',
@@ -256,6 +263,14 @@ const I18N = {
     insDiffNonGit: '当前目录不是 Git 仓库，仅展示任务触及的文件列表。',
     insDiffTruncated: '改动较大，已截断至 64 KiB 预览上限。',
     insTraceEmpty: '暂无记录的工具调用轨迹。',
+    liveStreamTitle: '实时流式输出',
+    liveStreamFooter: '实时流式输出中…',
+    liveThinkingLabel: '思考',
+    liveToolRunning: '执行中',
+    liveToolDone: '完成',
+    liveToolError: '失败',
+    liveStreamEmpty: '暂无实时输出。',
+    liveTimelineToggle: '查看完整执行脉络',
     insLogTailTitle: '原始输出日志尾部',
     quickDispatchTag: '派发:',
     setStatusDisabledCliReady: (v) => `已停用 · 本地已装${v ? ` ${v}` : ''}`,
@@ -309,6 +324,9 @@ const I18N = {
     setViewConfigBtn: '查看配置 JSON',
     setAgentsGroup: '目标 Agent 开关与健康状态',
     setAgentsDesc: '关闭后将在侧边栏、/braid-* 技能及底层派发中全面停用该 Agent。',
+    setAgentsFoldShow: (n) => `显示其余 ${n} 个 ▾`,
+    setAgentsFoldCollapse: '收起 ▴',
+    setAgentsFoldDisabledLabel: '已停用',
     setFlowGroup: '编排引擎',
     setFlowDesc: '启用跨 Agent 代码化多阶段工作流（/braid-flow）。',
     setStatusReady: '在线就绪',
@@ -341,11 +359,31 @@ const I18N = {
     setSessionsActiveBadge: '当前工作区',
     setSessionsClearWs: '清空本仓',
     setSessionsLoading: '加载任务列表中…',
+    setWsMissingBadge: '目录已删除',
+    setWsUnknownPathBadge: '路径未知',
+    setWsDeleteBtn: '删除记录',
+    setWsDeleteConfirm: '确认删除记录?',
+    setWsDeleteConfirmExtras: (files) => `确认含 ${files} 一并删除?`,
+    setWsDeleteScopeNote:
+      '仅删除 Braid 本地轨迹目录，绝不会删除项目代码目录、Git 分支或 worktree。',
+    setWsDeleteTipActive: '当前活动工作区不可删除',
+    setWsDeleteTipNotEmpty: '请先清空该工作区下的委派任务后再删除工作区记录',
+    setWsDeleteTipCorrupt: 'state.json 损坏，已阻止删除以防误删',
+    setWsDeleteTipBlocked: '当前状态暂不可删除该工作区记录',
+    setWsDeletedToast: '已删除工作区轨迹记录',
+    setWsDeleteErr: '删除工作区记录失败',
+    setSessionsDelPartial: (del, skipped, missing) =>
+      `已删除 ${del} 条${skipped > 0 ? `，跳过 ${skipped} 条运行中任务` : ''}${missing > 0 ? `，${missing} 条未找到` : ''}`,
+    setSessionsDelSkippedRunning: (skipped) => `${skipped} 条运行中任务未删除，请先停止任务`,
     setGeneralLang: '界面语言',
     setGeneralConfigPath: '全局配置文件',
     setGeneralConfigHint: '支持直接打开系统编辑器，或在下方预览只读配置快照。',
     wbNavActive: '进行中',
+    wbNavCompleted: '已完成',
     wbNavLedger: '台账归档',
+    wbNavNeedsYouTip: '需要人工介入的任务：工作流待审批、超时可续跑或执行失败',
+    wbRunningEmpty: '当前没有正在运行的委托任务。',
+    wbCompletedEmpty: '暂无已完成任务。',
     wbToggleSidebarTip: '折叠或展开侧栏',
     insToggleAsideTip: '显示或隐藏任务详情侧栏',
     insSplitToggle: '左右对照',
@@ -366,6 +404,7 @@ const I18N = {
       host ? `${host} 未命名会话 · ${shortId}` : `未命名会话 · ${shortId}`,
     sessUnidentified: (host) => `${host} 父会话未识别`,
     sessLegacyOrigin: '历史任务（来源未记录）',
+    sessCliOrigin: '命令行派发',
     sessStandaloneCli: '独立 CLI 委派',
     wtMissingBadge: '目录已删',
     wtNeedsCleanup: '待收尾',
@@ -443,6 +482,8 @@ const I18N = {
     expandText: 'Expand',
     expandPrompt: 'Expand full prompt',
     collapseText: 'Collapse',
+    errRawDiagnosticsShow: 'Raw diagnostics ▾',
+    errRawDiagnosticsHide: 'Hide raw diagnostics ▴',
     copyText: 'Copy',
     copiedInline: 'Copied',
     insertedInline: 'Inserted',
@@ -455,6 +496,12 @@ const I18N = {
     traceSummary: (steps, files) =>
       files > 0 ? `Trace · ${steps} tool calls · ${files} files` : `Trace · ${steps} tool calls`,
     traceRunning: (cur, steps) => `Running · ${cur} (${steps} steps)`,
+    traceFilesCount: (n) => `${n} file${n === 1 ? '' : 's'}`,
+    traceMoreSteps: (n) => `… ${n} more step${n === 1 ? '' : 's'}`,
+    statusRunning: 'Running',
+    statusDone: 'Done',
+    statusFailed: 'Failed',
+    statusCanceled: 'Canceled',
     continueCopy: 'Copy continue',
     continueInsert: 'Continue in input',
     traceCopy: 'Copy trace',
@@ -543,6 +590,14 @@ const I18N = {
     insDiffNonGit: 'Workspace is not a Git repo; showing touched file list only.',
     insDiffTruncated: 'Diff output truncated to 64 KiB preview cap.',
     insTraceEmpty: 'No tool activity recorded for this task.',
+    liveStreamTitle: 'Live stream',
+    liveStreamFooter: 'Streaming live…',
+    liveThinkingLabel: 'Thinking',
+    liveToolRunning: 'Running',
+    liveToolDone: 'Done',
+    liveToolError: 'Failed',
+    liveStreamEmpty: 'No live output yet.',
+    liveTimelineToggle: 'View full execution timeline',
     insLogTailTitle: 'Raw log tail',
     quickDispatchTag: 'Dispatch:',
     setStatusDisabledCliReady: (v) => `Disabled · CLI ready${v ? ` ${v}` : ''}`,
@@ -596,6 +651,9 @@ const I18N = {
     setViewConfigBtn: 'View config JSON',
     setAgentsGroup: 'Target agents & health',
     setAgentsDesc: 'Disabled agents are hidden from sidebars, skills, and dispatch.',
+    setAgentsFoldShow: (n) => `Show ${n} more ▾`,
+    setAgentsFoldCollapse: 'Collapse ▴',
+    setAgentsFoldDisabledLabel: 'Disabled',
     setFlowGroup: 'Orchestration engine',
     setFlowDesc: 'Enable programmable cross-harness workflows (/braid-flow).',
     setStatusReady: 'Ready',
@@ -628,12 +686,33 @@ const I18N = {
     setSessionsActiveBadge: 'Active',
     setSessionsClearWs: 'Clear repo',
     setSessionsLoading: 'Loading jobs…',
+    setWsMissingBadge: 'Missing on disk',
+    setWsUnknownPathBadge: 'Unknown path',
+    setWsDeleteBtn: 'Remove record',
+    setWsDeleteConfirm: 'Confirm remove?',
+    setWsDeleteConfirmExtras: (files) => `Remove with ${files}?`,
+    setWsDeleteScopeNote:
+      'Removes Braid local trajectory metadata only; never deletes project files, Git branches, or worktrees.',
+    setWsDeleteTipActive: 'Active workspace cannot be removed',
+    setWsDeleteTipNotEmpty: 'Clear jobs in this workspace before removing its record',
+    setWsDeleteTipCorrupt: 'Corrupted state.json; deletion blocked for safety',
+    setWsDeleteTipBlocked: 'Workspace record cannot be removed right now',
+    setWsDeletedToast: 'Workspace trajectory record removed',
+    setWsDeleteErr: 'Failed to remove workspace record',
+    setSessionsDelPartial: (del, skipped, missing) =>
+      `Deleted ${del}${skipped > 0 ? `, skipped ${skipped} running` : ''}${missing > 0 ? `, ${missing} not found` : ''}`,
+    setSessionsDelSkippedRunning: (skipped) =>
+      `Skipped ${skipped} running task(s); stop them before deleting`,
     setGeneralLang: 'Display language',
     setGeneralConfigPath: 'Global config file',
     setGeneralConfigHint:
       'Open in your system editor or inspect the read-only JSON snapshot below.',
-    wbNavActive: 'Active',
+    wbNavActive: 'Running',
+    wbNavCompleted: 'Completed',
     wbNavLedger: 'Archive',
+    wbNavNeedsYouTip: 'Tasks needing action: workflow approvals, resumable timeouts, or failures',
+    wbRunningEmpty: 'No running delegations right now.',
+    wbCompletedEmpty: 'No completed tasks yet.',
     wbToggleSidebarTip: 'Toggle sidebar',
     insToggleAsideTip: 'Toggle task details panel',
     insSplitToggle: 'Split',
@@ -654,6 +733,7 @@ const I18N = {
       host ? `${host} Untitled · ${shortId}` : `Untitled · ${shortId}`,
     sessUnidentified: (host) => `${host} Unidentified session`,
     sessLegacyOrigin: 'Legacy (unrecorded origin)',
+    sessCliOrigin: 'CLI Dispatches',
     sessStandaloneCli: 'Standalone CLI',
     wtMissingBadge: 'wt missing',
     wtNeedsCleanup: 'cleanup',

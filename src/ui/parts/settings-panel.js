@@ -112,6 +112,7 @@ function mountSettings(container, adapter, opts) {
       (adapter && adapter.getInitialState && adapter.getInitialState()?.sessionId) || null,
     expandedProjs: new Set(),
     expandedSessions: new Set(),
+    showDisabledAgents: false,
     trajJobs: new Map(),
     trajTrees: new Map(),
     trajLoading: new Set(),
@@ -147,7 +148,7 @@ function mountSettings(container, adapter, opts) {
   container.textContent = '';
   container.appendChild(root);
 
-  function ensureModelPicker(slotMap) {
+  function ensureModelPicker(slotMap, savedSlotMap) {
     if (!mpInstance) {
       mpInstance = createModelPicker({
         state: mpState,
@@ -156,12 +157,14 @@ function mountSettings(container, adapter, opts) {
         root,
         scrollEl: root,
         slotMap,
+        savedSlotMap,
         t,
         isTargetEnabled: (id) => st.enabledAgents[id] !== false,
       });
       void mpInstance.ensureLoaded(false);
     } else {
       mpInstance.setSlots(slotMap);
+      mpInstance.setSavedSlots(savedSlotMap);
     }
     mpState.lang = st.lang;
     mpInstance.render(true);
@@ -334,9 +337,23 @@ function mountSettings(container, adapter, opts) {
         cancelRunning: Boolean(cancelRunning),
       });
       if (res && res.ok) {
+        const deletedIds = Array.isArray(res.deleted) ? res.deleted : [];
+        const skippedCount = Array.isArray(res.skipped_running) ? res.skipped_running.length : 0;
+        const missingCount = Array.isArray(res.not_found) ? res.not_found.length : 0;
         const sel = st.selectedJobs.get(trajId);
-        if (sel) for (const id of ids) sel.delete(id);
-        showBraidToast(`${t().deleteBtn} (${ids.length}) ✓`, 'ok');
+        if (sel) for (const id of deletedIds) sel.delete(id);
+        if (deletedIds.length > 0 && skippedCount === 0 && missingCount === 0) {
+          showBraidToast(`${t().deleteBtn} (${deletedIds.length}) ✓`, 'ok');
+        } else if (deletedIds.length > 0) {
+          showBraidToast(
+            t().setSessionsDelPartial(deletedIds.length, skippedCount, missingCount),
+            'ok'
+          );
+        } else if (skippedCount > 0) {
+          showBraidToast(t().setSessionsDelSkippedRunning(skippedCount), 'error');
+        } else {
+          showBraidToast((res && res.error) || 'Delete failed', 'error');
+        }
         await Promise.all([loadTrajectoryJobs(trajId), loadTrajectories()]);
       } else {
         showBraidToast((res && res.error) || 'Delete failed', 'error');
@@ -344,6 +361,45 @@ function mountSettings(container, adapter, opts) {
     } catch (err) {
       showBraidToast((err && err.message) || 'Delete failed', 'error');
     }
+  }
+
+  async function deleteWorkspaceRecord(traj) {
+    if (!adapter || typeof adapter.deleteTrajectory !== 'function' || !traj || !traj.id) return;
+    const includeExtras = Boolean(
+      traj.has_config || (Array.isArray(traj.extra_files) && traj.extra_files.length > 0)
+    );
+    try {
+      const res = await adapter.deleteTrajectory({
+        trajectoryId: traj.id,
+        includeExtras,
+      });
+      if (st.destroyed) return;
+      if (res && res.ok && res.deleted) {
+        st.expandedProjs.delete(traj.id);
+        st.trajJobs.delete(traj.id);
+        st.trajTrees.delete(traj.id);
+        st.selectedJobs.delete(traj.id);
+        if (Array.isArray(st.trajectories)) {
+          st.trajectories = st.trajectories.filter((item) => item.id !== traj.id);
+        }
+        showBraidToast(t().setWsDeletedToast, 'ok');
+        render();
+        void loadTrajectories();
+      } else {
+        showBraidToast((res && res.error) || t().setWsDeleteErr, 'error');
+      }
+    } catch (err) {
+      showBraidToast((err && err.message) || t().setWsDeleteErr, 'error');
+    }
+  }
+
+  function formatWorkspaceBlockTip(reason, tr) {
+    if (reason === 'active_workspace') return tr.setWsDeleteTipActive;
+    if (reason === 'corrupt_state') return tr.setWsDeleteTipCorrupt;
+    if (reason === 'not_empty' || reason === 'has_running_jobs' || reason === 'active_workflow') {
+      return tr.setWsDeleteTipNotEmpty;
+    }
+    return tr.setWsDeleteTipBlocked;
   }
 
   function buildToggle(checked, label, onChange) {
@@ -375,12 +431,17 @@ function mountSettings(container, adapter, opts) {
     frag.appendChild(gRow);
 
     const slotMap = {};
-    const listWrap = el('div', 'braid-set-agent-cards');
+    const savedSlotMap = {};
+    const enabledWrap = el('div', 'braid-set-agent-cards');
+    const disabledWrap = el('div', 'braid-set-agent-cards is-disabled-group');
+    let disabledCount = 0;
     for (const meta of SETTINGS_AGENT_META) {
       const enabled = st.enabledAgents[meta.id] !== false;
+      if (!enabled) disabledCount += 1;
       const tInfo = st.targets && st.targets[meta.id];
       const contract = st.contracts && st.contracts[meta.id];
       const card = el('div', `braid-set-card braid-set-agent-card${enabled ? '' : ' is-disabled'}`);
+      card.setAttribute('data-agent-id', meta.id);
       const row = el('div', 'braid-set-agent-row');
       const left = el('div', 'braid-set-agent-left');
       left.appendChild(brandIcon(meta.id, 18));
@@ -422,6 +483,11 @@ function mountSettings(container, adapter, opts) {
       info.appendChild(subEl);
       left.appendChild(info);
       row.appendChild(left);
+      // Reserved, zero-height status slot: saving a model/effort never shifts the card.
+      const savedSlot = el('span', 'braid-model-saved-slot');
+      savedSlot.setAttribute('data-saved-slot', meta.id);
+      savedSlotMap[meta.id] = savedSlot;
+      row.appendChild(savedSlot);
       row.appendChild(
         buildToggle(enabled, meta.label, (next) => {
           st.enabledAgents[meta.id] = next;
@@ -441,11 +507,37 @@ function mountSettings(container, adapter, opts) {
         slotMap[meta.id] = modelStrip;
         card.appendChild(modelStrip);
       }
-      listWrap.appendChild(card);
+      (enabled ? enabledWrap : disabledWrap).appendChild(card);
     }
-    frag.appendChild(listWrap);
 
-    if (Object.keys(slotMap).length > 0) ensureModelPicker(slotMap);
+    const hasEnabled = enabledWrap.children.length > 0;
+    // All-disabled workspaces show everything; otherwise disabled cards fold behind a toggle bar.
+    const foldDisabled = hasEnabled && disabledCount > 0;
+    const showDisabled = !foldDisabled || st.showDisabledAgents;
+    frag.appendChild(enabledWrap);
+    if (foldDisabled) {
+      const toggleBtn = el('button', 'braid-set-fold-toggle');
+      toggleBtn.type = 'button';
+      toggleBtn.setAttribute('data-fold-disabled', 'true');
+      toggleBtn.setAttribute('aria-expanded', String(showDisabled));
+      toggleBtn.textContent = showDisabled
+        ? tr.setAgentsFoldCollapse
+        : tr.setAgentsFoldShow(disabledCount);
+      toggleBtn.addEventListener('click', () => {
+        st.showDisabledAgents = !st.showDisabledAgents;
+        render();
+      });
+      frag.appendChild(toggleBtn);
+      if (showDisabled) {
+        frag.appendChild(el('div', 'braid-set-fold-label', tr.setAgentsFoldDisabledLabel));
+      }
+    }
+    if (showDisabled) {
+      disabledWrap.hidden = disabledWrap.children.length === 0;
+      frag.appendChild(disabledWrap);
+    }
+
+    if (Object.keys(slotMap).length > 0) ensureModelPicker(slotMap, savedSlotMap);
 
     const fHdr = el('div', 'braid-set-group-hdr');
     fHdr.appendChild(el('div', 'braid-set-group-title', tr.setFlowGroup));
@@ -523,6 +615,11 @@ function mountSettings(container, adapter, opts) {
       if (traj.is_active) {
         toggleBtn.appendChild(el('span', 'braid-set-pill is-ok', tr.setSessionsActiveBadge));
       }
+      if (traj.workspace_exists === false) {
+        toggleBtn.appendChild(el('span', 'braid-set-pill is-warn', tr.setWsMissingBadge));
+      } else if (!traj.workspace_root) {
+        toggleBtn.appendChild(el('span', 'braid-set-pill is-neutral', tr.setWsUnknownPathBadge));
+      }
       toggleBtn.appendChild(
         el(
           'span',
@@ -549,8 +646,9 @@ function mountSettings(container, adapter, opts) {
 
       const trajJobs = st.trajJobs.get(traj.id) || [];
       const selSet = st.selectedJobs.get(traj.id) || new Set();
+      const canSupportWsDel = Boolean(adapter && typeof adapter.deleteTrajectory === 'function');
+      const bulkWrap = el('div', 'braid-set-traj-actions');
       if (expanded && trajJobs.length > 0) {
-        const bulkWrap = el('div', 'braid-set-traj-actions');
         const finishedIds = trajJobs
           .filter((j) => j.status === 'done' || j.status === 'canceled')
           .map((j) => j.id);
@@ -576,8 +674,52 @@ function mountSettings(container, adapter, opts) {
           );
           bulkWrap.appendChild(delSelBtn);
         }
-        hdr.appendChild(bulkWrap);
       }
+      if (canSupportWsDel) {
+        const wsCanDelete =
+          traj.can_delete !== undefined
+            ? Boolean(traj.can_delete)
+            : !traj.is_active && (traj.total || 0) === 0;
+        const wsKey = `ws:${traj.id}`;
+        const wsConfirm = st.deleteConfirmKey === wsKey;
+        const extrasList = Array.isArray(traj.extra_files) ? traj.extra_files : [];
+        const confirmLabel =
+          extrasList.length > 0
+            ? tr.setWsDeleteConfirmExtras(extrasList.slice(0, 2).join(', '))
+            : tr.setWsDeleteConfirm;
+        const delWsBtn = el(
+          'button',
+          `braid-mini-btn braid-set-ws-del${wsConfirm ? ' is-danger' : ''}`,
+          wsConfirm ? confirmLabel : tr.setWsDeleteBtn
+        );
+        delWsBtn.type = 'button';
+        delWsBtn.setAttribute('data-delete-trajectory', traj.id);
+        delWsBtn.disabled = !wsCanDelete;
+        delWsBtn.title = wsCanDelete
+          ? tr.setWsDeleteScopeNote
+          : formatWorkspaceBlockTip(
+              traj.delete_block_reason || (traj.is_active ? 'active_workspace' : 'not_empty'),
+              tr
+            );
+        delWsBtn.addEventListener('click', () => {
+          if (!wsCanDelete) return;
+          if (st.deleteConfirmKey === wsKey) {
+            clearDelConfirm();
+            void deleteWorkspaceRecord(traj);
+            return;
+          }
+          clearDelConfirm();
+          st.deleteConfirmKey = wsKey;
+          st.deleteConfirmTimer = setTimeout(() => {
+            st.deleteConfirmKey = null;
+            st.deleteConfirmTimer = null;
+            if (!st.destroyed) render();
+          }, DELETE_CONFIRM_MS);
+          render();
+        });
+        bulkWrap.appendChild(delWsBtn);
+      }
+      if (bulkWrap.children.length > 0) hdr.appendChild(bulkWrap);
       card.appendChild(hdr);
 
       if (expanded) {
@@ -724,7 +866,7 @@ function mountSettings(container, adapter, opts) {
                   const isConfirm = st.deleteConfirmKey === cKey;
                   const delBtn = el(
                     'button',
-                    `braid-mini-btn${isConfirm ? ' is-danger' : ''}`,
+                    isConfirm ? 'braid-mini-btn is-danger' : 'braid-ins-icon-btn braid-set-row-del',
                     isConfirm ? tr.deleteConfirmInline : ''
                   );
                   delBtn.type = 'button';

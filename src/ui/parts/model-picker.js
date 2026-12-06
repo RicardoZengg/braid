@@ -6,10 +6,12 @@ function createModelPicker({
   scrollEl,
   mountHost,
   slotMap,
+  savedSlotMap,
   t,
   isTargetEnabled,
 }) {
   let activeSlots = slotMap || null;
+  let activeSavedSlots = savedSlotMap || null;
   let modelSection = null;
   let modelToggle = null;
   let modelChevron = null;
@@ -24,12 +26,16 @@ function createModelPicker({
   let openPopoverEl = null;
   let openMenuSource = null;
   let renderedMenuKey = null;
-  let openMenuOpenedAt = 0;
-  let hoverOpenTimer = null;
   let hoverCloseTimer = null;
   let hoverSuppressUntil = 0;
   let effortDragging = false;
   let menuListenersAttached = false;
+  let isRendering = false;
+  let needsRerender = false;
+  let tearingDown = false;
+  let teardownSeq = 0;
+  let deferredDragRender = false;
+  const ownedPopovers = new Set();
   const exitingPopovers = new Set();
   const confirmedModelDefaults = new Map();
   const modelSaveSeq = new Map();
@@ -51,16 +57,32 @@ function createModelPicker({
   function flushExitingPopovers() {
     for (const entry of exitingPopovers) {
       clearTimeout(entry.timer);
-      removeNodeSafe(entry.node);
+      detachPopoverNode(entry.node);
     }
     exitingPopovers.clear();
   }
 
-  function cancelHoverOpen() {
-    if (hoverOpenTimer) {
-      clearTimeout(hoverOpenTimer);
-      hoverOpenTimer = null;
+  // Detaching a focused <input type="range"> can fire `change` synchronously, which re-enters
+  // renderModels() while the outer pass is still tearing down. Suppress those phantom events.
+  function detachPopoverNode(node) {
+    if (!node) return;
+    ownedPopovers.delete(node);
+    teardownSeq += 1;
+    tearingDown = true;
+    try {
+      removeNodeSafe(node);
+    } finally {
+      tearingDown = false;
     }
+  }
+
+  // Every popover this instance created is tracked, so a stale one can never survive a re-render.
+  function sweepOwnedPopovers(keep) {
+    for (const node of [...ownedPopovers]) {
+      if (keep && node === keep) continue;
+      detachPopoverNode(node);
+    }
+    flushExitingPopovers();
   }
 
   function cancelHoverClose() {
@@ -71,7 +93,6 @@ function createModelPicker({
   }
 
   function clearMenuTimers() {
-    cancelHoverOpen();
     cancelHoverClose();
   }
 
@@ -88,6 +109,13 @@ function createModelPicker({
 
   function bumpModelsRev() {
     state.modelsRenderRev += 1;
+  }
+
+  function flushDeferredDragRender() {
+    if (!deferredDragRender) return;
+    deferredDragRender = false;
+    if (state.destroyed) return;
+    renderModels(true);
   }
 
   function canPortalPopover(trigger) {
@@ -149,22 +177,27 @@ function createModelPicker({
   }
 
   function removePopover(animate) {
-    if (openPopoverEl) {
-      const node = openPopoverEl;
-      openPopoverEl = null;
-      if (animate && node.dataset && node.dataset.portal === 'true' && canAnimateDom()) {
-        node.dataset.state = 'closing';
-        const entry = { node, timer: null };
-        entry.timer = setTimeout(() => {
-          exitingPopovers.delete(entry);
-          removeNodeSafe(node);
-        }, POPOVER_EXIT_MS);
-        exitingPopovers.add(entry);
-      } else {
-        removeNodeSafe(node);
-      }
-    }
+    const node = openPopoverEl;
+    openPopoverEl = null;
     openTriggerEl = null;
+    // Sweep first: any popover this instance ever mounted must go, animated or not.
+    for (const stale of [...ownedPopovers]) {
+      if (stale !== node) detachPopoverNode(stale);
+    }
+    if (!node) return;
+    if (animate && node.dataset && node.dataset.portal === 'true' && canAnimateDom()) {
+      // Hand off to the exiting set so the next render does not cut the animation short.
+      ownedPopovers.delete(node);
+      node.dataset.state = 'closing';
+      const entry = { node, timer: null };
+      entry.timer = setTimeout(() => {
+        exitingPopovers.delete(entry);
+        detachPopoverNode(node);
+      }, POPOVER_EXIT_MS);
+      exitingPopovers.add(entry);
+    } else {
+      detachPopoverNode(node);
+    }
   }
 
   function openModelMenu(menuKey, source, focusSpec) {
@@ -173,7 +206,6 @@ function createModelPicker({
     effortDragging = false;
     state.openMenuKey = menuKey;
     openMenuSource = source;
-    openMenuOpenedAt = Date.now();
     if (focusSpec) pendingModelFocus = focusSpec;
     syncModelMenuListeners();
     bumpModelsRev();
@@ -687,6 +719,22 @@ function createModelPicker({
       return { idx, level: efforts[idx] };
     };
 
+    // Events from a slider that teardown already detached are stale; never save from them.
+    const mountSeq = teardownSeq;
+    const isLive = () => !tearingDown && teardownSeq === mountSeq && ownedPopovers.size > 0;
+    // `change` and `pointerup` both follow a release; only the first one may save.
+    let lastSavedLevel = null;
+    const commitEffort = (level) => {
+      if (level === lastSavedLevel) return;
+      lastSavedLevel = level;
+      pendingModelFocus = { kind: 'effort-slider', key: effortKey };
+      void saveModelDefault(targetId, isAsk ? 'askEffort' : 'effort', level).then(
+        flushDeferredDragRender,
+        flushDeferredDragRender
+      );
+      flushDeferredDragRender();
+    };
+
     const onEscape = (ev) => {
       if (ev && ev.key === 'Escape') {
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
@@ -722,17 +770,20 @@ function createModelPicker({
     };
 
     slider.addEventListener('input', () => {
-      if (dragging) return;
+      if (dragging || !isLive()) return;
       const { idx } = readSliderLevel();
       syncEffortVisual(idx, false);
     });
 
     slider.addEventListener('change', () => {
       pendingInheritPick = false;
+      if (!isLive()) return;
       const { level } = readSliderLevel();
-      if (level === effectiveEffort) return;
-      pendingModelFocus = { kind: 'effort-slider', key: effortKey };
-      void saveModelDefault(targetId, isAsk ? 'askEffort' : 'effort', level);
+      if (level === effectiveEffort) {
+        flushDeferredDragRender();
+        return;
+      }
+      commitEffort(level);
     });
     slider.addEventListener('keydown', onEscape);
 
@@ -751,11 +802,13 @@ function createModelPicker({
       dragging = false;
       effortDragging = false;
       track.dataset.dragging = 'false';
+      flushDeferredDragRender();
     });
     slider.addEventListener('pointerup', (ev) => {
       dragging = false;
       effortDragging = false;
       track.dataset.dragging = 'false';
+      if (!isLive()) return;
       const { idx, level } = readSliderLevel();
       syncEffortVisual(idx, false);
       if (
@@ -778,8 +831,11 @@ function createModelPicker({
       }
       if (!pendingInheritPick) return;
       pendingInheritPick = false;
-      pendingModelFocus = { kind: 'effort-slider', key: effortKey };
-      void saveModelDefault(targetId, isAsk ? 'askEffort' : 'effort', level);
+      if (level === effectiveEffort) {
+        flushDeferredDragRender();
+        return;
+      }
+      commitEffort(level);
     });
 
     effortBox.append(head, track);
@@ -889,40 +945,26 @@ function createModelPicker({
     caretEl.appendChild(svgNode(CHEVRON_DOWN_SVG));
     trigger.appendChild(caretEl);
 
+    // Cold hover never opens (it races the click that follows); hovering only switches menus
+    // while another one is already open.
     trigger.addEventListener('mouseenter', () => {
       if (state.destroyed) return;
       if (state.openMenuKey === menuKey) {
         cancelHoverClose();
         return;
       }
-      if (Date.now() < hoverSuppressUntil) return;
-      cancelHoverOpen();
+      if (!state.openMenuKey || Date.now() < hoverSuppressUntil) return;
       cancelHoverClose();
-      if (state.openMenuKey) {
-        openModelMenu(menuKey, 'hover', null);
-      } else {
-        hoverOpenTimer = setTimeout(() => {
-          hoverOpenTimer = null;
-          if (state.destroyed || state.openMenuKey === menuKey) return;
-          if (Date.now() < hoverSuppressUntil) return;
-          openModelMenu(menuKey, 'hover', null);
-        }, HOVER_OPEN_MS);
-      }
+      openModelMenu(menuKey, 'hover', null);
     });
 
     trigger.addEventListener('mouseleave', () => {
-      cancelHoverOpen();
       if (state.openMenuKey === menuKey) scheduleHoverClose();
     });
 
     trigger.addEventListener('click', () => {
-      cancelHoverOpen();
       cancelHoverClose();
       if (state.openMenuKey === menuKey) {
-        if (openMenuSource === 'hover' && Date.now() - openMenuOpenedAt < HOVER_PIN_CLICK_MS) {
-          openMenuSource = 'click';
-          return;
-        }
         closeModelMenu(true);
       } else {
         openModelMenu(menuKey, 'click', {
@@ -988,6 +1030,8 @@ function createModelPicker({
           openMenuSource = null;
           renderedMenuKey = null;
           removePopover(true);
+          // Defensive: never let this option's own popover outlive the selection.
+          detachPopoverNode(popover);
           syncModelMenuListeners();
           pendingModelFocus = { kind: 'trigger', key: menuKey };
           if (nextValue !== effectiveModel) {
@@ -1029,6 +1073,7 @@ function createModelPicker({
         popover.dataset.portal = 'false';
         modelWrap.appendChild(popover);
       }
+      ownedPopovers.add(popover);
       openTriggerEl = trigger;
       openPopoverEl = popover;
     }
@@ -1123,16 +1168,49 @@ function createModelPicker({
         buildModelLine(tr, targetId, 'ask', models, targetDefaults)
       );
       slot.appendChild(lines);
-      if (state.lastSavedTarget === targetId && state.modelsNoticeTone === 'ok') {
-        const savedBadge = el('span', 'braid-model-saved-badge is-inline-saved', tr.modelSaved);
-        savedBadge.dataset.seq = String(state.lastSavedSeq);
-        slot.appendChild(savedBadge);
-      }
     }
     finalizeRenderedPopover(animateOpen);
   }
 
+  function renderSavedBadges(tr) {
+    if (!activeSavedSlots) return;
+    for (const targetId of MODEL_ORDER) {
+      const slot = activeSavedSlots[targetId];
+      if (!slot) continue;
+      slot.textContent = '';
+      const show = state.lastSavedTarget === targetId && state.modelsNoticeTone === 'ok';
+      slot.hidden = !show;
+      if (!show) continue;
+      const savedBadge = el('span', 'braid-model-saved-badge is-inline-saved', tr.modelSaved);
+      savedBadge.dataset.seq = String(state.lastSavedSeq);
+      slot.appendChild(savedBadge);
+    }
+  }
+
   function renderModels(force) {
+    // Nested sync events during DOM teardown must never mount a second popover: coalesce instead.
+    if (isRendering) {
+      needsRerender = true;
+      return;
+    }
+    isRendering = true;
+    try {
+      do {
+        needsRerender = false;
+        // Rebuilding mid-drag would detach the focused range input; defer until release.
+        if (effortDragging && openPopoverEl) {
+          deferredDragRender = true;
+          break;
+        }
+        renderModelsNow(force);
+        force = false;
+      } while (needsRerender && !state.destroyed);
+    } finally {
+      isRendering = false;
+    }
+  }
+
+  function renderModelsNow(force) {
     const tr = t();
     const available = Boolean(adapter && typeof adapter.listModels === 'function');
     if (activeSlots) {
@@ -1143,6 +1221,8 @@ function createModelPicker({
       removePopover(false);
       deferredFocusEl = null;
       renderInlineSlots(tr, animateOpen);
+      renderSavedBadges(tr);
+      sweepOwnedPopovers(openPopoverEl);
       return;
     }
     ensureModelSection();
@@ -1260,6 +1340,7 @@ function createModelPicker({
       modelBody.appendChild(emptyEl);
     }
     finalizeRenderedPopover(animateOpen);
+    sweepOwnedPopovers(openPopoverEl);
   }
 
   function ensureLoaded(refresh) {
@@ -1272,6 +1353,10 @@ function createModelPicker({
     activeSlots = nextSlots || null;
   }
 
+  function setSavedSlots(nextSlots) {
+    activeSavedSlots = nextSlots || null;
+  }
+
   function closeMenu() {
     clearMenuTimers();
     effortDragging = false;
@@ -1279,19 +1364,20 @@ function createModelPicker({
     openMenuSource = null;
     renderedMenuKey = null;
     removePopover(true);
+    sweepOwnedPopovers(null);
     syncModelMenuListeners();
   }
 
   function destroy() {
     clearMenuTimers();
-    flushExitingPopovers();
     effortDragging = false;
     state.openMenuKey = null;
     openMenuSource = null;
     renderedMenuKey = null;
     removePopover(false);
+    sweepOwnedPopovers(null);
     syncModelMenuListeners();
   }
 
-  return { render: renderModels, ensureLoaded, setSlots, closeMenu, destroy };
+  return { render: renderModels, ensureLoaded, setSlots, setSavedSlots, closeMenu, destroy };
 }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseCliArgs } from '../../src/cli-args.mjs';
 import {
   clearHostSessionsCache,
   decodePbtxtTitle,
@@ -11,7 +12,115 @@ import {
 import { archiveWorkspaceJobs } from '../../src/job-manage.mjs';
 import { loadState, updateState } from '../../src/job-store.mjs';
 import { buildSessionTree } from '../../src/session-tree.mjs';
+import { resolveJobAttribution } from '../../src/worker-shared.mjs';
 import { withTempWorkspace } from '../helpers/sidebar.mjs';
+
+test('parseCliArgs accepts explicit caller attribution flags', () => {
+  const { opts } = parseCliArgs([
+    'send',
+    '--to',
+    'dsh',
+    '--caller-host',
+    'dsh',
+    '--caller-session',
+    'sess-42',
+    '--caller-title',
+    'My session',
+    '--prompt',
+    'do it',
+  ]);
+  assert.equal(opts.callerHost, 'dsh');
+  assert.equal(opts.callerSession, 'sess-42');
+  assert.equal(opts.callerTitle, 'My session');
+  // Existing flags stay intact.
+  assert.equal(opts.to, 'dsh');
+  assert.equal(opts.prompt, 'do it');
+
+  // Inline `=` form and the `--caller-session=...` alias both work.
+  const inline = parseCliArgs(['send', '--caller-host=codex', '--caller-session=abc']).opts;
+  assert.equal(inline.callerHost, 'codex');
+  assert.equal(inline.callerSession, 'abc');
+
+  // A missing value is still a hard error.
+  assert.throws(() => parseCliArgs(['send', '--caller-host']));
+});
+
+test('resolveJobAttribution records caller_host cli when no host or session is known', () => {
+  const saved = {
+    host: process.env.BRAID_CALLER_HOST,
+    sid: process.env.BRAID_CALLER_SESSION_ID,
+    agy: process.env.ANTIGRAVITY_CONVERSATION_ID,
+    title: process.env.BRAID_CALLER_SESSION_TITLE,
+  };
+  for (const key of [
+    'BRAID_CALLER_HOST',
+    'BRAID_CALLER_SESSION_ID',
+    'ANTIGRAVITY_CONVERSATION_ID',
+    'BRAID_CALLER_SESSION_TITLE',
+  ]) {
+    delete process.env[key];
+  }
+  try {
+    const cli = resolveJobAttribution(null, null);
+    assert.equal(cli.caller_host, 'cli');
+    assert.equal(cli.caller_session_id, null);
+
+    // Explicit flags win and suppress the cli default.
+    const explicit = resolveJobAttribution('dsh', 'sess-1', null, null, 'Title');
+    assert.equal(explicit.caller_host, 'dsh');
+    assert.equal(explicit.caller_session_id, 'sess-1');
+    assert.equal(explicit.caller_session_title, 'Title');
+
+    // Env fallback still applies.
+    process.env.BRAID_CALLER_SESSION_ID = 'env-sess';
+    assert.equal(resolveJobAttribution(null, null).caller_host, null);
+    assert.equal(resolveJobAttribution(null, null).caller_session_id, 'env-sess');
+  } finally {
+    for (const [key, val] of [
+      ['BRAID_CALLER_HOST', saved.host],
+      ['BRAID_CALLER_SESSION_ID', saved.sid],
+      ['ANTIGRAVITY_CONVERSATION_ID', saved.agy],
+      ['BRAID_CALLER_SESSION_TITLE', saved.title],
+    ]) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+  }
+});
+
+test('buildSessionTree groups cli dispatches separately from legacy jobs', () => {
+  const tree = buildSessionTree(
+    [
+      {
+        id: 'cli-1',
+        target: 'dsh',
+        status: 'done',
+        caller_host: 'cli',
+        caller_session_id: null,
+        started_at: '2026-12-05T10:00:00Z',
+        prompt_preview: 'Shell dispatch',
+      },
+      {
+        id: 'legacy-1',
+        target: 'codex',
+        status: 'done',
+        started_at: '2026-12-04T10:00:00Z',
+        prompt_preview: 'Old job with no attribution',
+      },
+    ],
+    {}
+  );
+  const cli = tree.sessions.find((s) => s.key === '__cli__');
+  const legacy = tree.sessions.find((s) => s.key === '__legacy__');
+  assert.ok(cli, 'expected a __cli__ group');
+  assert.equal(cli.kind, 'cli');
+  assert.equal(cli.host, 'cli');
+  assert.equal(cli.threads[0].head_job_id, 'cli-1');
+  assert.ok(legacy, 'expected a __legacy__ group');
+  assert.equal(legacy.kind, 'legacy');
+  assert.equal(legacy.host, null);
+  assert.equal(legacy.threads[0].head_job_id, 'legacy-1');
+});
 
 test('decodePbtxtTitle decodes UTF-8, octal escapes, quotes, and rejects junk', () => {
   assert.equal(

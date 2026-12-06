@@ -273,6 +273,76 @@ function formatStatusWord(status, tr) {
   return tr.insStepError;
 }
 
+function resolveTimelineItems(detail) {
+  const tl = detail && detail.timeline;
+  return tl && Array.isArray(tl.items) ? tl.items : [];
+}
+
+function renderLiveToolRow(item, tr) {
+  const row = el('div', `braid-live-tool is-${item.status || 'running'}`);
+  const mark = item.status === 'error' ? '✗' : item.status === 'done' ? '✓' : '◌';
+  row.appendChild(el('span', 'braid-live-tool-mark braid-mono', mark));
+  row.appendChild(el('span', 'braid-live-tool-name braid-mono', item.tool || 'tool'));
+  const preview = item.input_preview || item.output_preview || '';
+  if (preview) row.appendChild(el('span', 'braid-live-tool-preview braid-mono', preview));
+  row.title =
+    item.status === 'error'
+      ? tr.liveToolError
+      : item.status === 'done'
+        ? tr.liveToolDone
+        : tr.liveToolRunning;
+  return row;
+}
+
+function renderLiveThinkingBlock(item, tr, key, openKeys, onToggle) {
+  const box = el('details', 'braid-live-thinking');
+  box.dataset.liveKey = key;
+  if (openKeys && openKeys.has(key)) box.open = true;
+  const summary = el('summary', 'braid-live-thinking-summary', tr.liveThinkingLabel);
+  box.appendChild(summary);
+  box.appendChild(el('div', 'braid-live-thinking-text', item.text || ''));
+  if (onToggle) box.addEventListener('toggle', () => onToggle(key, box.open));
+  return box;
+}
+
+function renderLiveStream(timeline, tr, isRunning, liveState) {
+  const box = el('div', 'braid-live-stream');
+  box.appendChild(el('div', 'braid-live-stream-title', tr.liveStreamTitle));
+  const items = resolveTimelineItems({ timeline });
+  const body = el('div', 'braid-live-stream-body');
+  const openKeys = liveState && liveState.openKeys;
+  const onToggle = liveState && liveState.onToggle;
+  if (items.length === 0) {
+    body.appendChild(el('div', 'braid-ins-muted', tr.liveStreamEmpty));
+  } else {
+    items.forEach((item, idx) => {
+      if (item.kind === 'thinking') {
+        body.appendChild(renderLiveThinkingBlock(item, tr, `t${idx}`, openKeys, onToggle));
+      } else if (item.kind === 'text') {
+        const md = el('div', 'braid-ins-md braid-live-text');
+        md.appendChild(
+          renderFormattedMarkdown(item.text || '', {
+            copyLabel: tr.copyText,
+            copiedLabel: tr.copiedInline,
+          })
+        );
+        body.appendChild(md);
+      } else if (item.kind === 'tool') body.appendChild(renderLiveToolRow(item, tr));
+      else if (item.kind === 'error') {
+        body.appendChild(el('div', 'braid-live-error', item.text || ''));
+      }
+    });
+  }
+  box.appendChild(body);
+  if (isRunning) {
+    const foot = el('div', 'braid-live-stream-foot');
+    foot.appendChild(el('span', 'braid-live-pulse'));
+    foot.appendChild(el('span', '', tr.liveStreamFooter));
+    box.appendChild(foot);
+  }
+  return box;
+}
+
 function createInspectorController(container, opts) {
   const adapter = opts.adapter;
   const getLang = opts.getLang || (() => readSavedLang());
@@ -303,6 +373,7 @@ function createInspectorController(container, opts) {
     diffLoading: false,
     rawReply: false,
     showEnvelope: false,
+    promptExpanded: false,
     showRetryMenu: false,
     showHandoffMenu: false,
     approving: false,
@@ -318,6 +389,8 @@ function createInspectorController(container, opts) {
     deleteTimer: null,
     canceling: false,
     archiving: false,
+    liveTimer: null,
+    liveOpenKeys: new Set(),
   };
 
   let mainScrollEl = null;
@@ -492,9 +565,37 @@ function createInspectorController(container, opts) {
   function renderUserPromptBubble(tr) {
     const promptText = (st.detail && st.detail.prompt) || st.job.prompt_preview || '';
     const hasEnv = Boolean(st.detail && st.detail.has_envelope && st.detail.envelope);
+    const isLong = Boolean(promptText && isLongBlock(promptText, 7, 360));
+    const isCollapsed = isLong && !st.promptExpanded;
     const wrap = el('div', 'braid-msg-user-wrap');
 
-    const bubble = el('div', 'braid-msg-user', promptText || tr.loadingDetail);
+    const bubble = el('div', `braid-msg-user${isCollapsed ? ' is-collapsed' : ''}`);
+    const body = el('div', 'braid-msg-user-body');
+    if (promptText) {
+      body.appendChild(
+        renderFormattedMarkdown(promptText, {
+          copyLabel: tr.copyText,
+          copiedLabel: tr.copiedInline,
+        })
+      );
+    } else {
+      body.textContent = tr.loadingDetail;
+    }
+    bubble.appendChild(body);
+    if (isLong) {
+      const toggleBtn = el(
+        'button',
+        'braid-prompt-expand-btn',
+        st.promptExpanded ? `${tr.collapseText} ▴` : `${tr.expandPrompt} ▾`
+      );
+      toggleBtn.type = 'button';
+      toggleBtn.setAttribute('aria-expanded', String(st.promptExpanded));
+      toggleBtn.addEventListener('click', () => {
+        st.promptExpanded = !st.promptExpanded;
+        render();
+      });
+      bubble.appendChild(toggleBtn);
+    }
     wrap.appendChild(bubble);
 
     const meta = el('div', 'braid-msg-user-meta');
@@ -532,11 +633,17 @@ function createInspectorController(container, opts) {
     return wrap;
   }
 
-  function renderExecutionSummary(tr) {
+  function resolveToolCallCount() {
+    const tl = st.detail && st.detail.timeline;
+    if (tl && Number.isFinite(tl.total_tool_calls)) return tl.total_tool_calls;
     const acts =
       (st.detail && st.detail.progress && st.detail.progress.activities) ||
       (st.job && st.job.recent_activities) ||
       [];
+    return acts.length;
+  }
+
+  function renderExecutionSummary(tr) {
     const files =
       (st.detail && st.detail.workspace_delta && st.detail.workspace_delta.length) ||
       (st.detail &&
@@ -544,8 +651,9 @@ function createInspectorController(container, opts) {
         st.detail.progress.touched_files &&
         st.detail.progress.touched_files.length) ||
       0;
+    const steps = resolveToolCallCount();
     const dur = formatClockDuration(st.job.elapsed_ms);
-    const label = tr.insExecSummary(formatStatusWord(st.job.status, tr), dur, acts.length, files);
+    const label = tr.insExecSummary(formatStatusWord(st.job.status, tr), dur, steps, files);
 
     const wrap = el('div', 'braid-exec-summary');
     const btn = el('button', 'braid-exec-summary-btn');
@@ -562,8 +670,8 @@ function createInspectorController(container, opts) {
     if (st.execExpanded) {
       const box = el('div', 'braid-exec-detail');
       box.appendChild(buildLifecycleStepper(st.job, tr));
-      if (acts.length > 0) {
-        const jumpBtn = el('button', 'braid-ins-link-btn', tr.traceSummary(acts.length, files));
+      if (steps > 0) {
+        const jumpBtn = el('button', 'braid-ins-link-btn', tr.traceSummary(steps, files));
         jumpBtn.type = 'button';
         jumpBtn.addEventListener('click', () => {
           st.activeTab = 'trace';
@@ -791,15 +899,39 @@ function createInspectorController(container, opts) {
     return box;
   }
 
+  function hasLiveStream() {
+    const tl = st.detail && st.detail.timeline;
+    if (!tl) return false;
+    return Boolean(
+      (Array.isArray(tl.items) && tl.items.length > 0) ||
+      tl.streaming_text ||
+      (st.detail.progress && st.detail.progress.latest_text)
+    );
+  }
+
   function renderAssistantReply(tr) {
     const replyText = (st.detail && st.detail.result_text) || '';
     const box = el('div', 'braid-msg-assistant');
+    const isRunning = st.job.status === 'running' || st.job.status === 'queued';
 
     if (st.detailLoading && !st.detail) {
       box.appendChild(el('div', 'braid-ins-muted', tr.loadingDetail));
       return box;
     }
     if (!replyText) {
+      // A running job with recorded events must never sit on "waiting for output…".
+      if (hasLiveStream()) {
+        box.appendChild(
+          renderLiveStream(st.detail.timeline, tr, isRunning, {
+            openKeys: st.liveOpenKeys,
+            onToggle: (key, open) => {
+              if (open) st.liveOpenKeys.add(key);
+              else st.liveOpenKeys.delete(key);
+            },
+          })
+        );
+        return box;
+      }
       box.appendChild(el('div', 'braid-ins-muted', tr.noReplyYet));
       return box;
     }
@@ -1009,6 +1141,23 @@ function createInspectorController(container, opts) {
 
   function renderTraceTab(tr) {
     const wrap = el('div', 'braid-ins-trace');
+    const timelineItems = resolveTimelineItems(st.detail);
+    if (timelineItems.length > 0) {
+      // Full normalized timeline (thinking + intermediate text + all tool calls) beats the
+      // 5-activity progress.json cap.
+      timelineItems.forEach((item, idx) => {
+        if (item.kind === 'thinking') {
+          wrap.appendChild(renderLiveThinkingBlock(item, tr, `tt${idx}`, st.liveOpenKeys, null));
+        } else if (item.kind === 'tool') wrap.appendChild(renderLiveToolRow(item, tr));
+        else if (item.kind === 'text') {
+          wrap.appendChild(el('div', 'braid-trace-row is-step', item.text || ''));
+        } else if (item.kind === 'error') {
+          wrap.appendChild(el('div', 'braid-live-error', item.text || ''));
+        }
+      });
+      appendLogTail(wrap, tr);
+      return wrap;
+    }
     const acts =
       (st.detail && st.detail.progress && st.detail.progress.activities) ||
       (st.job && st.job.recent_activities) ||
@@ -1050,13 +1199,17 @@ function createInspectorController(container, opts) {
         }
       });
     }
+    appendLogTail(wrap, tr);
+    return wrap;
+  }
+
+  function appendLogTail(wrap, tr) {
     if (st.detail && st.detail.log_tail) {
       const det = el('details', 'braid-ins-log-details');
       det.appendChild(el('summary', 'braid-ins-log-summary', tr.insLogTailTitle));
       det.appendChild(el('pre', 'braid-ins-raw braid-mono', st.detail.log_tail));
       wrap.appendChild(det);
     }
-    return wrap;
   }
 
   function renderFlowWaterfallTab(tr) {
@@ -1495,6 +1648,27 @@ function createInspectorController(container, opts) {
     if (prevScroll > 0) main.scrollTop = prevScroll;
   }
 
+  // While a job runs, re-fetch detail so the events.jsonl timeline streams in live. The
+  // render path preserves scrollTop and collapsed `<details>` state across refreshes.
+  function startLivePoll() {
+    stopLivePoll();
+    if (st.destroyed || !st.job) return;
+    const status = String(st.job.status || '');
+    if (status !== 'running' && status !== 'queued') return;
+    st.liveTimer = setTimeout(() => {
+      st.liveTimer = null;
+      if (st.destroyed || !st.job) return;
+      void ensureDetail(false, true).finally(() => startLivePoll());
+    }, LIVE_DETAIL_POLL_MS);
+  }
+
+  function stopLivePoll() {
+    if (st.liveTimer) {
+      clearTimeout(st.liveTimer);
+      st.liveTimer = null;
+    }
+  }
+
   return {
     setJob(job, initialTab) {
       const prevId = st.job && st.job.id;
@@ -1515,6 +1689,7 @@ function createInspectorController(container, opts) {
         st.diffStamp = '';
         st.rawReply = false;
         st.showEnvelope = false;
+        st.promptExpanded = false;
         st.showRetryMenu = false;
         st.showHandoffMenu = false;
         st.execExpanded = false;
@@ -1524,6 +1699,7 @@ function createInspectorController(container, opts) {
         st.activeCommentKey = null;
         st.activeCommentDraft = '';
         st.followupDraft = '';
+        st.liveOpenKeys.clear();
       }
       render();
       if (st.job) {
@@ -1532,6 +1708,9 @@ function createInspectorController(container, opts) {
           void ensureDetail(false, silent);
           if (st.activeTab === 'diff') void ensureDiff(prevId === nextId && Boolean(st.diff));
         }
+        startLivePoll();
+      } else {
+        stopLivePoll();
       }
     },
     refresh() {
@@ -1552,6 +1731,7 @@ function createInspectorController(container, opts) {
     },
     destroy() {
       st.destroyed = true;
+      stopLivePoll();
       clearDelTimer();
       container.textContent = '';
     },

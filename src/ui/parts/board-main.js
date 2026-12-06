@@ -105,6 +105,20 @@ function formatWorkspaceLabel(raw) {
   return `…${sep}${parts.slice(-2).join(sep)}`;
 }
 
+function formatShortFilePath(rawPath, workspace) {
+  const norm = String(rawPath || '').replaceAll('\\', '/');
+  if (!norm) return '';
+  const ws = String(workspace || '')
+    .replaceAll('\\', '/')
+    .replace(/\/+$/u, '');
+  if (ws && norm.toLowerCase().startsWith(`${ws.toLowerCase()}/`)) {
+    return norm.slice(ws.length + 1);
+  }
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.length <= 3) return parts.join('/');
+  return parts.slice(-3).join('/');
+}
+
 function formatActivityItem(act) {
   if (!act) return '';
   if (typeof act === 'string') return act.trim();
@@ -155,6 +169,38 @@ function collapseActivities(list) {
 function isLongBlock(text, maxLines, maxChars) {
   if (!text) return false;
   return text.split(/\r?\n/u).length > maxLines || text.length > maxChars;
+}
+
+// Worker failure replies are "Job failed:\n<detail>\n\n{ ...40-line JSON... }". Split them so the
+// sidebar can show a compact callout and keep the raw diagnostic payload collapsed.
+function parseJobFailureReply(text) {
+  const raw = String(text || '');
+  const match =
+    /^(Job failed|Job needs attention):\r?\n([\s\S]*?)\r?\n\r?\n(\{[\s\S]*\})\s*$/u.exec(raw);
+  if (!match) return null;
+  let payload;
+  try {
+    payload = JSON.parse(match[3]);
+  } catch {
+    return null;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const headline = match[2].trim();
+  const chips = [];
+  const pushChip = (label, value) => {
+    const v = String(value ?? '').trim();
+    if (v) chips.push({ label, value: v });
+  };
+  pushChip('status', payload.status);
+  pushChip('exit_code', payload.exit_code);
+  if (Number.isFinite(Number(payload.elapsed_seconds))) {
+    pushChip('elapsed', formatClockDuration(Number(payload.elapsed_seconds) * 1000));
+  }
+  const model = [payload.model, payload.effort].filter(Boolean).join(' · ');
+  pushChip('model', model);
+  const recovery = payload.recovery;
+  const hint = recovery && typeof recovery === 'object' ? String(recovery.restart || '') : '';
+  return { headline, chips, hint, payloadText: match[3].trim() };
 }
 
 const HOST_DISPLAY_NAMES = {
@@ -236,6 +282,9 @@ function mount(container, adapter) {
     expandedBlocks: new Set(),
     expandedEnvelopes: new Set(),
     expandedTraces: new Set(),
+    collapsedTraces: new Set(),
+    expandedFiles: new Set(),
+    expandedDiagnostics: new Set(),
     rawReplyMode: new Set(),
     details: new Map(),
     detailLoading: new Set(),
@@ -638,12 +687,20 @@ function mount(container, adapter) {
       [];
     const files =
       (detail && detail.progress && detail.progress.touched_files) || job.touched_files || [];
+    const timeline = detail && detail.timeline;
+    const toolTotal =
+      timeline && Number.isFinite(timeline.total_tool_calls)
+        ? timeline.total_tool_calls
+        : acts.length;
     const steps = collapseActivities(acts);
-    const visible = isRunning || steps.length > 0;
+    const visible = isRunning || steps.length > 0 || toolTotal > 0;
     detailRec.traceBox.hidden = !visible;
     if (!visible) return;
 
-    const isOpen = state.expandedTraces.has(job.id);
+    // Running jobs auto-show the latest activity so monitoring needs zero clicks; finished jobs
+    // stay collapsed unless the user opened them.
+    const isOpen =
+      state.expandedTraces.has(job.id) || (isRunning && !state.collapsedTraces.has(job.id));
     detailRec.traceBox.dataset.running = String(isRunning);
     detailRec.traceToggle.setAttribute('aria-expanded', String(isOpen));
     detailRec.traceSteps.hidden = !isOpen;
@@ -652,24 +709,44 @@ function mount(container, adapter) {
         ? tr.traceRunning(steps[0].label, steps.length)
         : isRunning
           ? tr.liveWaiting
-          : tr.traceSummary(steps.length, files.length);
-    const nextSig = JSON.stringify([isRunning, isOpen, summaryText, steps]);
+          : tr.traceSummary(toolTotal, files.length);
+    const filesOpen = state.expandedFiles.has(job.id);
+    const nextSig = JSON.stringify([
+      isRunning,
+      isOpen,
+      filesOpen,
+      summaryText,
+      steps,
+      toolTotal,
+      files.length,
+      state.lang,
+    ]);
     if (detailRec.traceSig === nextSig) return;
     detailRec.traceSig = nextSig;
 
     detailRec.traceLabel.textContent = summaryText;
     detailRec.traceCaret.textContent = isOpen ? '▴' : '▾';
+    detailRec.traceMeta.textContent =
+      files.length > 0 ? `${tr.traceFilesCount(files.length)} ${filesOpen ? '▴' : '▾'}` : '';
+    detailRec.traceMeta.setAttribute('aria-expanded', String(filesOpen));
+    detailRec.traceMeta.hidden = files.length === 0;
     detailRec.traceSteps.textContent = '';
     if (steps.length === 0) {
       detailRec.traceSteps.appendChild(el('div', 'braid-trace-step', tr.liveWaiting));
     } else {
-      for (const step of steps) {
+      const shown = steps.slice(0, 6);
+      for (const step of shown) {
         const row = el('div', 'braid-trace-step');
         row.appendChild(el('span', 'braid-trace-step-label braid-mono', step.label));
         if (step.count > 1) {
           row.appendChild(el('span', 'braid-trace-step-count braid-mono', `×${step.count}`));
         }
         detailRec.traceSteps.appendChild(row);
+      }
+      if (steps.length > shown.length) {
+        detailRec.traceSteps.appendChild(
+          el('div', 'braid-trace-step is-more', tr.traceMoreSteps(steps.length - shown.length))
+        );
       }
     }
   }
@@ -703,28 +780,23 @@ function mount(container, adapter) {
     const viewport = el('div', 'braid-qa-viewport');
     viewport.dataset.kind = kind;
 
+    // Single unified footer control: loads the full text when the server truncated it, and
+    // toggles expand/collapse once everything is loaded.
     const expBar = el('button', 'braid-expand-bar');
     expBar.type = 'button';
     expBar.hidden = true;
+    expBar.dataset.action = 'expand';
     expBar.addEventListener('click', (ev) => {
       ev.stopPropagation();
+      if (qaRec.truncSig === 'truncated') {
+        state.expandedBlocks.add(blockKey);
+        void loadDetail(jobId, true, { full: true });
+        return;
+      }
       if (state.expandedBlocks.has(blockKey)) state.expandedBlocks.delete(blockKey);
       else state.expandedBlocks.add(blockKey);
       renderCardById(jobId);
     });
-
-    const truncBar = el('div', 'braid-trunc-bar');
-    truncBar.hidden = true;
-    const truncHint = el('span', '');
-    const loadFullBtn = el('button', 'braid-link-btn');
-    loadFullBtn.type = 'button';
-    loadFullBtn.dataset.action = 'load-full';
-    loadFullBtn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      state.expandedBlocks.add(blockKey);
-      void loadDetail(jobId, true, { full: true });
-    });
-    truncBar.append(truncHint, loadFullBtn);
 
     const qaRec = {
       card,
@@ -735,9 +807,6 @@ function mount(container, adapter) {
       envBox,
       viewport,
       expBar,
-      truncBar,
-      truncHint,
-      loadFullBtn,
       isReply,
       jobId,
       blockKey,
@@ -775,8 +844,8 @@ function mount(container, adapter) {
 
     actions.append(auxBtn, copyBtn);
     head.append(badge, actions);
-    if (envBox) card.append(head, envBox, viewport, truncBar, expBar);
-    else card.append(head, viewport, truncBar, expBar);
+    if (envBox) card.append(head, envBox, viewport, expBar);
+    else card.append(head, viewport, expBar);
     return qaRec;
   }
 
@@ -827,17 +896,34 @@ function mount(container, adapter) {
       }
     }
 
-    const long = qaRec.isReply ? isLongBlock(safeText, 8, 360) : isLongBlock(safeText, 5, 220);
+    const failure = qaRec.isReply && !isRawMode ? parseJobFailureReply(safeText) : null;
+    const long = failure
+      ? false
+      : qaRec.isReply
+        ? isLongBlock(safeText, 8, 360)
+        : isLongBlock(safeText, 5, 220);
     const isExp = state.expandedBlocks.has(qaRec.blockKey);
 
-    qaRec.expBar.hidden = !long;
-    if (long) {
+    const showTrunc = Boolean(
+      meta && meta.truncated && !meta.isFull && adapter && typeof adapter.fetchDetail === 'function'
+    );
+    const fullBusy = state.fullLoading.has(qaRec.jobId);
+    qaRec.truncSig = showTrunc ? 'truncated' : '';
+    qaRec.expBar.hidden = !(showTrunc || long);
+    if (showTrunc || long) {
       const expandWord = qaRec.isReply ? tr.expandText : tr.expandPrompt;
-      const nextExpLabel = isExp ? `${tr.collapseText} ▴` : `${expandWord} ▾`;
+      const nextExpLabel = fullBusy
+        ? tr.loadingFull
+        : showTrunc
+          ? `${tr.expandPrompt} ▾`
+          : isExp
+            ? `${tr.collapseText} ▴`
+            : `${expandWord} ▾`;
       if (qaRec.expLabel !== nextExpLabel) {
         qaRec.expBar.textContent = nextExpLabel;
         qaRec.expLabel = nextExpLabel;
       }
+      qaRec.expBar.disabled = fullBusy;
     }
 
     const copied = state.copiedKeys.has(qaRec.copyKey);
@@ -854,21 +940,6 @@ function mount(container, adapter) {
       }
     }
 
-    const showTrunc = Boolean(
-      meta && meta.truncated && !meta.isFull && adapter && typeof adapter.fetchDetail === 'function'
-    );
-    const fullBusy = state.fullLoading.has(qaRec.jobId);
-    const nextTruncSig = `${showTrunc}:${fullBusy}:${state.lang}`;
-    if (qaRec.truncSig !== nextTruncSig) {
-      qaRec.truncSig = nextTruncSig;
-      qaRec.truncBar.hidden = !showTrunc;
-      if (showTrunc) {
-        qaRec.truncHint.textContent = tr.truncatedHint;
-        qaRec.loadFullBtn.disabled = fullBusy;
-        qaRec.loadFullBtn.textContent = fullBusy ? tr.loadingFull : tr.loadFullBtn;
-      }
-    }
-
     const nextState = !long ? 'short' : isExp ? 'expanded' : 'collapsed';
     if (qaRec.viewState !== nextState) {
       qaRec.viewport.dataset.state = nextState;
@@ -878,18 +949,31 @@ function mount(container, adapter) {
       }
     }
 
+    const rawOpen = failure && state.expandedDiagnostics.has(qaRec.blockKey);
     const renderKey = qaRec.isReply
-      ? `${isRawMode ? 'raw' : 'md'}:${state.lang}:${safeText}`
+      ? `${isRawMode ? 'raw' : failure ? `err:${rawOpen}` : 'md'}:${state.lang}:${safeText}`
       : safeText;
     if (qaRec.textSig !== renderKey) {
       const prevTop = qaRec.viewport.scrollTop || 0;
       if (qaRec.isReply) {
-        const contentNode = isRawMode
-          ? el('pre', 'braid-md-raw', safeText)
-          : renderFormattedMarkdown(safeText, {
-              copyLabel: tr.copyText,
-              copiedLabel: tr.copiedInline,
-            });
+        let contentNode;
+        if (isRawMode) {
+          contentNode = el('pre', 'braid-md-raw', safeText);
+        } else if (failure) {
+          contentNode = buildFailureCallout(failure, tr, rawOpen, () => {
+            if (state.expandedDiagnostics.has(qaRec.blockKey)) {
+              state.expandedDiagnostics.delete(qaRec.blockKey);
+            } else {
+              state.expandedDiagnostics.add(qaRec.blockKey);
+            }
+            renderCardById(qaRec.jobId);
+          });
+        } else {
+          contentNode = renderFormattedMarkdown(safeText, {
+            copyLabel: tr.copyText,
+            copiedLabel: tr.copiedInline,
+          });
+        }
         if (typeof qaRec.viewport.replaceChildren === 'function') {
           qaRec.viewport.replaceChildren(contentNode);
         } else {
@@ -906,6 +990,39 @@ function mount(container, adapter) {
     }
   }
 
+  function buildFailureCallout(failure, tr, rawOpen, onToggleRaw) {
+    const box = el('div', 'braid-err-callout');
+    box.setAttribute('data-braid-error', 'true');
+    box.appendChild(el('div', 'braid-err-headline', failure.headline));
+    if (failure.chips.length > 0) {
+      const chipRow = el('div', 'braid-err-chips');
+      for (const chip of failure.chips) {
+        const chipEl = el('span', 'braid-err-chip');
+        chipEl.appendChild(el('span', 'braid-err-chip-key', chip.label));
+        chipEl.appendChild(el('span', 'braid-err-chip-val braid-mono', chip.value));
+        chipRow.appendChild(chipEl);
+      }
+      box.appendChild(chipRow);
+    }
+    if (failure.hint) {
+      box.appendChild(el('div', 'braid-err-hint braid-mono', failure.hint));
+    }
+    const rawBtn = el('button', 'braid-link-btn braid-err-raw-toggle');
+    rawBtn.type = 'button';
+    rawBtn.dataset.action = 'raw-diagnostics';
+    rawBtn.setAttribute('aria-expanded', String(rawOpen));
+    rawBtn.textContent = rawOpen ? tr.errRawDiagnosticsHide : tr.errRawDiagnosticsShow;
+    rawBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      onToggleRaw();
+    });
+    box.appendChild(rawBtn);
+    if (rawOpen) {
+      box.appendChild(el('pre', 'braid-err-raw braid-mono', failure.payloadText));
+    }
+    return box;
+  }
+
   function createDetailRecord(jobId) {
     const wrap = el('div', 'braid-task-detail');
 
@@ -914,23 +1031,40 @@ function mount(container, adapter) {
 
     const traceBox = el('div', 'braid-trace-box');
     traceBox.hidden = true;
+    const traceHead = el('div', 'braid-trace-head');
     const traceToggle = el('button', 'braid-trace-toggle');
     traceToggle.type = 'button';
     const traceSummary = el('span', 'braid-trace-summary');
     const traceDot = el('span', 'braid-trace-dot');
     const traceLabel = el('span', '');
     traceSummary.append(traceDot, traceLabel);
-    const traceCaret = el('span', '', '▾');
+    const traceCaret = el('span', 'braid-trace-caret', '▾');
     traceToggle.append(traceSummary, traceCaret);
+    const traceMeta = el('button', 'braid-trace-meta braid-mono');
+    traceMeta.type = 'button';
+    traceMeta.hidden = true;
+    traceMeta.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (state.expandedFiles.has(jobId)) state.expandedFiles.delete(jobId);
+      else state.expandedFiles.add(jobId);
+      renderCardById(jobId);
+    });
+    traceHead.append(traceToggle, traceMeta);
     const traceSteps = el('div', 'braid-trace-steps');
     traceSteps.hidden = true;
     traceToggle.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      if (state.expandedTraces.has(jobId)) state.expandedTraces.delete(jobId);
-      else state.expandedTraces.add(jobId);
+      const currentlyOpen = state.expandedTraces.has(jobId) || !state.collapsedTraces.has(jobId);
+      if (currentlyOpen) {
+        state.expandedTraces.delete(jobId);
+        state.collapsedTraces.add(jobId);
+      } else {
+        state.collapsedTraces.delete(jobId);
+        state.expandedTraces.add(jobId);
+      }
       renderCardById(jobId);
     });
-    traceBox.append(traceToggle, traceSteps);
+    traceBox.append(traceHead, traceSteps);
 
     const filesList = el('div', 'braid-files-list');
     filesList.hidden = true;
@@ -966,6 +1100,7 @@ function mount(container, adapter) {
       traceBox,
       traceToggle,
       traceLabel,
+      traceMeta,
       traceCaret,
       traceSteps,
       replyCard,
@@ -1025,13 +1160,15 @@ function mount(container, adapter) {
     updateTraceBox(detailRec, job, detail);
 
     const qText = (detail && detail.prompt) || job.prompt_preview || job.id;
+    const liveText =
+      (detail && detail.timeline && detail.timeline.streaming_text) ||
+      (detail && detail.progress && detail.progress.latest_text) ||
+      job.latest_text ||
+      '';
     const rText = isRunning
-      ? (detail && detail.progress && detail.progress.latest_text) ||
-        job.latest_text ||
-        tr.noReplyYet
+      ? liveText || tr.noReplyYet
       : (detail && detail.result_text) ||
-        (detail && detail.progress && detail.progress.latest_text) ||
-        job.latest_text ||
+        liveText ||
         (detail && detail.log_tail) ||
         (state.detailLoading.has(job.id) ? tr.loadingDetail : tr.noReplyYet);
 
@@ -1058,15 +1195,22 @@ function mount(container, adapter) {
 
     const files =
       (detail && detail.progress && detail.progress.touched_files) || job.touched_files || [];
-    const visibleFiles = files.slice(0, 8);
-    detailRec.filesList.hidden = visibleFiles.length === 0;
-    if (visibleFiles.length > 0) {
-      const nextFilesSig = JSON.stringify(visibleFiles);
+    const visibleFiles = files.slice(0, 12);
+    const filesOpen = state.expandedFiles.has(job.id);
+    detailRec.filesList.hidden = visibleFiles.length === 0 || !filesOpen;
+    if (visibleFiles.length > 0 && filesOpen) {
+      const nextFilesSig = JSON.stringify([visibleFiles, state.workspace]);
       if (detailRec.filesSig !== nextFilesSig) {
         detailRec.filesSig = nextFilesSig;
         detailRec.filesList.textContent = '';
         for (const f of visibleFiles) {
-          detailRec.filesList.appendChild(el('span', 'braid-file-pill braid-mono', f));
+          const pill = el(
+            'span',
+            'braid-file-pill braid-mono',
+            formatShortFilePath(f, state.workspace)
+          );
+          pill.title = String(f);
+          detailRec.filesList.appendChild(pill);
         }
       }
     }
@@ -1247,7 +1391,8 @@ function mount(container, adapter) {
     const main = el('div', 'braid-task-main');
     const top = el('div', 'braid-task-top');
     const roleEl = el('span', 'braid-task-role braid-mono');
-    top.append(roleEl);
+    const statusPill = el('span', 'braid-task-status');
+    top.append(roleEl, statusPill);
 
     const pillsWrap = el('div', 'braid-task-pills-row');
     const preview = el('div', 'braid-task-query-preview');
@@ -1287,6 +1432,7 @@ function mount(container, adapter) {
       },
       iconBox,
       roleEl,
+      statusPill,
       pillsWrap,
       preview,
       timeEl,
@@ -1297,6 +1443,7 @@ function mount(container, adapter) {
       },
       iconTarget: '',
       statusSig: '',
+      statusPillSig: '',
       pillsSig: '',
       rowDelSig: '',
       confirmSig: '',
@@ -1362,6 +1509,30 @@ function mount(container, adapter) {
         : shortModelLabel(job.model, job.effort);
     const nextRole = `${targetId} · ${modelTag}`;
     if (rec.roleEl.textContent !== nextRole) rec.roleEl.textContent = nextRole;
+
+    const statusKey = String(job.status || 'done').toLowerCase();
+    const nextStatusSig = `${statusKey}:${state.lang}`;
+    if (rec.statusPillSig !== nextStatusSig) {
+      rec.statusPillSig = nextStatusSig;
+      const pillTone =
+        statusKey === 'running' || statusKey === 'queued'
+          ? 'is-running'
+          : statusKey === 'error' || statusKey === 'crashed' || statusKey === 'attention'
+            ? 'is-error'
+            : statusKey === 'canceled' || statusKey === 'cancelled'
+              ? 'is-canceled'
+              : 'is-done';
+      const pillText =
+        pillTone === 'is-running'
+          ? tr.statusRunning
+          : pillTone === 'is-error'
+            ? tr.statusFailed
+            : pillTone === 'is-canceled'
+              ? tr.statusCanceled
+              : tr.statusDone;
+      rec.statusPill.className = `braid-task-status ${pillTone}`;
+      rec.statusPill.textContent = pillText;
+    }
 
     const nextPillsSig = JSON.stringify([
       Boolean(job.caller_match),

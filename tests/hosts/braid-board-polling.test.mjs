@@ -162,6 +162,9 @@ test('BraidBoard keeps detail DOM and scrollTop across running polls and updates
     assert.equal(queryVp.scrollTop, 180);
     assert.equal(replyVp.scrollTop, 95);
     assert.equal(queryVp.textWrites, queryWritesBefore);
+    // Touched files start collapsed behind the files pill; clicking expands them cleanly.
+    assert.equal(container.querySelectorAll('.braid-file-pill').length, 0);
+    container.querySelector('.braid-trace-meta').click();
     assert.equal(container.querySelectorAll('.braid-file-pill').length, 2);
 
     // Language toggle + copy click read latest text and preserve viewport scrollTop
@@ -421,7 +424,12 @@ test('BraidBoard handles agent toggles, raw mode, full load, and delete confirms
 
     cards[0].querySelector('.braid-link-btn[data-action="mode"]').click();
     assert.equal(cards[0].querySelectorAll('.braid-md-raw').length, 1);
-    cards[0].querySelector('.braid-link-btn[data-action="load-full"]').click();
+    // Truncation and expand are now ONE unified footer control that loads the full text.
+    const replyCard = cards[0].querySelector('.braid-qa-card[data-kind="reply"]');
+    assert.equal(cards[0].querySelectorAll('.braid-trunc-bar').length, 0);
+    const replyExpandBar = replyCard.querySelector('.braid-expand-bar');
+    assert.equal(replyExpandBar.hidden, false);
+    replyExpandBar.click();
     await flushMicrotasks();
     assert.equal(detailCalls.at(-1).full, true);
 

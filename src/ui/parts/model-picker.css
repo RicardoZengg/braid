@@ -231,7 +231,23 @@
 }
 
 .braid-model-saved-badge.is-inline-saved {
-  margin-top: 4px;
+  margin-top: 0;
+}
+
+/* Reserved status slot in the agent card header: never adds height, so saves cause zero shift. */
+.braid-model-saved-slot {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+  max-width: 96px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.braid-model-saved-slot[hidden] {
+  display: none;
 }
 
 @media (max-width: 680px) {

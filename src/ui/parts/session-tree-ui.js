@@ -1,6 +1,7 @@
 /* Shared Parent-Session Tree Presentation Helpers (Workbench + Settings + Narrow Pane) */
 function formatParentSessionTitle(sessionNode, tr) {
   if (!sessionNode) return tr.sessLegacyOrigin;
+  if (sessionNode.kind === 'cli') return tr.sessCliOrigin;
   if (sessionNode.title) return sessionNode.title;
   const hostUpper = sessionNode.host ? String(sessionNode.host).toUpperCase() : '';
   if (sessionNode.kind === 'session') {
@@ -8,7 +9,6 @@ function formatParentSessionTitle(sessionNode, tr) {
     return tr.sessUnnamed(hostUpper, shortId);
   }
   if (sessionNode.kind === 'unidentified') return tr.sessUnidentified(hostUpper || 'HOST');
-  if (sessionNode.kind === 'cli') return tr.sessStandaloneCli;
   return tr.sessLegacyOrigin;
 }
 

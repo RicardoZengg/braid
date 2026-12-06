@@ -1423,6 +1423,52 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   text-overflow: ellipsis;
 }
 
+/* Compact status pill: at-a-glance state without competing with the role/model label. */
+.braid-task-status {
+  flex: none;
+  margin-left: auto;
+  height: 16px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface-subtle);
+  color: var(--braid-muted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.braid-task-status.is-running {
+  border-color: transparent;
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+}
+
+.braid-task-status.is-running::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--braid-amber);
+  animation: braid-model-pulse 1.4s ease-in-out infinite;
+}
+
+.braid-task-status.is-done {
+  border-color: transparent;
+  background: var(--braid-green-tint);
+  color: var(--braid-green-ink);
+}
+
+.braid-task-status.is-error {
+  border-color: transparent;
+  background: var(--braid-red-tint);
+  color: var(--braid-red-ink);
+}
+
 .braid-pill {
   font-size: 10px;
   padding: 0 5px;
@@ -1653,22 +1699,32 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   animation: braid-drawer-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
-/* Execution Trace Accordion (Between Delegator & Delegate) */
+/* Execution Trace Accordion (Claude-style quiet process row) */
 .braid-trace-box {
-  border-radius: 8px;
-  border: 1px dashed var(--braid-border-strong);
-  background: var(--braid-surface);
+  border-radius: 10px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface-subtle);
   overflow: hidden;
+  transition: border-color 0.14s ease;
+}
+
+.braid-trace-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 7px;
+  min-width: 0;
 }
 
 .braid-trace-toggle {
-  width: 100%;
-  min-height: 28px;
-  padding: 4px 9px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 30px;
+  padding: 5px 9px;
   border: none;
   background: transparent;
   color: var(--braid-secondary);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
   display: flex;
   align-items: center;
@@ -1676,6 +1732,9 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   gap: 8px;
   cursor: pointer;
   text-align: left;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
 }
 
 .braid-trace-toggle:hover {
@@ -1683,14 +1742,56 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   color: var(--braid-ink);
 }
 
+.braid-trace-caret {
+  flex: none;
+  font-size: 10px;
+  opacity: 0.72;
+}
+
 .braid-trace-summary {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.braid-trace-meta {
+  flex: none;
+  padding: 0 7px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--braid-surface);
+  border: 1px solid var(--braid-border);
+  color: var(--braid-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.braid-trace-meta:hover,
+.braid-trace-meta[aria-expanded='true'] {
+  background: var(--braid-surface-hover);
+  border-color: var(--braid-border-strong);
+  color: var(--braid-ink);
+}
+
+.braid-trace-meta[hidden] {
+  display: none;
+}
+
+.braid-trace-step.is-more {
+  color: var(--braid-muted);
+  font-size: 10.5px;
 }
 
 .braid-trace-dot {
@@ -1938,6 +2039,89 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   color: var(--braid-ink);
 }
 
+.braid-expand-bar:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* Structured job-failure callout: compact summary first, raw JSON collapsed by default. */
+.braid-err-callout {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(200, 85, 61, 0.3);
+  background: var(--braid-red-tint);
+  min-width: 0;
+}
+
+.braid-err-headline {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--braid-red-ink);
+  word-break: break-word;
+}
+
+.braid-err-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.braid-err-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  font-size: 10.5px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.braid-err-chip-key {
+  color: var(--braid-muted);
+  flex: none;
+}
+
+.braid-err-chip-val {
+  color: var(--braid-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.braid-err-hint {
+  font-size: 10.5px;
+  color: var(--braid-secondary);
+  word-break: break-all;
+}
+
+.braid-err-raw-toggle {
+  align-self: flex-start;
+  color: var(--braid-secondary);
+}
+
+.braid-err-raw {
+  margin: 0;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: 6px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  color: var(--braid-secondary);
+  font-size: 10.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .braid-trunc-bar {
   padding: 6px 10px;
   border-top: 1px dashed var(--braid-border-strong);
@@ -1952,17 +2136,22 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
 .braid-files-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--braid-surface-subtle);
+  border: 1px solid var(--braid-border);
 }
 
 .braid-file-pill {
-  padding: 1px 6px;
-  border-radius: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
   background: var(--braid-surface);
   border: 1px solid var(--braid-border);
-  font-size: 10.5px;
+  font-size: 11px;
+  line-height: 1.45;
   color: var(--braid-secondary);
-  max-width: 100%;
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2719,7 +2908,23 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
 }
 
 .braid-model-saved-badge.is-inline-saved {
-  margin-top: 4px;
+  margin-top: 0;
+}
+
+/* Reserved status slot in the agent card header: never adds height, so saves cause zero shift. */
+.braid-model-saved-slot {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+  max-width: 96px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.braid-model-saved-slot[hidden] {
+  display: none;
 }
 
 @media (max-width: 680px) {
@@ -3547,6 +3752,10 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   border-right-color: transparent;
 }
 
+.braid-wb-sidebar.is-collapsed + .braid-wb-stage .braid-ins-topbar {
+  padding-left: 48px;
+}
+
 .braid-wb-sb-head {
   height: 48px;
   padding: 0 12px 0 14px;
@@ -3931,6 +4140,37 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   overflow-y: auto;
 }
 
+/* Floating expand-sidebar affordance — always reachable when the sidebar is collapsed. */
+.braid-wb-expand-sidebar {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 20;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  color: var(--braid-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+  transition:
+    background 0.12s ease,
+    color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.braid-wb-expand-sidebar:hover,
+.braid-wb-expand-sidebar:focus-visible {
+  outline: none;
+  background: var(--braid-surface-hover);
+  border-color: var(--braid-border-strong);
+  color: var(--braid-ink);
+}
+
 /* =========================================================================
    Claude-Style Editorial Inspector (Centered Reading Canvas + Collapsible Aside)
    ========================================================================= */
@@ -4055,39 +4295,84 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   border-left: 1px solid var(--braid-divider);
 }
 
-.braid-ins-btn {
+.braid-ins-btn,
+.braid-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
   border: 1px solid var(--braid-border);
   border-radius: 8px;
-  padding: 5px 10px;
+  padding: 4px 11px;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.3;
   background: var(--braid-surface);
-  color: var(--braid-ink);
+  color: var(--braid-secondary);
+  white-space: nowrap;
   cursor: pointer;
+  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.03);
   transition:
-    background 0.12s ease,
-    border-color 0.12s ease;
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease,
+    box-shadow 0.14s ease,
+    transform 0.08s ease;
 }
 
-.braid-ins-btn:hover {
+.braid-ins-btn:hover,
+.braid-mini-btn:hover {
   background: var(--braid-surface-hover);
   border-color: var(--braid-border-strong);
+  color: var(--braid-ink);
 }
 
-.braid-ins-btn.is-primary {
+.braid-ins-btn:active,
+.braid-mini-btn:active {
+  transform: translateY(0.5px);
+}
+
+.braid-ins-btn:focus-visible,
+.braid-mini-btn:focus-visible {
+  outline: none;
+  border-color: var(--braid-accent);
+  box-shadow: 0 0 0 2px var(--braid-accent-tint);
+}
+
+.braid-ins-btn:disabled,
+.braid-mini-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  pointer-events: none;
+  box-shadow: none;
+}
+
+.braid-ins-btn.is-primary,
+.braid-mini-btn.is-primary {
   background: var(--braid-ink);
   color: var(--braid-bg);
   border-color: var(--braid-ink);
 }
 
-.braid-ins-btn.is-primary:hover {
+.braid-ins-btn.is-primary:hover,
+.braid-mini-btn.is-primary:hover {
   opacity: 0.9;
+  color: var(--braid-bg);
 }
 
-.braid-ins-btn.is-danger {
+.braid-ins-btn.is-danger,
+.braid-mini-btn.is-danger {
   color: var(--braid-red-ink);
-  border-color: rgba(200, 85, 61, 0.42);
+  border-color: rgba(200, 85, 61, 0.36);
   background: var(--braid-red-tint);
+}
+
+.braid-ins-btn.is-danger:hover,
+.braid-mini-btn.is-danger:hover {
+  border-color: rgba(200, 85, 61, 0.56);
+  background: var(--braid-red-tint);
+  color: var(--braid-red-ink);
 }
 
 .braid-ins-icon-btn {
@@ -4192,16 +4477,63 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
 }
 
 .braid-msg-user {
-  max-width: 88%;
+  position: relative;
+  max-width: 86%;
   background: var(--braid-prompt-bg);
   color: var(--braid-ink);
+  border: 1px solid var(--braid-border);
   border-radius: 16px;
-  padding: 12px 16px;
+  padding: 13px 16px;
   font-family: var(--braid-font-ui);
-  font-size: 14px;
+  font-size: 13.5px;
   line-height: 1.62;
-  white-space: pre-wrap;
   word-break: break-word;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
+}
+
+.braid-msg-user-body > .braid-md {
+  font-size: 13.5px;
+  line-height: 1.62;
+}
+
+.braid-msg-user-body > .braid-md > :first-child {
+  margin-top: 0;
+}
+
+.braid-msg-user-body > .braid-md > :last-child {
+  margin-bottom: 0;
+}
+
+.braid-msg-user.is-collapsed .braid-msg-user-body {
+  max-height: 210px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 66%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 66%, transparent 100%);
+}
+
+.braid-prompt-expand-btn {
+  margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  color: var(--braid-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.braid-prompt-expand-btn:hover {
+  background: var(--braid-surface-hover);
+  border-color: var(--braid-border-strong);
+  color: var(--braid-ink);
 }
 
 .braid-msg-user-meta {
@@ -5266,6 +5598,129 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   flex: none;
 }
 
+/* Live events.jsonl stream (thinking + text + tool steps) */
+.braid-live-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  border-radius: 12px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  padding: 12px 14px;
+}
+
+.braid-live-stream-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--braid-muted);
+}
+
+.braid-live-stream-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.braid-live-thinking {
+  border-radius: 8px;
+  border: 1px dashed var(--braid-border-strong);
+  background: var(--braid-surface-subtle);
+  padding: 6px 10px;
+}
+
+.braid-live-thinking-summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--braid-muted);
+}
+
+.braid-live-thinking-text {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--braid-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.braid-live-text {
+  font-size: 12.5px;
+}
+
+.braid-live-tool {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface-subtle);
+  font-size: 11.5px;
+}
+
+.braid-live-tool-mark {
+  flex: none;
+  color: var(--braid-muted);
+}
+
+.braid-live-tool.is-done .braid-live-tool-mark {
+  color: var(--braid-green-ink);
+}
+
+.braid-live-tool.is-error .braid-live-tool-mark {
+  color: var(--braid-red-ink);
+}
+
+.braid-live-tool.is-running .braid-live-tool-mark {
+  color: var(--braid-amber-ink);
+  animation: braid-model-pulse 1.4s ease-in-out infinite;
+}
+
+.braid-live-tool-name {
+  flex: none;
+  font-weight: 600;
+  color: var(--braid-ink);
+}
+
+.braid-live-tool-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--braid-secondary);
+}
+
+.braid-live-error {
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--braid-red-tint);
+  color: var(--braid-red-ink);
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.braid-live-stream-foot {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--braid-muted);
+}
+
+.braid-live-pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--braid-amber);
+  animation: braid-model-pulse 1.4s ease-in-out infinite;
+}
+
 @media (max-width: 780px) {
   .braid-ins-topbar {
     padding: 6px 10px;
@@ -5455,6 +5910,45 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
 
 .braid-set-agent-card.is-disabled {
   opacity: 0.74;
+}
+
+.braid-set-agent-cards.is-disabled-group {
+  gap: 7px;
+}
+
+.braid-set-fold-toggle {
+  align-self: center;
+  margin: 2px 0;
+  padding: 4px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--braid-border);
+  background: transparent;
+  color: var(--braid-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.braid-set-fold-toggle:hover,
+.braid-set-fold-toggle:focus-visible {
+  outline: none;
+  border-color: var(--braid-border-strong);
+  background: var(--braid-surface-hover);
+  color: var(--braid-ink);
+}
+
+.braid-set-fold-label {
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--braid-muted);
+  text-align: center;
+  margin: 0;
 }
 
 .braid-set-agent-model-strip {
@@ -5899,6 +6393,11 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   flex-wrap: wrap;
 }
 
+.braid-set-ws-del:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .braid-set-proj-body {
   padding: 9px 13px 13px;
   display: flex;
@@ -5965,11 +6464,13 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   flex: none;
   border-color: transparent;
   background: transparent;
+  box-shadow: none;
   color: var(--braid-muted);
 }
 
-.braid-set-sess-del:hover {
-  border-color: rgba(200, 85, 61, 0.4);
+.braid-set-sess-del:hover,
+.braid-set-row-del:hover {
+  border-color: rgba(200, 85, 61, 0.36);
   background: var(--braid-red-tint);
   color: var(--braid-red-ink);
 }

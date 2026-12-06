@@ -34,85 +34,44 @@ window.__ModuleLoader__.load({
 
     function BraidEmblem(props) {
       const size = (props && props.size) || 15;
+      const line = (x1, y1, x2, y2, stroke, width) =>
+        h('line', { x1, y1, x2, y2, stroke, strokeWidth: width, strokeLinecap: 'round' });
       return h(
         'svg',
         {
           width: size,
           height: size,
-          viewBox: '0 0 20 20',
+          viewBox: '0 0 64 64',
           fill: 'none',
-          shapeRendering: 'crispEdges',
           'aria-hidden': 'true',
           style: { flexShrink: 0, display: 'block' },
         },
+        h('rect', { width: 64, height: 64, rx: 15, fill: '#15192A' }),
+        h('rect', {
+          x: 1,
+          y: 1,
+          width: 62,
+          height: 62,
+          rx: 14,
+          stroke: '#FFFFFF',
+          strokeOpacity: 0.12,
+          strokeWidth: 2,
+        }),
         h(
           'g',
-          { fill: '#3B35B5' },
-          h('rect', { x: 3, y: 1, width: 14, height: 1 }),
-          h('rect', { x: 2, y: 2, width: 16, height: 1 }),
-          h('rect', { x: 0, y: 3, width: 20, height: 4 }),
-          h('rect', { x: 5, y: 7, width: 10, height: 1 }),
-          h('rect', { x: 7, y: 8, width: 6, height: 1 }),
-          h('rect', { x: 8, y: 9, width: 4, height: 1 }),
-          h('rect', { x: 9, y: 10, width: 2, height: 1 }),
-          h('rect', { x: 0, y: 13, width: 2, height: 1 }),
-          h('rect', { x: 18, y: 13, width: 2, height: 1 }),
-          h('rect', { x: 0, y: 14, width: 4, height: 1 }),
-          h('rect', { x: 16, y: 14, width: 4, height: 1 }),
-          h('rect', { x: 0, y: 15, width: 5, height: 1 }),
-          h('rect', { x: 15, y: 15, width: 5, height: 1 }),
-          h('rect', { x: 0, y: 16, width: 6, height: 1 }),
-          h('rect', { x: 14, y: 16, width: 6, height: 1 }),
-          h('rect', { x: 1, y: 17, width: 5, height: 1 }),
-          h('rect', { x: 14, y: 17, width: 5, height: 1 }),
-          h('rect', { x: 2, y: 18, width: 5, height: 1 }),
-          h('rect', { x: 13, y: 18, width: 5, height: 1 }),
-          h('rect', { x: 3, y: 19, width: 4, height: 1 }),
-          h('rect', { x: 13, y: 19, width: 4, height: 1 })
-        ),
-        h(
-          'g',
-          { fill: '#4C46CC' },
-          h('rect', { x: 3, y: 0, width: 14, height: 1 }),
-          h('rect', { x: 2, y: 1, width: 1, height: 1 }),
-          h('rect', { x: 17, y: 1, width: 1, height: 1 }),
-          h('rect', { x: 1, y: 2, width: 1, height: 1 }),
-          h('rect', { x: 18, y: 2, width: 1, height: 1 })
-        ),
-        h(
-          'g',
-          { fill: '#00C48C' },
-          h('rect', { x: 0, y: 7, width: 5, height: 1 }),
-          h('rect', { x: 0, y: 8, width: 7, height: 1 }),
-          h('rect', { x: 0, y: 9, width: 8, height: 1 }),
-          h('rect', { x: 0, y: 10, width: 9, height: 1 }),
-          h('rect', { x: 0, y: 11, width: 10, height: 1 }),
-          h('rect', { x: 0, y: 12, width: 9, height: 1 }),
-          h('rect', { x: 2, y: 13, width: 6, height: 1 }),
-          h('rect', { x: 4, y: 14, width: 4, height: 1 }),
-          h('rect', { x: 5, y: 15, width: 3, height: 1 }),
-          h('rect', { x: 6, y: 16, width: 1, height: 2 })
-        ),
-        h(
-          'g',
-          { fill: '#00B4FF' },
-          h('rect', { x: 15, y: 7, width: 5, height: 1 }),
-          h('rect', { x: 13, y: 8, width: 7, height: 1 }),
-          h('rect', { x: 12, y: 9, width: 8, height: 1 }),
-          h('rect', { x: 11, y: 10, width: 9, height: 1 }),
-          h('rect', { x: 10, y: 11, width: 10, height: 1 }),
-          h('rect', { x: 11, y: 12, width: 9, height: 1 }),
-          h('rect', { x: 12, y: 13, width: 6, height: 1 }),
-          h('rect', { x: 12, y: 14, width: 4, height: 1 }),
-          h('rect', { x: 12, y: 15, width: 3, height: 1 }),
-          h('rect', { x: 13, y: 16, width: 1, height: 2 })
-        ),
-        h(
-          'g',
-          { fill: '#FFE03D' },
-          h('rect', { x: 9, y: 12, width: 2, height: 1 }),
-          h('rect', { x: 8, y: 13, width: 4, height: 3 }),
-          h('rect', { x: 7, y: 16, width: 6, height: 4 })
+          { transform: 'translate(32 32) rotate(45)' },
+          line(-16.5, -7.5, 16.5, -7.5, '#F07167', 7.4),
+          line(-16.5, 7.5, 16.5, 7.5, '#2EC4B6', 7.4),
+          line(-7.5, -16.5, -7.5, 16.5, '#4EA8DE', 7.4),
+          line(7.5, -16.5, 7.5, 16.5, '#F4B942', 7.4),
+          line(-13.5, -7.5, -1.5, -7.5, '#15192A', 11.8),
+          line(-16.5, -7.5, 1.5, -7.5, '#F07167', 7.4),
+          line(7.5, -13.5, 7.5, -1.5, '#15192A', 11.8),
+          line(7.5, -16.5, 7.5, 1.5, '#F4B942', 7.4),
+          line(1.5, 7.5, 13.5, 7.5, '#15192A', 11.8),
+          line(-1.5, 7.5, 16.5, 7.5, '#2EC4B6', 7.4),
+          line(-7.5, 1.5, -7.5, 13.5, '#15192A', 11.8),
+          line(-7.5, -1.5, -7.5, 16.5, '#4EA8DE', 7.4)
         )
       );
     }
@@ -133,7 +92,8 @@ window.__ModuleLoader__.load({
     }
 
     function createHeaderAction(ctx) {
-      return function BraidHeaderAction() {
+      return function BraidHeaderAction(props) {
+        rememberSessionId(props && props.sessionId);
         const onClick = React.useCallback(() => {
           try {
             const target =
@@ -207,6 +167,17 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // DSH does not always pass `props.sessionId` when the left-sidebar `main` slot is opened.
+    // Track the last known session so the workbench can fall back to the latest live session.
+    let lastKnownSessionId = null;
+
+    function rememberSessionId(sessionId) {
+      if (typeof sessionId === 'string' && sessionId.trim()) {
+        lastKnownSessionId = sessionId.trim();
+      }
+      return lastKnownSessionId;
+    }
+
     async function postBraidCtl(sessionId, payload, opts) {
       const allowSessionless = Boolean(opts && opts.allowSessionless);
       if (!sessionId && !allowSessionless) {
@@ -238,12 +209,22 @@ window.__ModuleLoader__.load({
       return parsed;
     }
 
-    function buildDshAdapter(sessionRef, inputActionsRef, listenersRef) {
+    function buildDshAdapter(sessionRef, inputActionsRef, listenersRef, adapterOpts) {
+      const allowFallbackLatest = Boolean(adapterOpts && adapterOpts.allowFallbackLatest);
       const getSid = () => (sessionRef && sessionRef.current) || null;
+      // Sessionless left-sidebar mount: prefer the live session, then the last known one, and
+      // let the server resolve the latest workspace when both are empty.
+      const resolveSid = () =>
+        getSid() || (allowFallbackLatest ? lastKnownSessionId : null) || null;
+      const fallbackPayload = () => (allowFallbackLatest ? { fallbackLatest: true } : {});
+      const withFallback = (payload) => Object.assign(payload, fallbackPayload());
+      const ctlOpts = (allowSessionless) => ({
+        allowSessionless: Boolean(allowSessionless) || allowFallbackLatest,
+      });
       return {
         host: 'dsh',
         getInitialState() {
-          return { workspaceLabel: '', sessionId: getSid() };
+          return { workspaceLabel: '', sessionId: resolveSid() };
         },
         subscribe(onUpdate) {
           if (!listenersRef) return () => {};
@@ -263,7 +244,7 @@ window.__ModuleLoader__.load({
           }
         },
         async fetchBoard({ scope }) {
-          if (!getSid()) {
+          if (!resolveSid() && !allowFallbackLatest) {
             return {
               workspace: '',
               caller_session_id: null,
@@ -271,29 +252,35 @@ window.__ModuleLoader__.load({
               notice: 'Open a conversation session to view workspace tasks.',
             };
           }
-          return postBraidCtl(getSid(), { action: 'list', scope });
+          return postBraidCtl(
+            resolveSid(),
+            withFallback({ action: 'list', scope }),
+            ctlOpts(false)
+          );
         },
         async fetchDetail(jobId, opts) {
           const trajId = opts && opts.trajectoryId ? opts.trajectoryId : undefined;
-          if (!getSid() && !trajId) return { ok: false };
+          if (!resolveSid() && !trajId && !allowFallbackLatest) return { ok: false };
           return postBraidCtl(
-            getSid(),
-            {
+            resolveSid(),
+            withFallback({
               action: 'detail',
               id: jobId,
               full: Boolean(opts && opts.full),
               trajectoryId: trajId,
-            },
-            { allowSessionless: Boolean(trajId) }
+            }),
+            ctlOpts(trajId)
           );
         },
         async fetchDiff(jobId, opts) {
           const trajId = opts && opts.trajectoryId ? opts.trajectoryId : undefined;
-          if (!getSid() && !trajId) return { ok: false, files: [], diff: '' };
+          if (!resolveSid() && !trajId && !allowFallbackLatest) {
+            return { ok: false, files: [], diff: '' };
+          }
           return postBraidCtl(
-            getSid(),
-            { action: 'diff', id: jobId, trajectoryId: trajId },
-            { allowSessionless: Boolean(trajId) }
+            resolveSid(),
+            withFallback({ action: 'diff', id: jobId, trajectoryId: trajId }),
+            ctlOpts(trajId)
           );
         },
         async runDoctor() {
@@ -324,134 +311,159 @@ window.__ModuleLoader__.load({
             { allowSessionless: true }
           );
         },
+        async deleteTrajectory(opts) {
+          const p = opts || {};
+          return postBraidCtl(
+            getSid(),
+            {
+              action: 'trajectory:delete',
+              trajectoryId: p.trajectoryId || p.id || '',
+              includeExtras: Boolean(p.includeExtras),
+              dryRun: Boolean(p.dryRun),
+            },
+            { allowSessionless: true }
+          );
+        },
         async openConfig() {
           return postBraidCtl(getSid(), { action: 'open-config' }, { allowSessionless: true });
         },
         async cancelJob(jobId, opts) {
           const p = opts || {};
           const trajId = p.trajectoryId || undefined;
-          if (!getSid() && !trajId) {
+          if (!resolveSid() && !trajId && !allowFallbackLatest) {
             return { ok: false, message: 'No active DSH session.' };
           }
           return postBraidCtl(
-            getSid(),
-            { action: 'cancel', id: jobId, trajectoryId: trajId },
-            { allowSessionless: Boolean(trajId) }
+            resolveSid(),
+            withFallback({ action: 'cancel', id: jobId, trajectoryId: trajId }),
+            ctlOpts(trajId)
           );
         },
         async deleteJobs(opts) {
           const p = opts || {};
           const trajId = p.trajectoryId || undefined;
-          if (!getSid() && !trajId) {
+          if (!resolveSid() && !trajId && !allowFallbackLatest) {
             return { ok: false, error: 'No active DSH session.' };
           }
           return postBraidCtl(
-            getSid(),
-            {
+            resolveSid(),
+            withFallback({
               action: 'delete',
               ids: p.ids || (p.id ? [p.id] : []),
               trajectoryId: trajId,
               includeThread: Boolean(p.includeThread),
               includeFlowChildren: Boolean(p.includeFlowChildren),
               cancelRunning: Boolean(p.cancelRunning),
-            },
-            { allowSessionless: Boolean(trajId) }
+            }),
+            ctlOpts(trajId)
           );
         },
         async archiveJobs(opts) {
           const p = opts || {};
           const trajId = p.trajectoryId || undefined;
-          if (!getSid() && !trajId) return { ok: false, error: 'No active DSH session.' };
+          if (!resolveSid() && !trajId && !allowFallbackLatest) {
+            return { ok: false, error: 'No active DSH session.' };
+          }
           return postBraidCtl(
-            getSid(),
-            {
+            resolveSid(),
+            withFallback({
               action: 'archive',
               ids: p.ids || (p.id ? [p.id] : []),
               trajectoryId: trajId,
               includeThread: p.includeThread !== false,
               includeFlowChildren: Boolean(p.includeFlowChildren),
               archived: p.archived !== false,
-            },
-            { allowSessionless: Boolean(trajId) }
+            }),
+            ctlOpts(trajId)
           );
         },
         async approveWorkflowStage(opts) {
           const p = opts || {};
           const trajId = p.trajectoryId || undefined;
-          if (!getSid() && !trajId) return { ok: false, error: 'No active DSH session.' };
+          if (!resolveSid() && !trajId && !allowFallbackLatest) {
+            return { ok: false, error: 'No active DSH session.' };
+          }
           return postBraidCtl(
-            getSid(),
-            {
+            resolveSid(),
+            withFallback({
               action: 'workflow:approve',
               flowId: p.flowId,
               stageKey: p.stageKey,
               trajectoryId: trajId,
-            },
-            { allowSessionless: Boolean(trajId) }
+            }),
+            ctlOpts(trajId)
           );
         },
         async continueJob(opts) {
           const p = opts || {};
           const trajId = p.trajectoryId || undefined;
-          if (!getSid() && !trajId) return { ok: false, error: 'No active DSH session.' };
+          if (!resolveSid() && !trajId && !allowFallbackLatest) {
+            return { ok: false, error: 'No active DSH session.' };
+          }
           return postBraidCtl(
-            getSid(),
-            {
+            resolveSid(),
+            withFallback({
               action: 'continue',
               id: p.id || p.jobId,
               prompt: p.prompt,
               timeout: p.timeout || undefined,
               trajectoryId: trajId,
-            },
-            { allowSessionless: Boolean(trajId) }
+            }),
+            ctlOpts(trajId)
           );
         },
         async restartJob(opts) {
           const p = opts || {};
           const trajId = p.trajectoryId || undefined;
-          if (!getSid() && !trajId) return { ok: false, error: 'No active DSH session.' };
+          if (!resolveSid() && !trajId && !allowFallbackLatest) {
+            return { ok: false, error: 'No active DSH session.' };
+          }
           return postBraidCtl(
-            getSid(),
-            {
+            resolveSid(),
+            withFallback({
               action: 'restart',
               id: p.id || p.jobId,
               timeout: p.timeout || undefined,
               trajectoryId: trajId,
-            },
-            { allowSessionless: Boolean(trajId) }
+            }),
+            ctlOpts(trajId)
           );
         },
         async handoffJob(opts) {
           const p = opts || {};
           const trajId = p.trajectoryId || undefined;
-          if (!getSid() && !trajId) return { ok: false, error: 'No active DSH session.' };
+          if (!resolveSid() && !trajId && !allowFallbackLatest) {
+            return { ok: false, error: 'No active DSH session.' };
+          }
           return postBraidCtl(
-            getSid(),
-            {
+            resolveSid(),
+            withFallback({
               action: 'handoff',
               id: p.id || p.jobId,
               to: p.to,
               prompt: p.prompt || '',
               timeout: p.timeout || undefined,
               trajectoryId: trajId,
-            },
-            { allowSessionless: Boolean(trajId) }
+            }),
+            ctlOpts(trajId)
           );
         },
         async cleanupWorktree(opts) {
           const p = opts || {};
           const trajId = p.trajectoryId || undefined;
-          if (!getSid() && !trajId) return { ok: false, error: 'No active DSH session.' };
+          if (!resolveSid() && !trajId && !allowFallbackLatest) {
+            return { ok: false, error: 'No active DSH session.' };
+          }
           return postBraidCtl(
-            getSid(),
-            {
+            resolveSid(),
+            withFallback({
               action: 'worktree:cleanup',
               path: p.path || undefined,
               name: p.name || undefined,
               force: Boolean(p.force),
               trajectoryId: trajId,
-            },
-            { allowSessionless: Boolean(trajId) }
+            }),
+            ctlOpts(trajId)
           );
         },
         async listModels({ refresh } = {}) {
@@ -494,6 +506,7 @@ window.__ModuleLoader__.load({
         const inputActionsRef = React.useRef(inputActions);
         inputActionsRef.current = inputActions;
         const listenersRef = React.useRef(new Set());
+        rememberSessionId(sessionId);
 
         React.useEffect(() => {
           ensureStyles();
@@ -530,6 +543,55 @@ window.__ModuleLoader__.load({
       };
     }
 
+    function createWorkbenchBody() {
+      function BraidWorkbenchMount(props) {
+        const sessionId = (props && props.sessionId) || null;
+        const inputActions = (props && props.inputActions) || null;
+        const containerRef = React.useRef(null);
+        const sessionRef = React.useRef(sessionId);
+        const inputActionsRef = React.useRef(inputActions);
+        inputActionsRef.current = inputActions;
+        const listenersRef = React.useRef(new Set());
+        rememberSessionId(sessionId);
+
+        React.useEffect(() => {
+          ensureStyles();
+          const node = containerRef.current;
+          if (!node || !BraidBoard || typeof BraidBoard.mountWorkbench !== 'function') {
+            return undefined;
+          }
+          const adapter = buildDshAdapter(sessionRef, inputActionsRef, listenersRef, {
+            allowFallbackLatest: true,
+          });
+          const instance = BraidBoard.mountWorkbench(node, adapter);
+          return () => instance.destroy();
+        }, []);
+
+        React.useEffect(() => {
+          if (sessionRef.current === sessionId) return;
+          sessionRef.current = sessionId;
+          for (const listener of listenersRef.current) {
+            listener({ sessionId });
+          }
+        }, [sessionId]);
+
+        return h('div', {
+          ref: containerRef,
+          style: {
+            height: '100%',
+            width: '100%',
+            minHeight: 0,
+            display: 'flex',
+            flexDirection: 'column',
+          },
+        });
+      }
+
+      return function BraidWorkbenchBody(props) {
+        return h(BraidErrorBoundary, null, h(BraidWorkbenchMount, props));
+      };
+    }
+
     function createSettingsBody() {
       function BraidSettingsMount() {
         const containerRef = React.useRef(null);
@@ -562,7 +624,9 @@ window.__ModuleLoader__.load({
       ensureStyles();
       const SidebarBody = createSidebarBody();
       const SettingsBody = createSettingsBody();
+      const WorkbenchBody = createWorkbenchBody();
       const HeaderAction = createHeaderAction(ctx);
+      const renderEmblem = (owner = {}) => h(BraidEmblem, { size: owner.size ?? 16 });
 
       ctx.effect(
         () =>
@@ -614,6 +678,33 @@ window.__ModuleLoader__.load({
             )
           ),
         'braid: session header button'
+      );
+
+      ctx.effect(
+        () =>
+          ctx.slots.inject('main', () =>
+            ctx.slots.register({ name: 'main', key: 'braid' }, WorkbenchBody)
+          ),
+        'braid: main workbench view'
+      );
+
+      ctx.effect(
+        () =>
+          ctx.slots.inject('sidebar.panellist', () =>
+            ctx.slots.register(
+              { name: 'sidebar.panellist', id: 'braid', order: 18, label: () => 'Braid' },
+              renderEmblem
+            )
+          ),
+        'braid: left sidebar panel entry'
+      );
+
+      ctx.effect(
+        () =>
+          ctx.slots.inject('settings.section.icon', () =>
+            ctx.slots.register({ name: 'settings.section.icon', id: 'braid' }, renderEmblem)
+          ),
+        'braid: settings section icon'
       );
 
       ctx.effect(

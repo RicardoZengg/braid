@@ -31,6 +31,12 @@ Mapped directly to Anthropic's effective agent workflow patterns:
 8. **Keep machine facts out of LLM copy-paste**: Prefer deterministic tool/JS ground truth over asking LLMs to transcribe structured payloads or regex-parsing their prose—`refine()` builds L0 git manifests automatically, and post-step telemetry (such as attaching `trace.toMarkdown()` / `trace.upsertIn(body)` to a PR/MR via `gh pr edit`) should run in best-effort JS (`try/catch`) *after* the publishing turn finishes so the timeline is complete, verbatim, and never fails delivery.
 9. **Self-evident, unabbreviated names in `.mjs`**: Since `.mjs` has no static type annotations, avoid abbreviations or vague names (`work`, `task`, `note`, `res`) in the core loop—name agents by role (`coderAgent`, `codeReviewer`, `diffSimplifier`), resumable handles `...Session` (`coderSession`), model inputs `...Prompt` / `...Instructions` (`issuePrompt`, `openPrPrompt`), and intermediate data by full domain nouns (`unresolvedReviewNotes`).
 
+## Delegation Hygiene (Contract-First & Staged Flows)
+
+- **Contract-First Freeze**: For deep multi-layer tasks, freeze interfaces/types before fanning out implementation workers.
+- **Shared Briefing**: Inject a concise context brief (relevant files, contract paths, verification command, known dead ends) once so parallel workers avoid repeating discovery.
+- **Staged Persistent Workflows (Opt-In)**: Export `export const workflow = { stages, pools }` for checkpointed stages, structured JSON outputs (`resultSchema`), and pre-stage approval gates (`requiresApproval: true`), resumable via `braid flow --resume <flow-id>` and `braid flow approve <flow-id> <stage-key>`.
+
 ## Chainable Example (`.braid/flows/dev/flow.mjs` + colocated `./dev.md`)
 
 ```js
