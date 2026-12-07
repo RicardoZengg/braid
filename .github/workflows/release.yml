@@ -133,9 +133,9 @@ jobs:
           notes_args=()
           if [ -f "docs/releases/$TAG.md" ]; then
             sed \
-              -e "s#\]\(releases/assets/#](https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${TAG}/releases/assets/#g" \
-              -e "s#\]\(\.\./\.\./#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/#g" \
-              -e "s#\]\(\.\./#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/#g" \
+              -e "s#\](releases/assets/#](https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${TAG}/releases/assets/#g" \
+              -e "s#\](\.\./\.\./#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/#g" \
+              -e "s#\](\.\./#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/#g" \
               "docs/releases/$TAG.md" > "$RUNNER_TEMP/release-notes.md"
             notes_args=(--notes-file "$RUNNER_TEMP/release-notes.md")
           fi
