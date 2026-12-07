@@ -98,10 +98,10 @@ const CORE_FLOW_PRINCIPLES =
   `rather than strict zero-file overlap—assign a single owner or final merge step for ` +
   `shared hotspot files (locales, registries, route tables, shared headers) instead of ` +
   `serializing otherwise independent work.\n` +
-  `7. **Verify locally before external side effects**: Run fast targeted checks during ` +
-  `iteration, then complete full gates and isolated interactive/smoke verification ` +
-  `*before* preview deployments, PR publication, or external notifications so defects ` +
-  `are caught before triggering repeated build-and-deploy cycles.\n` +
+  `7. **Verify locally before external side effects (no repeated full-suite loops)**: Instruct ` +
+  `workers to run only fast targeted checks for their touched scope and **avoid repeatedly ` +
+  `running the full test suite** inside each worker turn; run the full gate once in a final ` +
+  `verification stage *before* preview deployments, PR publication, or external notifications.\n` +
   `8. **Keep machine facts out of LLM copy-paste**: Prefer deterministic tool/JS ground ` +
   `truth over asking LLMs to transcribe structured payloads or regex-parsing their ` +
   `prose—\`refine()\` builds L0 git manifests automatically, and post-step telemetry ` +

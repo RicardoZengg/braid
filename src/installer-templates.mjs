@@ -124,6 +124,13 @@ function formatTargetModelShortcuts(targetId) {
   return (TARGET_MODEL_SHORTCUTS[targetId] || []).map((s) => `\`${s}\``).join(', ');
 }
 
+const DELEGATION_TEST_SCOPE_NOTE =
+  '**Scoped verification & timeout hygiene**: In `--prompt` / `prompt`, instruct the sub-agent ' +
+  'to run only targeted checks/tests for changed files and **avoid repeatedly running the full ' +
+  'test suite** (or stashing/re-running baselines) inside the delegated turn—leave the final ' +
+  'full test gate to the host session, and split broad multi-module tasks into smaller waves to ' +
+  'avoid hitting timeouts.';
+
 function formatModelsContractNote(targetId, doc) {
   const shortcuts = formatTargetModelShortcuts(targetId);
   return (
@@ -218,7 +225,8 @@ function renderAgyLaunchAndWaitSections(targetId, cmd, doc, useInlineWait) {
     `envelope wrapping.\n` +
     `  - For multi-paragraph prompts, write to a scratch file and pass \`--prompt-file <path>\` ` +
     `(or pipe via \`--stdin\`).\n` +
-    `  - ${formatModelsContractNote(targetId, doc)}\n\n` +
+    `  - ${formatModelsContractNote(targetId, doc)}\n` +
+    `  - ${DELEGATION_TEST_SCOPE_NOTE}\n\n` +
     `- **Fast zero-tool foreground check (\`ask\`, seconds-long factual Q&A only):**\n` +
     `  \`\`\`bash\n` +
     `  ${cmd} ask --to ${targetId} --prompt "<short question>"\n` +
@@ -369,7 +377,8 @@ function renderCodexMcpDetails(targetId, doc) {
     `\`unrestricted\`)\n` +
     `   - \`model\` *(optional)* / \`effort\` *(optional)* / \`raw\` *(optional)* / ` +
     `\`timeout\` *(optional, e.g. \`"60m"\`)*\n` +
-    `   - ${formatModelsContractNote(targetId, doc)}\n\n` +
+    `   - ${formatModelsContractNote(targetId, doc)}\n` +
+    `   - ${DELEGATION_TEST_SCOPE_NOTE}\n\n` +
     `2. **Collect (\`braid_wait\`):**\n` +
     `   Call MCP tool \`braid_wait\` with ` +
     `\`{ "cwd": "<workspace>", "id": "<job_id>", "timeout": "20m" }\` (or ` +
