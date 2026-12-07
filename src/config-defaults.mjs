@@ -27,6 +27,7 @@ export const BUILTIN_CONFIG = {
   },
   ui: {
     lang: 'auto',
+    responseLanguage: 'auto',
     palette: 'claude',
     theme: 'system',
     defaultScope: 'auto',

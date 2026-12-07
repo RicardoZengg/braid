@@ -32,7 +32,7 @@ function resolvePackageVersion() {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
     if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim();
   } catch {}
-  return '1.1.1';
+  return '1.2.0';
 }
 
 const BRAID_BIN = resolveBraidBin();
@@ -81,10 +81,8 @@ const RPC_METHODS = {
       capabilities: { tools: {} },
       serverInfo: { name: 'braid', version: BRAID_VERSION },
       instructions:
-        'Use braid_send + braid_wait (always passing your workspace `cwd`) to delegate tasks ' +
-        'to external headless harnesses (`agy`, `codex`, `claude`, `dsh`, `grok`), or ' +
-        'braid_flow + braid_wait to run programmable cross-harness workflows, and collect ' +
-        'results cleanly without polling.',
+        'Delegate with braid_send/braid_wait (or braid_flow/braid_wait) and always pass your ' +
+        'workspace `cwd`.',
     };
   },
   ping() {

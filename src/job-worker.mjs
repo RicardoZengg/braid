@@ -7,6 +7,7 @@ import {
   FOOTER_WARNING_HEADER,
   gitBranch,
   gitPorcelain,
+  resolveEnvelopeResponseLanguage,
 } from './envelope.mjs';
 import { getDriver } from './drivers/index.mjs';
 import { captureGitBaseline, collectGitManifest } from './flow/git-delta.mjs';
@@ -146,6 +147,7 @@ export function launchDetachedJob(opts) {
     ...(handedOffFrom ? { handed_off_from: handedOffFrom } : {}),
     ...(env ? { env } : {}),
     root,
+    explicit_config_path: explicitConfigPath || null,
     created_at: new Date().toISOString(),
   };
   fs.writeFileSync(paths.spec_file, JSON.stringify(spec, null, 2) + '\n');
@@ -319,6 +321,10 @@ export async function cmdWorker(jobId) {
       if (gitBaseline?.head) {
         updateJob(jobId, { base_head: gitBaseline.head }, root);
       }
+      const effectiveConfig = loadEffectiveConfig({
+        workspaceRoot: spec.root,
+        explicitConfigPath: spec.explicit_config_path || null,
+      }).config;
       const { header: envelopeHeader, separator } = buildPromptEnvelope({
         cwd: spec.cwd,
         branch: currentBranch,
@@ -326,6 +332,7 @@ export async function cmdWorker(jobId) {
         preExistingPorcelain: beforePorcelain,
         isContinuation: Boolean(spec.conversation_id),
         raw: spec.raw,
+        responseLanguage: resolveEnvelopeResponseLanguage(effectiveConfig),
       });
       if (envelopeHeader && job.spec_file) {
         try {

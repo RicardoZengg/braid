@@ -1,0 +1,344 @@
+/* Multi-turn thread pill bar */
+.braid-turn-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--braid-divider);
+}
+
+.braid-turn-chip {
+  border: 1px solid var(--braid-border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  background: transparent;
+  color: var(--braid-secondary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.braid-turn-chip:hover {
+  background: var(--braid-surface-hover);
+  color: var(--braid-ink);
+}
+
+.braid-turn-chip.is-active {
+  background: var(--braid-accent-tint);
+  border-color: var(--braid-accent-border);
+  color: var(--braid-accent-ink);
+  font-weight: 600;
+}
+
+/* Right-aligned Warm Claude User Prompt Bubble */
+.braid-msg-user-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.braid-msg-user {
+  position: relative;
+  max-width: 86%;
+  background: var(--braid-prompt-bg);
+  color: var(--braid-ink);
+  border: 1px solid var(--braid-border);
+  border-radius: 16px;
+  padding: 13px 16px;
+  font-family: var(--braid-font-ui);
+  font-size: 13.5px;
+  line-height: 1.62;
+  word-break: break-word;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--braid-shadow-base) 2.5%, transparent);
+}
+
+.braid-msg-user-body > .braid-md {
+  font-size: 13.5px;
+  line-height: 1.62;
+}
+
+.braid-msg-user-body > .braid-md > :first-child {
+  margin-top: 0;
+}
+
+.braid-msg-user-body > .braid-md > :last-child {
+  margin-bottom: 0;
+}
+
+.braid-msg-user.is-collapsed .braid-msg-user-body {
+  max-height: 210px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, black 66%, transparent 100%);
+  mask-image: linear-gradient(to bottom, black 66%, transparent 100%);
+}
+
+.braid-prompt-expand-btn {
+  margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  color: var(--braid-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.braid-prompt-expand-btn:hover {
+  background: var(--braid-surface-hover);
+  border-color: var(--braid-border-strong);
+  color: var(--braid-ink);
+}
+
+.braid-msg-user-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--braid-muted);
+  padding-right: 4px;
+}
+
+.braid-ins-envelope {
+  width: 100%;
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-code-bg);
+  font-family: var(--braid-font-code);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+  color: var(--braid-secondary);
+}
+
+/* Quiet Single-Line Collapsible Execution Summary (replaces boxed 4-node Stepper) */
+.braid-exec-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--braid-divider);
+}
+
+.braid-exec-summary-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--braid-muted);
+  cursor: pointer;
+  align-self: flex-start;
+  transition: color 0.12s ease;
+}
+
+.braid-exec-summary-btn:hover {
+  color: var(--braid-ink);
+}
+
+.braid-exec-detail {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.braid-stepper {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.braid-stepper-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--braid-muted);
+  flex: none;
+}
+
+.braid-stepper-node.is-done {
+  color: var(--braid-ink);
+}
+
+.braid-stepper-node.is-active {
+  color: var(--braid-accent-ink);
+  font-weight: 600;
+}
+
+.braid-stepper-node.is-attention {
+  color: var(--braid-amber-ink);
+  font-weight: 600;
+}
+
+.braid-stepper-node.is-error {
+  color: var(--braid-red-ink);
+  font-weight: 600;
+}
+
+.braid-stepper-dot {
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  border: 1.5px solid var(--braid-border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.braid-stepper-node.is-done .braid-stepper-dot {
+  border-color: var(--braid-accent);
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+}
+
+.braid-stepper-node.is-active .braid-stepper-dot {
+  border-color: var(--braid-accent);
+  background: var(--braid-accent);
+}
+
+.braid-stepper-node.is-attention .braid-stepper-dot {
+  border-color: var(--braid-amber);
+  background: var(--braid-amber-tint);
+}
+
+.braid-stepper-line {
+  flex: 1;
+  height: 1.5px;
+  background: var(--braid-border);
+  min-width: 10px;
+}
+
+.braid-stepper-line.is-lit {
+  background: var(--braid-accent);
+}
+
+/* Borderless Editorial Assistant Reply (directly on canvas like Claude Desktop) */
+.braid-msg-assistant {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.braid-ins-raw {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-code-bg);
+  font-family: var(--braid-font-code);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+}
+
+/* Quiet Claude-style bottom action strip */
+.braid-msg-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  color: var(--braid-muted);
+  font-size: 12px;
+}
+
+.braid-msg-foot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.braid-ghost-btn {
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 4px 8px;
+  font-size: 12px;
+  background: transparent;
+  color: var(--braid-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.braid-ghost-btn:hover {
+  background: var(--braid-surface-hover);
+  color: var(--braid-ink);
+}
+
+.braid-ghost-btn.is-danger:hover {
+  background: var(--braid-red-tint);
+  color: var(--braid-red-ink);
+}
+
+.braid-msg-foot-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--braid-muted);
+}
+
+/* Split Comparison View (optional toggle) */
+.braid-ins-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.braid-ins-split-col {
+  background: var(--braid-surface);
+  border: 1px solid var(--braid-border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  max-height: calc(100vh - 140px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.braid-ins-sec-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--braid-secondary);
+}

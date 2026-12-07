@@ -13,6 +13,7 @@ import { launchDetachedJob } from '../job-worker.mjs';
 import { cleanupManagedWorktree, createManagedWorktree } from '../worktree.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import { formatVerificationFooter } from '../verify-runner.mjs';
+import { jobWatchPaths, watchWait } from '../watch-wait.mjs';
 import { spawnDetachedWorkerProcess } from '../worker-shared.mjs';
 import {
   approveStagedWorkflow,
@@ -35,9 +36,9 @@ import {
 } from './staged.mjs';
 import { recordTraceStep } from './trace.mjs';
 
-const STAGE_POLL_MS = 100;
-// Idle stages re-read state.json every tick; back off once nothing changed for a few ticks.
-const STAGE_POLL_IDLE_MS = 250;
+// fs.watch on the trajectory dir drives the loop; this is only the missed-event ceiling,
+// kept at the latency the old idle poll had.
+const STAGE_FALLBACK_MS = 250;
 
 function collectStageOutputs(def, wf, root) {
   const outputs = {};
@@ -304,29 +305,25 @@ export async function runStagedWorkflow({
   let wf = ensureWorkflowCheckpoint(flowJobId, def, job.spec_file, root);
   wf = reconcileStagedWorkflow(flowJobId, root) || wf;
   let savedWf = JSON.stringify(wf);
-  let idlePolls = 0;
 
   while (true) {
     if (signal?.aborted) {
       throw Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' });
     }
-    let progressed = false;
     const rawObs = collectChildObservations(flowJobId, root);
     const observations = finalizeCompletedTaskResults(flowJobId, def, wf, rawObs, root, trace);
     const reduced = reduceStagedWorkflow(def, wf, observations);
     wf = reduced.next;
-    // 100ms 轮询期间工作流不变时不要再整文件写 state.json。
+    // 等待期间工作流不变时不要再整文件写 state.json。
     if (JSON.stringify(wf) !== savedWf) {
       saveWorkflowCheckpoint(flowJobId, wf, root);
       savedWf = JSON.stringify(wf);
-      progressed = true;
     }
 
     const settled = handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx);
     if (settled) return settled;
 
     if (reduced.toDispatch.length > 0) {
-      progressed = true;
       const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root);
       for (const item of reduced.toDispatch) {
         if (dispatchSingleStagedTask({ flowJobId, def, item, spec, outputs, root, ctx })) {
@@ -336,8 +333,12 @@ export async function runStagedWorkflow({
       }
     }
 
-    idlePolls = progressed ? 0 : idlePolls + 1;
-    await new Promise((r) => setTimeout(r, idlePolls > 2 ? STAGE_POLL_IDLE_MS : STAGE_POLL_MS));
+    await watchWait({
+      paths: jobWatchPaths(job),
+      signal,
+      fallbackMs: STAGE_FALLBACK_MS,
+      check: () => false,
+    });
   }
 }
 

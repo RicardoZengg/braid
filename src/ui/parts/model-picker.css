@@ -821,7 +821,7 @@
   );
   border-radius: 999px;
   overflow: hidden;
-  background: linear-gradient(90deg, #533c84 0%, #6d2dd8 35%, #8d4df8 68%, #bc7aff 100%);
+  background: var(--braid-effort-fill-gradient);
   transition:
     width 0.2s cubic-bezier(0.22, 1, 0.36, 1),
     opacity 0.16s ease,
@@ -832,32 +832,12 @@
   content: '';
   position: absolute;
   inset: 0;
-  background-image:
-    radial-gradient(2.2px 2.2px at 5% 52%, rgba(255, 255, 255, 0.95), transparent 65%),
-    radial-gradient(5px 5px at 5% 52%, rgba(240, 231, 255, 0.35), transparent 70%),
-    radial-gradient(1.2px 1.2px at 11% 24%, rgba(255, 255, 255, 0.8), transparent 65%),
-    radial-gradient(1.5px 1.5px at 16% 74%, rgba(255, 255, 255, 0.85), transparent 65%),
-    radial-gradient(1.1px 1.1px at 21% 42%, rgba(255, 255, 255, 0.72), transparent 65%),
-    radial-gradient(1.8px 1.8px at 26% 68%, rgba(255, 255, 255, 0.92), transparent 65%),
-    radial-gradient(4.5px 4.5px at 31% 28%, rgba(244, 232, 255, 0.45), transparent 70%),
-    radial-gradient(1.6px 1.6px at 31% 28%, rgba(255, 255, 255, 0.98), transparent 60%),
-    radial-gradient(1.2px 1.2px at 37% 80%, rgba(255, 255, 255, 0.82), transparent 65%),
-    radial-gradient(1.4px 1.4px at 43% 36%, rgba(255, 255, 255, 0.86), transparent 65%),
-    radial-gradient(1.1px 1.1px at 49% 70%, rgba(255, 255, 255, 0.74), transparent 65%),
-    radial-gradient(1.7px 1.7px at 54% 24%, rgba(255, 255, 255, 0.9), transparent 65%),
-    radial-gradient(1.3px 1.3px at 59% 62%, rgba(255, 255, 255, 0.84), transparent 65%),
-    radial-gradient(5px 5px at 65% 34%, rgba(245, 235, 255, 0.46), transparent 70%),
-    radial-gradient(1.6px 1.6px at 65% 34%, rgba(255, 255, 255, 0.98), transparent 60%),
-    radial-gradient(1.2px 1.2px at 71% 76%, rgba(255, 255, 255, 0.8), transparent 65%),
-    radial-gradient(1.5px 1.5px at 77% 28%, rgba(255, 255, 255, 0.88), transparent 65%),
-    radial-gradient(1.1px 1.1px at 82% 58%, rgba(255, 255, 255, 0.76), transparent 65%),
-    radial-gradient(1.6px 1.6px at 87% 36%, rgba(255, 255, 255, 0.86), transparent 65%),
-    radial-gradient(1.2px 1.2px at 91% 72%, rgba(255, 255, 255, 0.74), transparent 65%);
+  background-image: var(--braid-effort-glint-field);
   animation: braid-effort-glint 3.4s ease-in-out infinite;
 }
 
 .braid-effort-track[data-apex='true'] .braid-effort-fill {
-  background: linear-gradient(90deg, #4b327d 0%, #6824d8 32%, #8a42f7 66%, #c886ff 100%);
+  background: var(--braid-effort-fill-gradient-apex);
 }
 
 .braid-effort-track[data-dragging='true'] .braid-effort-fill,

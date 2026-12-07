@@ -326,12 +326,16 @@ window.__ModuleLoader__.load({
           );
         },
         async fetchDetail(jobId, opts) {
-          const trajId = opts && opts.trajectoryId ? opts.trajectoryId : undefined;
+          const p = opts || {};
+          const trajId = p.trajectoryId ? p.trajectoryId : undefined;
           if (!hasPin() && !trajId && !allowFallbackLatest) return { ok: false };
-          return pinnedCtl(
-            { action: 'detail', id: jobId, full: Boolean(opts && opts.full) },
-            trajId
-          );
+          const payload = { action: 'detail', id: jobId, full: Boolean(p.full) };
+          // Incremental detail: only the events appended since the client's last snapshot.
+          if (p.timelineOnly || Number(p.sinceOffset) > 0) {
+            payload.sinceOffset = Math.max(0, Math.floor(Number(p.sinceOffset) || 0));
+            payload.timelineOnly = p.timelineOnly !== false;
+          }
+          return pinnedCtl(payload, trajId);
         },
         async fetchDiff(jobId, opts) {
           const trajId = opts && opts.trajectoryId ? opts.trajectoryId : undefined;

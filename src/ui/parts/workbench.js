@@ -1,55 +1,3 @@
-function isNeedsYouThread(thread) {
-  if (!thread || thread.archived) return false;
-  const s = String(thread.status || '');
-  return Boolean(
-    thread.waiting_approval ||
-    thread.needs_attention ||
-    s === 'error' ||
-    s === 'crashed' ||
-    s === 'attention'
-  );
-}
-
-function isRunningThread(thread) {
-  if (!thread || thread.archived || isNeedsYouThread(thread)) return false;
-  const s = String(thread.status || '');
-  return s === 'running' || s === 'queued';
-}
-
-function isCompletedThread(thread) {
-  if (!thread || thread.archived || isNeedsYouThread(thread)) return false;
-  return !isRunningThread(thread);
-}
-
-function threadMatchesFilter(thread, filter, query, sessionTitle) {
-  const status = String(thread.status || '');
-  if (
-    filter === 'running' &&
-    status !== 'running' &&
-    status !== 'queued' &&
-    !thread.waiting_approval
-  ) {
-    return false;
-  }
-  if (
-    filter === 'attention' &&
-    !thread.needs_attention &&
-    status !== 'error' &&
-    status !== 'crashed' &&
-    status !== 'attention'
-  ) {
-    return false;
-  }
-  if (filter === 'done' && status !== 'done' && status !== 'canceled') return false;
-  const q = String(query || '')
-    .trim()
-    .toLowerCase();
-  if (!q) return true;
-  const hay =
-    `${thread.head_job_id} ${thread.target} ${thread.model || ''} ${thread.prompt_preview || ''} ${sessionTitle || ''}`.toLowerCase();
-  return hay.includes(q);
-}
-
 function mountWorkbench(container, adapter) {
   if (!container) throw new Error('BraidBoard.mountWorkbench requires a container element');
   const host = adapter && adapter.host === 'dsh' ? 'dsh' : 'agy';
@@ -82,6 +30,8 @@ function mountWorkbench(container, adapter) {
     sseConnected: false,
     sseRefreshTimer: null,
     pollTimer: null,
+    lastRefreshAt: 0,
+    missedWhileHidden: false,
     inFlight: false,
     queuedRefresh: false,
   };
@@ -102,9 +52,6 @@ function mountWorkbench(container, adapter) {
 
   let inspectorCtrl = null;
   let settingsCtrl = null;
-  let searchInputRef = null;
-  let searchComposing = false;
-  let sidebarRenderPending = false;
   let sseReleaseTimer = null;
 
   const visibilityMonitor = createVisibilityMonitor(container, onVis);
@@ -125,21 +72,25 @@ function mountWorkbench(container, adapter) {
     }
   }
 
+  function pollPeriodMs() {
+    const hasRunning = st.jobs.some((j) => j.status === 'running');
+    if (st.sseConnected) return hasRunning ? SSE_RUNNING_POLL_MS : SSE_IDLE_POLL_MS;
+    return hasRunning ? RUNNING_POLL_MS : IDLE_POLL_MS;
+  }
+
+  function shouldCatchUp() {
+    if (st.missedWhileHidden) return true;
+    if (!st.lastRefreshAt) return true;
+    return Date.now() - st.lastRefreshAt >= pollPeriodMs();
+  }
+
   function schedulePoll() {
     if (st.pollTimer) {
       clearTimeout(st.pollTimer);
       st.pollTimer = null;
     }
     if (!isVisible()) return;
-    const hasRunning = st.jobs.some((j) => j.status === 'running');
-    const delay = st.sseConnected
-      ? hasRunning
-        ? SSE_RUNNING_POLL_MS
-        : SSE_IDLE_POLL_MS
-      : hasRunning
-        ? RUNNING_POLL_MS
-        : IDLE_POLL_MS;
-    st.pollTimer = setTimeout(() => void refreshBoard(), delay);
+    st.pollTimer = setTimeout(() => void refreshBoard(), pollPeriodMs());
   }
 
   async function runBatchArchive(ids, archived) {
@@ -267,364 +218,34 @@ function mountWorkbench(container, adapter) {
     return groups;
   }
 
-  function renderSidebar() {
-    // Rebuilding the search input mid-IME drops the composition buffer and its caret.
-    if (searchComposing) {
-      sidebarRenderPending = true;
-      return;
-    }
-    const tr = t();
-    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-    const keepFocus = Boolean(searchInputRef && activeEl === searchInputRef);
-    const selStart = keepFocus ? searchInputRef.selectionStart : null;
-    const selEnd = keepFocus ? searchInputRef.selectionEnd : null;
-    const stats = (st.sessionTree && st.sessionTree.stats) || { active: 0, archived: 0 };
-
-    if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
-    else sidebar.classList.remove('is-collapsed');
-    sidebar.textContent = '';
-
-    // 1. Brand header + sidebar collapse toggle
-    const head = el('div', 'braid-wb-sb-head');
-    const brand = el('div', 'braid-wb-brand');
-    brand.appendChild(svgNode(PIXEL_BRAID_SVG));
-    brand.appendChild(el('span', 'braid-wb-brand-word', 'Braid'));
-    head.appendChild(brand);
-
-    const colBtn = el('button', 'braid-ins-icon-btn');
-    colBtn.type = 'button';
-    colBtn.title = tr.wbToggleSidebarTip;
-    colBtn.appendChild(svgNode(SIDEBAR_LEFT_GLYPH_SVG));
-    colBtn.addEventListener('click', toggleSidebar);
-    head.appendChild(colBtn);
-    sidebar.appendChild(head);
-
-    // 2. Primary Claude-style nav list (Running / Needs You / Completed / Archive / Settings)
-    const runningCount = collectBucketThreads(isRunningThread).length;
-    const needsYouCount = collectNeedsYouThreads().length;
-    const completedCount = collectBucketThreads(isCompletedThread).length;
-    const nav = el('nav', 'braid-wb-sb-nav');
-    const navDefs = [
-      { id: 'tasks', label: tr.wbNavActive, icon: WB_TASKS_GLYPH_SVG, count: runningCount },
-      {
-        id: 'needs_you',
-        label: tr.wbNavNeedsYou,
-        icon: WB_TASKS_GLYPH_SVG,
-        count: needsYouCount,
-        urgent: needsYouCount > 0,
-        title: tr.wbNavNeedsYouTip,
-      },
-      {
-        id: 'completed',
-        label: tr.wbNavCompleted,
-        icon: CHECK_INLINE_SVG,
-        count: completedCount,
-      },
-      { id: 'ledger', label: tr.wbNavLedger, icon: ARCHIVE_GLYPH_SVG, count: stats.archived },
-      { id: 'settings', label: tr.wbNavSettings, icon: SLIDERS_GLYPH_SVG, count: null },
-    ];
-    for (const item of navDefs) {
-      const btn = el(
-        'button',
-        `braid-wb-nav-item${st.nav === item.id ? ' is-active' : ''}${item.urgent ? ' is-urgent' : ''}`
-      );
-      btn.type = 'button';
-      btn.setAttribute('data-wb-nav', item.id);
-      if (item.title) btn.title = item.title;
-      const left = el('span', 'braid-wb-nav-left');
-      left.appendChild(svgNode(item.icon));
-      left.appendChild(el('span', '', item.label));
-      btn.appendChild(left);
-      if (item.count !== null && item.count > 0) {
-        btn.appendChild(
-          el('span', `braid-wb-nav-badge${item.urgent ? ' is-urgent' : ''}`, String(item.count))
-        );
-      }
-      btn.addEventListener('click', () => {
-        st.userPickedNav = true;
-        switchNav(item.id);
-      });
-      nav.appendChild(btn);
-    }
-    sidebar.appendChild(nav);
-
-    // 3. Search + optional filters + Parent Session Tree (visible outside settings)
-    if (st.nav !== 'settings') {
-      const searchWrap = el('div', 'braid-wb-search-wrap');
-      searchWrap.appendChild(svgNode(SEARCH_GLYPH_SVG));
-      const inp = el('input', 'braid-wb-search');
-      inp.type = 'search';
-      inp.value = st.query;
-      inp.placeholder = tr.wbSearchPlaceholder;
-      bindImeInput(inp, (ev) => {
-        st.query = (ev && ev.target && ev.target.value) || '';
-        renderSidebar();
-      });
-      inp.addEventListener('compositionstart', () => {
-        searchComposing = true;
-      });
-      const endComposition = () => {
-        searchComposing = false;
-        if (!sidebarRenderPending) return;
-        sidebarRenderPending = false;
-        renderSidebar();
-      };
-      inp.addEventListener('compositionend', endComposition);
-      // A composition can end without `compositionend` (e.g. the pane is hidden): never wedge.
-      inp.addEventListener('blur', endComposition);
-      searchInputRef = inp;
-      searchWrap.appendChild(inp);
-      sidebar.appendChild(searchWrap);
-
-      if (st.nav === 'ledger') {
-        const filters = el('div', 'braid-wb-filters');
-        const filterDefs = [
-          { id: 'all', label: tr.wbFilterAll },
-          { id: 'attention', label: tr.wbFilterAttention },
-          { id: 'done', label: tr.wbFilterDone },
-        ];
-        for (const f of filterDefs) {
-          const b = el(
-            'button',
-            `braid-wb-filter-pill${st.filter === f.id ? ' is-active' : ''}`,
-            f.label
-          );
-          b.type = 'button';
-          b.setAttribute('data-wb-filter', f.id);
-          b.addEventListener('click', () => {
-            st.filter = f.id;
-            renderSidebar();
-          });
-          filters.appendChild(b);
-        }
-        sidebar.appendChild(filters);
-      }
-
-      const treeHdr = el('div', 'braid-wb-tree-hdr');
-      const projLabel = st.projectName || projectShortName(st.workspace, tr.setProjShortFallback);
-      treeHdr.appendChild(el('span', 'braid-wb-tree-ws', `${tr.scopeWorkspace} · ${projLabel}`));
-      const groups = collectVisibleThreads();
-      const visibleHeadIds = [];
-      for (const g of groups) {
-        for (const th of g.threads) visibleHeadIds.push(th.head_job_id);
-      }
-      const treeActs = el('div', 'braid-wb-tree-acts');
-      const canBatchArchive = Boolean(
-        adapter &&
-        typeof adapter.archiveJobs === 'function' &&
-        (st.nav === 'completed' || st.nav === 'needs_you' || st.nav === 'ledger') &&
-        visibleHeadIds.length > 0
-      );
-      if (canBatchArchive && st.nav === 'completed' && !st.selectMode) {
-        const archAllBtn = el('button', 'braid-mini-btn', tr.wbArchiveAllDoneBtn);
-        archAllBtn.type = 'button';
-        archAllBtn.disabled = Boolean(st.batchArchiving);
-        archAllBtn.setAttribute('data-action', 'archive-all-completed');
-        archAllBtn.addEventListener('click', () => void runBatchArchive(visibleHeadIds, true));
-        treeActs.appendChild(archAllBtn);
-      }
-      if (canBatchArchive) {
-        const selBtn = el(
-          'button',
-          `braid-mini-btn${st.selectMode ? ' is-active' : ''}`,
-          st.selectMode ? tr.wbBatchCancelBtn : tr.wbBatchSelectBtn
-        );
-        selBtn.type = 'button';
-        selBtn.setAttribute('data-action', 'toggle-batch-select');
-        selBtn.addEventListener('click', () => {
-          st.selectMode = !st.selectMode;
-          if (!st.selectMode) st.selectedThreadIds.clear();
-          renderSidebar();
-        });
-        treeActs.appendChild(selBtn);
-      }
-      const refBtn = el('button', 'braid-ins-icon-btn', '↻');
-      refBtn.type = 'button';
-      refBtn.title = tr.refreshTip;
-      refBtn.addEventListener('click', () => void refreshBoard());
-      treeActs.appendChild(refBtn);
-      treeHdr.appendChild(treeActs);
-      sidebar.appendChild(treeHdr);
-
-      if (st.selectMode && canBatchArchive) {
-        const bBar = el('div', 'braid-wb-batch-bar');
-        const isLedger = st.nav === 'ledger';
-        const selectedVisible = visibleHeadIds.filter((id) => st.selectedThreadIds.has(id));
-        const actBtn = el(
-          'button',
-          'braid-ins-btn is-primary',
-          isLedger
-            ? tr.wbBatchUnarchiveBtn(selectedVisible.length)
-            : tr.wbBatchArchiveBtn(selectedVisible.length)
-        );
-        actBtn.type = 'button';
-        actBtn.disabled = selectedVisible.length === 0 || Boolean(st.batchArchiving);
-        actBtn.setAttribute('data-action', 'wb-batch-archive');
-        actBtn.addEventListener('click', () => void runBatchArchive(selectedVisible, !isLedger));
-        bBar.appendChild(actBtn);
-        sidebar.appendChild(bBar);
-      }
-
-      const scroll = el('div', 'braid-wb-list-scroll');
-      if (groups.length === 0) {
-        const emptyText =
-          st.nav === 'needs_you'
-            ? tr.wbNeedsYouEmpty
-            : st.nav === 'completed'
-              ? tr.wbCompletedEmpty
-              : st.nav === 'tasks'
-                ? tr.wbRunningEmpty
-                : tr.emptyWorkspaceTitle;
-        scroll.appendChild(el('div', 'braid-ins-muted', emptyText));
-      } else {
-        for (const { sess, title, threads } of groups) {
-          const isOpen = !st.collapsedSessions.has(sess.key) || Boolean(st.query);
-          const sBox = el('div', `braid-tree-sess${sess.is_current ? ' is-current' : ''}`);
-          sBox.setAttribute('data-parent-session', sess.key);
-
-          const sHdr = el('button', 'braid-tree-sess-hdr');
-          sHdr.type = 'button';
-          sHdr.appendChild(el('span', 'braid-tree-chev', isOpen ? '▾' : '▸'));
-          const tSpan = el('span', 'braid-tree-sess-title', title);
-          tSpan.title = title;
-          sHdr.appendChild(tSpan);
-          if (sess.host && sess.host !== 'cli') {
-            sHdr.appendChild(
-              el('span', 'braid-tree-host-tag braid-mono', String(sess.host).toUpperCase())
-            );
-          }
-          sHdr.appendChild(el('span', 'braid-tree-sess-count', String(threads.length)));
-          sHdr.addEventListener('click', () => {
-            if (st.collapsedSessions.has(sess.key)) st.collapsedSessions.delete(sess.key);
-            else st.collapsedSessions.add(sess.key);
-            renderSidebar();
-          });
-          sBox.appendChild(sHdr);
-
-          if (isOpen) {
-            const kids = el('div', 'braid-tree-children');
-            for (const th of threads) {
-              const isSelected =
-                st.selectedId === th.head_job_id ||
-                (Array.isArray(th.turn_ids) && th.turn_ids.includes(st.selectedId));
-              const card = el('button', `braid-wb-card${isSelected ? ' is-selected' : ''}`);
-              card.type = 'button';
-              card.setAttribute('data-job-id', th.head_job_id);
-              const top = el('div', 'braid-wb-card-top');
-              if (st.selectMode) {
-                const chk = el('input', 'braid-wb-card-chk');
-                chk.type = 'checkbox';
-                chk.checked = st.selectedThreadIds.has(th.head_job_id);
-                chk.setAttribute('data-batch-select-job', th.head_job_id);
-                chk.addEventListener(
-                  'click',
-                  (ev) => ev && ev.stopPropagation && ev.stopPropagation()
-                );
-                chk.addEventListener('change', () => {
-                  if (chk.checked) st.selectedThreadIds.add(th.head_job_id);
-                  else st.selectedThreadIds.delete(th.head_job_id);
-                  renderSidebar();
-                });
-                top.appendChild(chk);
-              }
-              const dotCls = th.waiting_approval
-                ? 'is-waiting'
-                : th.status === 'running' || th.status === 'queued'
-                  ? 'is-running'
-                  : th.status === 'done'
-                    ? 'is-done'
-                    : th.status === 'attention'
-                      ? 'is-attention'
-                      : th.status === 'canceled'
-                        ? 'is-canceled'
-                        : 'is-error';
-              top.appendChild(el('span', `braid-wb-dot ${dotCls}`));
-              top.appendChild(
-                el('span', 'braid-wb-card-title', th.prompt_preview || th.head_job_id)
-              );
-              card.appendChild(top);
-
-              const meta = el('div', 'braid-wb-card-meta');
-              const mLeft = el('span', 'braid-wb-card-meta-left');
-              mLeft.appendChild(
-                el('span', '', `${th.target} · ${shortModelLabel(th.model, th.effort)}`)
-              );
-              if (th.turn_count > 1) {
-                mLeft.appendChild(el('span', 'braid-pill-tag', tr.threadBadge(th.turn_count)));
-              }
-              if (th.worktree_name) {
-                mLeft.appendChild(el('span', 'braid-pill-tag', `wt:${th.worktree_name}`));
-              }
-              if (th.worktree_status === 'missing') {
-                mLeft.appendChild(el('span', 'braid-pill-tag', tr.wtMissingBadge));
-              } else if (th.needs_cleanup) {
-                mLeft.appendChild(el('span', 'braid-pill-tag', tr.wtNeedsCleanup));
-              }
-              meta.appendChild(mLeft);
-              meta.appendChild(el('span', '', formatTimeTag(th.latest_at, tr)));
-              card.appendChild(meta);
-              card.addEventListener('click', () => {
-                if (st.selectMode) {
-                  if (st.selectedThreadIds.has(th.head_job_id)) {
-                    st.selectedThreadIds.delete(th.head_job_id);
-                  } else {
-                    st.selectedThreadIds.add(th.head_job_id);
-                  }
-                  renderSidebar();
-                  return;
-                }
-                selectJob(th.head_job_id);
-              });
-              kids.appendChild(card);
-            }
-            sBox.appendChild(kids);
-          }
-          scroll.appendChild(sBox);
-        }
-      }
-      sidebar.appendChild(scroll);
-      if (keepFocus) {
-        focusSafe(inp);
-        if (typeof selStart === 'number' && typeof inp.setSelectionRange === 'function') {
-          try {
-            inp.setSelectionRange(selStart, typeof selEnd === 'number' ? selEnd : selStart);
-          } catch {
-            /* ignore unsupported input types */
-          }
-        }
-      }
-    } else {
-      sidebar.appendChild(el('div', 'braid-wb-list-scroll'));
-    }
-
-    // 4. Quiet footer: Theme quick toggle + Language toggle
-    const foot = el('div', 'braid-wb-sb-foot');
-    const leftGroup = el('div', 'braid-wb-foot-group');
-    const themeBtn = el('button', 'braid-ins-icon-btn');
-    themeBtn.type = 'button';
-    themeBtn.title = st.themeMode === 'dark' ? tr.setThemeLight : tr.setThemeDark;
-    themeBtn.setAttribute('data-action', 'toggle-theme');
-    themeBtn.appendChild(svgNode(st.themeMode === 'dark' ? SUN_GLYPH_SVG : MOON_GLYPH_SVG));
-    themeBtn.addEventListener('click', toggleQuickTheme);
-    leftGroup.appendChild(themeBtn);
-    foot.appendChild(leftGroup);
-
-    const langBtn = el('button', 'braid-wb-lang-btn', st.lang === 'zh' ? '中/EN' : 'EN/中');
-    langBtn.type = 'button';
-    langBtn.addEventListener('click', () => {
-      st.lang = st.lang === 'zh' ? 'en' : 'zh';
-      try {
-        localStorage.setItem(LANG_STORAGE_KEY, st.lang);
-      } catch {}
-      renderSidebar();
+  // The sidebar owns its own DOM skeleton and reconciles it in place on every refresh.
+  const sidebarUi = createWorkbenchSidebar({
+    st,
+    t,
+    sidebar,
+    adapter,
+    toggleSidebar,
+    toggleQuickTheme,
+    selectJob,
+    switchNav,
+    runBatchArchive,
+    refreshBoard,
+    collectVisibleThreads,
+    collectBucketThreads,
+    collectNeedsYouThreads,
+    renderSidebarExpandAffordance,
+    onLangPicked: () => {
       if (inspectorCtrl) inspectorCtrl.refresh();
       if (settingsCtrl) switchNav('settings');
-    });
-    foot.appendChild(langBtn);
-    sidebar.appendChild(foot);
-    renderSidebarExpandAffordance();
+    },
+  });
+
+  function renderSidebar() {
+    sidebarUi.render();
   }
 
+  // UI prefs (grouping / notifications / palette) load when Settings is first opened, so the
+  // workbench's first paint never fires a settings:get on its own.
   function switchNav(next) {
     st.selectMode = false;
     st.selectedThreadIds.clear();
@@ -653,6 +274,7 @@ function mountWorkbench(container, adapter) {
     if (st.nav !== 'settings') {
       inspectorCtrl = createInspectorController(stage, {
         adapter,
+        isSseLive: () => !st.destroyed && st.sseConnected,
         getLang: () => st.lang,
         getEnabledAgents: () => st.enabledAgents,
         getParentTitle: (job) => findParentSessionTitleForJob(st.sessionTree, job, t()),
@@ -684,6 +306,11 @@ function mountWorkbench(container, adapter) {
       renderSidebar();
       inspectorCtrl.setJob(selectedJob);
     } else {
+      loadUiPrefsOnce(st, adapter, (ui) => {
+        if (ui.palette) st.palette = ui.palette;
+        if (ui.theme) st.themeMode = ui.theme;
+        applyBraidAppearance(st.palette, st.themeMode, root);
+      });
       settingsCtrl = mountSettings(stage, adapter, {
         initialEnabledAgents: st.enabledAgents,
         onSettingsChanged: (res) => {
@@ -715,6 +342,7 @@ function mountWorkbench(container, adapter) {
       const prevStatuses = new Map(st.jobs.map((j) => [j.id, j.status]));
       const board = await adapter.fetchBoard({ scope: 'workspace' });
       if (st.destroyed) return;
+      st.lastRefreshAt = Date.now();
       st.jobs = Array.isArray(board && board.jobs) ? board.jobs : [];
       if (board && typeof board.workspace === 'string') st.workspace = board.workspace;
       st.projectName = (board && board.project && board.project.name) || '';
@@ -774,9 +402,9 @@ function mountWorkbench(container, adapter) {
     if (st.nav === 'settings') return;
     const tag = ev.target && ev.target.tagName ? String(ev.target.tagName).toLowerCase() : '';
     const typing = tag === 'input' || tag === 'textarea';
-    if (ev.key === '/' && !typing && searchInputRef) {
+    if (ev.key === '/' && !typing) {
       ev.preventDefault?.();
-      focusSafe(searchInputRef);
+      sidebarUi.focusSearch();
       return;
     }
     if (ev.key === 'a' && !typing && !ev.ctrlKey && !ev.metaKey) {
@@ -811,6 +439,7 @@ function mountWorkbench(container, adapter) {
     if (st.destroyed) return;
     if (visible === false) {
       stopPoll();
+      st.missedWhileHidden = true;
       if (!sseReleaseTimer) {
         sseReleaseTimer = setTimeout(() => {
           sseReleaseTimer = null;
@@ -827,7 +456,11 @@ function mountWorkbench(container, adapter) {
       sseReleaseTimer = null;
     }
     if (!unsubEvents) unsubEvents = attachEvents();
-    void refreshBoard();
+    // Reveal: one catch-up refresh when the paused window may have missed events.
+    const catchUp = shouldCatchUp();
+    st.missedWhileHidden = false;
+    if (catchUp) void refreshBoard();
+    else schedulePoll();
   }
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -859,26 +492,18 @@ function mountWorkbench(container, adapter) {
       },
       (connected) => {
         st.sseConnected = Boolean(connected);
-        if (!st.destroyed) schedulePoll();
+        if (!st.destroyed) {
+          if (inspectorCtrl && typeof inspectorCtrl.setSseLive === 'function') {
+            inspectorCtrl.setSseLive(st.sseConnected);
+          }
+          schedulePoll();
+        }
       }
     );
   }
   let unsubEvents = isVisible() ? attachEvents() : null;
 
   switchNav('tasks');
-  if (adapter && typeof adapter.getSettings === 'function') {
-    void adapter
-      .getSettings({ includeTargets: false })
-      .then((res) => {
-        if (!st.destroyed && res && res.ok && res.config && res.config.ui) {
-          st.uiPrefs = Object.assign({}, st.uiPrefs, res.config.ui);
-          if (res.config.ui.palette) st.palette = res.config.ui.palette;
-          if (res.config.ui.theme) st.themeMode = res.config.ui.theme;
-          applyBraidAppearance(st.palette, st.themeMode, root);
-        }
-      })
-      .catch(() => {});
-  }
   // Mounted hidden: the visibilitychange handler performs the first refresh on reveal.
   if (isVisible()) void refreshBoard();
 

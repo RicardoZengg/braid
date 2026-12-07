@@ -1,0 +1,338 @@
+/* Settings data/action factory: config reads, patches, doctor scan and trajectory flows. */
+function createSettingsData(ctx) {
+  const { st, mpState, adapter, host, root, t, onSettingsChanged } = ctx;
+  const render = () => ctx.render();
+  let mpInstance = null;
+
+  function ensureModelPicker(slotMap, savedSlotMap) {
+    if (!mpInstance) {
+      mpInstance = createModelPicker({
+        state: mpState,
+        adapter,
+        host,
+        root,
+        scrollEl: root,
+        slotMap,
+        savedSlotMap,
+        t,
+        isTargetEnabled: (id) => st.enabledAgents[id] !== false,
+        onMenuClosed: () => {
+          if (!st.pendingRender || st.destroyed) return false;
+          st.pendingRender = false;
+          render();
+          return true;
+        },
+        onRefreshStateChange: (busy) => {
+          if (ctx.refModelsBtnRef) ctx.refModelsBtnRef.disabled = Boolean(busy);
+        },
+      });
+      void mpInstance.ensureLoaded(false);
+    } else {
+      mpInstance.setSlots(slotMap);
+      mpInstance.setSavedSlots(savedSlotMap);
+    }
+    mpState.lang = st.lang;
+    mpInstance.render(true);
+  }
+
+  function clearDelConfirm() {
+    if (st.deleteConfirmTimer) {
+      clearTimeout(st.deleteConfirmTimer);
+      st.deleteConfirmTimer = null;
+    }
+    st.deleteConfirmKey = null;
+  }
+
+  async function loadSettings(includeTargets) {
+    if (!adapter || !adapter.getSettings) {
+      st.loading = false;
+      render();
+      return null;
+    }
+    let res = null;
+    try {
+      res = await adapter.getSettings({ includeTargets: Boolean(includeTargets) });
+      if (st.destroyed) return null;
+      if (res && res.ok) {
+        st.config = res.config || {};
+        st.configPath = res.config_path || '';
+        if (res.enabled_agents && typeof res.enabled_agents === 'object') {
+          st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);
+        }
+        if (res.config && res.config.ui) {
+          if (res.config.ui.palette) st.palette = res.config.ui.palette;
+          if (res.config.ui.theme) st.themeMode = res.config.ui.theme;
+          applyBraidAppearance(st.palette, st.themeMode, root);
+        }
+        if (res.targets) st.targets = res.targets;
+      }
+    } catch {
+      /* ignore transient read error */
+    } finally {
+      st.loading = false;
+      if (!st.destroyed) {
+        if (mpInstance && mpInstance.hasOpenMenu()) {
+          st.pendingRender = true;
+        } else {
+          render();
+        }
+      }
+    }
+    return res;
+  }
+
+  async function runDoctorScan() {
+    if (st.scanning || !adapter || !adapter.runDoctor) return;
+    st.scanning = true;
+    render();
+    try {
+      const res = await adapter.runDoctor();
+      if (!st.destroyed && res && res.ok) {
+        st.targets = res.targets || st.targets;
+        st.contracts = res.contracts || {};
+        st.dshConfigDrift = res.dsh_config_drift || null;
+        showBraidToast(t().setScanDone, 'ok');
+      }
+    } catch (err) {
+      showBraidToast((err && err.message) || t().setSaveErrToast, 'error');
+    } finally {
+      st.scanning = false;
+      if (!st.destroyed) render();
+    }
+  }
+
+  async function applyPatch(patch, silent) {
+    if (!adapter || !adapter.patchSettings) return false;
+    st.saving = true;
+    try {
+      const res = await adapter.patchSettings(patch);
+      if (st.destroyed) return false;
+      if (res && res.ok) {
+        if (res.config) st.config = res.config;
+        if (res.enabled_agents) {
+          st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);
+        }
+        if (!silent) showBraidToast(t().setSavedToast, 'ok');
+        if (typeof onSettingsChanged === 'function') onSettingsChanged(res);
+        render();
+        return true;
+      }
+      showBraidToast((res && res.error) || t().setSaveErrToast, 'error');
+      return false;
+    } catch (err) {
+      showBraidToast((err && err.message) || t().setSaveErrToast, 'error');
+      return false;
+    } finally {
+      st.saving = false;
+    }
+  }
+
+  async function handleOpenConfig() {
+    if (adapter && adapter.openConfig) {
+      try {
+        const res = await adapter.openConfig();
+        if (res && res.ok) {
+          showBraidToast(res.path || t().setOpenConfigBtn, 'ok');
+          return;
+        }
+      } catch {
+        /* fallback to inline JSON view */
+      }
+    }
+    st.activeTab = 'runtime';
+    st.showConfigJson = true;
+    render();
+  }
+
+  async function loadTrajectories(opts) {
+    if (!adapter || !adapter.listTrajectories || st.trajectoriesLoading) return;
+    const silent = Boolean(opts && opts.silent && st.trajectories);
+    const refreshExpanded = Boolean(opts && opts.refreshExpanded);
+    st.trajectoriesLoading = true;
+    if (!silent) render();
+    try {
+      const res = await adapter.listTrajectories();
+      if (!st.destroyed && res && res.ok) {
+        st.trajectories = Array.isArray(res.trajectories) ? res.trajectories : [];
+        if (res.session_titles && typeof res.session_titles === 'object') {
+          Object.assign(st.sessionTitles, res.session_titles);
+        }
+        if (st.expandedProjs.size === 0 && st.trajectories.length > 0) {
+          const active = st.trajectories.find((x) => x.is_active) || st.trajectories[0];
+          if (active && active.id) {
+            st.expandedProjs.add(active.id);
+            void loadTrajectoryJobs(active.id);
+          }
+        } else if (refreshExpanded) {
+          const validIds = new Set(st.trajectories.map((x) => x.id));
+          for (const id of st.expandedProjs) {
+            if (validIds.has(id)) void loadTrajectoryJobs(id, { silent });
+          }
+        }
+      }
+    } finally {
+      st.trajectoriesLoading = false;
+      if (!st.destroyed) render();
+    }
+  }
+
+  async function loadTrajectoryJobs(trajId, opts) {
+    if (!adapter || !adapter.fetchTrajectoryJobs || st.trajLoading.has(trajId)) return;
+    const silent = Boolean(opts && opts.silent && st.trajJobs.has(trajId));
+    st.trajLoading.add(trajId);
+    if (!silent) render();
+    try {
+      const res = await adapter.fetchTrajectoryJobs(trajId);
+      if (!st.destroyed && res && res.ok) {
+        const list = Array.isArray(res.jobs) ? res.jobs : [];
+        st.trajJobs.set(trajId, list);
+        if (res.session_titles && typeof res.session_titles === 'object') {
+          Object.assign(st.sessionTitles, res.session_titles);
+        }
+        const resolvedTree = resolveSessionTree(res, list);
+        st.trajTrees.set(trajId, resolvedTree);
+        if (res.caller_session_id) st.currentSessionId = res.caller_session_id;
+        // Auto-expand the top session group of this project
+        const groups = groupJobsBySession(
+          list,
+          st.sessionTitles,
+          st.currentSessionId,
+          t(),
+          resolvedTree
+        );
+        if (groups.length > 0) st.expandedSessions.add(`${trajId}::${groups[0].key}`);
+      }
+    } finally {
+      st.trajLoading.delete(trajId);
+      if (!st.destroyed) render();
+    }
+  }
+
+  async function deleteTrajJobs(trajId, ids, cancelRunning) {
+    if (!adapter || !adapter.deleteJobs || !ids.length) return;
+    try {
+      const res = await adapter.deleteJobs({
+        ids,
+        trajectoryId: trajId,
+        cancelRunning: Boolean(cancelRunning),
+      });
+      if (res && res.ok) {
+        const deletedIds = Array.isArray(res.deleted) ? res.deleted : [];
+        const skippedCount = Array.isArray(res.skipped_running) ? res.skipped_running.length : 0;
+        const missingCount = Array.isArray(res.not_found) ? res.not_found.length : 0;
+        const sel = st.selectedJobs.get(trajId);
+        if (sel) for (const id of deletedIds) sel.delete(id);
+        if (deletedIds.length > 0 && skippedCount === 0 && missingCount === 0) {
+          showBraidToast(`${t().deleteBtn} (${deletedIds.length}) ✓`, 'ok');
+        } else if (deletedIds.length > 0) {
+          showBraidToast(
+            t().setSessionsDelPartial(deletedIds.length, skippedCount, missingCount),
+            'ok'
+          );
+        } else if (skippedCount > 0) {
+          showBraidToast(t().setSessionsDelSkippedRunning(skippedCount), 'error');
+        } else {
+          showBraidToast((res && res.error) || 'Delete failed', 'error');
+        }
+        await Promise.all([loadTrajectoryJobs(trajId), loadTrajectories()]);
+      } else {
+        showBraidToast((res && res.error) || 'Delete failed', 'error');
+      }
+    } catch (err) {
+      showBraidToast((err && err.message) || 'Delete failed', 'error');
+    }
+  }
+
+  async function archiveTrajJobs(trajId, ids, archived) {
+    if (!adapter || typeof adapter.archiveJobs !== 'function' || !ids.length) return;
+    try {
+      const res = await adapter.archiveJobs({
+        ids,
+        trajectoryId: trajId,
+        includeThread: true,
+        archived: archived !== false,
+      });
+      if (res && res.ok) {
+        const updated = Array.isArray(res.updated) ? res.updated : ids;
+        const sel = st.selectedJobs.get(trajId);
+        if (sel) for (const id of updated) sel.delete(id);
+        showBraidToast(
+          archived !== false
+            ? t().batchArchivedToast(updated.length)
+            : t().batchUnarchivedToast(updated.length),
+          'ok'
+        );
+        await Promise.all([loadTrajectoryJobs(trajId), loadTrajectories()]);
+      } else {
+        showBraidToast((res && res.error) || t().diffReviewErrToast, 'error');
+      }
+    } catch (err) {
+      showBraidToast((err && err.message) || t().diffReviewErrToast, 'error');
+    }
+  }
+
+  async function deleteWorkspaceRecord(traj) {
+    if (!adapter || typeof adapter.deleteTrajectory !== 'function' || !traj || !traj.id) return;
+    const extrasList = Array.isArray(traj.extra_files) ? traj.extra_files : [];
+    const includeExtras = Boolean(
+      extrasList.length > 0 || traj.has_config || (!traj.can_delete && traj.can_delete_with_extras)
+    );
+    try {
+      const res = await adapter.deleteTrajectory({
+        trajectoryId: traj.id,
+        includeExtras,
+      });
+      if (st.destroyed) return;
+      if (res && res.ok && res.deleted) {
+        st.expandedProjs.delete(traj.id);
+        st.trajJobs.delete(traj.id);
+        st.trajTrees.delete(traj.id);
+        st.selectedJobs.delete(traj.id);
+        if (Array.isArray(st.trajectories)) {
+          st.trajectories = st.trajectories.filter((item) => item.id !== traj.id);
+        }
+        showBraidToast(t().setWsDeletedToast, 'ok');
+        render();
+        void loadTrajectories();
+      } else {
+        showBraidToast((res && res.error) || t().setWsDeleteErr, 'error');
+      }
+    } catch (err) {
+      showBraidToast((err && err.message) || t().setWsDeleteErr, 'error');
+    }
+  }
+
+  function isModelMenuOpen() {
+    return Boolean(mpInstance && mpInstance.hasOpenMenu());
+  }
+
+  function closeModelMenu() {
+    if (mpInstance) mpInstance.closeMenu();
+  }
+
+  function refreshModels() {
+    if (mpInstance) mpInstance.ensureLoaded(true);
+  }
+
+  function destroyModelPicker() {
+    if (mpInstance) mpInstance.destroy();
+  }
+
+  return {
+    ensureModelPicker,
+    clearDelConfirm,
+    loadSettings,
+    runDoctorScan,
+    applyPatch,
+    handleOpenConfig,
+    loadTrajectories,
+    loadTrajectoryJobs,
+    deleteTrajJobs,
+    archiveTrajJobs,
+    deleteWorkspaceRecord,
+    isModelMenuOpen,
+    closeModelMenu,
+    refreshModels,
+    destroyModelPicker,
+  };
+}

@@ -1,6 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  buildIncrementalJobDetail,
+  computeBoardEtag,
+  guardStaleBusy,
+  readJsonCached,
+  sanitizeProgressDetail,
+  summarizeBoardProgress,
+} from './board-cache.mjs';
 import { enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
 import {
   cancelFlowDescendants,
@@ -27,18 +35,16 @@ import {
 } from './session-tree.mjs';
 
 export { collectFlowChildIds, collectThreadJobIds };
-import { fileExistsRetry, readTextRetry } from './state-lock.mjs';
+import { fileExistsRetry } from './state-lock.mjs';
 import { computeVerificationFreshness } from './verify-runner.mjs';
 import { DEFAULT_CANCEL_GRACE_MS } from './worker-shared.mjs';
 
 const PROMPT_PREVIEW_BYTES = 260;
 const PROMPT_DETAIL_BYTES = 4096;
 const PROMPT_DETAIL_FULL_BYTES = 32768;
-const LATEST_TEXT_PREVIEW_BYTES = 320;
 const RESULT_MAX_BYTES = 16384;
 const RESULT_FULL_MAX_BYTES = 262144;
 const LOG_TAIL_MAX_BYTES = 4096;
-const DETAIL_ACTIVITIES_MAX = 40;
 const MAX_SPEC_CACHE_ENTRIES = 500;
 const specMetaCache = new Map();
 
@@ -58,15 +64,6 @@ export function resolveBoardWorkspace(workspaceInput) {
     }
   } catch {}
   return repoRoot(candidate);
-}
-
-function readJsonSafe(filePath) {
-  if (!filePath) return null;
-  try {
-    return JSON.parse(readTextRetry(filePath));
-  } catch {
-    return null;
-  }
 }
 
 function readHeadBounded(filePath, byteLimit, { stripFooter = false } = {}) {
@@ -89,13 +86,6 @@ function readHeadBounded(filePath, byteLimit, { stripFooter = false } = {}) {
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
-}
-
-function extractProgressText(progress) {
-  const raw = progress?.latest_text;
-  if (typeof raw === 'string') return raw;
-  if (raw && typeof raw.text === 'string') return raw.text;
-  return '';
 }
 
 function splitPromptEnvelope(rawPrompt) {
@@ -164,7 +154,9 @@ function computeElapsedMs(startedAt, finishedAt, status) {
 
 function enrichTerminalFields(job, status) {
   const final =
-    status !== 'running' && job.result_file ? readJsonSafe(`${job.result_file}.status.json`) : null;
+    status !== 'running' && job.result_file
+      ? readJsonCached(`${job.result_file}.status.json`)
+      : null;
   const pick = (k) => job[k] || final?.[k] || null;
   const rawDelta = Array.isArray(job.workspace_delta)
     ? job.workspace_delta
@@ -178,32 +170,10 @@ function enrichTerminalFields(job, status) {
   };
 }
 
-function readProgressToolCallTotal(progress) {
-  const n = Number(progress?.total_tool_calls);
-  return Number.isFinite(n) && n >= 0 ? n : null;
-}
-
-function extractBoardProgressSummary(progress) {
-  const touchedFiles = Array.isArray(progress?.touched_files)
-    ? progress.touched_files.slice(0, 8).map((f) => excerpt(String(f), 160).text)
-    : [];
-  const rawLatest = extractProgressText(progress);
-  return {
-    phase: progress?.phase || null,
-    touched_files: touchedFiles,
-    recent_activities: Array.isArray(progress?.recent_activities)
-      ? progress.recent_activities.slice(-5)
-      : [],
-    latest_text: rawLatest ? excerpt(rawLatest, LATEST_TEXT_PREVIEW_BYTES).text : '',
-    last_event_at: progress?.last_event_at || null,
-    total_tool_calls: readProgressToolCallTotal(progress),
-  };
-}
-
 function readCachedSpecMeta(specFile) {
   if (!specFile) return null;
   if (specMetaCache.has(specFile)) return specMetaCache.get(specFile);
-  const spec = readJsonSafe(specFile);
+  const spec = readJsonCached(specFile);
   if (!spec) return null;
   const meta = {
     caller_host: spec.caller_host || null,
@@ -271,7 +241,7 @@ function extractJobLineageFields(job) {
 function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
   const status = liveJobStatus(job);
   const specMeta = readCachedSpecMeta(job.spec_file);
-  const progress = readJsonSafe(job.progress_file);
+  const progress = readJsonCached(job.progress_file);
   const { finishedAt, reason, branch, usage, workspaceDelta } = enrichTerminalFields(job, status);
   return {
     id: job.id,
@@ -294,7 +264,7 @@ function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
     ...extractCallerSummary(job, specMeta, normalizedCallerSessionId),
     ...extractFlowSummary(job, familyEntry),
     prompt_preview: specMeta?.prompt_preview || '',
-    ...extractBoardProgressSummary(progress),
+    ...summarizeBoardProgress(progress),
     ...extractJobLineageFields(job),
     reason,
     has_result: fileExistsRetry(job.result_file),
@@ -360,7 +330,13 @@ function resolveBoardRoot(workspaceInput, trajectoryDir) {
 
 export function listWorkspaceBoard(
   workspaceInput,
-  { callerSessionId = null, currentHost = null, trajectoryDir = null, liveTitles = {} } = {}
+  {
+    callerSessionId = null,
+    currentHost = null,
+    trajectoryDir = null,
+    liveTitles = {},
+    staleBusyThresholdMs = undefined,
+  } = {}
 ) {
   const workspace = resolveBoardRoot(workspaceInput, trajectoryDir);
   const normalizedCaller =
@@ -373,6 +349,7 @@ export function listWorkspaceBoard(
   const flowCounts = buildFlowChildCountIndex(rawJobs);
   const jobs = familyEntries.map(({ job, entry }) => {
     const item = buildBoardJobItem(job, normalizedCaller, entry);
+    guardStaleBusy(item, job, { thresholdMs: staleBusyThresholdMs });
     return {
       ...item,
       thread_size: threadSizes.get(job.id) || 1,
@@ -389,7 +366,7 @@ export function listWorkspaceBoard(
     currentSessionId: normalizedCaller,
     currentHost,
   });
-  return {
+  const board = {
     workspace,
     // Pins sessionless workbench mutations to the workspace this list was rendered for.
     trajectory_id: primaryDir ? path.basename(primaryDir) : null,
@@ -402,23 +379,7 @@ export function listWorkspaceBoard(
     session_tree: sessionTree,
     jobs,
   };
-}
-
-function sanitizeProgressDetail(progress) {
-  if (!progress || typeof progress !== 'object') return null;
-  const latest = extractProgressText(progress);
-  const allActs = Array.isArray(progress.recent_activities) ? progress.recent_activities : [];
-  return {
-    phase: progress.phase || null,
-    last_event_at: progress.last_event_at || null,
-    touched_files: Array.isArray(progress.touched_files)
-      ? progress.touched_files.slice(0, 25).map((f) => excerpt(String(f), 200).text)
-      : [],
-    recent_activities: allActs.slice(-5),
-    activities: allActs.slice(-DETAIL_ACTIVITIES_MAX),
-    latest_text: latest ? excerpt(latest, 2048, true).text : '',
-    warnings: Array.isArray(progress.warnings) ? progress.warnings.slice(0, 5) : [],
-  };
+  return { ...board, etag: computeBoardEtag(board) };
 }
 
 function extractPromptAndEnvelope(spec, full) {
@@ -478,10 +439,30 @@ function buildHandedOffFromMeta(rawJob, allRawJobs) {
   };
 }
 
+// `null` keeps the caller on the full (unchanged) response shape; only live polls go incremental.
+function readIncrementalDetail({ workspace, rawJob, item, sinceOffset, timelineOnly }) {
+  const requestedOffset = Math.max(0, Math.floor(Number(sinceOffset) || 0));
+  if (!timelineOnly && requestedOffset === 0) return null;
+  return buildIncrementalJobDetail({
+    workspace,
+    jobId: item.id,
+    item,
+    // Compact progress only: the 40-entry activity log belongs to the full snapshot.
+    progress: {
+      phase: item.phase,
+      last_event_at: item.last_event_at,
+      total_tool_calls: item.total_tool_calls,
+      latest_text: item.latest_text,
+    },
+    eventsFile: rawJob.events_file,
+    requestedOffset,
+  });
+}
+
 export function readBoardJobDetail(
   workspaceInput,
   jobId,
-  { full = false, trajectoryDir = null } = {}
+  { full = false, trajectoryDir = null, sinceOffset, timelineOnly } = {}
 ) {
   const workspace = resolveBoardRoot(workspaceInput, trajectoryDir);
   const targetId = typeof jobId === 'string' ? jobId.trim() : '';
@@ -501,8 +482,16 @@ export function readBoardJobDetail(
   const { job: rawJob, entry } = found;
   const allRawJobs = familyEntries.map((f) => f.job);
   const item = buildBoardJobItem(rawJob, null, entry);
-  const spec = readJsonSafe(rawJob.spec_file);
-  const progress = sanitizeProgressDetail(readJsonSafe(rawJob.progress_file));
+  const incremental = readIncrementalDetail({
+    workspace,
+    rawJob,
+    item,
+    sinceOffset,
+    timelineOnly,
+  });
+  if (incremental) return incremental;
+  const spec = readJsonCached(rawJob.spec_file);
+  const progress = sanitizeProgressDetail(readJsonCached(rawJob.progress_file));
   const { combinedEnv, promptEx, envelopeEx } = extractPromptAndEnvelope(spec, full);
   const resultEx = readHeadBounded(
     rawJob.result_file,

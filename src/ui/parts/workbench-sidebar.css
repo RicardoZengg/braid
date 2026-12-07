@@ -1,0 +1,450 @@
+/* Claude-Style Workbench, Collapsible Left Sidebar, Editorial Reading Canvas & Docked Session Panel */
+.braid-wb {
+  height: 100%;
+  width: 100%;
+  display: flex;
+  background: var(--braid-bg);
+  color: var(--braid-ink);
+  overflow: hidden;
+  user-select: text;
+  font-family: var(--braid-font-ui);
+}
+
+/* Unified Collapsible Left Sidebar (Claude Desktop style — replaces 50px rail + flat list) */
+.braid-wb-sidebar {
+  width: 268px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  background: var(--braid-sidebar-bg);
+  border-right: 1px solid var(--braid-border);
+  min-height: 0;
+  overflow: hidden;
+  transition:
+    width 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.2s ease;
+}
+
+.braid-wb-sidebar.is-collapsed {
+  width: 0;
+  border-right-color: transparent;
+}
+
+.braid-wb-sidebar.is-collapsed + .braid-wb-stage .braid-ins-topbar {
+  padding-left: 48px;
+}
+
+.braid-wb-sb-head {
+  height: 48px;
+  padding: 0 12px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+}
+
+.braid-wb-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.braid-wb-brand-word {
+  font-family: var(--braid-font-prose);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--braid-ink);
+}
+
+.braid-wb-sb-nav {
+  padding: 2px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: none;
+}
+
+.braid-wb-nav-item {
+  width: 100%;
+  border: none;
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: transparent;
+  color: var(--braid-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.braid-wb-nav-item:hover {
+  background: var(--braid-surface-hover);
+  color: var(--braid-ink);
+}
+
+.braid-wb-nav-item.is-active {
+  background: var(--braid-option-selected-bg);
+  color: var(--braid-ink);
+  font-weight: 600;
+}
+
+.braid-wb-nav-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.braid-wb-nav-badge {
+  font-size: 11px;
+  color: var(--braid-muted);
+  font-weight: 500;
+}
+
+.braid-wb-search-wrap {
+  margin: 0 10px 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border: 1px solid var(--braid-border);
+  border-radius: 8px;
+  background: var(--braid-surface);
+  color: var(--braid-muted);
+  flex: none;
+}
+
+.braid-wb-search-wrap:focus-within {
+  border-color: var(--braid-accent-border);
+}
+
+.braid-wb-search {
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--braid-ink);
+  font-size: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.braid-wb-filters {
+  display: flex;
+  gap: 4px;
+  padding: 0 10px 8px;
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.braid-wb-filter-pill {
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  background: transparent;
+  color: var(--braid-secondary);
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.braid-wb-filter-pill:hover {
+  background: var(--braid-surface-hover);
+  color: var(--braid-ink);
+}
+
+.braid-wb-filter-pill.is-active {
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+  border-color: var(--braid-accent-border);
+  font-weight: 600;
+}
+
+.braid-wb-tree-hdr {
+  padding: 6px 12px 4px;
+  border-top: 1px solid var(--braid-divider);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex: none;
+}
+
+.braid-wb-tree-ws {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--braid-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.braid-wb-list-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Unified Parent Session Tree (shared by Workbench sidebar & Settings) */
+.braid-tree-sess {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.braid-tree-sess-hdr {
+  width: 100%;
+  border: none;
+  border-radius: 7px;
+  padding: 5px 7px;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.braid-tree-sess-hdr:hover {
+  background: var(--braid-surface-hover);
+}
+
+.braid-tree-sess.is-current > .braid-tree-sess-hdr {
+  background: var(--braid-accent-tint);
+}
+
+.braid-tree-chev {
+  font-size: 10px;
+  color: var(--braid-muted);
+  flex: none;
+  width: 10px;
+  text-align: center;
+}
+
+.braid-tree-sess-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--braid-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.braid-tree-host-tag {
+  flex: none;
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--braid-surface-subtle);
+  border: 1px solid var(--braid-border);
+  color: var(--braid-muted);
+  letter-spacing: 0.02em;
+}
+
+.braid-tree-sess-count {
+  flex: none;
+  font-size: 11px;
+  color: var(--braid-muted);
+}
+
+.braid-tree-children {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 12px;
+  margin-left: 7px;
+  border-left: 1px solid var(--braid-divider);
+}
+
+.braid-wb-card {
+  width: 100%;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.braid-wb-card:hover {
+  background: var(--braid-surface-hover);
+}
+
+.braid-wb-card.is-selected {
+  background: var(--braid-option-selected-bg);
+  border-color: var(--braid-border);
+}
+
+.braid-wb-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.braid-wb-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--braid-green);
+}
+
+.braid-wb-dot.is-running {
+  background: var(--braid-accent);
+}
+
+.braid-wb-dot.is-waiting,
+.braid-wb-dot.is-attention {
+  background: var(--braid-amber);
+}
+
+.braid-wb-dot.is-error {
+  background: var(--braid-red);
+}
+
+.braid-wb-dot.is-canceled {
+  background: var(--braid-muted);
+}
+
+.braid-wb-card-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--braid-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.braid-wb-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--braid-muted);
+  padding-left: 12px;
+  min-width: 0;
+}
+
+.braid-wb-card-meta-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.braid-wb-card-meta > span:last-child {
+  flex: none;
+  white-space: nowrap;
+}
+
+.braid-wb-sb-foot {
+  padding: 8px 10px;
+  border-top: 1px solid var(--braid-divider);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex: none;
+}
+
+.braid-wb-foot-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.braid-wb-lang-btn {
+  border: 1px solid var(--braid-border);
+  border-radius: 7px;
+  padding: 3px 7px;
+  font-size: 11px;
+  background: transparent;
+  color: var(--braid-secondary);
+  cursor: pointer;
+}
+
+.braid-wb-lang-btn:hover {
+  color: var(--braid-ink);
+  background: var(--braid-surface-hover);
+}
+
+.braid-wb-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--braid-bg);
+  overflow: hidden;
+  position: relative;
+}
+
+.braid-wb-stage.is-scroll {
+  overflow-y: auto;
+}
+
+/* Floating expand-sidebar affordance — always reachable when the sidebar is collapsed. */
+.braid-wb-expand-sidebar {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 20;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  color: var(--braid-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--braid-shadow-base) 8%, transparent);
+  transition:
+    background 0.12s ease,
+    color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.braid-wb-expand-sidebar:hover,
+.braid-wb-expand-sidebar:focus-visible {
+  outline: none;
+  background: var(--braid-surface-hover);
+  border-color: var(--braid-border-strong);
+  color: var(--braid-ink);
+}

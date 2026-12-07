@@ -83,13 +83,11 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
     sNode.buckets.get(tKey).push(job);
   }
 
-  const stats = { total: list.length, active: 0, archived: 0, running: 0, attention: 0 };
+  // Only the counters the UI reads are kept; the server tree carries the full set.
+  const stats = { archived: 0 };
   const sessions = [];
   for (const node of sessionMap.values()) {
     const threads = [];
-    let runningCount = 0;
-    let activeCount = 0;
-    let archivedCount = 0;
     for (const [tKey, turns] of node.buckets.entries()) {
       turns.sort((a, b) => String(a.started_at || '').localeCompare(String(b.started_at || '')));
       const head = turns[turns.length - 1];
@@ -102,13 +100,9 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
           head.workflow_phase === 'waiting_approval');
       const allArch = turns.every((j) => Boolean(j.archived_at));
       const waiting = Boolean(head.workflow_phase === 'waiting_approval');
-      if (anyRun || waiting) runningCount += 1;
-      if (allArch) archivedCount += 1;
-      else activeCount += 1;
-      if (anyErr && !allArch) stats.attention += 1;
+      if (allArch) stats.archived += 1;
       threads.push({
         thread_key: tKey,
-        thread_id: head.thread_id || turns[0].id,
         head_job_id: head.id,
         target: head.target,
         model: head.model || null,
@@ -116,25 +110,15 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
         status: anyRun ? 'running' : head.status,
         needs_attention: anyErr,
         archived: allArch,
-        archived_at: allArch ? head.archived_at : null,
-        readonly: Boolean(head.readonly),
         worktree_name: head.worktree_name || null,
-        worktree_status: null,
-        needs_cleanup: false,
         prompt_preview: head.prompt_preview || turns[0].prompt_preview || '',
         latest_at: head.finished_at || head.started_at || '',
         turn_count: turns.length,
         turn_ids: turns.map((j) => j.id),
-        flow_id: head.flow_id || null,
-        flow_child_count: head.flow_child_count || 0,
-        workflow_phase: head.workflow_phase || null,
         waiting_approval: waiting,
       });
     }
     threads.sort((a, b) => String(b.latest_at || '').localeCompare(String(a.latest_at || '')));
-    stats.running += runningCount;
-    stats.active += activeCount;
-    stats.archived += archivedCount;
     sessions.push({
       key: node.key,
       kind: node.kind,
@@ -143,10 +127,6 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
       title: node.title,
       is_current: node.is_current,
       latest_at: node.latest_at,
-      running_count: runningCount,
-      active_count: activeCount,
-      archived_count: archivedCount,
-      total_count: threads.length,
       threads,
     });
   }
@@ -158,6 +138,7 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
 }
 
 function resolveSessionTree(board, fallbackJobs) {
+  // The server already groups sessions and threads; only a legacy payload lacks session_tree.
   if (board && board.session_tree && Array.isArray(board.session_tree.sessions)) {
     return board.session_tree;
   }

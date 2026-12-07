@@ -1,80 +1,227 @@
 # Braid 后续演进路线图（Roadmap）
 
-> 本文档记录 **Braid** 在 `v1.0.0` 之后的演进状态与迭代规划（最后同步：2026-12-06）。整体按 **已发布 `v1.1.0`（含 `v1.0.1` + `v1.1` Wave 1/2 + 22 项全量审查加固）→ 可信计量与按需扩展（`v1.2`）→ 需求驱动实验（`v2.0`）** 分阶段推进。
+> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-07，当前最新正式发布 **`v1.2.0`**）。
+>
+> 本版路线图已**移除旧规划中边际收益偏低的外围项**（独立美元预算账本、跨项目全局收件箱、自定义脱敏规则、批量接入新 CLI 等统一降级至 Backlog），按依赖顺序拆分为 **4 个可独立发版、可量化验收的主线小版本（`v1.2 → v1.5`）**，由底向上稳步演进：
+
+| 版本       | 核心主题                              | 关键交付与验收标尺                                                                                                                            |
+| :--------- | :------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`v1.2`** | **性能瘦身与极速响应**                | CLI 懒加载、只读 MCP 进程内直调（`< 15ms`）、MCP Schema 瘦身、事件驱动等待、UI 拆模块 + 护栏三件套 + Keyed 增量渲染（零闪烁）                 |
+| **`v1.3`** | **会话管理、精细监控与输出交互**      | 无头 NDJSON 细粒度状态机、上下文水位条、`wait` 早退、预排续问队列、三范围 Diff、工作台发起器、双栏并排对比、轻量终态回调                      |
+| **`v1.4`** | **`braid-flow` 深入演进与预设流矩阵** | 静态扫描 + 实时拓扑 Flow Page、蓝图目录、`allowPartial`/`debate`/`divide`/`qualityGates`/`allowedPaths`、8 套开箱即用预设 Flow 与自然语言建流 |
+| **`v1.5`** | **难度感知智能选模与自动编排**        | 统一驱动能力表、`L1/L2/L3` 难度路由器（保 Prompt Cache + 健康断路器）、`braid auto` 自适应编排、`braid fork` 与动态选模原语                   |
 
 ---
 
 ## 0. 当前已完成状态
 
-### 已发布基线 · `v1.0.0`
+### 已发布基线 · `v1.0.0`（2026-12-05）
 
 - **核心运行时**：5 端对称委派（`agy`、`codex`、`claude`、`dsh`、`grok`）、后台生命周期（`send` / `ask` / `wait` / `observe` / `continue` / `cancel` / `restart`）、跨 Harness 结构化交接（`handoff`）、受管 Git Worktree 隔离（`worktree`）、`--verify` 实证校验与过期检测、脱敏与停滞护栏、`prune` 归档保护清理。
 - **编排引擎**：`braid/flow` 四个函数式原语（`agent` / `synthesize` / `orchestrate` / `refine`）与分段持久化流水线（`staged` + 断点恢复 + 阶段前审批门禁）。
 - **可视化工作台与交付**：Claude 风格多主题画布、项目 → 父会话 → 线程 → 轮次层级树、行级 Diff 折叠/批注/`continue`、全 5 端 `install`/`uninstall`、零运行时依赖纯 ESM 与三平台离线 CI。
 
-### 已发布基线 · `v1.1.0` ✅
+### 已发布基线 · `v1.1.1` ✅（2026-12-07，首个公开 `v1.1.x` GitHub Release）
 
-> `v1.0.1` + `v1.1 Wave 1/2` + 本机多宿主安装修复 + 22 项全量联合审查与反例复审加固（`BUG-01..BUG-22`）已全部验证合入 `main` 并发布 `v1.1.0`。
+> 整合 `v1.0.1`、`v1.1 Wave 1/2`、未发布的 `v1.1.0` 标签变更（22 项联合审查修复）以及 `v1.1.1` 发布后三路审计加固、UI 观感优化、技能模板升级与 README 品牌收口（334 项离线测试三平台全绿）。
 
 - **可靠性与数据生命周期补洞（`v1.0.1`）**：
-  - **工作区轨迹安全删除闭环**：`state.json` 持久化 `workspace_root` 与 `workspace_exists`；新增 `src/trajectory-manage.mjs`（单段目录名、防软链/junction、canonical `realpath`、`state.lock` 串行保护与安全校验），统一接入 Sidecar `POST /api/trajectory/delete`、DSH `/api/braid/ctl`、设置页「删除记录」入口及 CLI `braid prune --all --empty-workspaces` / `--trajectory <id>`；统一 `pruneExpiredJobs` 保护未完成工作流子任务并清理 `state.sessions[id]` 与 staged 产出。
-  - **Codex 瞬时重连容错与品牌焕新**：修复 `src/drivers/codex.mjs` 中途可恢复重连后（`turn.completed` 且 `exit_code === 0`）误判失败的问题；全仓图标统一升级为原创「棱镜经纬织结」（SVG/PNG/Logo 与双宿主前端同步）；加固 Windows 临时目录卸载 `EBUSY` 重试。
+  - **工作区轨迹安全删除闭环**：`state.json` 持久化 `workspace_root` 与 `workspace_exists`；新增 `src/trajectory-manage.mjs`（单段目录名、防软链/junction、canonical `realpath`、`state.lock` 串行保护与回滚防活锁），统一接入 Sidecar、DSH、设置页与 CLI `prune --all --empty-workspaces` / `--trajectory <id>`；统一 `pruneExpiredJobs` 保护未完成工作流子任务。
+  - **Codex 瞬时重连容错与品牌焕新**：修复 Codex 可恢复重连误判失败；全仓图标与 README Hero/徽标统一升级为原创「棱镜经纬织结」，清理全部历史 `cospan` 残留引用。
 - **日常可信体验闭环（`v1.1 Wave 1`）**：
-  - **实时流式时间线与双端 SSE**：新增 `src/job-events-stream.mjs` 增量 `byteOffset` NDJSON 解析器（不破坏 `observe <= 8 KiB` 契约）；Sidecar SSE 覆盖 `jobs/`、repo-family 兄弟 worktree、动态 `repo-index` 监听与选中任务节流刷新；DSH 宿主新增 `GET /api/braid/events` 推送与写操作广播，双端对齐可见态降级与活跃降频轮询；DSH 驱动 `thinking` 阶段保活。
-  - **DSH 左侧主侧栏与工作台人机工程**：注册 `sidebar.panellist`、`main`（完整 `mountWorkbench`）与 `settings.section.icon` 插槽；导航拆分为 **进行中 / 待处理 / 已完成 / 台账归档** 四分桶；支持 `--caller-host` / `--caller-session` / `--caller-title` 透传并将命令行派发归入 `__cli__` 分组。
-  - **Diff 筛选、草稿持久化与交接可见性**：支持按路径搜索与一键隐藏 lockfile / 生成产物；持久化逐行批注与续问草稿并在工作区/Diff 变动时提示过期；详情顶栏、元数据侧栏与轮次条补全可点击的 `handed_off_from` 交接徽标。
-  - **批量归档与窄范围可预览 `doctor --fix`**：补齐工作台侧栏（含已完成一键全归档）与设置页批量归档；新增 `braid doctor --fix [--dry-run]`（仅自动修复安全空轨迹、当前工作区陈旧锁与失效 `repo-index`，不静默改写配置/worktree）与 DSH `desktop` / `headless` 供应商配置漂移检测（CLI + 设置页体检）。
+  - **实时流式时间线与双端 Repo-Family SSE**：新增 `src/job-events-stream.mjs` 增量 `byteOffset` NDJSON 解析器（不破坏 `observe <= 8 KiB` 契约）；Sidecar 与 DSH（`GET /api/braid/events`）共同支持 `jobs/`、兄弟 worktree、`repo-index` 与 `~/.braid/trajectories` 首次建目录监听，并在满池驱逐（≥3 视图）时发送 `event: evicted` 平滑降级轮询。
+  - **DSH 左侧主侧栏与工作台人机工程**：注册 `sidebar.panellist`、`main`（完整 `mountWorkbench`）与 `settings.section.icon`；导航拆分为 **进行中 / 待处理 / 已完成 / 台账归档** 四分桶；支持 `--caller-host` / `--caller-session` / `--caller-title` 透传并将命令行直派归入 `__cli__` 分组。
+  - **Diff 审查、草稿持久化与交接可见性**：支持路径筛选、一键隐藏 lockfile / 生成产物、逐行批注与续问草稿持久化及过期提示、中文/非 ASCII 路径统计（`-c core.quotepath=false`）、hunk 内 `--`/`++` 准确解析，以及可点击的 `handed_off_from` 交接徽标。
+  - **批量归档与窄范围可预览 `doctor --fix`**：补齐工作台与设置页批量归档；新增 `braid doctor --fix [--dry-run]` 与 DSH `desktop` / `headless` 供应商配置漂移检测。
 - **开箱即用与分发自动化（`v1.1 Wave 2`）**：
-  - **npm 作用域包与自动化发版**：根包名敲定为 `@ricardozengg/braid`（`publishConfig.access = "public"`），`src/flow/loader.mjs` 同时兼容 `'braid/flow'` 与 `'@ricardozengg/braid/flow'`；新增 `.github/workflows/release.yml`（9 处版本号与 `npm pack` 泄漏检查、三平台全量测试、幂等 GitHub Release 与配置 `NPM_TOKEN` 时自动 `npm publish`）；`src/update-check.mjs` 切至 GitHub Releases API（`releases/latest`）。
-  - **分段工作流审批依据与内置模板**：审批暂停卡片与 CLI 输出直接展示上一阶段关键产出、变更文件清单与 `--verify` 实证状态，支持一键批准推进；新增 `braid flow init <pr-review|bugfix-tdd>` 内置 2 个可直接修改的 `.mjs` 模板。
-  - **一键导出脱敏 Markdown 复盘**：新增 `src/export-markdown.mjs`，复用 `redactSensitiveText` 与 Mermaid 阶段/轮次图渲染，统一打通工作台导出按钮、Sidecar `/api/export-markdown`、DSH `export-markdown` 与 CLI `braid result --markdown`。
+  - **npm 作用域包与自动化发版**：根包名 `@ricardozengg/braid`，`src/flow/loader.mjs` 兼容 `'braid/flow'` 与 `'@ricardozengg/braid/flow'`；上线 `.github/workflows/release.yml`（9 处版本校验、`npm pack` 泄漏检查、三平台测试、幂等 GitHub Release 与可选 `npm publish`，并修复 `sed` 括号转义缺陷）；`src/update-check.mjs` 切换至 GitHub Releases API。
+  - **分段工作流审批依据、内置模板与 Markdown 复盘导出**：审批门禁展示脱敏产出/变更清单/`--verify` 状态；新增 `braid flow init <pr-review|bugfix-tdd>`；新增 `src/export-markdown.mjs` 一键导出脱敏复盘（含旧轨迹直读容错）。
+- **两轮全量审计加固与 UX 抛光（`v1.1.0` → `v1.1.1`）**：
+  - **干净交付物与诚实终态**：UI 详情与 Markdown 导出剥离机器页脚（保留 `--readonly` 告警及 CLI/MCP 原始 `.result.md` 契约）；5 个驱动均显式输出回合完成标记，`hard_timeout` 或非零/信号中断前的半截过程话术绝不再伪装为 `done`。
+  - **克制恢复卡片与全站 `attention` 语义统一**：恢复卡片改为中性底 + 暖琥珀/克制红左侧色条、自然中/英人类文案（不再透出给外层 Agent 的英文提示）、单卡折叠原始诊断无重复框，并统一步骤条、侧边栏圆点与状态胶囊的 `attention` 琥珀色调。
+  - **严格工作区隔离与跨平台 CI 稳态**：修复 Windows 盘符大小写/macOS 软链路径规范化（`canonicalDirPath`）、清零多处 `process.cwd()` 泄漏与 DSH 无会话删除保护绕过、修复 8 处变更按钮吞错与切换任务竞态、修复 Windows `EBUSY`（探针 `cwd: os.tmpdir()` + 终态前释放 worker `cwd`）与 macOS SSE 首写抖动，并在全部宿主机技能模板默认提醒子 Agent 仅跑定向测试、避免反复跑全量测试导致超时。
 
-- **全量审查与稳定性加固（`BUG-01..BUG-22`）**：修复未暂存 porcelain 路径解析、分段工作流 `worktree` 与跨审批 Trace 保留、AGY/Grok 流式时间线与增量缓存一致性、Inspector 输入保焦与中文 IME 光标、DSH 无会话锁定与历史轨迹透传、Windows 删轨迹前释放 `fs.watch` 句柄与 Worktree 自清理、以及审批证据先脱敏后截断。
+### 已发布基线 · `v1.2.0` ✅（2026-12-07，性能瘦身与极速响应）
 
----
+> 按 `v1.2` 验收门禁交付：只读 MCP 热态中位数 `0.15–2.96 ms`（同机 CLI 子进程 `183.5 ms`）、`dsh/client.js` 体积 `-21.6%`、前端四重护栏全绿；三平台全量离线测试由发版门禁在 `v1.2.0` 标签上统一执行。
 
-## 1. 近期计划 · `v1.1.0` 已收口
-
-`v1.1.0` 全部发版前收尾（Antigravity Sidecar 原地更新、DSH `@ricardozengg/braid` 平滑迁移、22 项全量审查修复与三平台自动化发布校验）均已完成并打标 `v1.1.0`。下一步直接转入 `v1.2` 规划。
-
----
-
-## 2. 中期计划 · `v1.2`（可信计量、跨项目视角与按需扩展）
-
-在核心日常体验与分发稳定后，再补齐可信的成本观测、跨仓聚合与受控扩展能力。
-
-### 2.1 可信计量与派发前预算护栏
-
-- **独立用量账本**：将用量完成记录与可清理的历史轨迹解耦，避免用户删除/清理历史任务导致统计归零；在汇总视图中显式标注数据覆盖率与未知成本项，新增按模型、项目、工作流阶段维度的耗时与费用拆解。
-- **派发前软/硬预算检查**：基于独立账本按单日或单工作流提供软提醒与**派发前**硬暂停（超限时转入 `attention` 等待人工确认，阻止继续派发新任务/新轮次/新阶段）；不承诺无法跨原生 CLI 验证的“运行中实时精准美元止损”。
-
-### 2.2 全局工作台与 Worktree 交付指引
-
-- **跨项目全局 Needs You 视图**：面向同时维护多个仓库的开发者，提供跨项目聚合待处理收件箱与严格定位的单项目操作路由（沿用现有浏览器通知，不引入常驻系统托盘进程）。
-- **Worktree 交付与合并指引**：新增 `braid worktree diff <name>` 与状态/基线/验证摘要，给出可复制的显式合并与清理 Git 命令；将冲突解决、暂存与提交编辑交给宿主 IDE 与 Git（待 dirty 检测与安全门禁加固后再评估自动 merge）。
-
-### 2.3 自定义脱敏与按需接入原生 CLI
-
-- **自定义脱敏规则**：支持项目级 `.braid/redact.json` 补充私有凭据、内网主机名、业务 ID 规则（优先字面值与受限正则），覆盖 `result --redact`、交接上下文与复盘导出。
-- **按真实需求逐个接入新 Harness**：基于现有轻驱动架构按需评估单个新原生 CLI（如 `opencode` / `pi`），统一纳入 `braid doctor --check` 契约门禁；不承诺大而全的“声明式通用驱动”，不接入绕过原生 CLI 的通用 OpenAI-compatible API 反代。任务路由优先通过模板预设配置承载。
+- **低延迟底座与 MCP 瘦身**：`src/cli.mjs` 全子命令懒加载；`braid_observe` / `braid_status`（默认精简，`verbose: true` 展开全量）/ 新增 `braid_models` / `braid_flow`（`list` / `trace`）经 `src/mcp/in-process.mjs` 进程内直调（保留无同级 `src/` 时的 CLI 回退，兼容 Codex 独立打包）；`tools/list` Schema `10,680 B → 7,488 B`（`-29.9%`）并加字节预算单测；`src/watch-wait.mjs` 事件驱动等待替代 `batch-wait` 与 `staged-runner` 的 100–250ms 忙轮询；`/api/job` 与 DSH `detail` 增量拉取（`sinceOffset` / `timelineOnly`）、看板 `(filePath, mtimeMs, size)` 缓存 + `ETag` / `304` / `not_modified` + 陈旧 busy 兜底、`repo-family` 120s 长缓存 + `fs.watch` 失效（含 Windows 退出防挂死）。
+- **前端护栏、拆模块与零闪烁增量渲染**：`src/ui/parts/**` 正式纳入 ESLint；`lineRatchet` / `colorGuard` / `i18nParity` / `lazyInit` 四重自动化护栏；`inspector.js`、`board-main.js`、`settings-panel.js`、`model-picker.js`、`workbench.css`、`board.css` 六个巨石文件全部拆为 `<= 500` 行子模块，Settings / ModelPicker 改为按需初始化；Sidecar 静态资源内存缓存 + `ETag` / `304` + `node:zlib` gzip（`/board.js` `-74%`、`/board.css` `-84%`）；零依赖词法安全打包压缩使 `dsh/client.js` 从 `18,833 → 2,906` 行、`659,932 B → 517,404 B`（`-21.6%`）；Keyed DOM Patcher 替换三处全量重绘、SSE 健康时停 1.5s 冗余轮询、隐藏页零刷新。
+- **安静语义实时时间线与回复语言控制**：右侧时间线把工具入参解析为中/英可读胶囊（`读取` / `搜索` / `编辑` / `新建` / `运行` + 文件名/命令短胶囊，默认收起、点击展开原始入参输出），连续只读步骤自动聚合，整体对齐安静中性浅灰视觉；新增 `ui.responseLanguage`（`auto | zh | en | off`）配置与设置页开关，按配置向委派信封注入回复语言约定。
 
 ---
 
-## 3. 远期实验 · `v2.0`（需求驱动验证）
+## 1. `v1.2`：插件瘦身、代码精简与低延迟底座 ✅（已完成 · 随 `v1.2.0` 发布）
 
-以下方向仅在有明确实际场景时以独立实验轨推进，不提前绑定重型架构承诺：
+> 先把热路径延迟、前端体积与渲染地基打牢，为后续会话监控、Flow 拓扑与自动编排扫清性能债和代码债。
 
-- **无中心 SSH / Tailscale 跨机委派原型**：通过系统短连接 SSH 调用远端本机 Braid 并以固定 JSON 协议交换任务，优先验证断连后结果取回、取消语义、版本差异与幂等防重投；延续零中心服务器、凭据留在目标机的安全边界。
-- **GitHub PR 幂等评论联动**：基于本机 `gh` CLI 将 `braid-flow` 审查结论与验证实证同步到对应 PR（支持幂等更新而非刷屏）。
-- **分段工作流打回重跑**：在具备清晰 attempt 编号、历史证据保留与下游失效语义的前提下，支持带审查意见重跑指定阶段。
+### Wave 1 · CLI / MCP / 等待链路降延迟与瘦身
+
+- **CLI 全子命令懒加载（`src/cli.mjs`）**：将顶层静态全量导入的 `commands/admin.mjs`、`dispatch.mjs`、`lifecycle.mjs`、`job-worker.mjs`、`update-check.mjs` 改为按子命令动态 `await import()`，消除高频短命令（`--version` / `observe` / `status`）的 ~49ms 模块冷启动税。
+- **MCP & DSH 只读工具进程内直调（In-Process Fast Path）**：改造 `src/mcp/tools.mjs`、`src/mcp/exec.mjs` 与 `dsh/index.mjs`；对 `braid_observe`、`braid_status`、`braid_models`、`braid_flow(list/trace)` 跳过 `spawn(node, [bin/braid.mjs])` 子进程冷启动（当前单次 ~133ms+），进程内直调核心 ESM 函数，将响应压至 `< 15ms`。
+- **MCP Schema 与返回值双重瘦身**：剔除 `src/mcp/tools.mjs` 跨工具重复粘贴的冗长参数说明（如 4 处重复的 `MODEL_PARAM_DESC`），每个工具 description 压至 1–2 句，详细用法下沉至按需加载的 Skill 正文；`braid_status` 等列表返回默认精简字段（`verbose: true` 才展开全量），并加 `tools/list` 字节/Token 预算回归单测防反弹。
+- **事件驱动等待替代忙轮询**：采用 `snapshot → fs.watch subscribe → 二次 snapshot` 防丢事件模式，替换 `src/batch-wait.mjs`（200ms 轮询）与 `src/flow/staged-runner.mjs`（100–250ms 轮询）的定时扫盘，压低磁盘 I/O 与唤醒延迟。
+- **增量详情与看板状态缓存**：
+  - `/api/job` 与 DSH `detail` 支持 `sinceOffset` / `timelineOnly` 增量拉取：任务运行期间 SSE 仅拉取 `events.jsonl` 新增条目与精简状态，不再每 350ms 全量重传 `prompt`、`envelope`、`result_text` 与 250 条历史 timeline；
+  - `listWorkspaceBoard()`（`src/sidebar-state.mjs`）增加 `(filePath, mtimeMs, size)` 摘要缓存、Board 指纹 / `ETag` 短路以及**陈旧 busy 查询层兜底**（超静默阈值无事件时防止 UI 状态灯长期假死）；`repo-family.mjs` 同步 `git` 探测改长缓存 + `fs.watch` 驱动失效。
+
+### Wave 2 · 前端防反弹护栏、拆模块与零闪烁增量渲染
+
+- **三项轻量自动化前端护栏测试**：
+  - **`lineRatchet` 行数棘轮**：新 UI 文件上限 500 行，存量大文件只减不增、每拆分一块同步下调基线，彻底杜绝反弹；
+  - **`colorGuard` 主题色令牌护栏**：禁止应用 chrome 写死 `#hex` / `rgba()`（仅允许白名单语义色与 `var(--braid-*)`），从源头根治多皮肤与暗色模式色差；
+  - **`i18nParity` 双语全等校验**：离线测试强校验 `I18N.en` 与 `I18N.zh` 键全等、非空、模板函数签名一致。
+- **前端 God Files 拆分与产物瘦身**：
+  - 将 `src/ui/parts/**` 纳入 ESLint 治理，按职责拆解 `inspector.js`（2,153 行）、`board-main.js`（2,056 行）、`settings-panel.js`（1,498 行）、`model-picker.js`（1,482 行）与冗余 CSS（`workbench.css` 1,960 行 / `board.css` 1,483 行）；清理客户端重复建树（`session-tree-ui.js`）及 `board-main`/`workbench` 重复状态逻辑；
+  - `src/sidecar/server.mjs` 对静态资源加内存缓存、`ETag`/`304` 与 `node:zlib` gzip 压缩；`src/ui/sync-dsh-client.mjs` 增加零依赖轻量注释/空白剥离，显著缩减 `dsh/client.js`（当前 17,391 行 / 644 KB）；Settings 与 ModelPicker 改为打开时按需初始化，不拖慢侧栏首屏。
+- **Keyed DOM Patcher 与零空转节流**：
+  - 引入零依赖轻量 Keyed DOM Patcher，替换 `workbench.js`（`sidebar.textContent = ''`）、`inspector.js`（`root.textContent = ''`）与 `board-main.js`（`listEl.textContent = ''`）的全量清空重绘；
+  - SSE 正常连接时停掉 1.5s `LIVE_DETAIL_POLL_MS` 冗余轮询；页面隐藏即停一切定时器、切回前台且超过周期时立即补刷一次，彻底消除闪烁、滚动跳动和划词复制被打断。
+
+**`v1.2` 验收门禁**：只读 MCP 延迟 `< 15ms`、`dsh/client.js` 体积降幅 `>= 30%`、前端三件套护栏全绿、SSE 高频推送下滚动与选区零重置、三平台离线 CI 全绿。
 
 ---
 
-## 4. 长期坚持的架构护栏（Non-Goals）
+## 2. `v1.3`：会话管理、精细状态监控与工作台交互升级
 
-无论迭代到哪个版本，Braid 始终坚持以下边界，避免演变为臃肿的重型平台：
+> 把日常最高频的「管理会话、盯实时状态、读流式输出、就地发起/对比/审查」打磨到顺手且克制的完成度。
 
-1. **绝不引入运行时依赖**：保持纯 ESM（`Node >= 20.6`）与零 `dependencies`，不引入本地数据库守护进程、系统托盘常驻服务或重型前端构建链。
-2. **绝不做 API 反代或凭据托管**：始终调用本机已认证的官方原生 CLI，完整保留各家 `Model × Harness` 工具链能力。
-3. **坚持渐进式披露**：主会话上下文保持克制，`observe` 始终维持 `<= 8 KiB`，完整日志与轨迹始终存放在仓库外的 `~/.braid/trajectories/`。
-4. **坚持硬工程门禁与前端拆分纪律**：所有 `.mjs` 模块保持 `<= 600` 有效行、函数 `<= 120` 行、圈复杂度 `<= 20`、零循环依赖；`src/ui/parts/**` 虽未纳入 `.mjs` ESLint 规则，同样坚持按职责小模块拆分并在每次 UI 变更后执行 `npm run sync:ui` 保持 AGY/DSH 双端一致与三平台全离线 CI 通过。
+### Wave 1 · 细粒度状态监控与可靠回调
+
+- **无头 NDJSON 细粒度状态机（零 Hook 入侵）**：在 `src/observation.mjs` 与 `src/job-events-stream.mjs` 统一输出细粒度实时态——`initializing / thinking / tool_running(tool, summary) / reconnecting(attempt) / stalled / waiting_approval / responding / done / error`——配套单调 `turn_seq`、前端每秒本地 tick 耗时、**距上次事件秒数（Heartbeat Age）**、实时工具调用数与改动文件数。
+- **长工具计时区分与上下文水位感知**：对 `tool_running`（测试/构建命令）与 `thinking` 采用不同停滞阈值，避免正常长命令被误报卡死；结合原生 `usage` 与模型上限表展示轻量**上下文占用进度条**（如 `62% · 124k/200k`，超 80% 提示建议 Handoff），并在 Claude 驱动支持 `[1m]` 等大上下文窗口后缀透传。
+- **顶部极简并发状态条（Live Telemetry Strip）**：实时呈现活跃任务数、待审批/需人工处理数与各 Harness 活跃占用。
+- **全驱动重连容错、确定性失败分层与 `wait` 阻塞早退**：
+  - 统一排查加固 5 驱动瞬时断流/重连容错，在 UI 内联明确区分「重连恢复中」与「真失败」，停滞超阈值时直接给出内联干预（看原始日志 / 取消重试 / 换模型接力）；
+  - 区分**明确未执行（`Definite`，如 `launch_error`，可安全一键重跑）**与**状态不确定（`Unknown`，中途断联/超时可能已有部分改动，先导览 diff 再决定 continue/restart）**；
+  - `braid wait` 新增 `--fail-fast` 与阻塞态早退（遇 `waiting_approval`、`attention` 或首个关键失败立即返回，不再干等超时）。
+- **轻量终态回调与 DSH 幂等回注**：
+  - `src/job-worker.mjs` 在进入终态或 `waiting_approval` 时支持可选轻量 Webhook / 本地脚本回调（零常驻进程，低成本对接飞书/钉钉/企微/Slack/自定义脚本）；
+  - 为 DSH 场景提供可选「完成回注」（将 `< 500 字` 结构化 `[braid-report]` 摘要回插至原父会话），采用 `(job_id, revision, target_session)` 幂等键并记录 `delivered / dropped` 可见状态，绝不静默丢报告。
+
+### Wave 2 · 会话管理与高效组织
+
+- **多维筛选与 Flow 内联聚合**：侧栏新增 **全部 / Flow / 独立任务** 过滤及按 Harness / 模型 / Worktree 筛选；Flow 卡片支持在列表内联展开/收起子任务状态摘要。
+- **置顶（Pin）与自定义备注标题**：支持重点线程置顶，以及为 `__cli__` 或无标题父会话设置本地自定义标题。
+- **多轮连贯对话流 & 串行预排续问队列**：
+  - 支持在「单轮聚焦」与「纵向连贯对话流（第 `1 → N` 轮连续阅读）」间切换；Handoff 时支持同步选目标模型与 Effort；
+  - 运行中任务底部支持预排 1–N 条**待发续问（Queued Follow-up）**，当前轮次成功 `done` 后自动衔接 `continue` 发出，若命中 `error / attention / canceled` 则自动暂停队列交由人工处理。
+- **批量清理与 Monorepo Worktree 锚点**：在批量归档之外补齐**批量删除**（自动跳过运行中任务），卡片悬停提供一键取消/归档/删除；从 Monorepo 子目录发起 `--worktree` 时自动保留对应相对子目录工作路径。
+
+### Wave 3 · 流式输出观感、三范围 Diff 与实用工作台功能
+
+- **流式阅读与代码呈现**：
+  - **智能贴底滚动（Sticky Auto-Scroll）**：在底部平滑跟随，上滑回看自动锁视口并浮出「↓ 回到最新」按钮；
+  - **结构化可折叠工具卡片**：连续读/搜自动聚合折叠，命令卡片展示命令与退出码（点击展开 stdout/stderr），文件改动卡片点击直达 Diff 对应文件；
+  - **排版与引用交互**：拉大「指令 / 执行轨迹 / 最终交付物」视觉层次；思考块默认折叠且增量刷新不丢展开态；新增**零依赖轻量代码高亮**（JS/TS/Python/Shell/JSON/Diff）、行号、长代码块折叠、长回复目录（TOC）及**可点击 `file:line` 引用胶囊**。
+- **高实用性工作台视图**：
+  - **轻量发起面板（Quick Composer / Flow Launcher）**：侧栏「+」直接选 Harness + 模型/Effort 或 Flow 模板发起任务并进入实时流式监控，无需切回聊天框敲命令；
+  - **三范围 Diff 审阅切换**：Diff Tab 支持 **本轮改动（Turn） / 任务累计（Workspace，含未跟踪文件） / 分支基线（`merge-base..HEAD` 固定提交对比）**，补齐并排 Split Diff 与文件树导航；
+  - **双栏并排对比视图（Side-by-Side Compare）**：选中任意 2 个任务或 `synthesize()` 多个盲评提案在主舞台并排对照（展示耗时、Token、改动文件与结论差异）；
+  - **一键复制精简交接摘要（`< 2 KiB`）**：提取结论、变更文件、验证状态与待决项带回主会话，避免万字原文撑爆主上下文；
+  - **效率交互与真机多皮肤收口**：1-click 快捷追问胶囊、全站快捷键（`Cmd/Ctrl+K`、`J/K`、`1-4`、`Esc`）、桌面通知点击直达任务，以及真实 AGY / DSH 双端 6 皮肤亮暗色对比度验收。
+
+---
+
+## 3. `v1.4`：`braid-flow` 深入演进与内置预设 Flow 矩阵
+
+> 将 `braid-flow` 从“开发者手写脚本能力”升级为“可视化拓扑 + 硬质量门禁 + 开箱即用预设库 + 自然语言建流”的完整编排工作流引擎。
+
+### Wave 1 · Flow 实时拓扑、蓝图目录与工程规范闭环
+
+- **静态 Flow 拓扑扫描器（`src/flow/board-graph.mjs`）+ 专属 Flow Page 实时拓扑图**：
+  - 零执行静态词法扫描 `flow.mjs`（按 `(filePath, mtimeMs)` 缓存，轮询绝不执行用户 JS），提取 `agent()` 预设、阶段顺序、`synthesize` 扇出汇聚、`orchestrate` 工人池、`refine` 循环回边，同时原生兼容 `staged` 分段定义；
+  - 将 **静态未达阶段骨架 + `.trace.json`（已完成耗时、瓶颈占比与 `pass/revise/blocked` 裁决）+ 实时子任务状态（运行进度、`refine` 轮次与并发工人）** 三源合一渲染为专属 Flow Page，支持点击任意节点钻取子任务详情与瓶颈高亮。
+- **静态 Flow 蓝图目录（Flow Catalog）**：侧栏直接列出 `.braid/flows/` 与 `~/.braid/flows/` 的所有工作流（含覆盖标记），未运行时即可预览完整静态拓扑与模型矩阵并一键带参发起。
+- **仓库优先落盘与 Blocker 安全评审规范**：升级 `braid-flow` 技能模板——项目级流默认落盘 `<repo>/.braid/flows/<name>/flow.mjs` 并通过路径指针引用 `AGENTS.md` / `REVIEW.md` / `SIMPLIFY.md`；严格区分正确性 `review` 与可选 `simplify`，严禁将耗尽轮次仍未解决的 Review Blocker 静默降级为 `non-blocking`。
+
+### Wave 2 · Flow 引擎核心原语与质量门禁增强
+
+- **并行容错（`allowPartial: true`）与辩论汇聚（`debate`）**：
+  - `synthesize()` 及并行原语支持 `allowPartial: true`：当部分模型超时或 API 异常时不再一刀切取消全部兄弟任务，保留显式失败记录并基于其余有效结果继续汇聚；
+  - `synthesize(..., { debate: true })` 支持盲评后增加一轮交叉质询反驳再裁决。
+- **零重叠切片辅助（`divide`）**：提供 `divideFiles`（按文件无重叠均分给多 Agent）与 `divideDimensions`（按安全/并发/契约/测试真实性等固定维度分工），避免多模型重复挑同一表面问题。
+- **声明式质量门禁（`qualityGates`）与写路径白名单（`allowedPaths`）**：
+  - 升级 `verify-runner.mjs` 与 `refine`/`staged` 支持多条必过命令门禁（typecheck / lint / test / security），按门禁配置 `retry(退避) | abort | skip`，严格执行「每条命令仅认最新一次执行记录 + 绑定最新代码指纹」；
+  - 支持为可写阶段声明 `allowedPaths` 白名单（如 `['src/flow/**', 'tests/flow/**']`），集成/交付前基于 `workspace_delta` 自动拦截越界改动。
+- **渐进式传参、先验 Schema 与断点重跑**：
+  - `staged` 阶段大产出（超过 `8 KiB`）改为 L0 `manifest.json` + 产物文件路径传参，避免撑爆下游上下文；
+  - 结构化结果先校验 Schema 再落终态，校验失败时允许原会话修正重试而非直接判死；
+  - 函数式 Flow 支持可选阶段缓存与 `braid flow rerun <flow-id> --stage <stage> --feedback "..."`（带审查意见打回重跑并跳过已完成阶段）；
+  - 统一 Harness 并发池与限流退避下沉至 `src/flow/runtime.mjs`，供 `synthesize` / `orchestrate` / `staged` 共享；自动识别精简的 `.braid/brief.md`（`<= 4 KiB`）按指针注入共享项目上下文。
+
+### Wave 3 · 8 套开箱即用预设 Flow 矩阵与自然语言建流
+
+- **升级内置预设流库**（免 `init` 可直接运行，支持 `braid flow init <name>` 复制到项目定制，统一支持 `--quality quick|standard|full` 质量深度开关）：
+  1. **`dev`（主力开发）**：`plan(可选审批) → implement → qualityGates → refine(跨家族 review，禁降级 Blocker) → refine(simplify) → deliver`；
+  2. **`review`（多维并行审校）**：`divide(dimensions)` 只读并行审计（正确性/边界、并发/安全、精简度、假绿测试核查）→ 去重分级带 `file:line` 汇总；
+  3. **`debate`（架构选型 / 疑难会诊）**：`blind → debate → synthesize`（开启 `allowPartial`），输出利弊矩阵与推荐决策；
+  4. **`bugfix-tdd`（升级现有模板）**：`diagnose → [审批] → write-failing-test(硬红灯门禁) → fix(硬绿灯门禁) → 跨家族 audit`，根治假绿测试；
+  5. **`refactor-wave`（大规模并行重构）**：冻结接口契约 → 冲突感知目录切分（`allowedPaths` + 按需 worktree）→ 统一集成验证；
+  6. **`quality-loop`（持续收敛修债）**：状态持久化循环 `诊断 → 修复 → qualityGates` 直到全绿才退出，支持中断续跑与上限止损；
+  7. **`research`（深度调研简报）**：多视角并行只读探查 → 输出 `< 4 KiB` 带实证简报（可直存 `.braid/brief.md` 喂给下一步 `dev`）；
+  8. **`hotfix`（极速热修）**：最小定位修改 → 定向单测验证 → 单轮只读防扩散核查。
+- **预演与自然语言建流**：新增 `braid flow <name> --dry-run`（零 Token 输出拓扑、命中模型与门禁清单），以及 `braid flow generate` / `braid flow improve`（用自然语言生成或迭代 `.braid/flows/<name>/flow.mjs`）。
+
+---
+
+## 4. `v1.5`：难度感知智能选模与自适应自动编排系统
+
+> 在 `v1.4` 稳固的预设流与门禁之上接上透明、可控、保护 Prompt Cache 的“智能路由大脑”。
+
+### Wave 1 · 统一驱动能力表与难度感知路由器（`src/router.mjs`）
+
+- **统一驱动能力声明表（Adapter Capabilities）**：将 5 驱动能力差异（`supportsResume` / `supportsFork` / `supportsEffort` / `supportsThinking` / `contextWindow`）收拢为显式元信息，清理零散硬编码特例，并新增显式 **`braid fork`** 派发模式（从任意历史轮次分叉新探索分支）。
+- **三级难度能力矩阵（`L1 Quick / L2 Standard / L3 Deep`）**：
+  - **`L1 · Quick`**（检索/快答/单点小改）：低延迟高性价比模型 + `low` effort（如 `dsh/flash`、`grok/fast`、`agy/hydrogen(low)`、`claude/haiku`）；
+  - **`L2 · Standard`**（常规功能/单模块重构/单测/常规修 Bug）：主力均衡模型 + `medium/high` effort（如 `codex/sol(medium)`、`claude/sonnet(high)`、`agy/neon(medium)`）；
+  - **`L3 · Deep`**（跨模块架构/疑难排障/安全与深度评审）：旗舰强推理模型 + `high/xhigh` effort（如 `agy/neon(xhigh)`、`codex/astra(xhigh)`、`codex/sol(xhigh)`、`claude/opus(high)`）。
+- **双模式低延迟路由 + Prompt Cache 边界保护 + 健康断路器**：
+  - **0ms 启发式初筛 + 模糊边界可选轻量 LLM 分诊**（1–2s 输出结构化 `{ tier, taskKind, harness, model, effort, suggestedFlow, reason }`）；
+  - **卡在阶段边界切模型**：绝不在同一个多轮 `continue` 会话中途盲目换模型击穿 Prompt Cache；
+  - **本机目录约束 + 短期健康度断路器 + `excludeModels`**：严格只在已安装启用的 `model-catalog` 内选型，支持全局拉黑不稳定/过贵模型，短窗口连续超时/429/认证失败时自动降级备选 Harness 并在 UI 模型选择器标态；
+  - **全白盒可调试**：新增 `braid doctor --models` 一键透视各难度与任务类别命中的模型及 Fallback 链；每次自动选模都在卡片与回执展示选模理由并支持一键手动覆盖。
+
+### Wave 2 · 自适应自动编排（`braid auto`）与动态选模原语
+
+- **自适应编排入口（`braid auto` / `/braid-auto` / MCP `braid_auto`）**：
+  - 按分诊难度与意图自动选择最合适流形态，对简单任务零编排税：
+    - **L1 轻量任务**：直派单 Agent，零额外轮次；
+    - **L2 常规任务**：自动走 `hotfix` / `dev --quality quick|standard`；
+    - **L3 复杂/多模块任务**：旗舰模型先做 **Plan / 契约冻结**（可配审批门禁）→ 冲突感知并行 `orchestrate()`（有文件重叠自动 worktree，无重叠共享加速）→ 跨模型家族 `refine(review + simplify)` → `qualityGates` 验收交付；
+    - **方案选型/技术调研/纯审计**：自动路由到 `debate` / `research` / `review`。
+- **动态选模原语与安全自动升档**：
+  - 在 `braid/flow` 中提供 `agent('auto', { role, tier, crossFamilyFrom? })` 与 `route(prompt, opts)`，彻底让 8 套预设流与自定义流摆脱写死过期模型名；
+  - **失败自动升档（Escalation on Failure）**：在 `refine` 首轮或门禁失败时，严格结合 `v1.3` 确定性失败分层（对只读任务或明确可安全修复状态），自动升档至更强模型/Effort 并优先切入 `debug → fix` 闭环，避免在弱模型上死磕。
+
+---
+
+## 5. 穿插清理的运维与质量项（随版本顺手收口）
+
+1. **打通 npmjs 自动发包**：配置 `NPM_TOKEN`（或 npm OIDC Trusted Publishing）并验证一次 `workflow_dispatch` 正式发布，让 `npm install -g @ricardozengg/braid` 开箱即用。
+2. **升级 GitHub Actions 运行时**：同步升级 `actions/checkout`、`actions/setup-node` 主版本消除 Node 20 弃用告警，并将测试矩阵收敛到活跃 LTS（Node 22 / 24）。
+3. **设置页多宿主一键同步与诊断懒加载**：在设置页提供一键检测并同步 5 端宿主机插件/技能（可视化触发 `braid install` 预览与执行），同时将 `doctor` 与模型目录探测改为异步懒加载，消除进入设置页卡顿。
+
+---
+
+## 6. 降级移出主线的低优先项（Backlog · 仅强场景时重启）
+
+以下旧规划项经重评移出主线，不占用 `v1.2 – v1.5` 研发预算：
+
+- 独立用量账本与派发前美元预算硬暂停（原生 CLI 订阅制/计费口径不一，精准成本覆盖率偏低）；
+- 跨项目全局 Needs You 收件箱（优先把当前工作区会话与状态监控做深）；
+- Worktree 自动合并 / 复杂合并指引（继续交由宿主 IDE 与 Git 原生流程）；
+- 自定义 `.braid/redact.json` 脱敏规则（内置脱敏已满足通用场景）；
+- 横向接入更多原生 CLI（`opencode` / `pi` 等，先将现有 5 端稳定性、速度与编排做透）；
+- 无中心 SSH/Tailscale 跨机委派与 GitHub PR 评论自动联动（远期需求驱动实验）。
+
+---
+
+## 7. 长期坚持的架构护栏（Non-Goals）
+
+无论迭代到哪个版本，Braid 始终坚持以下底线，避免演变为臃肿的重型平台：
+
+1. **绝不引入运行时依赖**：保持纯 ESM（`Node >= 20.6`）与零 `dependencies`，不引入本地数据库守护进程、系统托盘常驻服务、侵入式 CLI Hook 注入或重型前端构建链（压缩/词法解析/语法高亮/Keyed DOM Patcher 均保持轻量原生实现）。
+2. **绝不做 API 反代或凭据托管**：始终调用本机已认证的官方原生 CLI，完整保留各家 `Model × Harness` 原生工具链能力。
+3. **坚持渐进式披露与诚实白盒**：主会话上下文保持克制，`observe` 始终维持 `<= 8 KiB`，完整日志与轨迹始终存放在仓库外的 `~/.braid/trajectories/`；路由与编排决策始终白盒透明、可解释、可覆盖。
+4. **坚持硬工程门禁与前后端统一反膨胀纪律**：所有 `.mjs` 模块保持 `<= 600` 有效行、函数 `<= 120` 行、圈复杂度 `<= 20`、零循环依赖；前端坚持 `lineRatchet` / `colorGuard` / `i18nParity` 护栏，每次 UI 变更后执行 `npm run sync:ui` 保持 AGY/DSH 双端一致与三平台全离线 CI 通过。

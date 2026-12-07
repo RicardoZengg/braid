@@ -1,0 +1,325 @@
+/* Diff viewer */
+.braid-ins-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.braid-diff-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--braid-secondary);
+}
+
+.braid-diff-add-badge {
+  color: var(--braid-green-ink);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.braid-diff-del-badge {
+  color: var(--braid-red-ink);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.braid-diff-file {
+  background: var(--braid-surface);
+  border: 1px solid var(--braid-border);
+  border-radius: 11px;
+  overflow: hidden;
+}
+
+.braid-diff-file-hdr {
+  width: 100%;
+  border: none;
+  background: var(--braid-surface-subtle);
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.braid-diff-path {
+  flex: 1;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.braid-diff-stat {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.braid-diff-code {
+  overflow-x: auto;
+  font-family: var(--braid-font-code);
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 6px 0;
+}
+
+.braid-diff-line {
+  padding: 0 12px;
+  white-space: pre;
+}
+
+.braid-diff-line.is-add {
+  background: var(--braid-green-tint);
+  color: var(--braid-green-ink);
+}
+
+.braid-diff-line.is-del {
+  background: var(--braid-red-tint);
+  color: var(--braid-red-ink);
+}
+
+.braid-diff-line.is-hunk {
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+}
+
+/* Trace timeline + burst grouping */
+.braid-ins-trace {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.braid-trace-row,
+.braid-trace-burst {
+  background: var(--braid-surface);
+  border: 1px solid var(--braid-border);
+  border-radius: 10px;
+}
+
+.braid-trace-row {
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.braid-trace-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--braid-surface-subtle);
+  color: var(--braid-secondary);
+  text-transform: uppercase;
+  flex: none;
+}
+
+.braid-trace-tag.is-edit {
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+}
+
+.braid-trace-tag.is-warn {
+  background: var(--braid-red-tint);
+  color: var(--braid-red-ink);
+}
+
+.braid-trace-burst-hdr {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.braid-trace-burst-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+}
+
+.braid-trace-burst-list {
+  border-top: 1px solid var(--braid-divider);
+  padding: 8px 12px 10px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.braid-trace-sub-row {
+  font-size: 12px;
+  color: var(--braid-secondary);
+}
+
+.braid-ins-log-details {
+  margin-top: 8px;
+}
+
+.braid-ins-log-summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--braid-secondary);
+  margin-bottom: 6px;
+}
+
+/* Flow Stage Waterfall */
+.braid-wf {
+  background: var(--braid-surface);
+  border: 1px solid var(--braid-border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.braid-wf-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--braid-divider);
+}
+
+.braid-wf-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 210px) minmax(110px, 1fr) 56px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+
+.braid-wf-row.is-clickable {
+  cursor: pointer;
+}
+
+.braid-wf-row.is-clickable:hover {
+  background: var(--braid-surface-hover);
+}
+
+.braid-wf-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.braid-wf-stage {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.braid-wf-track {
+  position: relative;
+  height: 11px;
+  border-radius: 999px;
+  background: var(--braid-surface-subtle);
+  overflow: hidden;
+}
+
+.braid-wf-bar {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  border-radius: 999px;
+  background: var(--braid-green);
+}
+
+.braid-wf-bar.is-run {
+  background: var(--braid-accent);
+}
+
+.braid-wf-bar.is-err {
+  background: var(--braid-red);
+}
+
+.braid-wf-dur {
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--braid-muted);
+}
+
+/* Calm recovery card: neutral surface with subtle semantic left accent */
+.braid-rec-banner {
+  background: var(--braid-surface-subtle);
+  border: 1px solid var(--braid-border);
+  border-left: 3px solid var(--braid-amber);
+  border-radius: 12px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.braid-rec-banner.is-error {
+  border-left-color: var(--braid-red);
+}
+
+.braid-rec-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.braid-rec-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.braid-rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--braid-amber);
+}
+
+.braid-rec-banner.is-error .braid-rec-dot {
+  background: var(--braid-red);
+}
+
+.braid-rec-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--braid-ink);
+  line-height: 1.4;
+}
+
+.braid-rec-msg {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--braid-secondary);
+}
+
+.braid-rec-actions,
+.braid-rec-alts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.braid-rec-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--braid-border);
+}

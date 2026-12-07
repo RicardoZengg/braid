@@ -6,6 +6,25 @@ export const FOOTER_WARNING_HEADER = '[braid warning]';
 export const FOOTER_DELTA_HEADER = '[braid workspace delta]';
 const FOOTER_VERIFICATION_PREFIX = '[braid verification:';
 const FOOTER_FLOW_PROFILE_PREFIX = '[braid flow profile:';
+const RESPONSE_LANGUAGE_NOTES = {
+  zh:
+    '- Response language: Write progress updates and your final report in Simplified Chinese ' +
+    '(keep code, file paths, commands, identifiers, and the opening `Status: ...` line verbatim).',
+  en:
+    '- Response language: Write progress updates and your final report in English ' +
+    '(keep code, file paths, commands, identifiers, and the opening `Status: ...` line verbatim).',
+};
+
+/** `ui.responseLanguage` → 'zh' | 'en' | null (null = leave the envelope untouched). */
+export function resolveEnvelopeResponseLanguage(config) {
+  const ui = (config && config.ui) || {};
+  const pref = String(ui.responseLanguage || 'auto').toLowerCase();
+  if (pref === 'off') return null;
+  if (pref === 'zh' || pref === 'en') return pref;
+  // 'auto' (and unknown values) follow an explicitly chosen UI language only.
+  const lang = String(ui.lang || '').toLowerCase();
+  return lang === 'zh' || lang === 'en' ? lang : null;
+}
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 const buildFooterRe = (headers) =>
   new RegExp(
@@ -127,14 +146,22 @@ export function buildPromptEnvelope({
   preExistingPorcelain,
   isContinuation = false,
   raw = false,
+  responseLanguage = null,
 }) {
   if (raw) return { header: '', separator: '' };
+  const language = responseLanguage === 'zh' || responseLanguage === 'en' ? responseLanguage : null;
   if (isContinuation) {
     const modeNote = readonly
       ? '[braid follow-up | mode: readonly — do not create, edit, or delete files]'
       : '[braid follow-up | mode: writable — ' +
         'never run git commit/push/reset/checkout unless explicitly asked]';
-    return { header: modeNote, separator: '\n\n' };
+    const languageNote =
+      language === 'zh'
+        ? '\n\nreply in Simplified Chinese.'
+        : language === 'en'
+          ? '\n\nreply in English.'
+          : '';
+    return { header: modeNote + languageNote, separator: '\n\n' };
   }
 
   const lines = [
@@ -150,6 +177,7 @@ export function buildPromptEnvelope({
     '- Begin your final response with `Status: DONE`, `Status: DONE_WITH_CONCERNS`, ' +
       'or `Status: BLOCKED` followed by a concise, concrete report.',
   ];
+  if (language) lines.push(RESPONSE_LANGUAGE_NOTES[language]);
   const dirtyBlock = !readonly ? formatDirtyContext(preExistingPorcelain) : '';
   if (dirtyBlock) lines.push(`- ${dirtyBlock}`);
   return { header: lines.join('\n'), separator: '\n\n[Task]\n' };

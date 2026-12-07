@@ -299,6 +299,12 @@ function copyMarketplaceMcpFiles({ packageRoot, marketPluginRoot, braidBin, useL
   const pkgMcpDir = path.join(packageRoot, 'src', 'mcp');
   const fallbackMcpDir = path.join(PACKAGE_ROOT, 'src', 'mcp');
   const names = new Set([
+    // Runtime modules the copied MCP server imports; must ship even if the sweep changes.
+    'braid-mcp.mjs',
+    'tools.mjs',
+    'flow-tool.mjs',
+    'exec.mjs',
+    'in-process.mjs',
     ...(fs.existsSync(fallbackMcpDir)
       ? fs.readdirSync(fallbackMcpDir).filter((f) => f.endsWith('.mjs'))
       : []),

@@ -22,7 +22,9 @@ const UI_PREF_KEYS = new Set([
   'notifyOnFinish',
   'soundOnFinish',
   'hideCostWarnings',
+  'responseLanguage',
 ]);
+const RESPONSE_LANGUAGES = new Set(['auto', 'zh', 'en', 'off']);
 const DURATION_RE = /^\d+(?:\.\d+)?\s*(?:ms|s|m|h)?$/iu;
 
 export function braidHomeDir() {
@@ -512,6 +514,12 @@ export function patchGlobalConfig(patch) {
       }
     });
     applyFlatGroupPatch(next, 'ui', patch, UI_PREF_KEYS, (k, v) => {
+      if (k === 'responseLanguage') {
+        if (!RESPONSE_LANGUAGES.has(v)) {
+          throw new Error(`invalid ui.responseLanguage "${v}" (expected auto|zh|en|off)`);
+        }
+        return;
+      }
       if (typeof v !== 'string' && typeof v !== 'boolean') {
         throw new Error(`invalid ui.${k} value`);
       }

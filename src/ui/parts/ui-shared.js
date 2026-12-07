@@ -1,0 +1,395 @@
+/* Shared board/workbench helpers: prefs, formatting, DOM utilities and thread filters. */
+function readSavedLang() {
+  try {
+    const saved = localStorage.getItem(LANG_STORAGE_KEY);
+    if (saved === 'zh' || saved === 'en') return saved;
+  } catch {
+    /* ignore */
+  }
+  if (typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '')) return 'zh';
+  return 'en';
+}
+
+// UI prefs (config.ui) load on first Settings open, never during the sidebar's first paint.
+function loadUiPrefsOnce(state, adapter, onApplied) {
+  if (state.uiPrefsRequested || !adapter || typeof adapter.getSettings !== 'function') return;
+  state.uiPrefsRequested = true;
+  void adapter
+    .getSettings({ includeTargets: false })
+    .then((res) => {
+      if (state.destroyed || !res || !res.ok || !res.config || !res.config.ui) return;
+      state.uiPrefs = Object.assign({}, state.uiPrefs, res.config.ui);
+      if (typeof onApplied === 'function') onApplied(res.config.ui);
+    })
+    .catch(() => {});
+}
+
+function formatClockDuration(ms) {
+  const s = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+function formatTimeTag(isoStr, t) {
+  if (!isoStr) return '';
+  const ms = Date.parse(isoStr);
+  if (!Number.isFinite(ms)) return '';
+  const now = new Date();
+  const d = new Date(ms);
+  const diffSec = Math.floor((now.getTime() - ms) / 1000);
+  if (diffSec >= 0 && diffSec < 60) return t.justNow;
+  if (diffSec >= 60 && diffSec < 3600) return t.minsAgo(Math.floor(diffSec / 60));
+  const pad = (n) => String(n).padStart(2, '0');
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return t.todayAt(hm);
+  const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const isYest =
+    d.getFullYear() === yest.getFullYear() &&
+    d.getMonth() === yest.getMonth() &&
+    d.getDate() === yest.getDate();
+  if (isYest) return t.yesterdayAt(hm);
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+  }
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function shortModelLabel(model, effort) {
+  const base = String(model || '').trim();
+  if (!base) return effort ? `default · ${effort}` : 'default';
+  const compact = base
+    .replace(/^gemini-/, '')
+    .replace(/^deepseek-/, '')
+    .replace(/^claude-/, '')
+    .replace(/^gpt-/, '')
+    .replace(/^grok-/, '');
+  if (effort && !compact.endsWith(`-${effort}`)) return `${compact} · ${effort}`;
+  return compact;
+}
+
+function focusSafe(node) {
+  if (node && typeof node.focus === 'function') node.focus();
+}
+
+// Shell-safe inside a double-quoted argument: escape \ " $ ` and fold newlines.
+function shellQuotePrompt(value) {
+  return String(value == null ? '' : value)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\$/g, '\\$')
+    .replace(/`/g, '\\`')
+    .replace(/\s*\r?\n\s*/g, ' ');
+}
+
+// Re-rendering mid-composition destroys the input and kills the IME candidate window.
+function bindImeInput(node, handler) {
+  let composing = false;
+  node.addEventListener('compositionstart', () => {
+    composing = true;
+  });
+  node.addEventListener('compositionend', (ev) => {
+    composing = false;
+    handler(ev);
+  });
+  node.addEventListener('input', (ev) => {
+    if (!composing) handler(ev);
+  });
+}
+
+// A hidden container (`display:none`) still polls and holds an SSE stream unless it is watched.
+function createVisibilityMonitor(container, onChange) {
+  let visible = true;
+  let intersecting = true;
+  const read = () => {
+    if (!intersecting) return false;
+    if (typeof document !== 'undefined' && document.hidden === true) return false;
+    if (!container) return true;
+    if ('isConnected' in container && !container.isConnected) return false;
+    if (typeof container.getClientRects === 'function' && container.getClientRects().length === 0) {
+      return false;
+    }
+    return true;
+  };
+  // Start from the real state: a board mounted into a hidden tab must not fetch,
+  // and the first visibilitychange must still fire onChange.
+  visible = read();
+  const apply = () => {
+    const next = read();
+    if (next === visible) return;
+    visible = next;
+    if (typeof onChange === 'function') onChange(next);
+  };
+  const onDoc = () => apply();
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onDoc);
+  }
+  let observer = null;
+  if (typeof IntersectionObserver === 'function' && container) {
+    observer = new IntersectionObserver(
+      (entries) => {
+        // A scrolled-away / `content-visibility` container reports no intersection at all.
+        const last = entries[entries.length - 1];
+        if (last) intersecting = last.isIntersecting !== false;
+        apply();
+      },
+      { threshold: 0 }
+    );
+    observer.observe(container);
+  }
+  return {
+    isVisible: read,
+    apply,
+    destroy() {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onDoc);
+      }
+      if (observer) {
+        try {
+          observer.disconnect();
+        } catch {}
+      }
+    },
+  };
+}
+
+function setStyleProp(node, prop, val) {
+  if (!node || !node.style) return;
+  if (typeof node.style.setProperty === 'function') node.style.setProperty(prop, val);
+  else node.style[prop] = val;
+}
+
+function effortFillRatio(idx, count, isInherit) {
+  if (isInherit || count <= 0) return 0;
+  if (count === 1) return 1;
+  const clamped = Math.min(Math.max(0, idx), count - 1);
+  return Number((clamped / (count - 1)).toFixed(4));
+}
+
+function formatEffortLabel(effort) {
+  const raw = String(effort || '').trim();
+  if (!raw) return '';
+  if (raw.toLowerCase() === 'xhigh') return 'Extra High';
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+function formatPickerModelLabel(model) {
+  const id = String((model && model.id) || '').trim();
+  const label = String((model && model.label) || '').trim();
+  if (label && label !== id) return label;
+  if (id.includes('/')) {
+    const parts = id.split('/').filter(Boolean);
+    if (parts.length > 1) return parts[parts.length - 1];
+  }
+  return id;
+}
+
+function formatWorkspaceLabel(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'Active workspace';
+  const sep = s.includes('\\') && !s.includes('/') ? '\\' : '/';
+  const parts = s
+    .replace(/[/\\]+$/u, '')
+    .split(/[/\\]/u)
+    .filter(Boolean);
+  if (parts.length <= 2) return s;
+  return `…${sep}${parts.slice(-2).join(sep)}`;
+}
+
+function formatShortFilePath(rawPath, workspace) {
+  const norm = String(rawPath || '').replaceAll('\\', '/');
+  if (!norm) return '';
+  const ws = String(workspace || '')
+    .replaceAll('\\', '/')
+    .replace(/\/+$/u, '');
+  if (ws && norm.toLowerCase().startsWith(`${ws.toLowerCase()}/`)) {
+    return norm.slice(ws.length + 1);
+  }
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.length <= 3) return parts.join('/');
+  return parts.slice(-3).join('/');
+}
+
+function formatActivityItem(act) {
+  if (!act) return '';
+  if (typeof act === 'string') return act.trim();
+  const tool = String(act.tool || act.kind || act.label || 'step').trim();
+  let detail = '';
+  const rawPreview = act.input_preview || act.detail || '';
+  if (typeof rawPreview === 'string' && rawPreview.trim()) {
+    const trimmed = rawPreview.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const candidate =
+          parsed.Path ||
+          parsed.path ||
+          parsed.file_path ||
+          parsed.filePath ||
+          parsed.target_file ||
+          parsed.CommandLine ||
+          parsed.command ||
+          parsed.query ||
+          '';
+        if (typeof candidate === 'string' && candidate.trim()) {
+          const parts = candidate.trim().split(/[/\\]/);
+          detail = parts[parts.length - 1] || candidate.trim();
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!detail) detail = trimmed.slice(0, 42);
+  }
+  return detail ? `${tool}: ${detail.slice(0, 42)}` : tool;
+}
+
+function collapseActivities(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const act of list) {
+    const label = formatActivityItem(act);
+    if (!label) continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.label === label) prev.count += 1;
+    else out.push({ label, count: 1 });
+  }
+  return out.reverse();
+}
+
+function isLongBlock(text, maxLines, maxChars) {
+  if (!text) return false;
+  return text.split(/\r?\n/u).length > maxLines || text.length > maxChars;
+}
+
+const HOST_DISPLAY_NAMES = {
+  dsh: 'DSH',
+  agy: 'Antigravity',
+  codex: 'Codex',
+  claude: 'Claude',
+  grok: 'Grok',
+};
+
+function formatDelegatorLabel(job, tr) {
+  const hostId = String((job && job.caller_host) || '').toLowerCase();
+  const hostName = HOST_DISPLAY_NAMES[hostId] || (job && job.caller_host) || '';
+  if (hostName && job && job.caller_match) {
+    return tr.delegatorFrom(`${hostName} · ${tr.thisSession}`);
+  }
+  if (hostName) return tr.delegatorFrom(hostName);
+  if (job && job.caller_match) return tr.delegatorFrom(tr.thisSession);
+  return tr.delegatorDefault;
+}
+
+function defaultEnabledAgents() {
+  const map = {};
+  for (const id of AGENT_IDS) map[id] = true;
+  return map;
+}
+
+function collapseThreadedJobs(jobs, groupThreads, expandedThreadRoots) {
+  if (!groupThreads || !Array.isArray(jobs) || jobs.length < 2) return jobs;
+  const byId = new Map(jobs.map((j) => [j.id, j]));
+  const superseded = new Set();
+  for (const job of jobs) {
+    const parentId = job.continued_from || job.restarted_from || null;
+    if (parentId && byId.has(parentId)) superseded.add(parentId);
+  }
+  if (superseded.size === 0) return jobs;
+  const rootOf = (job) => {
+    let cur = job;
+    const seen = new Set();
+    while (cur && (cur.continued_from || cur.restarted_from)) {
+      const pId = cur.continued_from || cur.restarted_from;
+      if (!byId.has(pId) || seen.has(pId)) break;
+      seen.add(pId);
+      cur = byId.get(pId);
+    }
+    return cur ? cur.id : job.id;
+  };
+  return jobs.filter((job) => {
+    if (!superseded.has(job.id)) return true;
+    return Boolean(expandedThreadRoots && expandedThreadRoots.has(rootOf(job)));
+  });
+}
+
+// One status → tone mapping for the board rows, the workbench dots and the inspector pills.
+function statusTone(status, fallback = 'is-done') {
+  const key = String(status || '').toLowerCase();
+  if (key === 'running' || key === 'queued') return 'is-running';
+  if (key === 'attention') return 'is-attention';
+  if (key === 'error' || key === 'crashed') return 'is-error';
+  if (key === 'canceled' || key === 'cancelled') return 'is-canceled';
+  return key === 'done' ? 'is-done' : fallback;
+}
+
+function formatJobModelTag(job) {
+  const targetId = (job && job.target) || 'agy';
+  if (targetId === 'flow') return String((job && job.model) || '').trim() || 'flow';
+  return shortModelLabel(job && job.model, job && job.effort);
+}
+
+// The agents a failed job can be retried or handed off to, minus its own target.
+function enabledAgentAlternatives(targetId, enabledAgents) {
+  const enabled = enabledAgents || {};
+  return ['agy', 'codex', 'claude', 'dsh', 'grok'].filter(
+    (id) => id !== targetId && enabled[id] !== false
+  );
+}
+
+function isNeedsYouThread(thread) {
+  if (!thread || thread.archived) return false;
+  const s = String(thread.status || '');
+  return Boolean(
+    thread.waiting_approval ||
+    thread.needs_attention ||
+    s === 'error' ||
+    s === 'crashed' ||
+    s === 'attention'
+  );
+}
+
+function isRunningThread(thread) {
+  if (!thread || thread.archived || isNeedsYouThread(thread)) return false;
+  const s = String(thread.status || '');
+  return s === 'running' || s === 'queued';
+}
+
+function isCompletedThread(thread) {
+  if (!thread || thread.archived || isNeedsYouThread(thread)) return false;
+  return !isRunningThread(thread);
+}
+
+function threadMatchesFilter(thread, filter, query, sessionTitle) {
+  const status = String(thread.status || '');
+  if (
+    filter === 'running' &&
+    status !== 'running' &&
+    status !== 'queued' &&
+    !thread.waiting_approval
+  ) {
+    return false;
+  }
+  if (
+    filter === 'attention' &&
+    !thread.needs_attention &&
+    status !== 'error' &&
+    status !== 'crashed' &&
+    status !== 'attention'
+  ) {
+    return false;
+  }
+  if (filter === 'done' && status !== 'done' && status !== 'canceled') return false;
+  const q = String(query || '')
+    .trim()
+    .toLowerCase();
+  if (!q) return true;
+  const hay =
+    `${thread.head_job_id} ${thread.target} ${thread.model || ''} ${thread.prompt_preview || ''} ${sessionTitle || ''}`.toLowerCase();
+  return hay.includes(q);
+}

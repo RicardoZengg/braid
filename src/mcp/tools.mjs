@@ -1,50 +1,44 @@
 import { formatTextOutcome, runCliAsync, validateToolCwd } from './exec.mjs';
 import { FLOW_MCP_TOOL, runFlowMcpTool } from './flow-tool.mjs';
+import { runInProcess } from './in-process.mjs';
 
 // Standalone copy (installer.mjs copies src/mcp/ verbatim into Codex plugins); revisit if bundled.
 const TARGET_ENUM = ['agy', 'codex', 'claude', 'dsh', 'grok'];
 const EFFORT_ENUM = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const CWD_PROP = {
   type: 'string',
-  description: 'Absolute path to the workspace/repository directory.',
+  description: 'Absolute workspace path.',
 };
+// Enumerated once (braid_send); the other tools point here to keep the schema small.
 const MODEL_PARAM_DESC =
-  'Optional model shortcut (pass verbatim, e.g. sol/terra/astra/luna, ' +
-  'neon/carbon/hydrogen/opus/sonnet, haiku/fable, flash/pro/v4.1-flash/v4-pro, build/fast), ' +
-  'explicit full model ID, or <provider>/<model>. Omit when unspecified to use braid ' +
-  'effective defaults; never guess version numbers or append effort suffixes.';
-const EFFORT_PARAM_DESC =
-  'Optional reasoning effort override. Pass separately instead of appending ' +
-  'effort suffixes (such as -medium) to model.';
+  'Model shortcut (verbatim, e.g. sol/terra/astra/luna, neon/carbon/hydrogen/opus/sonnet, ' +
+  'haiku/fable, flash/pro/v4.1-flash/v4-pro, build/fast), full model ID, or <provider>/<model>. ' +
+  'Omit for braid defaults; never guess version numbers or append effort suffixes.';
+const MODEL_REF_DESC = 'Model shortcut or full ID; see `braid_send`.';
+const EFFORT_PARAM_DESC = 'Effort override; never append suffixes to model.';
 
 export const TOOLS = [
   {
     name: 'braid_send',
     description:
-      'Launch an asynchronous background delegation job to an external headless harness ' +
-      '(`agy`, `codex`, `claude`, `dsh`, or `grok`). Returns immediately with `job_id`; ' +
-      'call `braid_wait` next to collect its output.',
+      'Launch a detached background job on an external harness; collect output with `braid_wait`.',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: CWD_PROP,
         to: { type: 'string', enum: TARGET_ENUM, description: 'Target harness ID.' },
-        prompt: { type: 'string', description: 'Task instructions to send to the target harness.' },
+        prompt: { type: 'string', description: 'Task instructions for the harness.' },
         readonly: {
           type: 'boolean',
-          description:
-            'Set true for read-only inspection/review/research; ' +
-            'false (default) allows workspace edits.',
+          description: 'true = read-only; false allows edits.',
         },
         restricted: {
           type: 'boolean',
-          description:
-            'Set true to opt into OS sandboxing; ' +
-            'false/omitted uses braid config default ("unrestricted").',
+          description: 'true = OS sandboxing; default from config.',
         },
         raw: {
           type: 'boolean',
-          description: 'Set true to skip the braid protocol envelope and send raw prompt text.',
+          description: 'true = raw prompt, no envelope.',
         },
         model: { type: 'string', description: MODEL_PARAM_DESC },
         effort: {
@@ -52,22 +46,18 @@ export const TOOLS = [
           enum: EFFORT_ENUM,
           description: EFFORT_PARAM_DESC,
         },
-        timeout: { type: 'string', description: 'Optional worker hard limit (e.g. "60m", "30m").' },
+        timeout: { type: 'string', description: 'Worker hard limit (e.g. "60m").' },
         worktree: {
           type: 'string',
-          description:
-            'Optional isolated git worktree name (or "auto") created out-of-tree under ' +
-            '~/.braid/worktrees/ so parallel edits never collide.',
+          description: 'Worktree name or "auto".',
         },
         mirror_env: {
           type: 'boolean',
-          description: 'When `worktree` is set, mirror root `.env*` files into the new worktree.',
+          description: 'Mirror root `.env*` files.',
         },
         verify: {
           type: 'string',
-          description:
-            'Optional shell command run after worker completion to capture verifiable ' +
-            'pass/fail evidence and workspace staleness fingerprint.',
+          description: 'Post-run pass/fail command.',
         },
       },
       required: ['cwd', 'to', 'prompt'],
@@ -76,29 +66,25 @@ export const TOOLS = [
   {
     name: 'braid_wait',
     description:
-      'Block quietly until one (`id`) or multiple (`ids`, pure WaitAll / allSettled barrier) ' +
-      'detached `braid` jobs finish (or `timeout` elapses), then return terminal status and ' +
-      'deliverable outputs. Exit code 2 (`status: "running"`) means still running—call ' +
-      '`braid_wait` again.',
+      'Block until job(s) finish or `timeout` elapses, then return status and output; ' +
+      'exit 2 = running.',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: CWD_PROP,
         id: {
           type: 'string',
-          description: 'Single job ID returned by `braid_send`, `braid_continue`, or `braid_flow`.',
+          description: 'Job ID from `braid_send`.',
         },
         ids: {
           type: 'array',
           items: { type: 'string' },
           minItems: 1,
-          description:
-            'Batch WaitAll: list of job IDs to wait for together (allSettled barrier) when ' +
-            'the next step needs all parallel outputs before proceeding.',
+          description: 'Job IDs to wait for together (allSettled).',
         },
         timeout: {
           type: 'string',
-          description: 'How long this wait call may block before returning status (default "20m").',
+          description: 'Max block time (default "20m").',
         },
       },
       required: ['cwd'],
@@ -106,9 +92,7 @@ export const TOOLS = [
   },
   {
     name: 'braid_observe',
-    description:
-      'Return an immediate bounded (<= 8 KiB) JSON progress snapshot of a job ' +
-      'without consuming or printing the full result body.',
+    description: 'Return a bounded (<= 8 KiB) JSON progress snapshot without the result body.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -120,33 +104,29 @@ export const TOOLS = [
   },
   {
     name: 'braid_continue',
-    description:
-      'Continue a previous job in its native target conversation/thread (`--conversation` in ' +
-      'agy, `exec resume` in codex, `--resume` in claude/grok, `--session-id` in dsh). Pass ' +
-      'either `id` or `last: true`. Returns a new linked `job_id`; collect it with `braid_wait`.',
+    description: 'Continue a previous job in its native thread; pass `id` or `last: true`.',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        id: { type: 'string', description: 'Previous job ID whose session should be resumed.' },
+        id: { type: 'string', description: 'Previous job ID to resume.' },
         last: {
           type: 'boolean',
-          description:
-            'If true, resume the latest finished job in `cwd` (optionally filtered by `to`).',
+          description: 'true = resume the latest finished job.',
         },
         to: {
           type: 'string',
           enum: TARGET_ENUM,
-          description: 'Optional target filter when `last: true`.',
+          description: 'Target filter for `last`.',
         },
-        prompt: { type: 'string', description: 'Delta follow-up prompt for the resumed session.' },
+        prompt: { type: 'string', description: 'Follow-up prompt for the session.' },
         restricted: {
           type: 'boolean',
-          description: 'Optional override to opt into OS sandboxing on the continued turn.',
+          description: 'Sandbox override.',
         },
-        model: { type: 'string', description: MODEL_PARAM_DESC },
+        model: { type: 'string', description: MODEL_REF_DESC },
         effort: { type: 'string', enum: EFFORT_ENUM, description: EFFORT_PARAM_DESC },
-        timeout: { type: 'string', description: 'Optional worker hard limit (e.g. "60m").' },
+        timeout: { type: 'string', description: 'Worker hard limit (e.g. "60m").' },
       },
       required: ['cwd', 'prompt'],
     },
@@ -177,12 +157,17 @@ export const TOOLS = [
   },
   {
     name: 'braid_status',
-    description: 'List recorded `braid` jobs in the repository or inspect one job record.',
+    description:
+      'List recorded jobs or inspect one job record; `verbose: true` returns full detail.',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        id: { type: 'string', description: 'Optional job ID.' },
+        id: { type: 'string', description: 'Job ID; omit to list jobs.' },
+        verbose: {
+          type: 'boolean',
+          description: 'true = full record / extra columns.',
+        },
       },
       required: ['cwd'],
     },
@@ -190,8 +175,7 @@ export const TOOLS = [
   {
     name: 'braid_ask',
     description:
-      'Run a fast, synchronous, read-only foreground Q&A check against ' +
-      '`agy`, `codex`, `claude`, `dsh`, or `grok`.',
+      'Run a fast, synchronous, read-only foreground question against one external harness.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -200,11 +184,11 @@ export const TOOLS = [
         prompt: { type: 'string', description: 'Short question to ask.' },
         restricted: {
           type: 'boolean',
-          description: 'Optional override to opt into OS sandboxing.',
+          description: 'true = OS sandboxing.',
         },
-        model: { type: 'string', description: MODEL_PARAM_DESC },
+        model: { type: 'string', description: MODEL_REF_DESC },
         effort: { type: 'string', enum: EFFORT_ENUM, description: EFFORT_PARAM_DESC },
-        timeout: { type: 'string', description: 'Optional timeout (default "2m").' },
+        timeout: { type: 'string', description: 'Timeout (default "2m").' },
       },
       required: ['cwd', 'to', 'prompt'],
     },
@@ -212,25 +196,40 @@ export const TOOLS = [
   {
     name: 'braid_handoff',
     description:
-      'Hand off a finished/failed/timed-out job to a different target harness ' +
-      '(`agy`, `codex`, `claude`, `dsh`, or `grok`) with an auto-assembled bounded context ' +
-      'packet (goal, diff --stat, prior conclusion/diagnostics) while preserving thread_id.',
+      'Hand off a finished or failed job to another harness with an assembled context packet.',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        id: { type: 'string', description: 'Source job ID to hand off.' },
+        id: { type: 'string', description: 'Source job ID.' },
         to: { type: 'string', enum: TARGET_ENUM, description: 'New target harness ID.' },
         prompt: {
           type: 'string',
-          description: 'Optional handoff instructions for the receiving agent.',
+          description: 'Handoff instructions for the receiver.',
         },
-        readonly: { type: 'boolean', description: 'Override read-only mode for the handoff turn.' },
-        model: { type: 'string', description: MODEL_PARAM_DESC },
+        readonly: { type: 'boolean', description: 'Override read-only mode.' },
+        model: { type: 'string', description: MODEL_REF_DESC },
         effort: { type: 'string', enum: EFFORT_ENUM, description: EFFORT_PARAM_DESC },
-        timeout: { type: 'string', description: 'Optional worker hard limit (e.g. "60m").' },
+        timeout: { type: 'string', description: 'Worker hard limit (e.g. "60m").' },
       },
       required: ['cwd', 'id', 'to'],
+    },
+  },
+  {
+    name: 'braid_models',
+    description: 'List discovered models, defaults, and shortcuts per harness.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: CWD_PROP,
+        target: { type: 'string', description: 'Single harness ID to inspect.' },
+        refresh: { type: 'boolean', description: 'true = re-probe instead of cache.' },
+        fast: {
+          type: 'boolean',
+          description: 'true (default) = cache first.',
+        },
+      },
+      required: ['cwd'],
     },
   },
   FLOW_MCP_TOOL,
@@ -267,6 +266,13 @@ function parseWaitIds(args) {
     if (!ids.length) return { error: 'braid_wait: `ids` must contain at least one job ID' };
   }
   return { ids };
+}
+
+function modelsCliArgs(args) {
+  const cliArgs = ['models', '--json'];
+  if (args.target) cliArgs.push('--to', String(args.target));
+  if (args.refresh) cliArgs.push('--refresh');
+  return cliArgs;
 }
 
 const TOOL_HANDLERS = {
@@ -306,6 +312,8 @@ const TOOL_HANDLERS = {
   },
 
   async braid_observe(braidBin, args, cwd, env) {
+    const fast = await runInProcess(braidBin, 'braid_observe', args, cwd, env);
+    if (fast) return formatTextOutcome(fast, fast.exitCode === 1);
     const cliArgs = args.id ? ['observe', String(args.id)] : ['observe'];
     const res = await runCliAsync(braidBin, cliArgs, { cwd, env });
     return formatTextOutcome(res, res.exitCode === 1);
@@ -341,9 +349,18 @@ const TOOL_HANDLERS = {
   },
 
   async braid_status(braidBin, args, cwd, env) {
+    const fast = await runInProcess(braidBin, 'braid_status', args, cwd, env);
+    if (fast) return formatTextOutcome(fast, fast.exitCode === 1);
     const cliArgs = args.id ? ['status', String(args.id)] : ['status'];
     const res = await runCliAsync(braidBin, cliArgs, { cwd, env });
     return formatTextOutcome(res, res.exitCode === 1);
+  },
+
+  async braid_models(braidBin, args, cwd, env) {
+    const fast = await runInProcess(braidBin, 'braid_models', args, cwd, env);
+    if (fast) return formatTextOutcome(fast, fast.exitCode !== 0);
+    const res = await runCliAsync(braidBin, modelsCliArgs(args), { cwd, env });
+    return formatTextOutcome(res, res.exitCode !== 0);
   },
 
   async braid_ask(braidBin, args, cwd, env) {
@@ -372,6 +389,8 @@ const TOOL_HANDLERS = {
   },
 
   async braid_flow(braidBin, args, cwd, env) {
+    const fast = await runInProcess(braidBin, 'braid_flow', args, cwd, env);
+    if (fast) return formatTextOutcome(fast, fast.exitCode !== 0);
     return runFlowMcpTool(runCliAsync, formatTextOutcome, braidBin, args, cwd, env);
   },
 };

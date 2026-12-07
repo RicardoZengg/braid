@@ -530,7 +530,7 @@ test('workbench inspector renders the live stream for a running job with a timel
     assert.equal(tools.length, 2);
     assert.ok(tools[0].classList.contains('is-done'));
     assert.ok(tools[1].classList.contains('is-running'));
-    assert.match(collectText(tools[0]), /read/);
+    assert.match(collectText(tools[0]), /read|读取/i);
 
     // Real tool-call total (219), not the 5-activity progress.json cap.
     assert.match(text, /219 次工具调用|219 tool calls/);

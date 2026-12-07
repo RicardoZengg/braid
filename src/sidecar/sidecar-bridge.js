@@ -176,10 +176,16 @@
         return fetchJson(`/api/board?${q.toString()}`, { headers: buildHeaders() });
       },
       fetchDetail(jobId, opts) {
+        const p = opts || {};
         const q = new URLSearchParams({ id: jobId });
-        if (opts && opts.trajectoryId) q.set('trajectoryId', opts.trajectoryId);
+        if (p.trajectoryId) q.set('trajectoryId', p.trajectoryId);
         else if (currentWorkspace) q.set('workspace', currentWorkspace);
-        if (opts && opts.full) q.set('full', '1');
+        if (p.full) q.set('full', '1');
+        // Incremental detail: only the events appended since the client's last snapshot.
+        if (p.timelineOnly || Number(p.sinceOffset) > 0) {
+          q.set('sinceOffset', String(Math.max(0, Math.floor(Number(p.sinceOffset) || 0))));
+          q.set('timelineOnly', p.timelineOnly === false ? '0' : '1');
+        }
         return fetchJson(`/api/job?${q.toString()}`, { headers: buildHeaders() });
       },
       fetchDiff(jobId, opts) {

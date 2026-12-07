@@ -1,0 +1,382 @@
+/* Sessions (trajectories) settings tab: workspace groups, job rows and delete/archive flows. */
+function renderSettingsSessionsTab(ctx, tr) {
+  const { st, adapter } = ctx;
+  const render = () => ctx.render();
+
+  const frag = el('div', 'braid-set-section');
+  if (st.trajectoriesLoading && !st.trajectories) {
+    frag.appendChild(el('div', 'braid-ins-muted', tr.setSessionsLoading));
+    return frag;
+  }
+  const trajs = Array.isArray(st.trajectories) ? st.trajectories : [];
+  const totalJobs = trajs.reduce((s, x) => s + (x.total || 0), 0);
+  const totalRunning = trajs.reduce((s, x) => s + (x.running || 0), 0);
+  const totalBytes = trajs.reduce((s, x) => s + (x.bytes || 0), 0);
+
+  const sumBar = el('div', 'braid-set-summary-bar');
+  sumBar.appendChild(
+    el(
+      'span',
+      'braid-set-summary-text',
+      tr.setSessionsSummary(trajs.length, totalJobs, totalRunning, formatByteSize(totalBytes))
+    )
+  );
+  const searchInput = el('input', 'braid-set-search');
+  searchInput.type = 'search';
+  searchInput.value = st.sessionSearch;
+  searchInput.placeholder = tr.wbSearchPlaceholder;
+  bindImeInput(searchInput, (ev) => {
+    st.sessionSearch = (ev && ev.target && ev.target.value) || '';
+    render();
+  });
+  ctx.sessionSearchRef = searchInput;
+  sumBar.appendChild(searchInput);
+  const refSessBtn = el('button', 'braid-mini-btn', `↻ ${tr.setSessionsRefreshBtn}`);
+  refSessBtn.type = 'button';
+  refSessBtn.setAttribute('data-action', 'settings-refresh-sessions');
+  refSessBtn.title = tr.setSessionsRefreshBtn;
+  refSessBtn.disabled = Boolean(st.trajectoriesLoading);
+  refSessBtn.addEventListener('click', () => {
+    void ctx.loadTrajectories({ refreshExpanded: true });
+  });
+  sumBar.appendChild(refSessBtn);
+  frag.appendChild(sumBar);
+
+  if (trajs.length === 0) {
+    frag.appendChild(el('div', 'braid-set-card braid-set-empty', tr.setSessionsEmpty));
+    return frag;
+  }
+
+  const q = st.sessionSearch.trim().toLowerCase();
+  for (const traj of trajs) {
+    const projName = projectShortName(traj.workspace_root || traj.id, tr.setProjShortFallback);
+    const card = el('div', 'braid-set-card braid-set-proj-card');
+    card.setAttribute('data-project-id', traj.id);
+    const expanded = st.expandedProjs.has(traj.id);
+    const hdr = el('div', 'braid-set-proj-hdr');
+    const toggleBtn = el('button', 'braid-set-traj-toggle');
+    toggleBtn.type = 'button';
+    toggleBtn.appendChild(el('span', 'braid-diff-chev', expanded ? '▾' : '▸'));
+    toggleBtn.appendChild(svgNode(FOLDER_GLYPH_SVG));
+    toggleBtn.appendChild(el('span', 'braid-set-proj-name', projName));
+    if (traj.is_active) {
+      toggleBtn.appendChild(el('span', 'braid-set-pill is-ok', tr.setSessionsActiveBadge));
+    }
+    if (traj.workspace_exists === false) {
+      toggleBtn.appendChild(el('span', 'braid-set-pill is-warn', tr.setWsMissingBadge));
+    } else if (!traj.workspace_root) {
+      toggleBtn.appendChild(el('span', 'braid-set-pill is-neutral', tr.setWsUnknownPathBadge));
+    }
+    toggleBtn.appendChild(
+      el(
+        'span',
+        'braid-set-proj-path braid-mono',
+        formatWorkspaceLabel(traj.workspace_root || traj.id)
+      )
+    );
+    toggleBtn.appendChild(
+      el(
+        'span',
+        'braid-ins-muted braid-set-proj-meta',
+        `${tr.setProjItemCount(traj.total || 0)} · ${formatByteSize(traj.bytes)}`
+      )
+    );
+    toggleBtn.addEventListener('click', () => {
+      if (st.expandedProjs.has(traj.id)) st.expandedProjs.delete(traj.id);
+      else {
+        st.expandedProjs.add(traj.id);
+        if (!st.trajJobs.has(traj.id)) void ctx.loadTrajectoryJobs(traj.id);
+      }
+      render();
+    });
+    hdr.appendChild(toggleBtn);
+
+    const trajJobs = st.trajJobs.get(traj.id) || [];
+    const selSet = st.selectedJobs.get(traj.id) || new Set();
+    const canSupportWsDel = Boolean(adapter && typeof adapter.deleteTrajectory === 'function');
+    const bulkWrap = el('div', 'braid-set-traj-actions');
+    if (expanded && trajJobs.length > 0) {
+      const canArchive = Boolean(adapter && typeof adapter.archiveJobs === 'function');
+      const unarchivedDoneIds = trajJobs
+        .filter((j) => !j.archived_at && (j.status === 'done' || j.status === 'canceled'))
+        .map((j) => j.id);
+      if (canArchive && unarchivedDoneIds.length > 0) {
+        const archDoneBtn = el('button', 'braid-mini-btn', tr.setSessionsArchiveDone);
+        archDoneBtn.type = 'button';
+        archDoneBtn.setAttribute('data-action', 'settings-archive-done');
+        archDoneBtn.addEventListener(
+          'click',
+          () => void ctx.archiveTrajJobs(traj.id, unarchivedDoneIds, true)
+        );
+        bulkWrap.appendChild(archDoneBtn);
+      }
+      const finishedIds = trajJobs
+        .filter((j) => j.status === 'done' || j.status === 'canceled')
+        .map((j) => j.id);
+      if (finishedIds.length > 0) {
+        const cleanBtn = el('button', 'braid-mini-btn', tr.setSessionsCleanDone);
+        cleanBtn.type = 'button';
+        cleanBtn.addEventListener(
+          'click',
+          () => void ctx.deleteTrajJobs(traj.id, finishedIds, false)
+        );
+        bulkWrap.appendChild(cleanBtn);
+      }
+      if (selSet.size > 0) {
+        if (canArchive) {
+          const archSelBtn = el(
+            'button',
+            'braid-mini-btn',
+            tr.setSessionsBatchArchive(selSet.size)
+          );
+          archSelBtn.type = 'button';
+          archSelBtn.setAttribute('data-action', 'settings-batch-archive');
+          archSelBtn.addEventListener(
+            'click',
+            () => void ctx.archiveTrajJobs(traj.id, [...selSet], true)
+          );
+          bulkWrap.appendChild(archSelBtn);
+        }
+        const delSelBtn = el(
+          'button',
+          'braid-mini-btn is-danger',
+          tr.setSessionsBatchDel(selSet.size)
+        );
+        delSelBtn.type = 'button';
+        delSelBtn.addEventListener(
+          'click',
+          () => void ctx.deleteTrajJobs(traj.id, [...selSet], false)
+        );
+        bulkWrap.appendChild(delSelBtn);
+      }
+    }
+    if (canSupportWsDel) {
+      // `can_delete_with_extras` is the explicit-confirm path (config.json / extra files).
+      const wsCanDelete =
+        traj.can_delete_with_extras !== undefined
+          ? Boolean(traj.can_delete_with_extras)
+          : traj.can_delete !== undefined
+            ? Boolean(traj.can_delete)
+            : !traj.is_active && (traj.total || 0) === 0;
+      const wsKey = `ws:${traj.id}`;
+      const wsConfirm = st.deleteConfirmKey === wsKey;
+      const extrasList = Array.isArray(traj.extra_files) ? traj.extra_files : [];
+      const extrasLabel = extrasList.length ? extrasList : traj.has_config ? ['config.json'] : [];
+      const confirmLabel =
+        extrasLabel.length > 0
+          ? tr.setWsDeleteConfirmExtras(extrasLabel.slice(0, 2).join(', '))
+          : tr.setWsDeleteConfirm;
+      const delWsBtn = el(
+        'button',
+        `braid-mini-btn braid-set-ws-del${wsConfirm ? ' is-danger' : ''}`,
+        wsConfirm ? confirmLabel : tr.setWsDeleteBtn
+      );
+      delWsBtn.type = 'button';
+      delWsBtn.setAttribute('data-delete-trajectory', traj.id);
+      delWsBtn.disabled = !wsCanDelete;
+      delWsBtn.title = wsCanDelete
+        ? tr.setWsDeleteScopeNote
+        : formatWorkspaceBlockTip(
+            traj.delete_block_reason || (traj.is_active ? 'active_workspace' : 'not_empty'),
+            tr
+          );
+      delWsBtn.addEventListener('click', () => {
+        if (!wsCanDelete) return;
+        if (st.deleteConfirmKey === wsKey) {
+          ctx.clearDelConfirm();
+          void ctx.deleteWorkspaceRecord(traj);
+          return;
+        }
+        ctx.clearDelConfirm();
+        st.deleteConfirmKey = wsKey;
+        st.deleteConfirmTimer = setTimeout(() => {
+          st.deleteConfirmKey = null;
+          st.deleteConfirmTimer = null;
+          if (!st.destroyed) render();
+        }, DELETE_CONFIRM_MS);
+        render();
+      });
+      bulkWrap.appendChild(delWsBtn);
+    }
+    if (bulkWrap.children.length > 0) hdr.appendChild(bulkWrap);
+    card.appendChild(hdr);
+
+    if (expanded) {
+      const body = el('div', 'braid-set-proj-body');
+      if (st.trajLoading.has(traj.id) && !st.trajJobs.has(traj.id)) {
+        body.appendChild(el('div', 'braid-ins-muted', tr.setSessionsLoading));
+      } else {
+        const sessionGroups = groupJobsBySession(
+          trajJobs,
+          st.sessionTitles,
+          st.currentSessionId,
+          tr,
+          st.trajTrees.get(traj.id)
+        );
+        const visibleGroups = sessionGroups
+          .map((grp) => {
+            if (!q) return grp;
+            const matchGrp =
+              projName.toLowerCase().includes(q) || grp.title.toLowerCase().includes(q);
+            const matchedJobs = matchGrp
+              ? grp.jobs
+              : grp.jobs.filter((j) =>
+                  `${j.id} ${j.target} ${j.model || ''} ${j.prompt_preview || ''}`
+                    .toLowerCase()
+                    .includes(q)
+                );
+            return matchedJobs.length > 0 ? Object.assign({}, grp, { jobs: matchedJobs }) : null;
+          })
+          .filter(Boolean);
+
+        if (visibleGroups.length === 0) {
+          body.appendChild(el('div', 'braid-ins-muted', tr.emptyWorkspaceTitle));
+        } else {
+          for (const grp of visibleGroups) {
+            const sKey = `${traj.id}::${grp.key}`;
+            const sOpen = st.expandedSessions.has(sKey) || Boolean(q);
+            const sBox = el('div', `braid-set-sess-group${grp.isCurrent ? ' is-current' : ''}`);
+            sBox.setAttribute('data-session-group', grp.key);
+
+            const sHdr = el('div', 'braid-set-sess-hdr');
+            const sToggle = el('button', 'braid-set-sess-btn');
+            sToggle.type = 'button';
+            sToggle.appendChild(el('span', 'braid-diff-chev', sOpen ? '▾' : '▸'));
+            const sTitle = el('span', 'braid-set-sess-title', grp.title);
+            sTitle.title = grp.fullTitle || grp.title;
+            sToggle.appendChild(sTitle);
+            if (grp.isCurrent) {
+              sToggle.appendChild(el('span', 'braid-set-pill is-ok', tr.setSessionCurrentBadge));
+            }
+            if (grp.host) {
+              sToggle.appendChild(
+                el('span', 'braid-set-pill is-neutral braid-mono', grp.host.toUpperCase())
+              );
+            }
+            sToggle.appendChild(el('span', 'braid-ins-muted', tr.setSessionCount(grp.jobs.length)));
+            sToggle.appendChild(el('span', 'braid-ins-muted', formatTimeTag(grp.latestAt, tr)));
+            sToggle.addEventListener('click', () => {
+              if (st.expandedSessions.has(sKey)) st.expandedSessions.delete(sKey);
+              else st.expandedSessions.add(sKey);
+              render();
+            });
+            sHdr.appendChild(sToggle);
+
+            const scKey = `sess:${sKey}`;
+            const scConfirm = st.deleteConfirmKey === scKey;
+            const delSessBtn = el(
+              'button',
+              `braid-mini-btn braid-set-sess-del${scConfirm ? ' is-danger' : ''}`,
+              scConfirm ? tr.deleteConfirmInline : tr.setSessionDelBtn
+            );
+            delSessBtn.type = 'button';
+            delSessBtn.setAttribute('data-delete-session', grp.key);
+            delSessBtn.addEventListener('click', () => {
+              if (st.deleteConfirmKey === scKey) {
+                ctx.clearDelConfirm();
+                const ids = grp.jobs.map((j) => j.id);
+                const hasRun = grp.jobs.some((j) => j.status === 'running');
+                void ctx.deleteTrajJobs(traj.id, ids, hasRun);
+                return;
+              }
+              ctx.clearDelConfirm();
+              st.deleteConfirmKey = scKey;
+              st.deleteConfirmTimer = setTimeout(() => {
+                st.deleteConfirmKey = null;
+                st.deleteConfirmTimer = null;
+                if (!st.destroyed) render();
+              }, DELETE_CONFIRM_MS);
+              render();
+            });
+            sHdr.appendChild(delSessBtn);
+            sBox.appendChild(sHdr);
+
+            if (sOpen) {
+              const jList = el('div', 'braid-set-sess-jobs');
+              for (const job of grp.jobs) {
+                const row = el('div', 'braid-set-job-row');
+                const chk = el('input', 'braid-set-chk');
+                chk.type = 'checkbox';
+                chk.checked = selSet.has(job.id);
+                chk.addEventListener('change', () => {
+                  let s = st.selectedJobs.get(traj.id);
+                  if (!s) {
+                    s = new Set();
+                    st.selectedJobs.set(traj.id, s);
+                  }
+                  if (chk.checked) s.add(job.id);
+                  else s.delete(job.id);
+                  render();
+                });
+                row.appendChild(chk);
+                row.appendChild(brandIcon(job.target, 14));
+                row.appendChild(
+                  el(
+                    'span',
+                    'braid-set-job-model braid-mono',
+                    `${job.target} · ${shortModelLabel(job.model, job.effort)}`
+                  )
+                );
+                row.appendChild(el('span', 'braid-set-job-prompt', job.prompt_preview || job.id));
+                row.appendChild(el('span', 'braid-ins-muted', formatTimeTag(job.started_at, tr)));
+                row.appendChild(statusIcon(job.status));
+
+                const openBtn = el('button', 'braid-ins-icon-btn');
+                openBtn.type = 'button';
+                openBtn.title = tr.inspectTip;
+                openBtn.appendChild(svgNode(EXPAND_GLYPH_SVG));
+                openBtn.addEventListener('click', () => {
+                  openInspector({
+                    job,
+                    trajectoryId: traj.id,
+                    adapter,
+                    getLang: () => st.lang,
+                    getEnabledAgents: () => st.enabledAgents,
+                    onDeleted: () => {
+                      void ctx.loadTrajectoryJobs(traj.id);
+                      void ctx.loadTrajectories();
+                    },
+                  });
+                });
+                row.appendChild(openBtn);
+
+                const cKey = `${traj.id}:${job.id}`;
+                const isConfirm = st.deleteConfirmKey === cKey;
+                const delBtn = el(
+                  'button',
+                  isConfirm ? 'braid-mini-btn is-danger' : 'braid-ins-icon-btn braid-set-row-del',
+                  isConfirm ? tr.deleteConfirmInline : ''
+                );
+                delBtn.type = 'button';
+                delBtn.title = tr.deleteTip;
+                if (!isConfirm) delBtn.appendChild(svgNode(TRASH_GLYPH_SVG));
+                delBtn.addEventListener('click', () => {
+                  if (st.deleteConfirmKey === cKey) {
+                    ctx.clearDelConfirm();
+                    void ctx.deleteTrajJobs(traj.id, [job.id], job.status === 'running');
+                    return;
+                  }
+                  ctx.clearDelConfirm();
+                  st.deleteConfirmKey = cKey;
+                  st.deleteConfirmTimer = setTimeout(() => {
+                    st.deleteConfirmKey = null;
+                    st.deleteConfirmTimer = null;
+                    if (!st.destroyed) render();
+                  }, DELETE_CONFIRM_MS);
+                  render();
+                });
+                row.appendChild(delBtn);
+                jList.appendChild(row);
+              }
+              sBox.appendChild(jList);
+            }
+            body.appendChild(sBox);
+          }
+        }
+      }
+      card.appendChild(body);
+    }
+    frag.appendChild(card);
+  }
+  return frag;
+}

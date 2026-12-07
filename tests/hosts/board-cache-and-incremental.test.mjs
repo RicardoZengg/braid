@@ -1,0 +1,434 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { readJsonCached, STALE_BUSY_THRESHOLD_MS } from '../../src/board-cache.mjs';
+import { workspaceTrajectoryDir } from '../../src/config.mjs';
+import { executeControlAction } from '../../src/control-actions.mjs';
+import { updateState } from '../../src/job-store.mjs';
+import {
+  clearRepoFamilyCaches,
+  gitCommonDir,
+  listRepoWorktreeRoots,
+} from '../../src/repo-family.mjs';
+import { startSidecarServer } from '../../src/sidecar/server.mjs';
+import { listWorkspaceBoard, readBoardJobDetail } from '../../src/sidebar-state.mjs';
+import { SRC_DIR } from '../helpers/paths.mjs';
+import { withTempWorkspace } from '../helpers/sidebar.mjs';
+import { buildChildEnv, rmTree } from '../helpers/windows.mjs';
+
+const HEAVY_DETAIL_KEYS = [
+  'prompt',
+  'envelope',
+  'result_text',
+  'log_tail',
+  'diagnostics',
+  'thread_turns',
+  'workspace_delta',
+  'workflow_approval_evidence',
+];
+
+// Watches a repo, deletes it, and must reach natural process exit: a live fs.watch handle on a
+// deleted dir hangs Windows at exit. It never calls clearRepoFamilyCaches() on purpose.
+const WATCH_EXIT_SCRIPT = `
+import fs from 'node:fs';
+const { resolveFamilyTrajectories } = await import(
+  ${JSON.stringify(pathToFileURL(path.join(SRC_DIR, 'repo-family.mjs')).href)}
+);
+const repo = process.argv[2];
+const entries = resolveFamilyTrajectories(repo);
+fs.rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+await new Promise((resolve) => setTimeout(resolve, 400));
+process.stdout.write('watched ' + entries.length);
+`;
+
+function runGit(args, cwd) {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
+  assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+}
+
+function commitInitialRepo(repo) {
+  runGit(['config', 'user.email', 'test@braid.local'], repo);
+  runGit(['config', 'user.name', 'Braid Test'], repo);
+  fs.writeFileSync(path.join(repo, 'README.md'), 'init\n');
+  runGit(['add', 'README.md'], repo);
+  runGit(['commit', '-q', '-m', 'init'], repo);
+}
+
+// A synthetic job is enough here: the incremental contract only depends on the stored file paths.
+function writeJobFixture(repo, { id, status, pid, startedAt, lastEventAt = startedAt }) {
+  const jobsDir = path.join(workspaceTrajectoryDir(repo), 'jobs');
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const files = {
+    events: path.join(jobsDir, `${id}.events.jsonl`),
+    progress: path.join(jobsDir, `${id}.progress.json`),
+    result: path.join(jobsDir, `${id}.result.md`),
+    spec: path.join(jobsDir, `${id}.spec.json`),
+    log: path.join(jobsDir, `${id}.log`),
+  };
+  fs.writeFileSync(files.events, '{"type":"text","text":"one"}\n{"type":"text","text":"two"}\n');
+  fs.writeFileSync(
+    files.progress,
+    JSON.stringify({
+      phase: 'edit',
+      total_tool_calls: 2,
+      latest_text: 'working',
+      last_event_at: lastEventAt,
+      touched_files: ['src/a.mjs'],
+    })
+  );
+  fs.writeFileSync(files.result, 'RESULT BODY\n');
+  fs.writeFileSync(
+    files.spec,
+    JSON.stringify({ prompt: 'SECRET PROMPT TEXT', envelope: 'SECRET ENVELOPE' })
+  );
+  fs.writeFileSync(files.log, 'log line\n');
+  updateState((state) => {
+    state.jobs.push({
+      id,
+      target: 'agy',
+      status,
+      pid,
+      cwd: repo,
+      started_at: startedAt,
+      finished_at: status === 'running' ? null : new Date().toISOString(),
+      events_file: files.events,
+      progress_file: files.progress,
+      result_file: files.result,
+      spec_file: files.spec,
+      log_file: files.log,
+    });
+  }, repo);
+  return files;
+}
+
+async function waitFor(predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return false;
+}
+
+test('readBoardJobDetail incremental mode sends only the appended timeline entries', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const startedAt = new Date(Date.now() - 60_000).toISOString();
+    const files = writeJobFixture(repo, {
+      id: 'agy-inc-001',
+      status: 'running',
+      pid: process.pid,
+      startedAt,
+    });
+
+    const full = readBoardJobDetail(repo, 'agy-inc-001');
+    assert.equal(full.ok, true);
+    assert.equal(full.incremental, undefined);
+    assert.equal(full.timeline.items.length, 2);
+    assert.equal(full.prompt, 'SECRET PROMPT TEXT');
+    const offset = full.timeline.byte_offset;
+    assert.ok(offset > 0);
+
+    fs.appendFileSync(files.events, '{"type":"text","text":"three"}\n');
+    const inc = readBoardJobDetail(repo, 'agy-inc-001', {
+      sinceOffset: offset,
+      timelineOnly: true,
+    });
+    assert.equal(inc.incremental, true);
+    assert.equal(inc.full_refresh_required, false);
+    assert.deepEqual(
+      inc.timeline.items.map((item) => item.text),
+      ['three']
+    );
+    assert.ok(inc.timeline.byte_offset > offset);
+    assert.equal(inc.job.status, 'running');
+    assert.equal(typeof inc.job.elapsed_ms, 'number');
+    assert.equal(inc.progress.phase, 'edit');
+    assert.equal(inc.progress.total_tool_calls, 2);
+    assert.equal('activities' in inc.progress, false, 'incremental progress stays compact');
+    for (const key of HEAVY_DETAIL_KEYS) {
+      assert.equal(key in inc, false, `incremental payload must not carry "${key}"`);
+    }
+
+    // `timelineOnly` without an offset still serves the cached full timeline.
+    const whole = readBoardJobDetail(repo, 'agy-inc-001', { timelineOnly: true });
+    assert.equal(whole.incremental, true);
+    assert.equal(whole.timeline.items.length, 3);
+
+    // A shrunk/rotated events file asks the client for one full snapshot.
+    fs.writeFileSync(files.events, '');
+    const shrunk = readBoardJobDetail(repo, 'agy-inc-001', {
+      sinceOffset: inc.timeline.byte_offset,
+    });
+    assert.equal(shrunk.full_refresh_required, true);
+
+    // A settled job does too, so the client stops polling incrementally.
+    updateState((state) => {
+      state.jobs[0].status = 'done';
+    }, repo);
+    const settled = readBoardJobDetail(repo, 'agy-inc-001', { sinceOffset: 0, timelineOnly: true });
+    assert.equal(settled.full_refresh_required, true);
+    assert.equal(settled.job.status, 'done');
+  });
+});
+
+test('sidecar /api/job forwards sinceOffset + timelineOnly as an incremental detail', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const startedAt = new Date(Date.now() - 60_000).toISOString();
+    const files = writeJobFixture(repo, {
+      id: 'agy-http-inc',
+      status: 'running',
+      pid: process.pid,
+      startedAt,
+    });
+    const sidecar = await startSidecarServer({
+      port: 0,
+      token: 'test-tok',
+      workspaceFallback: repo,
+      quiet: true,
+    });
+    try {
+      const first = await fetch(`${sidecar.url}/api/job?id=agy-http-inc&timelineOnly=1`);
+      assert.equal(first.status, 200);
+      const firstBody = await first.json();
+      assert.equal(firstBody.incremental, true);
+      assert.equal(firstBody.timeline.items.length, 2);
+      const offset = firstBody.timeline.byte_offset;
+
+      fs.appendFileSync(files.events, '{"type":"text","text":"three"}\n');
+      const delta = await fetch(
+        `${sidecar.url}/api/job?id=agy-http-inc&sinceOffset=${offset}&timelineOnly=1`
+      );
+      assert.equal(delta.status, 200);
+      const deltaBody = await delta.json();
+      assert.equal(deltaBody.incremental, true);
+      assert.deepEqual(
+        deltaBody.timeline.items.map((item) => item.text),
+        ['three']
+      );
+      assert.equal('result_text' in deltaBody, false);
+
+      const plain = await fetch(`${sidecar.url}/api/job?id=agy-http-inc`);
+      const plainBody = await plain.json();
+      assert.equal(plainBody.incremental, undefined);
+      assert.equal(plainBody.prompt, 'SECRET PROMPT TEXT');
+    } finally {
+      await sidecar.close();
+    }
+  });
+});
+
+test('sidecar /api/board emits ETag and answers a matching If-None-Match with 304', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    writeJobFixture(repo, {
+      id: 'agy-board-etag',
+      status: 'done',
+      pid: null,
+      startedAt: '2026-01-01T00:00:00.000Z',
+    });
+    const sidecar = await startSidecarServer({
+      port: 0,
+      token: 'test-tok',
+      workspaceFallback: repo,
+      quiet: true,
+    });
+    try {
+      const wsParam = encodeURIComponent(pathToFileURL(repo).href);
+      const boardUrl = `${sidecar.url}/api/board?workspace=${wsParam}&conversationId=agy-etag`;
+      const board = await fetch(boardUrl);
+      assert.equal(board.status, 200);
+      assert.equal(board.headers.get('cache-control'), 'no-store');
+      const etag = board.headers.get('etag');
+      assert.match(etag, /^"[0-9a-f]{16}"$/u);
+      const body = await board.json();
+      assert.equal(etag, `"${body.etag}"`);
+
+      const revalidated = await fetch(boardUrl, { headers: { 'If-None-Match': etag } });
+      assert.equal(revalidated.status, 304);
+      assert.equal(revalidated.headers.get('etag'), etag);
+      assert.equal(await revalidated.text(), '');
+
+      const weak = await fetch(boardUrl, { headers: { 'If-None-Match': `W/${etag}` } });
+      assert.equal(weak.status, 304);
+
+      const stale = await fetch(boardUrl, { headers: { 'If-None-Match': '"0000000000000000"' } });
+      assert.equal(stale.status, 200);
+    } finally {
+      await sidecar.close();
+    }
+  });
+});
+
+test('control-actions list short-circuits on a matching board etag', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    writeJobFixture(repo, {
+      id: 'agy-ctl-etag',
+      status: 'done',
+      pid: null,
+      startedAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    const first = await executeControlAction({
+      action: 'list',
+      workspace: repo,
+      currentHost: 'agy',
+    });
+    assert.equal(first.status, 200);
+    assert.match(first.body.etag, /^[0-9a-f]{16}$/u);
+    assert.equal(first.body.jobs.length, 1);
+
+    const second = await executeControlAction({
+      action: 'list',
+      workspace: repo,
+      currentHost: 'agy',
+      payload: { etag: first.body.etag },
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.body.not_modified, true);
+    assert.equal(second.body.etag, first.body.etag);
+    assert.equal(second.body.jobs, undefined);
+
+    // A raw HTTP validator (`"<etag>"`) is accepted too.
+    const quoted = await executeControlAction({
+      action: 'list',
+      workspace: repo,
+      payload: { etag: `"${first.body.etag}"` },
+    });
+    assert.equal(quoted.body.not_modified, true);
+
+    // Any real board change moves the etag, so the next poll gets a full body again.
+    updateState((state) => {
+      state.jobs[0].status = 'error';
+    }, repo);
+    const changed = await executeControlAction({
+      action: 'list',
+      workspace: repo,
+      payload: { etag: first.body.etag },
+    });
+    assert.equal(changed.body.not_modified, undefined);
+    assert.notEqual(changed.body.etag, first.body.etag);
+  });
+});
+
+test('(filePath, mtimeMs, size) JSON cache hits unchanged files and drops updated ones', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-board-cache-'));
+  try {
+    const file = path.join(dir, 'progress.json');
+    fs.writeFileSync(file, JSON.stringify({ n: 1 }));
+    const first = readJsonCached(file);
+    assert.deepEqual(first, { n: 1 });
+    assert.equal(readJsonCached(file), first);
+
+    fs.writeFileSync(file, JSON.stringify({ n: 2, more: true }));
+    const updated = readJsonCached(file);
+    assert.deepEqual(updated, { n: 2, more: true });
+    assert.notEqual(updated, first);
+    assert.equal(readJsonCached(file), updated);
+
+    assert.equal(readJsonCached(path.join(dir, 'missing.json')), null);
+    fs.writeFileSync(file, '{ not json');
+    assert.equal(readJsonCached(file), null);
+  } finally {
+    rmTree(dir);
+  }
+});
+
+test('board queries flag stale busy jobs and downgrade dead workers without writing', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const staleAt = new Date(Date.now() - STALE_BUSY_THRESHOLD_MS - 60_000).toISOString();
+    writeJobFixture(repo, {
+      id: 'agy-stale-001',
+      status: 'running',
+      pid: process.pid,
+      startedAt: staleAt,
+    });
+    writeJobFixture(repo, {
+      id: 'agy-dead-001',
+      status: 'running',
+      pid: 2147483646,
+      startedAt: staleAt,
+    });
+
+    const stateFile = path.join(workspaceTrajectoryDir(repo), 'state.json');
+    const before = fs.readFileSync(stateFile, 'utf8');
+    const board = listWorkspaceBoard(repo);
+
+    const staleItem = board.jobs.find((job) => job.id === 'agy-stale-001');
+    assert.equal(staleItem.status, 'running');
+    assert.equal(staleItem.stale_busy, true);
+    assert.ok(staleItem.stale_silence_ms > STALE_BUSY_THRESHOLD_MS);
+
+    const deadItem = board.jobs.find((job) => job.id === 'agy-dead-001');
+    assert.equal(deadItem.status, 'crashed');
+    assert.equal(deadItem.stale_busy, undefined);
+
+    assert.equal(fs.readFileSync(stateFile, 'utf8'), before);
+  });
+});
+
+test('repo-family caches worktree lists and invalidates them through fs.watch', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    commitInitialRepo(repo);
+    clearRepoFamilyCaches();
+    const wt1 = path.join(home, 'wt-one');
+    runGit(['worktree', 'add', '-q', '-b', 'wt-one', wt1], repo);
+    try {
+      const commonDir = gitCommonDir(repo);
+      assert.ok(commonDir);
+      const roots = listRepoWorktreeRoots(repo, commonDir);
+      assert.equal(roots.length, 2);
+      // Same array instance: the second call never shells out to git.
+      assert.equal(listRepoWorktreeRoots(repo, commonDir), roots);
+
+      const wt2 = path.join(home, 'wt-two');
+      runGit(['worktree', 'add', '-q', '-b', 'wt-two', wt2], repo);
+      assert.ok(
+        await waitFor(() => listRepoWorktreeRoots(repo, commonDir).length === 3),
+        'creating a worktree did not invalidate worktreeListCache'
+      );
+
+      runGit(['worktree', 'remove', '--force', wt2], repo);
+      assert.ok(
+        await waitFor(() => listRepoWorktreeRoots(repo, commonDir).length === 2),
+        'removing a worktree did not invalidate worktreeListCache'
+      );
+    } finally {
+      clearRepoFamilyCaches();
+    }
+
+    // Cleanup is idempotent (watchers already closed) and leaves the module fully usable.
+    clearRepoFamilyCaches();
+    clearRepoFamilyCaches();
+    const commonDir = gitCommonDir(repo);
+    const rearmed = listRepoWorktreeRoots(repo, commonDir);
+    assert.ok(rearmed.length >= 1);
+    assert.equal(listRepoWorktreeRoots(repo, commonDir), rearmed);
+    clearRepoFamilyCaches();
+  });
+});
+
+test('deleting a watched repo closes the watcher instead of hanging process exit', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    commitInitialRepo(repo);
+    clearRepoFamilyCaches();
+    const wt = path.join(home, 'wt-watch');
+    runGit(['worktree', 'add', '-q', '-b', 'wt-watch', wt], repo);
+    assert.ok(fs.existsSync(path.join(repo, '.git', 'worktrees')), 'linked worktree dir missing');
+
+    const script = path.join(home, 'watch-exit.mjs');
+    fs.writeFileSync(script, WATCH_EXIT_SCRIPT);
+    const child = spawnSync(process.execPath, [script, repo], {
+      cwd: home,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 15000,
+      env: buildChildEnv({ BRAID_HOME: home, BRAID_CONFIG_DIR: home }),
+    });
+    assert.equal(child.status, 0, `deleted watcher dir hung exit: ${child.signal || child.stderr}`);
+    assert.equal(child.stdout, 'watched 2', child.stderr);
+    assert.equal(fs.existsSync(repo), false);
+  });
+});

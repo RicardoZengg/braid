@@ -1,0 +1,279 @@
+/* Inspector live stage patcher: region signatures and in-place repaint of a running job. */
+function createInspectorStage(ctx) {
+  const { st, t } = ctx;
+
+  // Mounted regions of the last stage build. A refresh of the same job on the same tab patches
+  // these in place instead of tearing the stage down, so scrollTop, focus and selection survive.
+  let stage = null;
+  const LIVE_ROW_SIG = new WeakMap();
+
+  function sigs() {
+    return {
+      prompt: promptSig(),
+      summary: summarySig(),
+      banners: bannerSig(),
+      reply: replySig(),
+      aside: asideSig(),
+    };
+  }
+
+  function mark(mounted) {
+    mounted.topbarSig = topbarSig();
+    stage = mounted;
+    return stage;
+  }
+
+  function liveState() {
+    return {
+      openKeys: st.liveOpenKeys,
+      onToggle: (key, open) => {
+        if (open) st.liveOpenKeys.add(key);
+        else st.liveOpenKeys.delete(key);
+      },
+    };
+  }
+
+  function timelineItems() {
+    const tl = st.detail && st.detail.timeline;
+    return tl && Array.isArray(tl.items) ? tl.items : [];
+  }
+
+  function resolvedFailure() {
+    const replyText = (st.detail && st.detail.result_text) || '';
+    return st.rawReply ? null : parseJobFailureReply(replyText);
+  }
+
+  function promptSig() {
+    const d = st.detail || {};
+    return [
+      d.prompt || st.job.prompt_preview || '',
+      d.has_envelope ? 1 : 0,
+      d.envelope || '',
+      st.promptExpanded ? 1 : 0,
+      st.showEnvelope ? 1 : 0,
+      st.job.caller_host || '',
+      st.job.started_at || '',
+      Array.isArray(d.thread_turns) ? d.thread_turns.length : 0,
+    ].join('\u0002');
+  }
+
+  function summarySig() {
+    const d = st.detail || {};
+    const steps = ctx.resolveToolCallCount();
+    const files = (d.workspace_delta && d.workspace_delta.length) || 0;
+    return [st.job.status, st.job.elapsed_ms, steps, files, st.execExpanded ? 1 : 0].join('|');
+  }
+
+  function bannerSig() {
+    const d = st.detail || {};
+    return [
+      st.job.status,
+      d.verification ? JSON.stringify(d.verification) : '',
+      d.workflow ? JSON.stringify(d.workflow) : '',
+      d.handed_off_from_meta ? 1 : 0,
+      d.result_text ? 1 : 0,
+      st.detailLoading ? 1 : 0,
+      st.showRetryMenu ? 1 : 0,
+      st.rawDiagOpen ? 1 : 0,
+      st.approving ? 1 : 0,
+      st.dispatchingAction ? 1 : 0,
+      resolvedFailure() ? 1 : 0,
+    ].join('\u0003');
+  }
+
+  function replySig() {
+    const d = st.detail || {};
+    const hasLive = ctx.hasLiveStream() ? 1 : 0;
+    return [
+      d.result_text || '',
+      st.rawReply ? 1 : 0,
+      hasLive,
+      st.rawDiagOpen ? 1 : 0,
+      st.job.status,
+      st.showHandoffMenu ? 1 : 0,
+      st.exportingMd ? 1 : 0,
+      st.job.finished_at || '',
+      st.followupDraft || '',
+      st.followupDraftStamp || '',
+      st.fullLoading ? 1 : 0,
+      st.dispatchingAction ? 1 : 0,
+      d.result_truncated ? 1 : 0,
+      d.prompt_truncated ? 1 : 0,
+      d.full ? 1 : 0,
+    ].join('\u0004');
+  }
+
+  function asideSig() {
+    const d = st.detail || {};
+    return [
+      st.job.id,
+      st.job.status,
+      st.job.elapsed_ms,
+      st.job.target,
+      st.job.model || '',
+      st.asideOpen ? 1 : 0,
+      d.progress ? JSON.stringify(d.progress).length : 0,
+      d.workspace_delta ? d.workspace_delta.length : 0,
+    ].join('\u0005');
+  }
+
+  function topbarSig() {
+    const job = st.job;
+    if (!job) return '';
+    return [
+      job.id,
+      job.status,
+      job.target,
+      job.model || '',
+      job.effort || '',
+      job.readonly ? 1 : 0,
+      job.archived_at ? 1 : 0,
+      job.handed_off_from || '',
+      st.detail && st.detail.handed_off_from_meta ? 1 : 0,
+      st.activeTab,
+      st.asideOpen ? 1 : 0,
+      st.canceling ? 1 : 0,
+      st.deleteConfirm ? 1 : 0,
+      st.detail && st.detail.flow_trace ? 1 : 0,
+      st.detail && st.detail.workflow ? 1 : 0,
+      job.workflow ? 1 : 0,
+    ].join('\u0006');
+  }
+
+  function tabContentStamp() {
+    return [
+      st.detailStamp,
+      st.detailRev,
+      st.diffStamp,
+      st.diffRev,
+      st.diffLoading ? 1 : 0,
+      st.diffComments.length,
+      st.activeCommentKey || '',
+      st.diffFilterQuery,
+      st.expandedBursts.size,
+      st.collapsedDiffFiles.size,
+      st.hideGeneratedDiff ? 1 : 0,
+    ].join('~');
+  }
+
+  function needsRebuild() {
+    if (!stage) return true;
+    if (stage.tr !== t()) return true;
+    if (stage.jobId !== (st.job ? st.job.id : null)) return true;
+    if (stage.tab !== st.activeTab) return true;
+    if (stage.topbarSig !== topbarSig()) return true;
+    if (st.activeTab !== 'conversation') return stage.tabStamp !== tabContentStamp();
+    return false;
+  }
+
+  function findLiveBody(node) {
+    if (!node || typeof node.querySelector !== 'function') return null;
+    return node.querySelector('.braid-live-stream-body');
+  }
+
+  function buildBannerNodes(tr, failure) {
+    const out = [];
+    const verBox = ctx.renderVerificationBanner(tr);
+    if (verBox) out.push(verBox);
+    const approval = ctx.renderApprovalBanner(tr);
+    if (approval) out.push(approval);
+    const rec = ctx.renderRecoveryBanner(tr, failure);
+    if (rec) out.push(rec);
+    return out;
+  }
+
+  function swapNode(prev, next) {
+    if (prev && next && prev.parentNode) prev.replaceWith(next);
+    else if (prev && prev.parentNode) prev.parentNode.removeChild(prev);
+    return next;
+  }
+
+  function patchBanners(tr) {
+    const next = buildBannerNodes(tr, resolvedFailure());
+    const anchor = stage.reply;
+    const host = anchor && anchor.parentNode;
+    for (const node of stage.banners) {
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }
+    if (host) for (const node of next) host.insertBefore(node, anchor);
+    stage.banners = next;
+  }
+
+  function paintFollowup(tr) {
+    const next = ctx.renderQuickFollowupBar(tr);
+    const prev = stage.followup;
+    if (prev && next) {
+      prev.replaceWith(next);
+      stage.followup = next;
+      return;
+    }
+    if (prev) {
+      if (prev.parentNode) prev.parentNode.removeChild(prev);
+      stage.followup = null;
+      return;
+    }
+    const host = next && stage.reply ? stage.reply.parentNode : null;
+    if (!host) return;
+    host.insertBefore(next, stage.reply.nextElementSibling);
+    stage.followup = next;
+  }
+
+  function patchLiveTimeline(tr) {
+    const body = stage.liveBody;
+    if (!body) return;
+    const state = liveState();
+    const entries = buildLiveEntries(timelineItems());
+    patchKeyedChildren(body, entries, {
+      getKey: (entry) => entry.key,
+      create: (entry) => {
+        const node = renderLiveTimelineEntry(entry, tr, state);
+        LIVE_ROW_SIG.set(node, entry.sig);
+        return node;
+      },
+      update: (node, entry) => {
+        if (LIVE_ROW_SIG.get(node) === entry.sig) return;
+        LIVE_ROW_SIG.set(node, entry.sig);
+        adoptLiveEntryContent(node, renderLiveTimelineEntry(entry, tr, state));
+      },
+    });
+  }
+
+  function patchStage() {
+    if (!stage || stage.tab !== 'conversation' || !st.job) return;
+    const tr = t();
+    const psig = promptSig();
+    if (psig !== stage.sigs.prompt) {
+      stage.prompt = swapNode(stage.prompt, ctx.renderUserPromptBubble(tr));
+      stage.sigs.prompt = psig;
+    }
+    const ssig = summarySig();
+    if (ssig !== stage.sigs.summary) {
+      stage.summary = swapNode(stage.summary, ctx.renderExecutionSummary(tr));
+      stage.sigs.summary = ssig;
+    }
+    const bsig = bannerSig();
+    if (bsig !== stage.sigs.banners) {
+      patchBanners(tr);
+      stage.sigs.banners = bsig;
+    }
+    const rsig = replySig();
+    if (rsig !== stage.sigs.reply) {
+      stage.reply = swapNode(
+        stage.reply,
+        ctx.renderAssistantReply(tr, { absorbedFailure: Boolean(resolvedFailure()) })
+      );
+      stage.liveBody = findLiveBody(stage.reply);
+      paintFollowup(tr);
+      stage.sigs.reply = rsig;
+    } else {
+      patchLiveTimeline(tr);
+    }
+    const asig = asideSig();
+    if (asig !== stage.sigs.aside) {
+      stage.aside = swapNode(stage.aside, ctx.renderMetaAside(tr));
+      stage.sigs.aside = asig;
+    }
+  }
+
+  return { mark, sigs, needsRebuild, patchStage, buildBannerNodes, findLiveBody, resolvedFailure };
+}

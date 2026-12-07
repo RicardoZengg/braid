@@ -1,0 +1,243 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
+import { ROOT_DIR } from '../helpers/paths.mjs';
+
+const PARTS_DIR = path.join(ROOT_DIR, 'src', 'ui', 'parts');
+
+// Guardrail 1 — line ratchet.
+const NEW_UI_FILE_MAX_LINES = 500;
+// Non-increasing ratchet for files that were already too big when the guardrail landed.
+// Lower a ceiling when a file shrinks; delete the entry once the file fits in 500 lines.
+const LEGACY_LINE_BASELINES = {
+  'diff-review.js': 521,
+  'i18n.js': 918,
+  'icons.js': 544,
+  'model-picker.css': 1024,
+  'settings.css': 816,
+  'tokens.css': 809,
+  'workbench.js': 534,
+};
+
+// Guardrail 2 — theme tokens. The token source of truth plus brand artwork
+// (SVG glyphs, palette swatch data) may hold raw colours; chrome may not.
+const COLOR_EXEMPT_FILES = new Set(['tokens.css', 'icons.js', 'i18n.js']);
+const HEX_COLOR = /(^|[^\w-])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})(?![\w-])/;
+const RGB_COLOR = /\brgba?\(/;
+
+function partNames(ext) {
+  return fs.readdirSync(PARTS_DIR).filter((name) => name.endsWith(ext));
+}
+
+function readPart(name) {
+  return fs.readFileSync(path.join(PARTS_DIR, name), 'utf8').replace(/\r\n/g, '\n');
+}
+
+function lineCount(name) {
+  const lines = readPart(name).split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  return lines.length;
+}
+
+// Drops CSS/JS comments so prose about tokens cannot trip the colour scan.
+function stripComments(source) {
+  let out = '';
+  let quote = '';
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === '\\') out += source[++i] ?? '';
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      out += ch;
+    } else if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2);
+      i = end === -1 ? source.length : end + 1;
+    } else if (ch === '/' && next === '/') {
+      const end = source.indexOf('\n', i + 2);
+      i = end === -1 ? source.length : end - 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function colorLiteralLines(name) {
+  return stripComments(readPart(name))
+    .split('\n')
+    .flatMap((line, index) =>
+      HEX_COLOR.test(line) || RGB_COLOR.test(line) ? [`${name}:${index + 1}`] : []
+    );
+}
+
+function loadI18N() {
+  const context = vm.createContext({
+    localStorage: { getItem: () => null, setItem() {} },
+    console,
+  });
+  vm.runInContext(`${readPart('i18n.js')}\n;globalThis.__I18N = I18N;`, context);
+  return context.__I18N;
+}
+
+test('lineRatchet: src/ui/parts files never grow past their line ceiling', () => {
+  const files = [...partNames('.js'), ...partNames('.css')].sort();
+  const problems = [];
+  for (const name of files) {
+    const ceiling = LEGACY_LINE_BASELINES[name] ?? NEW_UI_FILE_MAX_LINES;
+    const lines = lineCount(name);
+    if (lines > ceiling) problems.push(`${name}: ${lines} lines > ceiling ${ceiling}`);
+  }
+  for (const [name, ceiling] of Object.entries(LEGACY_LINE_BASELINES)) {
+    if (!files.includes(name)) {
+      problems.push(`${name}: baseline is stale, the file is gone`);
+    } else if (lineCount(name) <= NEW_UI_FILE_MAX_LINES) {
+      problems.push(`${name}: baseline is retired (${ceiling}), delete the entry`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+test('colorGuard: chrome styles and scripts use theme tokens, not raw colours', () => {
+  // Self-check so a broken detector cannot silently pass everything.
+  assert.ok(HEX_COLOR.test('color: #d97757;'), 'detector must catch hex colours');
+  assert.ok(RGB_COLOR.test('box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);'), 'detector must catch rgb');
+  assert.ok(
+    !HEX_COLOR.test('a[href="#braid-main"] { color: red; }'),
+    'detector must skip #id refs'
+  );
+
+  const offenders = [...partNames('.css'), ...partNames('.js')]
+    .filter((name) => !COLOR_EXEMPT_FILES.has(name))
+    .flatMap(colorLiteralLines);
+  assert.deepEqual(offenders, [], 'use var(--braid-*) tokens from tokens.css instead');
+});
+
+test('i18nParity: en and zh stay in lockstep', () => {
+  const I18N = loadI18N();
+  const enKeys = Object.keys(I18N.en);
+  const zhKeys = Object.keys(I18N.zh);
+  assert.deepEqual(
+    enKeys.filter((key) => !(key in I18N.zh)),
+    [],
+    'keys present in en but missing from zh'
+  );
+  assert.deepEqual(
+    zhKeys.filter((key) => !(key in I18N.en)),
+    [],
+    'keys present in zh but missing from en'
+  );
+
+  const problems = [];
+  for (const key of enKeys) {
+    const en = I18N.en[key];
+    const zh = I18N.zh[key];
+    for (const [lang, value] of [
+      ['en', en],
+      ['zh', zh],
+    ]) {
+      if (typeof value === 'string' && !value.trim()) problems.push(`${key}.${lang} is empty`);
+      else if (typeof value !== 'string' && typeof value !== 'function') {
+        problems.push(`${key}.${lang} is a ${typeof value}`);
+      }
+    }
+    if (typeof en !== typeof zh) {
+      problems.push(`${key}: typeof en=${typeof en} but typeof zh=${typeof zh}`);
+      continue;
+    }
+    if (typeof en !== 'function') continue;
+    if (en.length !== zh.length) {
+      problems.push(`${key}: arity en=${en.length} but zh=${zh.length}`);
+      continue;
+    }
+    for (const [lang, value] of [
+      ['en', en],
+      ['zh', zh],
+    ]) {
+      let rendered;
+      try {
+        rendered = value('x', 1, {});
+      } catch (err) {
+        problems.push(`${key}.${lang} threw: ${err.message}`);
+        continue;
+      }
+      if (typeof rendered !== 'string' || !rendered.trim()) {
+        problems.push(`${key}.${lang} rendered ${JSON.stringify(rendered)}`);
+      }
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+// Guardrail 3 — lazy Settings/ModelPicker. The sidebar's first paint must not build hidden
+// settings/model DOM or fire `settings:get` / `listModels`; opening the drawer/view may.
+function lazyAdapter(calls, extra = {}) {
+  return {
+    host: 'agy',
+    getInitialState: () => ({ workspaceLabel: '/ws', sessionId: 's1' }),
+    fetchBoard: async () => ({ workspace: '/ws', jobs: [] }),
+    getSettings: async () => {
+      calls.settings += 1;
+      return { ok: true, config: { ui: { groupThreads: true } }, enabled_agents: {} };
+    },
+    patchSettings: async () => ({ ok: true, config: { ui: {} }, enabled_agents: {} }),
+    listModels: async () => {
+      calls.models += 1;
+      return { ok: true, targets: {}, defaults: {} };
+    },
+    runDoctor: async () => {
+      calls.doctor += 1;
+      return { ok: true };
+    },
+    ...extra,
+  };
+}
+
+test('lazyInit: first paint builds no Settings/ModelPicker DOM and fetches nothing', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const calls = { settings: 0, models: 0, doctor: 0 };
+    const board = BraidBoard.mount(container, lazyAdapter(calls));
+    await flushMicrotasks();
+    assert.deepEqual(calls, { settings: 0, models: 0, doctor: 0 });
+    assert.equal(container.querySelector('.braid-model-section'), null);
+    assert.equal(container.querySelector('.braid-set-root'), null);
+    assert.equal(container.querySelectorAll('.braid-agent-toggle').length, 0);
+
+    container.querySelector('.braid-gear-btn').click();
+    await flushMicrotasks();
+    assert.equal(calls.settings > 0, true, 'opening the drawer loads settings prefs');
+    assert.equal(calls.models > 0, true, 'opening the drawer loads the model catalog');
+    assert.ok(container.querySelector('.braid-model-section'));
+    assert.equal(calls.doctor, 0, 'doctor stays behind the explicit scan button');
+    board.destroy();
+
+    const wbCalls = { settings: 0, models: 0, doctor: 0 };
+    const wb = BraidBoard.mountWorkbench(container, lazyAdapter(wbCalls));
+    await flushMicrotasks();
+    assert.deepEqual(wbCalls, { settings: 0, models: 0, doctor: 0 });
+    assert.equal(container.querySelector('.braid-set-root'), null);
+    assert.equal(container.querySelector('.braid-set-tab'), null);
+
+    container.querySelector('[data-wb-nav="settings"]').click();
+    await flushMicrotasks();
+    assert.ok(container.querySelector('.braid-set-tabs'), 'the settings view mounts on demand');
+    assert.equal(wbCalls.settings > 0, true);
+    wb.destroy();
+
+    // A direct mountSettings call is still an explicit open: it mounts and fetches immediately.
+    const directCalls = { settings: 0, models: 0, doctor: 0 };
+    const inst = BraidBoard.mountSettings(container, lazyAdapter(directCalls));
+    await flushMicrotasks();
+    assert.equal(container.querySelectorAll('.braid-set-tab').length, 3);
+    assert.equal(directCalls.settings > 0, true);
+    inst.destroy();
+  });
+});

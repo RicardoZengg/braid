@@ -1,60 +1,53 @@
 export const FLOW_MCP_TOOL = {
   name: 'braid_flow',
   description:
-    'Launch a detached `braid-flow` programmable multi-agent `.mjs` workflow ' +
-    '(`<workspace>/.braid/flows/<name>/flow.mjs`, `~/.braid/flows/<name>/flow.mjs`, ' +
-    'single-file `<name>.mjs`, or explicit `.mjs`/directory path), list flows (`list: true`), ' +
-    'or inspect a run trace (`trace: "<flow-id>"`). Returns `job_id` (`flow-xxxx`); ' +
-    'collect with `braid_wait`, peek with `braid_observe`, or abort with `braid_cancel`.',
+    'Run a `.braid/flows/<name>/flow.mjs` flow, list flows (`list: true`), or inspect a trace.',
   inputSchema: {
     type: 'object',
     properties: {
       cwd: {
         type: 'string',
-        description: 'Absolute path to the workspace/repository directory.',
+        description: 'Workspace/repository directory (absolute path).',
       },
       flow: {
         type: 'string',
-        description: 'Flow preset name (e.g. "dev") or path to a `.mjs` flow file or directory.',
+        description: 'Flow name or `.mjs`/directory path.',
       },
       prompt: {
         type: 'string',
-        description: 'Task instructions passed as `prompt` to the flow entry function.',
+        description: 'Instructions passed as `prompt`.',
       },
       list: {
         type: 'boolean',
-        description: 'Set true to list discovered workspace and global flows instead of running.',
+        description: 'true = list flows.',
       },
       trace: {
         type: 'string',
-        description: 'Flow ID (`flow-xxxx`) to inspect its stage profile / Mermaid trace.',
+        description: 'Flow ID (`flow-xxxx`) to inspect.',
       },
       approve: {
         type: 'string',
-        description: 'Paused staged workflow ID (`flow-xxxx`) to approve and resume.',
+        description: 'Paused flow ID (`flow-xxxx`).',
       },
       stage: {
         type: 'string',
-        description: 'Optional stage key to approve when using `approve`.',
+        description: 'Stage key to approve.',
       },
       resume: {
         type: 'string',
-        description: 'Staged workflow ID (`flow-xxxx`) to resume from its persisted checkpoint.',
+        description: 'Flow ID (`flow-xxxx`) to resume.',
       },
       markdown: {
         type: 'boolean',
-        description: 'With `trace`, return a PR-ready Markdown report with Mermaid loop diagram.',
+        description: 'Markdown + Mermaid report.',
       },
       timeout: {
         type: 'string',
-        description: 'Optional flow hard limit up to "120m" (default "120m").',
+        description: 'Hard limit (default "120m").',
       },
       restricted: {
         type: 'boolean',
-        description:
-          'Set true to propagate restricted target permissions (`--restricted`) across all ' +
-          'spawned child harness executions; false/omitted uses braid config default ' +
-          '("unrestricted").',
+        description: 'true = restricted children.',
       },
     },
     required: ['cwd'],

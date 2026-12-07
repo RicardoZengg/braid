@@ -263,6 +263,9 @@ test('BraidBoard mountSettings renders 3 dense tabs, sessions delete, and palett
       maxRetainedJobs: 50,
       timeouts: { send: '45m', ask: '2m' },
     });
+    container.querySelector('[data-response-language="zh"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(state.patches[4], { ui: { responseLanguage: 'zh' } });
     setInst.destroy();
   });
 });

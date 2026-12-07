@@ -14,6 +14,7 @@ import {
   resolveJob,
 } from '../job-store.mjs';
 import { DEFAULT_CANCEL_GRACE_MS } from '../worker-shared.mjs';
+import { jobWatchPaths, watchWait } from '../watch-wait.mjs';
 import {
   cancelFlowDescendants,
   cancelJobTree,
@@ -41,11 +42,13 @@ const SIGNAL_CANCEL_GRACE_MS = DEFAULT_CANCEL_GRACE_MS + 5_000;
 
 function attachSignalCancel(jobId, getRoot) {
   const state = { triggered: false, signaledWorker: false, deadline: null };
+  const controller = new AbortController();
   const onSignal = () => {
     if (state.triggered) {
       process.exit(JOB_EXIT_CODES.canceled);
     }
     state.triggered = true;
+    controller.abort();
     try {
       const res = cancelJobTree(jobId, getRoot());
       if (res.ok && res.changed && res.job?.worker_started_at) {
@@ -58,6 +61,7 @@ function attachSignalCancel(jobId, getRoot) {
   process.on('SIGTERM', onSignal);
   return {
     state,
+    signal: controller.signal,
     detach() {
       process.removeListener('SIGINT', onSignal);
       process.removeListener('SIGTERM', onSignal);
@@ -94,12 +98,19 @@ export async function waitForSingleJob(
     let status = liveJobStatus(job);
     while (status === 'running') {
       const limit = sig?.state.deadline ?? start + effectiveBudget;
-      const remaining = limit - Date.now();
-      if (remaining <= 0) break;
-      await new Promise((r) => setTimeout(r, Math.max(1, Math.min(pollMs, remaining))));
-      job = findTarget(targetId);
-      if (!job) die('job record disappeared from state.json');
-      status = liveJobStatus(job);
+      if (limit - Date.now() <= 0) break;
+      await watchWait({
+        paths: jobWatchPaths(job),
+        deadline: limit,
+        signal: sig?.signal,
+        fallbackMs: pollMs,
+        check: () => {
+          job = findTarget(targetId);
+          if (!job) die('job record disappeared from state.json');
+          status = liveJobStatus(job);
+          return status !== 'running';
+        },
+      });
       if (sig?.state.triggered && !sig.state.signaledWorker && status === 'running') {
         if (job.worker_started_at) {
           terminateVerifiedWorker(job);

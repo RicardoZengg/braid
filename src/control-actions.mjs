@@ -1,3 +1,4 @@
+import { etagMatches } from './board-cache.mjs';
 import {
   enabledAgentsMap,
   globalConfigFilePath,
@@ -263,19 +264,16 @@ function handleListAction({
   const singleDir =
     trajectoryDir ||
     (payload?.trajectoryId ? resolveTrajectoryDirById(payload.trajectoryId) : null);
-  return {
-    ok: true,
-    status: 200,
-    body: {
-      ok: true,
-      ...listWorkspaceBoard(workspace, {
-        callerSessionId: sessionId,
-        currentHost,
-        trajectoryDir: singleDir,
-        liveTitles,
-      }),
-    },
-  };
+  const board = listWorkspaceBoard(workspace, {
+    callerSessionId: sessionId,
+    currentHost,
+    trajectoryDir: singleDir,
+    liveTitles,
+  });
+  if (etagMatches(payload?.etag, board.etag)) {
+    return { ok: true, status: 200, body: { ok: true, not_modified: true, etag: board.etag } };
+  }
+  return { ok: true, status: 200, body: { ok: true, ...board } };
 }
 
 function handleJobLookupAction(workspace, payload, reader) {
@@ -349,7 +347,12 @@ const CONTROL_ACTION_HANDLERS = {
   'trajectory:jobs': handleListAction,
   detail: ({ workspace, trajectoryDir, payload }) =>
     handleJobLookupAction(workspace, payload, (ws, id, p) =>
-      readBoardJobDetail(ws, id, { full: Boolean(p?.full), trajectoryDir })
+      readBoardJobDetail(ws, id, {
+        full: Boolean(p?.full),
+        trajectoryDir,
+        sinceOffset: p?.sinceOffset,
+        timelineOnly: p?.timelineOnly,
+      })
     ),
   diff: ({ workspace, trajectoryDir, payload }) =>
     handleJobLookupAction(workspace, payload, (ws, id) =>

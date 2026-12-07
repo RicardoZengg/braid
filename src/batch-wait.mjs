@@ -3,6 +3,7 @@ import { writeSettledJobResponse } from './job-diagnostics.mjs';
 import { liveJobStatus, loadState, lookupJob } from './job-store.mjs';
 import { bytes, excerpt } from './observation.mjs';
 import { readTextRetry } from './state-lock.mjs';
+import { jobWatchPaths, watchWait } from './watch-wait.mjs';
 
 const BATCH_SUMMARY_MAX_BYTES = 8192;
 
@@ -199,10 +200,18 @@ export async function waitForBatchJobs(ids, { root, budget, pollMs = 200 }) {
     );
 
   let entries = readInitial();
-  const start = Date.now();
-  while (entries.some((e) => e.status === 'running') && Date.now() - start < budget) {
-    await new Promise((r) => setTimeout(r, Math.min(pollMs, budget - (Date.now() - start))));
-    entries = readActive();
+  const paths = entries.flatMap((entry) => jobWatchPaths(entry.job));
+  const deadline = Date.now() + budget;
+  while (entries.some((e) => e.status === 'running') && Date.now() < deadline) {
+    await watchWait({
+      paths,
+      deadline,
+      fallbackMs: pollMs,
+      check: () => {
+        entries = readActive();
+        return !entries.some((e) => e.status === 'running');
+      },
+    });
   }
 
   if (entries.some((e) => e.status === 'running')) {

@@ -1,0 +1,261 @@
+/* =========================================================================
+   Claude-Style Editorial Inspector (Centered Reading Canvas + Collapsible Aside)
+   ========================================================================= */
+.braid-ins {
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--braid-bg);
+  overflow: hidden;
+  position: relative;
+}
+
+.braid-ins-empty {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px;
+  text-align: center;
+  color: var(--braid-muted);
+}
+
+/* Single-line Claude Top Bar */
+.braid-ins-topbar {
+  min-height: 48px;
+  padding: 6px 16px;
+  background: var(--braid-bg);
+  border-bottom: 1px solid var(--braid-divider);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.braid-ins-top-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.braid-ins-crumb-session {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--braid-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 300px;
+}
+
+.braid-ins-crumb-sep {
+  color: var(--braid-muted);
+  font-size: 12px;
+  flex: none;
+}
+
+.braid-ins-crumb-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--braid-secondary);
+  white-space: nowrap;
+  flex: none;
+}
+
+.braid-ins-top-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+/* Claude-style top-right underlined tabs (matches dsh-claude-style 对话 / 轨迹) */
+.braid-ins-tabs {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.braid-ins-tab {
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 10px 2px 8px;
+  font-size: 13px;
+  font-weight: 500;
+  background: transparent;
+  color: var(--braid-secondary);
+  cursor: pointer;
+  transition:
+    color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.braid-ins-tab:hover {
+  color: var(--braid-ink);
+}
+
+.braid-ins-tab.is-active {
+  color: var(--braid-accent-ink);
+  border-bottom-color: var(--braid-accent);
+  font-weight: 600;
+}
+
+.braid-ins-top-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 8px;
+  border-left: 1px solid var(--braid-divider);
+}
+
+.braid-ins-btn,
+.braid-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  border: 1px solid var(--braid-border);
+  border-radius: 8px;
+  padding: 4px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  background: var(--braid-surface);
+  color: var(--braid-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 1px 1px color-mix(in srgb, var(--braid-shadow-base) 3%, transparent);
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease,
+    box-shadow 0.14s ease,
+    transform 0.08s ease;
+}
+
+.braid-ins-btn:hover,
+.braid-mini-btn:hover {
+  background: var(--braid-surface-hover);
+  border-color: var(--braid-border-strong);
+  color: var(--braid-ink);
+}
+
+.braid-ins-btn:active,
+.braid-mini-btn:active {
+  transform: translateY(0.5px);
+}
+
+.braid-ins-btn:focus-visible,
+.braid-mini-btn:focus-visible {
+  outline: none;
+  border-color: var(--braid-accent);
+  box-shadow: 0 0 0 2px var(--braid-accent-tint);
+}
+
+.braid-ins-btn:disabled,
+.braid-mini-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  pointer-events: none;
+  box-shadow: none;
+}
+
+.braid-ins-btn.is-primary,
+.braid-mini-btn.is-primary {
+  background: var(--braid-ink);
+  color: var(--braid-bg);
+  border-color: var(--braid-ink);
+}
+
+.braid-ins-btn.is-primary:hover,
+.braid-mini-btn.is-primary:hover {
+  opacity: 0.9;
+  color: var(--braid-bg);
+}
+
+.braid-ins-btn.is-danger,
+.braid-mini-btn.is-danger {
+  color: var(--braid-red-ink);
+  border-color: color-mix(in srgb, var(--braid-red) 36%, transparent);
+  background: var(--braid-red-tint);
+}
+
+.braid-ins-btn.is-danger:hover,
+.braid-mini-btn.is-danger:hover {
+  border-color: color-mix(in srgb, var(--braid-red) 56%, transparent);
+  background: var(--braid-red-tint);
+  color: var(--braid-red-ink);
+}
+
+.braid-ins-icon-btn {
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--braid-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.braid-ins-icon-btn:hover {
+  background: var(--braid-surface-hover);
+  color: var(--braid-ink);
+}
+
+.braid-ins-icon-btn.is-active {
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+  border-color: var(--braid-accent-border);
+}
+
+/* Main Grid + Collapsible Session Panel (dsh-claude-style session-panel.css) */
+.braid-ins-grid {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+}
+
+.braid-ins-main {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 20px 24px 48px;
+}
+
+.braid-ins-stream {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.braid-ins-stream.is-wide {
+  max-width: 1060px;
+}

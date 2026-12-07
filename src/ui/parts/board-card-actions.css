@@ -1,0 +1,261 @@
+/* Compact status pill: at-a-glance state without competing with the role/model label. */
+.braid-task-status {
+  flex: none;
+  margin-left: auto;
+  height: 16px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface-subtle);
+  color: var(--braid-muted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.braid-task-status.is-running {
+  border-color: transparent;
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+}
+
+.braid-task-status.is-running::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--braid-amber);
+  animation: braid-model-pulse 1.4s ease-in-out infinite;
+}
+
+.braid-task-status.is-done {
+  border-color: transparent;
+  background: var(--braid-green-tint);
+  color: var(--braid-green-ink);
+}
+
+.braid-task-status.is-attention {
+  border-color: transparent;
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+}
+
+.braid-task-status.is-error {
+  border-color: transparent;
+  background: var(--braid-red-tint);
+  color: var(--braid-red-ink);
+}
+
+.braid-pill {
+  font-size: 10px;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--braid-surface-subtle);
+  border: 1px solid var(--braid-border);
+  color: var(--braid-secondary);
+  display: inline-flex;
+  align-items: center;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.braid-pill.is-session {
+  border-color: transparent;
+  background: var(--braid-purple-tint);
+  color: var(--braid-purple-ink);
+  font-weight: 600;
+}
+
+.braid-pill.is-worktree {
+  border-color: transparent;
+  background: var(--braid-blue-tint);
+  color: var(--braid-blue-ink);
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.braid-pill.is-flow {
+  border-color: transparent;
+  background: var(--braid-orange-tint);
+  color: var(--braid-orange);
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.braid-pill.is-thread {
+  border-color: transparent;
+  background: var(--braid-blue-tint);
+  color: var(--braid-blue-ink);
+}
+
+.braid-task-pills-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.braid-task-query-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: 1.42;
+  max-height: 2.84em;
+  font-size: 12px;
+  color: var(--braid-secondary);
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.braid-task-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.braid-time-tag {
+  font-size: 11px;
+  color: var(--braid-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.braid-running-timer {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--braid-amber-ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.braid-pixel-hourglass {
+  animation: braid-hourglass-rock 2.2s ease-in-out infinite;
+}
+
+.braid-status-icon-wrap {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+/* Hover / Inline Delete & Inspect Buttons on Card Row */
+.braid-row-del-btn,
+.braid-row-inspect-btn {
+  height: 24px;
+  min-width: 24px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--braid-muted);
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+  flex: none;
+  opacity: 0;
+  transition:
+    opacity 0.14s ease,
+    color 0.12s ease,
+    background 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.braid-task-card:hover .braid-row-del-btn,
+.braid-task-card:focus-within .braid-row-del-btn,
+.braid-task-card:hover .braid-row-inspect-btn,
+.braid-task-card:focus-within .braid-row-inspect-btn,
+.braid-row-del-btn[data-confirm='true'] {
+  opacity: 1;
+}
+
+.braid-row-del-btn:hover {
+  color: var(--braid-red-ink);
+  background: var(--braid-red-tint);
+}
+
+.braid-row-del-btn[data-confirm='true'] {
+  padding: 0 7px;
+  color: var(--braid-red-ink);
+  border-color: color-mix(in srgb, var(--braid-red) 45%, transparent);
+  background: var(--braid-red-tint);
+  font-weight: 600;
+}
+
+/* Inline Cascade / Running Delete Confirmation Strip */
+.braid-del-confirm-bar {
+  margin: 0 10px 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--braid-red) 35%, transparent);
+  background: var(--braid-red-tint);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.braid-del-confirm-msg {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--braid-red-ink);
+}
+
+.braid-del-confirm-note {
+  font-size: 10.5px;
+  color: var(--braid-secondary);
+}
+
+.braid-del-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.braid-del-btn-danger {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--braid-red) 50%, transparent);
+  background: var(--braid-red);
+  color: var(--braid-on-solid);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.braid-del-btn-danger:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.braid-del-btn-secondary {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--braid-border-strong);
+  background: var(--braid-surface);
+  color: var(--braid-ink);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.braid-del-btn-secondary:hover:not(:disabled) {
+  background: var(--braid-surface-hover);
+}

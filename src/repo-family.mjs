@@ -5,10 +5,60 @@ import { braidHomeDir, realpathNative, workspaceTrajectoryDir } from './config.m
 import { sh } from './envelope.mjs';
 import { readTextRetry, replaceFile } from './state-lock.mjs';
 
-const WORKTREE_CACHE_TTL_MS = 10000;
+const WORKTREE_CACHE_TTL_MS = 120000;
 const commonDirCache = new Map();
 const worktreeListCache = new Map();
 const registeredTrajectories = new Map();
+const familyWatchers = new Map();
+
+function closeFamilyWatcher(dirPath) {
+  const entry = familyWatchers.get(dirPath);
+  if (!entry) return;
+  familyWatchers.delete(dirPath);
+  clearTimeout(entry.timer);
+  try {
+    entry.watcher.close();
+  } catch {}
+}
+
+function closeAllFamilyWatchers() {
+  for (const dirPath of [...familyWatchers.keys()]) closeFamilyWatcher(dirPath);
+}
+
+// An fs.watch handle left open on a deleted dir never fires again and hangs exit on Windows.
+process.once('beforeExit', closeAllFamilyWatchers);
+
+// A worktree add/remove or a repo-index rewrite must invalidate now, not after the 2-minute TTL.
+// Invalidation is one-shot: the next cache miss re-arms the watcher if the dir still exists.
+function watchFamilyDir(dirPath, caches, accept = () => true) {
+  if (!dirPath || familyWatchers.has(dirPath)) return;
+  try {
+    const watcher = fs.watch(dirPath, { persistent: false }, (_event, filename) => {
+      if (!fs.existsSync(dirPath) || accept(filename)) {
+        for (const cache of caches) cache.clear();
+        closeFamilyWatcher(dirPath);
+      }
+    });
+    watcher.on('error', () => closeFamilyWatcher(dirPath));
+    watcher.unref();
+    // Idle watchers die with the cache entries they guard.
+    const timer = setTimeout(() => closeFamilyWatcher(dirPath), WORKTREE_CACHE_TTL_MS);
+    timer.unref();
+    familyWatchers.set(dirPath, { watcher, timer });
+  } catch {}
+}
+
+function ensureFamilyWatchers(commonDir) {
+  watchFamilyDir(path.join(braidHomeDir(), 'repo-index'), [commonDirCache, registeredTrajectories]);
+  if (!commonDir) return;
+  // The common dir itself only matters for the `worktrees` entry appearing or disappearing.
+  watchFamilyDir(
+    commonDir,
+    [worktreeListCache, commonDirCache],
+    (filename) => !filename || filename === 'worktrees'
+  );
+  watchFamilyDir(path.join(commonDir, 'worktrees'), [worktreeListCache, commonDirCache]);
+}
 
 function canonicalizeExistingPath(targetPath) {
   const normalized = path.normalize(path.resolve(targetPath));
@@ -34,6 +84,7 @@ export function gitCommonDir(cwd = process.cwd(), { fresh = false } = {}) {
   const raw = r.code === 0 && r.out ? r.out.trim() : '';
   const value = raw ? canonicalizeExistingPath(path.resolve(key, raw)) : null;
   commonDirCache.set(key, { value, at: Date.now() });
+  ensureFamilyWatchers(value);
   return value;
 }
 
@@ -116,6 +167,8 @@ export function listRepoWorktreeRoots(cwd, commonDir) {
   const r = sh('git', ['worktree', 'list', '--porcelain'], { cwd });
   const roots = r.code === 0 ? parseWorktreePorcelain(r.out) : [];
   worktreeListCache.set(cacheKey, { roots, at: Date.now() });
+  // The first linked worktree creates `<commonDir>/worktrees`; watch it from here on.
+  ensureFamilyWatchers(commonDir);
   return roots;
 }
 
@@ -123,6 +176,7 @@ export function clearRepoFamilyCaches() {
   commonDirCache.clear();
   worktreeListCache.clear();
   registeredTrajectories.clear();
+  closeAllFamilyWatchers();
 }
 
 function sameNormalizedPath(a, b) {

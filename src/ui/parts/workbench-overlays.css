@@ -1,0 +1,296 @@
+/* Modal overlay (for narrow sidebar -> wide Inspector / Settings) */
+.braid-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9990;
+  background: color-mix(in srgb, var(--braid-shadow-base) 45%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.braid-modal-dialog {
+  width: min(1140px, 100%);
+  height: min(88vh, 860px);
+  border-radius: 16px;
+  border: 1px solid var(--braid-border-strong);
+  background: var(--braid-bg);
+  box-shadow: 0 24px 60px color-mix(in srgb, var(--braid-shadow-base) 24%, transparent);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.braid-modal-dialog.braid-modal-settings {
+  overflow-y: auto;
+}
+
+/* Non-intrusive stacked toast */
+.braid-toast-stack {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.braid-toast {
+  background: var(--braid-surface-elevated);
+  color: var(--braid-ink);
+  border: 1px solid var(--braid-border-strong);
+  border-radius: 10px;
+  padding: 8px 13px;
+  font-size: 12.5px;
+  box-shadow: var(--braid-popover-shadow);
+}
+
+.braid-toast-error {
+  border-color: color-mix(in srgb, var(--braid-red) 50%, transparent);
+  color: var(--braid-red-ink);
+}
+
+/* Overlay drawer mode for Right Session Panel on medium viewports (<1160px) */
+@media (max-width: 1160px) {
+  .braid-ins-aside {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 25;
+    width: min(300px, 88%);
+    background: var(--braid-bg);
+    border-left: 1px solid var(--braid-border);
+    padding: 14px;
+    box-shadow: -12px 0 32px color-mix(in srgb, var(--braid-shadow-base) 14%, transparent);
+  }
+  .braid-ins-split {
+    grid-template-columns: 1fr;
+  }
+  .braid-ins-split-col {
+    max-height: none;
+    overflow-y: visible;
+  }
+}
+
+@media (max-width: 780px) {
+  .braid-wb-sidebar {
+    width: 224px;
+  }
+  .braid-ins-main {
+    padding: 16px 14px 36px;
+  }
+  .braid-msg-user {
+    max-width: 96%;
+  }
+}
+
+/* Needs You urgent badge + Live Workflow Stage Cards + Diff Inline Review + Quick Follow-up */
+.braid-wb-nav-badge.is-urgent {
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+  border: 1px solid var(--braid-accent-border);
+  font-weight: 600;
+}
+
+.braid-wf-stages {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.braid-wf-stage-card {
+  border: 1px solid var(--braid-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--braid-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.braid-wf-stage-card.is-waiting_approval {
+  border-color: var(--braid-accent-border);
+  background: var(--braid-accent-tint);
+}
+
+.braid-wf-stage-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.braid-wf-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.braid-wf-task-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.braid-wf-task-row.is-clickable {
+  cursor: pointer;
+}
+
+.braid-wf-task-row.is-clickable:hover {
+  background: var(--braid-surface-hover);
+}
+
+.braid-diff-hint {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--braid-muted);
+}
+
+.braid-diff-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.braid-diff-gutter {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--braid-muted);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  opacity: 0.25;
+  padding: 0;
+  line-height: 18px;
+}
+
+.braid-diff-line:hover .braid-diff-gutter,
+.braid-diff-gutter:focus {
+  opacity: 1;
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+}
+
+.braid-diff-lnum {
+  flex: none;
+  width: 34px;
+  text-align: right;
+  color: var(--braid-muted);
+  font-size: 11px;
+  user-select: none;
+}
+
+.braid-diff-ltext {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.braid-diff-comment-box {
+  margin: 4px 10px 8px 30px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--braid-accent-border);
+  background: var(--braid-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.braid-diff-comment-ta {
+  width: 100%;
+  border: 1px solid var(--braid-border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-family: var(--braid-font-ui);
+  font-size: 12.5px;
+  background: var(--braid-bg);
+  color: var(--braid-ink);
+  resize: vertical;
+}
+
+.braid-diff-comment-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.braid-diff-comment-saved {
+  margin: 2px 10px 4px 30px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border-left: 3px solid var(--braid-accent);
+  background: var(--braid-surface-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--braid-font-ui);
+  font-size: 12px;
+}
+
+.braid-diff-review-tray {
+  position: sticky;
+  bottom: 0;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--braid-accent-border);
+  background: var(--braid-surface-elevated);
+  box-shadow: var(--braid-popover-shadow);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.braid-diff-tray-count {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--braid-accent-ink);
+}
+
+.braid-diff-tray-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.braid-followup-bar {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.braid-followup-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--braid-ink);
+  font-family: var(--braid-font-ui);
+  font-size: 13px;
+  line-height: 1.5;
+  resize: none;
+}

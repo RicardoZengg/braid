@@ -1,5 +1,19 @@
 import fs from 'node:fs';
-import { PACKAGE_VERSION } from './update-check.mjs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// `--version` must not pull in the update-check graph, so read `package.json` directly.
+function readPackageVersion() {
+  try {
+    const pkgPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+    const version = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
+    return typeof version === 'string' && version.trim() ? version.trim() : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+export const PACKAGE_VERSION = readPackageVersion();
 
 export const MAX_INLINE_BYTES = 512 * 1024;
 export const MAX_BACKGROUND_TIMEOUT = '120m';

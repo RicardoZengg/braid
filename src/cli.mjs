@@ -1,43 +1,38 @@
-import { die, durationToMs, JOB_EXIT_CODES, parseCliArgs, printHelp } from './cli-args.mjs';
 import {
-  cmdConfig,
-  cmdDoctor,
-  cmdInstall,
-  cmdModels,
-  cmdUi,
-  cmdUninstall,
-} from './commands/admin.mjs';
-import { cmdAsk, cmdContinue, cmdRestart, cmdSend } from './commands/dispatch.mjs';
-import { cmdCancel, cmdObserve, cmdResult, cmdStatus, cmdWait } from './commands/lifecycle.mjs';
+  die,
+  durationToMs,
+  JOB_EXIT_CODES,
+  PACKAGE_VERSION,
+  parseCliArgs,
+  printHelp,
+} from './cli-args.mjs';
 import { repoRoot, workspaceStateDir } from './job-store.mjs';
-import { cmdWorker } from './job-worker.mjs';
-import { checkForUpdate, PACKAGE_VERSION } from './update-check.mjs';
 
 export { durationToMs, JOB_EXIT_CODES, parseCliArgs, repoRoot, workspaceStateDir };
 
 const SUBCOMMAND_HANDLERS = {
-  send: cmdSend,
-  ask: cmdAsk,
-  continue: cmdContinue,
-  wait: cmdWait,
-  observe: cmdObserve,
-  result: cmdResult,
-  cancel: cmdCancel,
-  restart: cmdRestart,
+  send: async (opts) => (await import('./commands/dispatch.mjs')).cmdSend(opts),
+  ask: async (opts) => (await import('./commands/dispatch.mjs')).cmdAsk(opts),
+  continue: async (opts) => (await import('./commands/dispatch.mjs')).cmdContinue(opts),
+  wait: async (opts) => (await import('./commands/lifecycle.mjs')).cmdWait(opts),
+  observe: async (opts) => (await import('./commands/lifecycle.mjs')).cmdObserve(opts),
+  result: async (opts) => (await import('./commands/lifecycle.mjs')).cmdResult(opts),
+  cancel: async (opts) => (await import('./commands/lifecycle.mjs')).cmdCancel(opts),
+  restart: async (opts) => (await import('./commands/dispatch.mjs')).cmdRestart(opts),
   handoff: async (opts) => (await import('./handoff.mjs')).cmdHandoff(opts),
-  status: cmdStatus,
+  status: async (opts) => (await import('./commands/lifecycle.mjs')).cmdStatus(opts),
   flow: async (opts) => (await import('./commands/flow.mjs')).cmdFlow(opts),
   worktree: async (opts) => (await import('./commands/worktree.mjs')).cmdWorktree(opts),
-  models: cmdModels,
-  config: cmdConfig,
-  doctor: cmdDoctor,
+  models: async (opts) => (await import('./commands/admin.mjs')).cmdModels(opts),
+  config: async (opts) => (await import('./commands/admin.mjs')).cmdConfig(opts),
+  doctor: async (opts) => (await import('./commands/admin.mjs')).cmdDoctor(opts),
   usage: async (opts) => (await import('./usage-ledger.mjs')).cmdUsage(opts),
   prune: async (opts) => (await import('./doctor-hygiene.mjs')).cmdPrune(opts),
-  install: cmdInstall,
-  uninstall: cmdUninstall,
-  ui: cmdUi,
-  _update_check: () => checkForUpdate(),
-  _worker: (opts) => cmdWorker(opts._[0]),
+  install: async (opts) => (await import('./commands/admin.mjs')).cmdInstall(opts),
+  uninstall: async (opts) => (await import('./commands/admin.mjs')).cmdUninstall(opts),
+  ui: async (opts) => (await import('./commands/admin.mjs')).cmdUi(opts),
+  _update_check: async () => (await import('./update-check.mjs')).checkForUpdate(),
+  _worker: async (opts) => (await import('./job-worker.mjs')).cmdWorker(opts._[0]),
   _flow_worker: async (opts) => (await import('./commands/flow.mjs')).cmdFlowWorker(opts._[0]),
 };
 

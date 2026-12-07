@@ -1,0 +1,212 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+// installer.mjs copies src/mcp/*.mjs verbatim into Codex plugin `mcp/` dirs, so the braid package
+// must be resolved at runtime from `braidBin` — never through a static `../` import.
+const DISCOVERY_ENV_KEYS = ['BRAID_HOME', 'BRAID_CONFIG', 'BRAID_CONFIG_DIR'];
+// `braid_models` probes harness binaries, so their overrides must reach the CLI too.
+const BINARY_ENV_KEYS = ['AGY_BIN', 'CODEX_BIN', 'CLAUDE_BIN', 'DSH_BIN', 'GROK_BIN'];
+const MODEL_ENV_KEYS = [...DISCOVERY_ENV_KEYS, ...BINARY_ENV_KEYS];
+const COMPACT_HEADER = 'id | target | access | status | started | finished';
+const VERBOSE_HEADER =
+  'id | target | access | status | started | finished | model | effort | branch | reason';
+const SLIM_JOB_FIELDS = [
+  'id',
+  'target',
+  'status',
+  'model',
+  'effort',
+  'readonly',
+  'started_at',
+  'finished_at',
+  'reason',
+  'worktree_branch',
+  'verification',
+];
+const coreCache = new Map();
+
+function cliFailure(message, exitCode = 1) {
+  return { text: `braid error: ${message}`, exitCode };
+}
+
+// Caller env overrides that move state/config discovery cannot be honored without mutating the
+// server's global `process.env`, so those calls stay on the CLI.
+function envDiverges(env, keys) {
+  if (!env) return false;
+  return keys.some((key) => env[key] !== undefined && env[key] !== process.env[key]);
+}
+
+function resolveSrcDir(braidBin) {
+  if (!braidBin) return null;
+  const srcDir = path.resolve(path.dirname(String(braidBin)), '..', 'src');
+  return fs.existsSync(path.join(srcDir, 'job-store.mjs')) ? srcDir : null;
+}
+
+function importModule(srcDir, relPath) {
+  return import(pathToFileURL(path.join(srcDir, relPath)).href);
+}
+
+async function loadCore(srcDir) {
+  const pending = coreCache.get(srcDir);
+  if (pending) return pending;
+  const promise = Promise.all([
+    importModule(srcDir, 'job-store.mjs'),
+    importModule(srcDir, 'cli-args.mjs'),
+    importModule(srcDir, 'job-diagnostics.mjs'),
+    importModule(srcDir, 'config.mjs'),
+  ]).then(([jobStore, cliArgs, diagnostics, config]) => ({
+    srcDir,
+    jobStore,
+    cliArgs,
+    diagnostics,
+    config,
+  }));
+  coreCache.set(srcDir, promise);
+  try {
+    return await promise;
+  } catch (error) {
+    coreCache.delete(srcDir);
+    throw error;
+  }
+}
+
+function slimJob(job) {
+  const slim = {};
+  for (const key of SLIM_JOB_FIELDS) {
+    if (job[key] !== undefined && job[key] !== null) slim[key] = job[key];
+  }
+  const threadId = job.thread_id || job.conversation_id;
+  if (threadId) slim.thread_id = threadId;
+  const flowId = job.flow_id || job.workflow_task?.flow_id;
+  if (flowId) slim.flow_id = flowId;
+  const phase = job.workflow_phase || job.workflow?.phase;
+  if (phase) slim.workflow_phase = phase;
+  return slim;
+}
+
+function formatStatusRow(job, verbose) {
+  const access = job.readonly ? 'readonly' : 'writable';
+  const cells = [job.id, job.target, access, job.status, job.started_at, job.finished_at || '-'];
+  if (verbose) {
+    cells.push(job.model || '-', job.effort || '-', job.worktree_branch || '-', job.reason || '-');
+  }
+  return cells.join(' | ');
+}
+
+// Mirrors `renderJobResponse(job, { observeOnly: true })` without touching stdout/exitCode.
+function observeOutcome(core, args, cwd) {
+  const { jobStore, diagnostics, cliArgs } = core;
+  const root = jobStore.repoRoot(cwd);
+  const id = args.id ? String(args.id) : null;
+  const found = jobStore.lookupJob(id, root);
+  if (!found) {
+    return cliFailure(
+      id
+        ? `no job "${id}" recorded in this repository`
+        : 'no braid jobs recorded in this repository'
+    );
+  }
+  let job = found.job;
+  let status = jobStore.liveJobStatus(job);
+  if (status === 'running') {
+    const snapshot = diagnostics.readObservation(job);
+    job = jobStore.findJob(job.id, found.root);
+    status = jobStore.liveJobStatus(job);
+    if (status === 'running') return { text: JSON.stringify(snapshot), exitCode: 2 };
+  }
+  const observation = diagnostics.readTerminalObservation(job, status);
+  return { text: JSON.stringify(observation), exitCode: cliArgs.JOB_EXIT_CODES[status] ?? 1 };
+}
+
+function statusOutcome(core, args, cwd) {
+  const { jobStore, cliArgs } = core;
+  const root = jobStore.repoRoot(cwd);
+  const id = args.id ? String(args.id) : null;
+  if (id) {
+    const found = jobStore.lookupJob(id, root);
+    if (!found) return cliFailure(`no job "${id}" in this repository`);
+    const job = { ...found.job, status: jobStore.liveJobStatus(found.job) };
+    return {
+      text: JSON.stringify(args.verbose ? job : slimJob(job), null, 2),
+      exitCode: cliArgs.JOB_EXIT_CODES[job.status] ?? 1,
+    };
+  }
+  const state = jobStore.loadState(root);
+  jobStore.refreshJobs(state);
+  const jobs = (state.jobs || []).slice(-20);
+  if (!jobs.length) return { text: 'No braid jobs recorded in this repository.', exitCode: 0 };
+  const verbose = Boolean(args.verbose);
+  const lines = jobs.map((job) => formatStatusRow(job, verbose));
+  return {
+    text: [verbose ? VERBOSE_HEADER : COMPACT_HEADER, ...lines].join('\n'),
+    exitCode: 0,
+  };
+}
+
+async function modelsOutcome(core, args, cwd) {
+  const catalog = await importModule(core.srcDir, 'model-catalog.mjs');
+  const target = args.target ? String(args.target).trim().toLowerCase() : null;
+  if (target && !catalog.MODEL_TARGETS.includes(target)) {
+    return cliFailure(`unknown target "${target}"; expected ${catalog.MODEL_TARGETS.join(', ')}`);
+  }
+  const result = await catalog.discoverAllModelsAsync({
+    targets: target ? [target] : undefined,
+    refresh: Boolean(args.refresh),
+    fast: args.refresh ? false : args.fast !== false,
+  });
+  const { config } = core.config.loadEffectiveConfig({
+    workspaceRoot: core.jobStore.repoRoot(cwd),
+  });
+  const payload = { targets: result.targets, defaults: config.defaults, mappings: config.mappings };
+  return { text: JSON.stringify(payload, null, 2), exitCode: 0 };
+}
+
+async function flowOutcome(core, args, cwd) {
+  const root = core.jobStore.repoRoot(cwd);
+  if (args.list) {
+    const loader = await importModule(core.srcDir, 'flow/loader.mjs');
+    const payload = { workspace: root, flows: loader.listFlows(root) };
+    return { text: JSON.stringify(payload, null, 2), exitCode: 0 };
+  }
+  // run/approve/resume mutate state and stay on the CLI.
+  if (!args.trace) return null;
+  const trace = await importModule(core.srcDir, 'flow/trace.mjs');
+  const data = trace.loadFlowTrace(String(args.trace), root);
+  const text = args.markdown ? trace.renderTraceMarkdown(data) : JSON.stringify(data, null, 2);
+  return { text, exitCode: 0 };
+}
+
+const FAST_RUNNERS = {
+  braid_observe: observeOutcome,
+  braid_status: statusOutcome,
+  braid_models: modelsOutcome,
+  braid_flow: flowOutcome,
+};
+
+/**
+ * Read-only tools executed in this process instead of `spawn(node, [braidBin, ...])`.
+ * Returns `{ exitCode, stdout, stderr }` (CLI-shaped) or `null` when the caller must fall back.
+ */
+export async function runInProcess(braidBin, name, args = {}, cwd, env = null) {
+  const runner = Object.prototype.hasOwnProperty.call(FAST_RUNNERS, name)
+    ? FAST_RUNNERS[name]
+    : null;
+  if (!runner) return null;
+  const envKeys = name === 'braid_models' ? MODEL_ENV_KEYS : DISCOVERY_ENV_KEYS;
+  if (envDiverges(env, envKeys)) return null;
+  const srcDir = resolveSrcDir(braidBin);
+  if (!srcDir) return null;
+  let outcome;
+  try {
+    outcome = await runner(await loadCore(srcDir), args || {}, cwd);
+  } catch (error) {
+    // `die()` already wrote its message to stderr; surface it as a normal CLI-shaped failure.
+    if (error && (error.alreadyPrinted || error.exitCode !== undefined)) {
+      return { exitCode: error.exitCode ?? 1, stdout: '', stderr: error.message };
+    }
+    return null;
+  }
+  if (!outcome) return null;
+  return { exitCode: outcome.exitCode, stdout: outcome.text || '', stderr: '' };
+}

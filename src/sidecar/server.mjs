@@ -1,16 +1,15 @@
 #!/usr/bin/env node
-import fs from 'node:fs';
 import { createServer } from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { executeControlAction, resolveControlWorkspace } from '../control-actions.mjs';
+import { etagMatches } from '../board-cache.mjs';
 import { resolveTrajectoryDirById } from '../job-manage.mjs';
 import { evaluateSidecarRequest } from './security.mjs';
 import { createSidecarSseHub } from './sse.mjs';
+import { serveStaticAsset } from './static-cache.mjs';
 
-const SIDECAR_DIR = path.dirname(fileURLToPath(import.meta.url));
-const UI_DIR = path.resolve(SIDECAR_DIR, '..', 'ui');
 const BIND_HOST = '127.0.0.1';
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 const SESSION_TITLES_TTL_MS = 30_000;
@@ -68,47 +67,17 @@ async function fetchAgySessionTitles() {
   }
 }
 
-const STATIC_FILES = {
-  '/board.css': {
-    file: path.join(UI_DIR, 'braid-board.css'),
-    type: 'text/css; charset=utf-8',
-  },
-  '/board.js': {
-    file: path.join(UI_DIR, 'braid-board.js'),
-    type: 'application/javascript; charset=utf-8',
-  },
-  '/sidecar-bridge.js': {
-    file: path.join(SIDECAR_DIR, 'sidecar-bridge.js'),
-    type: 'application/javascript; charset=utf-8',
-  },
-};
-
-const INDEX_HTML =
-  '<!DOCTYPE html>\n' +
-  '<html lang="en">\n' +
-  '<head>\n' +
-  '  <meta charset="utf-8" />\n' +
-  '  <meta name="viewport" content="width=device-width, initial-scale=1" />\n' +
-  '  <title>Braid</title>\n' +
-  '  <link rel="stylesheet" href="/board.css" />\n' +
-  '</head>\n' +
-  '<body>\n' +
-  '  <div id="braid-root" style="height:100vh;width:100vw;overflow:hidden"></div>\n' +
-  '  <script src="/board.js"></script>\n' +
-  '  <script src="/sidecar-bridge.js"></script>\n' +
-  '</body>\n' +
-  '</html>\n';
-
-function sendResponse(res, status, contentType, body) {
+function sendResponse(res, status, contentType, body, headers = {}) {
   res.writeHead(status, {
     'Content-Type': contentType,
     'Cache-Control': 'no-store',
+    ...headers,
   });
   res.end(body);
 }
 
-function sendJson(res, status, payload) {
-  sendResponse(res, status, 'application/json; charset=utf-8', JSON.stringify(payload));
+function sendJson(res, status, payload, headers = {}) {
+  sendResponse(res, status, 'application/json; charset=utf-8', JSON.stringify(payload), headers);
 }
 
 function parseBoolParam(raw) {
@@ -161,7 +130,7 @@ async function readPostJson(req, res) {
   }
 }
 
-async function serveBoardGet(res, url, wsParam, trajParam, workspaceFallback) {
+async function serveBoardGet(req, res, url, wsParam, trajParam, workspaceFallback) {
   const resolved = resolveControlWorkspace({
     workspace: wsParam,
     trajectoryId: trajParam,
@@ -186,7 +155,15 @@ async function serveBoardGet(res, url, wsParam, trajParam, workspaceFallback) {
     liveTitles: await fetchAgySessionTitles(),
     currentHost: 'agy',
   });
-  sendJson(res, out.status, out.body);
+  const etag = out.body?.etag;
+  const headers = etag ? { ETag: `"${etag}"` } : {};
+  // Reads stay `no-store`; only the fingerprint is revalidated, so a 304 is never a cached body.
+  if (etag && etagMatches(req.headers['if-none-match'], etag)) {
+    res.writeHead(304, { 'Cache-Control': 'no-store', ...headers });
+    res.end();
+    return true;
+  }
+  sendJson(res, out.status, out.body, headers);
   return true;
 }
 
@@ -215,6 +192,8 @@ async function serveJobOrDiffGet(res, url, wsParam, trajParam, workspaceFallback
       id: url.searchParams.get('id') || '',
       full: parseBoolParam(url.searchParams.get('full')),
       includeThread: url.searchParams.get('includeThread') !== '0',
+      sinceOffset: Number(url.searchParams.get('sinceOffset') || 0),
+      timelineOnly: parseBoolParam(url.searchParams.get('timelineOnly')),
     },
     currentHost: 'agy',
   });
@@ -267,20 +246,12 @@ async function buildSimpleGetAction(url, ws) {
   return null;
 }
 
-async function serveGetRoute(res, url, workspaceFallback) {
-  if (url.pathname === '/') {
-    sendResponse(res, 200, 'text/html; charset=utf-8', INDEX_HTML);
-    return true;
-  }
-  if (Object.prototype.hasOwnProperty.call(STATIC_FILES, url.pathname)) {
-    const asset = STATIC_FILES[url.pathname];
-    sendResponse(res, 200, asset.type, fs.readFileSync(asset.file, 'utf8'));
-    return true;
-  }
+async function serveGetRoute(req, res, url, workspaceFallback) {
+  if (serveStaticAsset(req, res, url)) return true;
   const trajParam = String(url.searchParams.get('trajectoryId') || '').trim();
   const wsParam = url.searchParams.get('workspace') || '';
   if (url.pathname === '/api/board') {
-    return serveBoardGet(res, url, wsParam, trajParam, workspaceFallback);
+    return serveBoardGet(req, res, url, wsParam, trajParam, workspaceFallback);
   }
   if (
     url.pathname === '/api/job' ||
@@ -449,7 +420,7 @@ export function startSidecarServer({
         });
         return;
       }
-      if (req.method === 'GET' && (await serveGetRoute(res, url, workspaceFallback))) {
+      if (req.method === 'GET' && (await serveGetRoute(req, res, url, workspaceFallback))) {
         return;
       }
       if (await servePostRoute(req, res, url, workspaceFallback, sseHub)) {
