@@ -711,6 +711,12 @@
   color: var(--braid-green-ink);
 }
 
+.braid-task-status.is-attention {
+  border-color: transparent;
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+}
+
 .braid-task-status.is-error {
   border-color: transparent;
   background: var(--braid-red-tint);
@@ -1292,23 +1298,28 @@
   cursor: default;
 }
 
-/* Structured job-failure callout: compact summary first, raw JSON collapsed by default. */
+/* Structured job-failure/attention callout: calm neutral card, raw JSON collapsed by default. */
 .braid-err-callout {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  padding: 9px 10px;
+  padding: 10px 11px;
   border-radius: 8px;
-  border: 1px solid rgba(200, 85, 61, 0.3);
-  background: var(--braid-red-tint);
+  border: 1px solid var(--braid-border);
+  border-left: 3px solid var(--braid-red);
+  background: var(--braid-surface-subtle);
   min-width: 0;
+}
+
+.braid-err-callout.is-attention {
+  border-left-color: var(--braid-amber);
 }
 
 .braid-err-headline {
   font-size: 12.5px;
   font-weight: 600;
   line-height: 1.45;
-  color: var(--braid-red-ink);
+  color: var(--braid-ink);
   word-break: break-word;
 }
 

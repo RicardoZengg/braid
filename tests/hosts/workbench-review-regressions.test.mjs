@@ -389,15 +389,23 @@ test('W2-8 fenced code with a multi-token info string keeps its language', async
   });
 });
 
-test('Inspector collapses Job needs attention diagnostic JSON into a callout', async () => {
+test('Inspector unifies attention card with calm tone and folded diagnostics', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const payload = {
       job_id: 'dsh-timeout-1',
       status: 'attention',
+      reason: 'hard_timeout',
       model: 'deepseek-v4.1-flash',
       effort: 'max',
-      elapsed_seconds: 3600,
-      recovery: { continue: 'braid continue --id dsh-timeout-1 --prompt "Resume"' },
+      elapsed_seconds: 2700,
+      recovery: {
+        suggested_timeout: '90m',
+        at_timeout_ceiling: false,
+        continue: 'braid continue --id dsh-timeout-1 --timeout 90m --prompt "Resume"',
+        note:
+          'Ask the user whether to continue with a larger timeout (suggested: 90m) ' +
+          'or inspect the workspace first.',
+      },
     };
     const rawReply =
       `Job needs attention:\nWorker hard execution limit reached.\n\n` +
@@ -414,23 +422,111 @@ test('Inspector collapses Job needs attention diagnostic JSON into a callout', a
       prompt_preview: 'Run long audit',
     };
     const adapter = makeAdapter([job], {
-      fetchDetail: async () => Object.assign(makeDetail(job), { result_text: rawReply }),
+      fetchDetail: async () =>
+        Object.assign(makeDetail(job), {
+          result_text: rawReply,
+          diagnostics: { recovery: payload.recovery },
+        }),
     });
     const ctrl = BraidBoard.mountWorkbench(container, adapter);
     await flushMicrotasks();
     container.querySelector('.braid-wb-card').click();
     await flushMicrotasks();
 
-    const callout = container.querySelector('[data-braid-error="true"]');
-    assert.ok(callout, 'Inspector must render structured error callout');
-    assert.match(collectText(callout), /Worker hard execution limit reached\./u);
-    assert.equal(callout.querySelectorAll('.braid-err-raw').length, 0);
+    const banner = container.querySelector('.braid-rec-banner.is-attention');
+    assert.ok(banner, 'attention job must render a calm is-attention recovery card');
+    assert.equal(banner.dataset.braidRecoveryTone, 'attention');
+    assert.ok(container.querySelector('.braid-wb-dot.is-attention'), 'sidebar dot must be amber');
+    // Must not stack a second error callout box below the recovery card.
+    assert.equal(container.querySelectorAll('.braid-err-callout').length, 0);
+    const bannerText = collectText(banner);
+    assert.doesNotMatch(bannerText, /Ask the user whether/u);
+    assert.doesNotMatch(bannerText, /timeout: 90m/u);
+    assert.match(bannerText, /90m/u);
+    assert.equal(banner.querySelectorAll('.braid-err-raw').length, 0);
 
-    callout.querySelector('[data-action="raw-diagnostics"]').click();
+    // Expanding the lifecycle stepper must show attention tone rather than red error steps.
+    container.querySelector('.braid-exec-summary-btn').click();
     await flushMicrotasks();
-    const rawPre = container.querySelector('.braid-err-raw');
-    assert.ok(rawPre, 'raw diagnostics should expand on toggle');
+    assert.ok(container.querySelector('.braid-stepper-node.is-attention'));
+    assert.equal(container.querySelectorAll('.braid-stepper-node.is-error').length, 0);
+
+    container
+      .querySelector('.braid-rec-banner')
+      .querySelector('[data-action="raw-diagnostics"]')
+      .click();
+    await flushMicrotasks();
+    const rawPre = container.querySelector('.braid-rec-banner')?.querySelector('.braid-err-raw');
+    assert.ok(rawPre, 'raw diagnostics should expand inline inside the recovery card');
     assert.match(collectText(rawPre), /"job_id": "dsh-timeout-1"/u);
     ctrl.destroy();
+  });
+});
+
+test('Inspector renders is-error card and narrow sidebar tags attention callout', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const errPayload = {
+      job_id: 'codex-err-1',
+      status: 'error',
+      reason: 'target_error',
+      model: 'gpt-5.4',
+    };
+    const errReply =
+      `Job failed:\nAPI key rejected (401).\n\n` + `${JSON.stringify(errPayload, null, 2)}\n`;
+    const errJob = {
+      id: 'codex-err-1',
+      target: 'codex',
+      status: 'error',
+      reason: 'target_error',
+      model: 'gpt-5.4',
+      started_at: '2026-12-06T12:00:00Z',
+      prompt_preview: 'Run review',
+    };
+    const wbAdapter = makeAdapter([errJob], {
+      fetchDetail: async () => Object.assign(makeDetail(errJob), { result_text: errReply }),
+    });
+    const wb = BraidBoard.mountWorkbench(container, wbAdapter);
+    await flushMicrotasks();
+    container.querySelector('.braid-wb-card').click();
+    await flushMicrotasks();
+
+    const errBanner = container.querySelector('.braid-rec-banner.is-error');
+    assert.ok(errBanner, 'failed job must render is-error recovery card');
+    assert.equal(errBanner.dataset.braidRecoveryTone, 'error');
+    assert.equal(container.querySelectorAll('.braid-err-callout').length, 0);
+    assert.match(collectText(errBanner), /API key rejected \(401\)\./u);
+    wb.destroy();
+
+    const attnPayload = { job_id: 'dsh-attn-2', status: 'attention', reason: 'hard_timeout' };
+    const attnReply =
+      `Job needs attention:\nWorker hard execution limit reached.\n\n` +
+      `${JSON.stringify(attnPayload, null, 2)}\n`;
+    const sb = BraidBoard.mount(container, {
+      host: 'dsh',
+      fetchBoard: async () => ({
+        workspace: '/ws',
+        jobs: [
+          {
+            id: 'dsh-attn-2',
+            target: 'dsh',
+            status: 'attention',
+            started_at: '2026-12-06T12:00:00Z',
+            prompt_preview: 'Long task',
+          },
+        ],
+      }),
+      fetchDetail: async () => ({ ok: true, prompt: 'Long task', result_text: attnReply }),
+    });
+    await flushMicrotasks();
+    container.querySelector('.braid-task-summary').click();
+    await flushMicrotasks();
+    assert.ok(
+      container.querySelector('.braid-task-status.is-attention'),
+      'narrow sidebar status pill must use calm attention tone'
+    );
+    const sbCallout = container.querySelector('.braid-err-callout.is-attention');
+    assert.ok(sbCallout, 'narrow sidebar must tag attention diagnostics with is-attention');
+    assert.equal(sbCallout.dataset.braidTone, 'attention');
+    sb.destroy();
   });
 });

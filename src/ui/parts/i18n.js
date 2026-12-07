@@ -267,7 +267,8 @@ const I18N = {
     insStepRunning: '执行',
     insStepResult: '产果',
     insStepDone: '完成',
-    insStepError: '异常',
+    insStepAttention: '待恢复',
+    insStepError: '失败',
     insStepCanceled: '已取消',
     insBurstLabel: (n) => `连续执行了 ${n} 次检索与读取`,
     insBurstSub: (n) => `${n} 步 · 点击展开详情`,
@@ -323,9 +324,27 @@ const I18N = {
     setGroupThreadsDesc: '将同一续聊线程的多轮任务折叠为一条卡片',
     flowTabWaterfall: 'Flow 瀑布',
     flowTotalTime: (dur) => `总耗时 ${dur}`,
-    recTitle: '智能恢复与重试',
+    recAttentionTimeoutTitle: '已达执行时限，进度已保留',
+    recAttentionTimeoutDesc: (dur, atCeiling) =>
+      atCeiling
+        ? '当前会话与工作区改动已保存，已达默认最长时限，可检查「改动 Diff」后继续或拆分任务。'
+        : dur
+          ? `当前会话与工作区改动已保存，可延长至 ${dur} 继续，或先在「改动 Diff」确认进展。`
+          : '当前会话与工作区改动已保存，可随时继续恢复，或先在「改动 Diff」确认进展。',
+    recAttentionTimeoutNoConvDesc: (dur) =>
+      dur
+        ? `尚未建立可续跑会话，请先在「改动 Diff」确认改动，再以 ${dur} 时限重新执行。`
+        : '尚未建立可续跑会话，请先在「改动 Diff」确认改动后再重新执行。',
+    recAttentionTitle: '任务已暂停，可继续恢复',
+    recAttentionDesc: '当前进度与工作区改动已保留，检查后可继续恢复或重新执行。',
+    recFlowTitle: '工作流已暂停，可从断点恢复',
+    recFlowDesc: '已完成阶段的结果均已保存，可直接继续恢复或重新运行。',
+    recErrorTitle: '任务未能完成',
+    recErrorDesc: '执行中途退出，可直接重试、切换其他 Agent，或展开下方诊断查看原因。',
     recRetrySame: '原样重试',
+    recRetryWithTimeout: (dur) => `重新执行 (${dur})`,
     recContinue: '继续恢复',
+    recContinueWithTimeout: (dur) => `继续恢复 (${dur})`,
     recSwitchAgent: '换 Agent 重试 ▾',
     boardSearchPlaceholder: '筛选任务…',
     threadExpandTurns: (n) => `查看全部 ${n} 轮 ▾`,
@@ -623,7 +642,8 @@ const I18N = {
     insStepRunning: 'Running',
     insStepResult: 'Output',
     insStepDone: 'Done',
-    insStepError: 'Error',
+    insStepAttention: 'Paused',
+    insStepError: 'Failed',
     insStepCanceled: 'Canceled',
     insBurstLabel: (n) => `${n} consecutive read & search calls`,
     insBurstSub: (n) => `${n} steps · click to expand`,
@@ -679,9 +699,27 @@ const I18N = {
     setGroupThreadsDesc: 'Collapse follow-up turns into a single thread card',
     flowTabWaterfall: 'Flow Waterfall',
     flowTotalTime: (dur) => `Total ${dur}`,
-    recTitle: 'Recovery & Retry',
+    recAttentionTimeoutTitle: 'Time limit reached · Progress saved',
+    recAttentionTimeoutDesc: (dur, atCeiling) =>
+      atCeiling
+        ? 'Session and workspace edits are saved. Timeout ceiling reached — check Diff before resuming or splitting the task.'
+        : dur
+          ? `Session and workspace edits are saved. Extend to ${dur} to resume, or check Diff first.`
+          : 'Session and workspace edits are saved. Resume when ready, or check Diff first.',
+    recAttentionTimeoutNoConvDesc: (dur) =>
+      dur
+        ? `No resumable session ID yet. Check Diff first, then restart with a ${dur} timeout.`
+        : 'No resumable session ID yet. Check Diff before restarting.',
+    recAttentionTitle: 'Task paused · Ready to resume',
+    recAttentionDesc: 'Current progress and workspace edits are saved. Resume or retry when ready.',
+    recFlowTitle: 'Workflow paused · Resumable',
+    recFlowDesc: 'Completed stage outputs are saved. Resume from the checkpoint or rerun.',
+    recErrorTitle: 'Task did not finish',
+    recErrorDesc: 'Execution exited early. Retry, switch agents, or inspect diagnostics below.',
     recRetrySame: 'Restart',
+    recRetryWithTimeout: (dur) => `Restart (${dur})`,
     recContinue: 'Resume',
+    recContinueWithTimeout: (dur) => `Resume (${dur})`,
     recSwitchAgent: 'Retry with agent ▾',
     boardSearchPlaceholder: 'Filter tasks…',
     threadExpandTurns: (n) => `Show all ${n} turns ▾`,

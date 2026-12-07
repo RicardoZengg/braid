@@ -223,8 +223,25 @@ function buildLifecycleStepper(job, tr) {
   const status = String((job && job.status) || 'running');
   const isRunning = status === 'running' || status === 'queued';
   const isDone = status === 'done';
-  const isErr = status === 'error' || status === 'crashed' || status === 'attention';
+  const isAttention = status === 'attention';
+  const isErr = status === 'error' || status === 'crashed';
   const isCanceled = status === 'canceled' || status === 'cancelled';
+  const finalLabel = isAttention
+    ? tr.insStepAttention || tr.insStepError
+    : isErr
+      ? tr.insStepError
+      : isCanceled
+        ? tr.insStepCanceled
+        : tr.insStepDone;
+  const finalState = isRunning
+    ? 'pending'
+    : isDone
+      ? 'done'
+      : isAttention
+        ? 'attention'
+        : isErr
+          ? 'error'
+          : 'muted';
 
   const steps = [
     { label: tr.insStepDispatched, state: 'done' },
@@ -233,10 +250,7 @@ function buildLifecycleStepper(job, tr) {
       label: tr.insStepResult,
       state: isRunning ? 'pending' : isDone ? 'done' : isErr ? 'error' : 'muted',
     },
-    {
-      label: isErr ? tr.insStepError : isCanceled ? tr.insStepCanceled : tr.insStepDone,
-      state: isRunning ? 'pending' : isDone ? 'done' : isErr ? 'error' : 'muted',
-    },
+    { label: finalLabel, state: finalState },
   ];
   const bar = el('div', 'braid-stepper');
   steps.forEach((step, idx) => {
@@ -274,8 +288,70 @@ function extractUsageSummary(job) {
 function formatStatusWord(status, tr) {
   if (status === 'running' || status === 'queued') return tr.insStepRunning;
   if (status === 'done') return tr.insStepDone;
+  if (status === 'attention') return tr.insStepAttention || tr.insStepError;
   if (status === 'canceled' || status === 'cancelled') return tr.insStepCanceled;
   return tr.insStepError;
+}
+
+function describeRecoveryCopy({ job, rec, failure, tr }) {
+  const status = String((job && job.status) || '');
+  const isAttention = status === 'attention';
+  const reason = String((job && job.reason) || (failure && failure.reason) || '');
+  const isTimeout = /timeout/iu.test(reason);
+  const suggested = rec && rec.suggested_timeout ? String(rec.suggested_timeout) : '';
+  const atCeiling = Boolean(rec && rec.at_timeout_ceiling);
+  if (job && job.target === 'flow') {
+    return {
+      isAttention,
+      title: isAttention ? tr.recFlowTitle : tr.recErrorTitle,
+      desc: isAttention ? tr.recFlowDesc : (failure && failure.headline) || tr.recErrorDesc,
+    };
+  }
+  if (isAttention && isTimeout) {
+    return {
+      isAttention: true,
+      title: tr.recAttentionTimeoutTitle,
+      desc: job.conversation_id
+        ? tr.recAttentionTimeoutDesc(suggested, atCeiling)
+        : tr.recAttentionTimeoutNoConvDesc(suggested),
+    };
+  }
+  if (isAttention) {
+    return { isAttention: true, title: tr.recAttentionTitle, desc: tr.recAttentionDesc };
+  }
+  const errDesc = (failure && failure.headline) || reason || tr.recErrorDesc;
+  return { isAttention: false, title: tr.recErrorTitle, desc: errDesc };
+}
+
+function renderRecoveryDiagnosticsFoot(failure, tr, rawOpen, onToggleRaw) {
+  const foot = el('div', 'braid-rec-foot');
+  const rawBtn = el('button', 'braid-link-btn braid-err-raw-toggle');
+  rawBtn.type = 'button';
+  rawBtn.dataset.action = 'raw-diagnostics';
+  rawBtn.setAttribute('aria-expanded', String(rawOpen));
+  rawBtn.textContent = rawOpen ? tr.errRawDiagnosticsHide : tr.errRawDiagnosticsShow;
+  rawBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    onToggleRaw();
+  });
+  foot.appendChild(rawBtn);
+  if (rawOpen) {
+    if (failure.chips.length > 0) {
+      const chipRow = el('div', 'braid-err-chips');
+      for (const chip of failure.chips) {
+        const chipEl = el('span', 'braid-err-chip');
+        chipEl.appendChild(el('span', 'braid-err-chip-key', chip.label));
+        chipEl.appendChild(el('span', 'braid-err-chip-val braid-mono', chip.value));
+        chipRow.appendChild(chipEl);
+      }
+      foot.appendChild(chipRow);
+    }
+    if (failure.hint) {
+      foot.appendChild(el('div', 'braid-err-hint braid-mono', failure.hint));
+    }
+    foot.appendChild(el('pre', 'braid-err-raw braid-mono', failure.payloadText));
+  }
+  return foot;
 }
 
 function resolveTimelineItems(detail) {
@@ -903,25 +979,29 @@ function createInspectorController(container, opts) {
     return box;
   }
 
-  function renderRecoveryBanner(tr) {
+  function renderRecoveryBanner(tr, failure) {
     const status = String((st.job && st.job.status) || '');
     const isErr = status === 'error' || status === 'crashed' || status === 'attention';
     if (!isErr) return null;
     const diag = st.detail && st.detail.diagnostics;
-    const rec = (diag && diag.recovery) || null;
-    const hint =
-      (rec && (rec.note || rec.hint || rec.summary || rec.message)) || st.job.reason || '';
+    const rec = (diag && diag.recovery) || (failure && failure.recovery) || null;
     const isFlow = st.job.target === 'flow';
-    const box = el('div', 'braid-rec-banner');
+    const copy = describeRecoveryCopy({ job: st.job, rec, failure, tr });
+    const box = el(
+      'div',
+      copy.isAttention ? 'braid-rec-banner is-attention' : 'braid-rec-banner is-error'
+    );
+    box.setAttribute('data-braid-recovery-tone', copy.isAttention ? 'attention' : 'error');
+    const head = el('div', 'braid-rec-head');
     const top = el('div', 'braid-rec-top');
-    top.appendChild(el('strong', 'braid-rec-title', tr.recTitle));
-    if (rec && rec.suggested_timeout) {
-      top.appendChild(el('span', 'braid-pill-tag braid-mono', `timeout: ${rec.suggested_timeout}`));
-    }
-    if (hint) top.appendChild(el('span', 'braid-rec-msg', String(hint)));
-    box.appendChild(top);
+    top.appendChild(el('span', 'braid-rec-dot'));
+    top.appendChild(el('strong', 'braid-rec-title', copy.title));
+    head.appendChild(top);
+    if (copy.desc) head.appendChild(el('div', 'braid-rec-msg', String(copy.desc)));
+    box.appendChild(head);
 
     const actions = el('div', 'braid-rec-actions');
+    const suggested = rec && rec.suggested_timeout ? String(rec.suggested_timeout) : '';
     if (isFlow) {
       const wf = (st.detail && st.detail.workflow) || st.job.workflow || null;
       if (wf && wf.phase !== 'done') {
@@ -938,11 +1018,20 @@ function createInspectorController(container, opts) {
       rerunBtn.addEventListener('click', () => emitCmd(rerunCmd));
       actions.appendChild(rerunBtn);
       box.appendChild(actions);
+      if (failure && !st.rawReply) {
+        box.appendChild(
+          renderRecoveryDiagnosticsFoot(failure, tr, Boolean(st.rawDiagOpen), () => {
+            st.rawDiagOpen = !st.rawDiagOpen;
+            render();
+          })
+        );
+      }
       return box;
     }
     if (st.job.conversation_id) {
       const canDirect = Boolean(adapter && typeof adapter.continueJob === 'function');
-      const contBtn = el('button', 'braid-ins-btn is-primary', tr.recContinue);
+      const contLabel = suggested ? tr.recContinueWithTimeout(suggested) : tr.recContinue;
+      const contBtn = el('button', 'braid-ins-btn is-primary', contLabel);
       contBtn.type = 'button';
       contBtn.disabled = Boolean(st.dispatchingAction);
       contBtn.addEventListener('click', async () => {
@@ -975,7 +1064,9 @@ function createInspectorController(container, opts) {
       actions.appendChild(contBtn);
     }
     const canRestart = Boolean(adapter && typeof adapter.restartJob === 'function');
-    const retryBtn = el('button', 'braid-ins-btn', tr.recRetrySame);
+    const retryLabel =
+      !st.job.conversation_id && suggested ? tr.recRetryWithTimeout(suggested) : tr.recRetrySame;
+    const retryBtn = el('button', 'braid-ins-btn', retryLabel);
     retryBtn.type = 'button';
     retryBtn.disabled = Boolean(st.dispatchingAction);
     retryBtn.addEventListener('click', async () => {
@@ -1034,6 +1125,14 @@ function createInspectorController(container, opts) {
       }
       box.appendChild(altRow);
     }
+    if (failure && !st.rawReply) {
+      box.appendChild(
+        renderRecoveryDiagnosticsFoot(failure, tr, Boolean(st.rawDiagOpen), () => {
+          st.rawDiagOpen = !st.rawDiagOpen;
+          render();
+        })
+      );
+    }
     return box;
   }
 
@@ -1047,7 +1146,7 @@ function createInspectorController(container, opts) {
     );
   }
 
-  function renderAssistantReply(tr) {
+  function renderAssistantReply(tr, { absorbedFailure = false } = {}) {
     const replyText = (st.detail && st.detail.result_text) || '';
     const box = el('div', 'braid-msg-assistant');
     const isRunning = st.job.status === 'running' || st.job.status === 'queued';
@@ -1076,6 +1175,8 @@ function createInspectorController(container, opts) {
     const failure = !st.rawReply ? parseJobFailureReply(replyText) : null;
     if (st.rawReply) {
       box.appendChild(el('pre', 'braid-ins-raw braid-mono', replyText));
+    } else if (failure && absorbedFailure) {
+      // Diagnostics are already folded into the single recovery banner above — avoid stacked boxes.
     } else if (failure) {
       box.appendChild(
         buildFailureCallout(failure, tr, Boolean(st.rawDiagOpen), () => {
@@ -1902,9 +2003,13 @@ function createInspectorController(container, opts) {
       if (verBox) stream.appendChild(verBox);
       const approval = renderApprovalBanner(tr);
       if (approval) stream.appendChild(approval);
-      const rec = renderRecoveryBanner(tr);
+      const replyText = (st.detail && st.detail.result_text) || '';
+      const parsedFailure = !st.rawReply ? parseJobFailureReply(replyText) : null;
+      const rec = renderRecoveryBanner(tr, parsedFailure);
       if (rec) stream.appendChild(rec);
-      stream.appendChild(renderAssistantReply(tr));
+      stream.appendChild(
+        renderAssistantReply(tr, { absorbedFailure: Boolean(rec && parsedFailure) })
+      );
       const followup = renderQuickFollowupBar(tr);
       if (followup) stream.appendChild(followup);
     } else if (st.activeTab === 'split') {

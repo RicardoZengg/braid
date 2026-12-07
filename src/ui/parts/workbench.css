@@ -321,12 +321,12 @@
   background: var(--braid-accent);
 }
 
-.braid-wb-dot.is-waiting {
+.braid-wb-dot.is-waiting,
+.braid-wb-dot.is-attention {
   background: var(--braid-amber);
 }
 
-.braid-wb-dot.is-error,
-.braid-wb-dot.is-attention {
+.braid-wb-dot.is-error {
   background: var(--braid-red);
 }
 
@@ -901,6 +901,11 @@
   font-weight: 600;
 }
 
+.braid-stepper-node.is-attention {
+  color: var(--braid-amber-ink);
+  font-weight: 600;
+}
+
 .braid-stepper-node.is-error {
   color: var(--braid-red-ink);
   font-weight: 600;
@@ -927,6 +932,11 @@
 .braid-stepper-node.is-active .braid-stepper-dot {
   border-color: var(--braid-accent);
   background: var(--braid-accent);
+}
+
+.braid-stepper-node.is-attention .braid-stepper-dot {
+  border-color: var(--braid-amber);
+  background: var(--braid-amber-tint);
 }
 
 .braid-stepper-line {
@@ -1455,32 +1465,58 @@
   color: var(--braid-muted);
 }
 
-/* Diagnostics Recovery Banner */
+/* Calm recovery card: neutral surface with subtle semantic left accent */
 .braid-rec-banner {
-  background: var(--braid-red-tint);
-  border: 1px solid rgba(200, 85, 61, 0.34);
+  background: var(--braid-surface-subtle);
+  border: 1px solid var(--braid-border);
+  border-left: 3px solid var(--braid-amber);
   border-radius: 12px;
-  padding: 12px 14px;
+  padding: 13px 15px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
+}
+
+.braid-rec-banner.is-error {
+  border-left-color: var(--braid-red);
+}
+
+.braid-rec-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .braid-rec-top {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  gap: 7px;
   flex-wrap: wrap;
 }
 
+.braid-rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--braid-amber);
+}
+
+.braid-rec-banner.is-error .braid-rec-dot {
+  background: var(--braid-red);
+}
+
 .braid-rec-title {
-  font-size: 12.5px;
-  color: var(--braid-red-ink);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--braid-ink);
+  line-height: 1.4;
 }
 
 .braid-rec-msg {
   font-size: 12.5px;
-  color: var(--braid-ink);
+  line-height: 1.5;
+  color: var(--braid-secondary);
 }
 
 .braid-rec-actions,
@@ -1489,6 +1525,14 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.braid-rec-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--braid-border);
 }
 
 /* Modal overlay (for narrow sidebar -> wide Inspector / Settings) */

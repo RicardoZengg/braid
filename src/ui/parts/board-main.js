@@ -284,12 +284,24 @@ function parseJobFailureReply(text) {
     recovery && typeof recovery === 'object'
       ? String(recovery.continue || recovery.restart || '')
       : '';
-  return { headline, chips, hint, payloadText: match[3].trim() };
+  return {
+    headline,
+    chips,
+    hint,
+    payloadText: match[3].trim(),
+    isAttention: match[1] === 'Job needs attention' || payload.status === 'attention',
+    reason: String(payload.reason || ''),
+    recovery: recovery && typeof recovery === 'object' ? recovery : null,
+  };
 }
 
 function buildFailureCallout(failure, tr, rawOpen, onToggleRaw) {
-  const box = el('div', 'braid-err-callout');
+  const box = el(
+    'div',
+    failure.isAttention ? 'braid-err-callout is-attention' : 'braid-err-callout'
+  );
   box.setAttribute('data-braid-error', 'true');
+  if (failure.isAttention) box.setAttribute('data-braid-tone', 'attention');
   box.appendChild(el('div', 'braid-err-headline', failure.headline));
   if (failure.chips.length > 0) {
     const chipRow = el('div', 'braid-err-chips');
@@ -1622,19 +1634,23 @@ function mount(container, adapter) {
       const pillTone =
         statusKey === 'running' || statusKey === 'queued'
           ? 'is-running'
-          : statusKey === 'error' || statusKey === 'crashed' || statusKey === 'attention'
-            ? 'is-error'
-            : statusKey === 'canceled' || statusKey === 'cancelled'
-              ? 'is-canceled'
-              : 'is-done';
+          : statusKey === 'attention'
+            ? 'is-attention'
+            : statusKey === 'error' || statusKey === 'crashed'
+              ? 'is-error'
+              : statusKey === 'canceled' || statusKey === 'cancelled'
+                ? 'is-canceled'
+                : 'is-done';
       const pillText =
         pillTone === 'is-running'
           ? tr.statusRunning
-          : pillTone === 'is-error'
-            ? tr.statusFailed
-            : pillTone === 'is-canceled'
-              ? tr.statusCanceled
-              : tr.statusDone;
+          : pillTone === 'is-attention'
+            ? tr.insStepAttention || tr.statusFailed
+            : pillTone === 'is-error'
+              ? tr.statusFailed
+              : pillTone === 'is-canceled'
+                ? tr.statusCanceled
+                : tr.statusDone;
       rec.statusPill.className = `braid-task-status ${pillTone}`;
       rec.statusPill.textContent = pillText;
     }

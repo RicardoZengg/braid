@@ -1480,6 +1480,12 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   color: var(--braid-green-ink);
 }
 
+.braid-task-status.is-attention {
+  border-color: transparent;
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+}
+
 .braid-task-status.is-error {
   border-color: transparent;
   background: var(--braid-red-tint);
@@ -2061,23 +2067,28 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   cursor: default;
 }
 
-/* Structured job-failure callout: compact summary first, raw JSON collapsed by default. */
+/* Structured job-failure/attention callout: calm neutral card, raw JSON collapsed by default. */
 .braid-err-callout {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  padding: 9px 10px;
+  padding: 10px 11px;
   border-radius: 8px;
-  border: 1px solid rgba(200, 85, 61, 0.3);
-  background: var(--braid-red-tint);
+  border: 1px solid var(--braid-border);
+  border-left: 3px solid var(--braid-red);
+  background: var(--braid-surface-subtle);
   min-width: 0;
+}
+
+.braid-err-callout.is-attention {
+  border-left-color: var(--braid-amber);
 }
 
 .braid-err-headline {
   font-size: 12.5px;
   font-weight: 600;
   line-height: 1.45;
-  color: var(--braid-red-ink);
+  color: var(--braid-ink);
   word-break: break-word;
 }
 
@@ -4060,12 +4071,12 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   background: var(--braid-accent);
 }
 
-.braid-wb-dot.is-waiting {
+.braid-wb-dot.is-waiting,
+.braid-wb-dot.is-attention {
   background: var(--braid-amber);
 }
 
-.braid-wb-dot.is-error,
-.braid-wb-dot.is-attention {
+.braid-wb-dot.is-error {
   background: var(--braid-red);
 }
 
@@ -4640,6 +4651,11 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   font-weight: 600;
 }
 
+.braid-stepper-node.is-attention {
+  color: var(--braid-amber-ink);
+  font-weight: 600;
+}
+
 .braid-stepper-node.is-error {
   color: var(--braid-red-ink);
   font-weight: 600;
@@ -4666,6 +4682,11 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
 .braid-stepper-node.is-active .braid-stepper-dot {
   border-color: var(--braid-accent);
   background: var(--braid-accent);
+}
+
+.braid-stepper-node.is-attention .braid-stepper-dot {
+  border-color: var(--braid-amber);
+  background: var(--braid-amber-tint);
 }
 
 .braid-stepper-line {
@@ -5194,32 +5215,58 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   color: var(--braid-muted);
 }
 
-/* Diagnostics Recovery Banner */
+/* Calm recovery card: neutral surface with subtle semantic left accent */
 .braid-rec-banner {
-  background: var(--braid-red-tint);
-  border: 1px solid rgba(200, 85, 61, 0.34);
+  background: var(--braid-surface-subtle);
+  border: 1px solid var(--braid-border);
+  border-left: 3px solid var(--braid-amber);
   border-radius: 12px;
-  padding: 12px 14px;
+  padding: 13px 15px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
+}
+
+.braid-rec-banner.is-error {
+  border-left-color: var(--braid-red);
+}
+
+.braid-rec-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .braid-rec-top {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  gap: 7px;
   flex-wrap: wrap;
 }
 
+.braid-rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--braid-amber);
+}
+
+.braid-rec-banner.is-error .braid-rec-dot {
+  background: var(--braid-red);
+}
+
 .braid-rec-title {
-  font-size: 12.5px;
-  color: var(--braid-red-ink);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--braid-ink);
+  line-height: 1.4;
 }
 
 .braid-rec-msg {
   font-size: 12.5px;
-  color: var(--braid-ink);
+  line-height: 1.5;
+  color: var(--braid-secondary);
 }
 
 .braid-rec-actions,
@@ -5228,6 +5275,14 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.braid-rec-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--braid-border);
 }
 
 /* Modal overlay (for narrow sidebar -> wide Inspector / Settings) */
@@ -7018,7 +7073,8 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
           insStepRunning: '执行',
           insStepResult: '产果',
           insStepDone: '完成',
-          insStepError: '异常',
+          insStepAttention: '待恢复',
+          insStepError: '失败',
           insStepCanceled: '已取消',
           insBurstLabel: (n) => `连续执行了 ${n} 次检索与读取`,
           insBurstSub: (n) => `${n} 步 · 点击展开详情`,
@@ -7074,9 +7130,27 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
           setGroupThreadsDesc: '将同一续聊线程的多轮任务折叠为一条卡片',
           flowTabWaterfall: 'Flow 瀑布',
           flowTotalTime: (dur) => `总耗时 ${dur}`,
-          recTitle: '智能恢复与重试',
+          recAttentionTimeoutTitle: '已达执行时限，进度已保留',
+          recAttentionTimeoutDesc: (dur, atCeiling) =>
+            atCeiling
+              ? '当前会话与工作区改动已保存，已达默认最长时限，可检查「改动 Diff」后继续或拆分任务。'
+              : dur
+                ? `当前会话与工作区改动已保存，可延长至 ${dur} 继续，或先在「改动 Diff」确认进展。`
+                : '当前会话与工作区改动已保存，可随时继续恢复，或先在「改动 Diff」确认进展。',
+          recAttentionTimeoutNoConvDesc: (dur) =>
+            dur
+              ? `尚未建立可续跑会话，请先在「改动 Diff」确认改动，再以 ${dur} 时限重新执行。`
+              : '尚未建立可续跑会话，请先在「改动 Diff」确认改动后再重新执行。',
+          recAttentionTitle: '任务已暂停，可继续恢复',
+          recAttentionDesc: '当前进度与工作区改动已保留，检查后可继续恢复或重新执行。',
+          recFlowTitle: '工作流已暂停，可从断点恢复',
+          recFlowDesc: '已完成阶段的结果均已保存，可直接继续恢复或重新运行。',
+          recErrorTitle: '任务未能完成',
+          recErrorDesc: '执行中途退出，可直接重试、切换其他 Agent，或展开下方诊断查看原因。',
           recRetrySame: '原样重试',
+          recRetryWithTimeout: (dur) => `重新执行 (${dur})`,
           recContinue: '继续恢复',
+          recContinueWithTimeout: (dur) => `继续恢复 (${dur})`,
           recSwitchAgent: '换 Agent 重试 ▾',
           boardSearchPlaceholder: '筛选任务…',
           threadExpandTurns: (n) => `查看全部 ${n} 轮 ▾`,
@@ -7374,7 +7448,8 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
           insStepRunning: 'Running',
           insStepResult: 'Output',
           insStepDone: 'Done',
-          insStepError: 'Error',
+          insStepAttention: 'Paused',
+          insStepError: 'Failed',
           insStepCanceled: 'Canceled',
           insBurstLabel: (n) => `${n} consecutive read & search calls`,
           insBurstSub: (n) => `${n} steps · click to expand`,
@@ -7430,9 +7505,27 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
           setGroupThreadsDesc: 'Collapse follow-up turns into a single thread card',
           flowTabWaterfall: 'Flow Waterfall',
           flowTotalTime: (dur) => `Total ${dur}`,
-          recTitle: 'Recovery & Retry',
+          recAttentionTimeoutTitle: 'Time limit reached · Progress saved',
+          recAttentionTimeoutDesc: (dur, atCeiling) =>
+            atCeiling
+              ? 'Session and workspace edits are saved. Timeout ceiling reached — check Diff before resuming or splitting the task.'
+              : dur
+                ? `Session and workspace edits are saved. Extend to ${dur} to resume, or check Diff first.`
+                : 'Session and workspace edits are saved. Resume when ready, or check Diff first.',
+          recAttentionTimeoutNoConvDesc: (dur) =>
+            dur
+              ? `No resumable session ID yet. Check Diff first, then restart with a ${dur} timeout.`
+              : 'No resumable session ID yet. Check Diff before restarting.',
+          recAttentionTitle: 'Task paused · Ready to resume',
+          recAttentionDesc: 'Current progress and workspace edits are saved. Resume or retry when ready.',
+          recFlowTitle: 'Workflow paused · Resumable',
+          recFlowDesc: 'Completed stage outputs are saved. Resume from the checkpoint or rerun.',
+          recErrorTitle: 'Task did not finish',
+          recErrorDesc: 'Execution exited early. Retry, switch agents, or inspect diagnostics below.',
           recRetrySame: 'Restart',
+          recRetryWithTimeout: (dur) => `Restart (${dur})`,
           recContinue: 'Resume',
+          recContinueWithTimeout: (dur) => `Resume (${dur})`,
           recSwitchAgent: 'Retry with agent ▾',
           boardSearchPlaceholder: 'Filter tasks…',
           threadExpandTurns: (n) => `Show all ${n} turns ▾`,
@@ -10664,12 +10757,24 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
           recovery && typeof recovery === 'object'
             ? String(recovery.continue || recovery.restart || '')
             : '';
-        return { headline, chips, hint, payloadText: match[3].trim() };
+        return {
+          headline,
+          chips,
+          hint,
+          payloadText: match[3].trim(),
+          isAttention: match[1] === 'Job needs attention' || payload.status === 'attention',
+          reason: String(payload.reason || ''),
+          recovery: recovery && typeof recovery === 'object' ? recovery : null,
+        };
       }
 
       function buildFailureCallout(failure, tr, rawOpen, onToggleRaw) {
-        const box = el('div', 'braid-err-callout');
+        const box = el(
+          'div',
+          failure.isAttention ? 'braid-err-callout is-attention' : 'braid-err-callout'
+        );
         box.setAttribute('data-braid-error', 'true');
+        if (failure.isAttention) box.setAttribute('data-braid-tone', 'attention');
         box.appendChild(el('div', 'braid-err-headline', failure.headline));
         if (failure.chips.length > 0) {
           const chipRow = el('div', 'braid-err-chips');
@@ -12002,19 +12107,23 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
             const pillTone =
               statusKey === 'running' || statusKey === 'queued'
                 ? 'is-running'
-                : statusKey === 'error' || statusKey === 'crashed' || statusKey === 'attention'
-                  ? 'is-error'
-                  : statusKey === 'canceled' || statusKey === 'cancelled'
-                    ? 'is-canceled'
-                    : 'is-done';
+                : statusKey === 'attention'
+                  ? 'is-attention'
+                  : statusKey === 'error' || statusKey === 'crashed'
+                    ? 'is-error'
+                    : statusKey === 'canceled' || statusKey === 'cancelled'
+                      ? 'is-canceled'
+                      : 'is-done';
             const pillText =
               pillTone === 'is-running'
                 ? tr.statusRunning
-                : pillTone === 'is-error'
-                  ? tr.statusFailed
-                  : pillTone === 'is-canceled'
-                    ? tr.statusCanceled
-                    : tr.statusDone;
+                : pillTone === 'is-attention'
+                  ? tr.insStepAttention || tr.statusFailed
+                  : pillTone === 'is-error'
+                    ? tr.statusFailed
+                    : pillTone === 'is-canceled'
+                      ? tr.statusCanceled
+                      : tr.statusDone;
             rec.statusPill.className = `braid-task-status ${pillTone}`;
             rec.statusPill.textContent = pillText;
           }
@@ -13333,8 +13442,25 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
         const status = String((job && job.status) || 'running');
         const isRunning = status === 'running' || status === 'queued';
         const isDone = status === 'done';
-        const isErr = status === 'error' || status === 'crashed' || status === 'attention';
+        const isAttention = status === 'attention';
+        const isErr = status === 'error' || status === 'crashed';
         const isCanceled = status === 'canceled' || status === 'cancelled';
+        const finalLabel = isAttention
+          ? tr.insStepAttention || tr.insStepError
+          : isErr
+            ? tr.insStepError
+            : isCanceled
+              ? tr.insStepCanceled
+              : tr.insStepDone;
+        const finalState = isRunning
+          ? 'pending'
+          : isDone
+            ? 'done'
+            : isAttention
+              ? 'attention'
+              : isErr
+                ? 'error'
+                : 'muted';
 
         const steps = [
           { label: tr.insStepDispatched, state: 'done' },
@@ -13343,10 +13469,7 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
             label: tr.insStepResult,
             state: isRunning ? 'pending' : isDone ? 'done' : isErr ? 'error' : 'muted',
           },
-          {
-            label: isErr ? tr.insStepError : isCanceled ? tr.insStepCanceled : tr.insStepDone,
-            state: isRunning ? 'pending' : isDone ? 'done' : isErr ? 'error' : 'muted',
-          },
+          { label: finalLabel, state: finalState },
         ];
         const bar = el('div', 'braid-stepper');
         steps.forEach((step, idx) => {
@@ -13384,8 +13507,70 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
       function formatStatusWord(status, tr) {
         if (status === 'running' || status === 'queued') return tr.insStepRunning;
         if (status === 'done') return tr.insStepDone;
+        if (status === 'attention') return tr.insStepAttention || tr.insStepError;
         if (status === 'canceled' || status === 'cancelled') return tr.insStepCanceled;
         return tr.insStepError;
+      }
+
+      function describeRecoveryCopy({ job, rec, failure, tr }) {
+        const status = String((job && job.status) || '');
+        const isAttention = status === 'attention';
+        const reason = String((job && job.reason) || (failure && failure.reason) || '');
+        const isTimeout = /timeout/iu.test(reason);
+        const suggested = rec && rec.suggested_timeout ? String(rec.suggested_timeout) : '';
+        const atCeiling = Boolean(rec && rec.at_timeout_ceiling);
+        if (job && job.target === 'flow') {
+          return {
+            isAttention,
+            title: isAttention ? tr.recFlowTitle : tr.recErrorTitle,
+            desc: isAttention ? tr.recFlowDesc : (failure && failure.headline) || tr.recErrorDesc,
+          };
+        }
+        if (isAttention && isTimeout) {
+          return {
+            isAttention: true,
+            title: tr.recAttentionTimeoutTitle,
+            desc: job.conversation_id
+              ? tr.recAttentionTimeoutDesc(suggested, atCeiling)
+              : tr.recAttentionTimeoutNoConvDesc(suggested),
+          };
+        }
+        if (isAttention) {
+          return { isAttention: true, title: tr.recAttentionTitle, desc: tr.recAttentionDesc };
+        }
+        const errDesc = (failure && failure.headline) || reason || tr.recErrorDesc;
+        return { isAttention: false, title: tr.recErrorTitle, desc: errDesc };
+      }
+
+      function renderRecoveryDiagnosticsFoot(failure, tr, rawOpen, onToggleRaw) {
+        const foot = el('div', 'braid-rec-foot');
+        const rawBtn = el('button', 'braid-link-btn braid-err-raw-toggle');
+        rawBtn.type = 'button';
+        rawBtn.dataset.action = 'raw-diagnostics';
+        rawBtn.setAttribute('aria-expanded', String(rawOpen));
+        rawBtn.textContent = rawOpen ? tr.errRawDiagnosticsHide : tr.errRawDiagnosticsShow;
+        rawBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          onToggleRaw();
+        });
+        foot.appendChild(rawBtn);
+        if (rawOpen) {
+          if (failure.chips.length > 0) {
+            const chipRow = el('div', 'braid-err-chips');
+            for (const chip of failure.chips) {
+              const chipEl = el('span', 'braid-err-chip');
+              chipEl.appendChild(el('span', 'braid-err-chip-key', chip.label));
+              chipEl.appendChild(el('span', 'braid-err-chip-val braid-mono', chip.value));
+              chipRow.appendChild(chipEl);
+            }
+            foot.appendChild(chipRow);
+          }
+          if (failure.hint) {
+            foot.appendChild(el('div', 'braid-err-hint braid-mono', failure.hint));
+          }
+          foot.appendChild(el('pre', 'braid-err-raw braid-mono', failure.payloadText));
+        }
+        return foot;
       }
 
       function resolveTimelineItems(detail) {
@@ -14013,25 +14198,29 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
           return box;
         }
 
-        function renderRecoveryBanner(tr) {
+        function renderRecoveryBanner(tr, failure) {
           const status = String((st.job && st.job.status) || '');
           const isErr = status === 'error' || status === 'crashed' || status === 'attention';
           if (!isErr) return null;
           const diag = st.detail && st.detail.diagnostics;
-          const rec = (diag && diag.recovery) || null;
-          const hint =
-            (rec && (rec.note || rec.hint || rec.summary || rec.message)) || st.job.reason || '';
+          const rec = (diag && diag.recovery) || (failure && failure.recovery) || null;
           const isFlow = st.job.target === 'flow';
-          const box = el('div', 'braid-rec-banner');
+          const copy = describeRecoveryCopy({ job: st.job, rec, failure, tr });
+          const box = el(
+            'div',
+            copy.isAttention ? 'braid-rec-banner is-attention' : 'braid-rec-banner is-error'
+          );
+          box.setAttribute('data-braid-recovery-tone', copy.isAttention ? 'attention' : 'error');
+          const head = el('div', 'braid-rec-head');
           const top = el('div', 'braid-rec-top');
-          top.appendChild(el('strong', 'braid-rec-title', tr.recTitle));
-          if (rec && rec.suggested_timeout) {
-            top.appendChild(el('span', 'braid-pill-tag braid-mono', `timeout: ${rec.suggested_timeout}`));
-          }
-          if (hint) top.appendChild(el('span', 'braid-rec-msg', String(hint)));
-          box.appendChild(top);
+          top.appendChild(el('span', 'braid-rec-dot'));
+          top.appendChild(el('strong', 'braid-rec-title', copy.title));
+          head.appendChild(top);
+          if (copy.desc) head.appendChild(el('div', 'braid-rec-msg', String(copy.desc)));
+          box.appendChild(head);
 
           const actions = el('div', 'braid-rec-actions');
+          const suggested = rec && rec.suggested_timeout ? String(rec.suggested_timeout) : '';
           if (isFlow) {
             const wf = (st.detail && st.detail.workflow) || st.job.workflow || null;
             if (wf && wf.phase !== 'done') {
@@ -14048,11 +14237,20 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
             rerunBtn.addEventListener('click', () => emitCmd(rerunCmd));
             actions.appendChild(rerunBtn);
             box.appendChild(actions);
+            if (failure && !st.rawReply) {
+              box.appendChild(
+                renderRecoveryDiagnosticsFoot(failure, tr, Boolean(st.rawDiagOpen), () => {
+                  st.rawDiagOpen = !st.rawDiagOpen;
+                  render();
+                })
+              );
+            }
             return box;
           }
           if (st.job.conversation_id) {
             const canDirect = Boolean(adapter && typeof adapter.continueJob === 'function');
-            const contBtn = el('button', 'braid-ins-btn is-primary', tr.recContinue);
+            const contLabel = suggested ? tr.recContinueWithTimeout(suggested) : tr.recContinue;
+            const contBtn = el('button', 'braid-ins-btn is-primary', contLabel);
             contBtn.type = 'button';
             contBtn.disabled = Boolean(st.dispatchingAction);
             contBtn.addEventListener('click', async () => {
@@ -14085,7 +14283,9 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
             actions.appendChild(contBtn);
           }
           const canRestart = Boolean(adapter && typeof adapter.restartJob === 'function');
-          const retryBtn = el('button', 'braid-ins-btn', tr.recRetrySame);
+          const retryLabel =
+            !st.job.conversation_id && suggested ? tr.recRetryWithTimeout(suggested) : tr.recRetrySame;
+          const retryBtn = el('button', 'braid-ins-btn', retryLabel);
           retryBtn.type = 'button';
           retryBtn.disabled = Boolean(st.dispatchingAction);
           retryBtn.addEventListener('click', async () => {
@@ -14144,6 +14344,14 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
             }
             box.appendChild(altRow);
           }
+          if (failure && !st.rawReply) {
+            box.appendChild(
+              renderRecoveryDiagnosticsFoot(failure, tr, Boolean(st.rawDiagOpen), () => {
+                st.rawDiagOpen = !st.rawDiagOpen;
+                render();
+              })
+            );
+          }
           return box;
         }
 
@@ -14157,7 +14365,7 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
           );
         }
 
-        function renderAssistantReply(tr) {
+        function renderAssistantReply(tr, { absorbedFailure = false } = {}) {
           const replyText = (st.detail && st.detail.result_text) || '';
           const box = el('div', 'braid-msg-assistant');
           const isRunning = st.job.status === 'running' || st.job.status === 'queued';
@@ -14186,6 +14394,8 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
           const failure = !st.rawReply ? parseJobFailureReply(replyText) : null;
           if (st.rawReply) {
             box.appendChild(el('pre', 'braid-ins-raw braid-mono', replyText));
+          } else if (failure && absorbedFailure) {
+            // Diagnostics are already folded into the single recovery banner above — avoid stacked boxes.
           } else if (failure) {
             box.appendChild(
               buildFailureCallout(failure, tr, Boolean(st.rawDiagOpen), () => {
@@ -15012,9 +15222,13 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
             if (verBox) stream.appendChild(verBox);
             const approval = renderApprovalBanner(tr);
             if (approval) stream.appendChild(approval);
-            const rec = renderRecoveryBanner(tr);
+            const replyText = (st.detail && st.detail.result_text) || '';
+            const parsedFailure = !st.rawReply ? parseJobFailureReply(replyText) : null;
+            const rec = renderRecoveryBanner(tr, parsedFailure);
             if (rec) stream.appendChild(rec);
-            stream.appendChild(renderAssistantReply(tr));
+            stream.appendChild(
+              renderAssistantReply(tr, { absorbedFailure: Boolean(rec && parsedFailure) })
+            );
             const followup = renderQuickFollowupBar(tr);
             if (followup) stream.appendChild(followup);
           } else if (st.activeTab === 'split') {
@@ -17368,9 +17582,11 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
                         ? 'is-running'
                         : th.status === 'done'
                           ? 'is-done'
-                          : th.status === 'canceled'
-                            ? 'is-canceled'
-                            : 'is-error';
+                          : th.status === 'attention'
+                            ? 'is-attention'
+                            : th.status === 'canceled'
+                              ? 'is-canceled'
+                              : 'is-error';
                     top.appendChild(el('span', `braid-wb-dot ${dotCls}`));
                     top.appendChild(
                       el('span', 'braid-wb-card-title', th.prompt_preview || th.head_job_id)

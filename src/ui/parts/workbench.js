@@ -533,9 +533,11 @@ function mountWorkbench(container, adapter) {
                   ? 'is-running'
                   : th.status === 'done'
                     ? 'is-done'
-                    : th.status === 'canceled'
-                      ? 'is-canceled'
-                      : 'is-error';
+                    : th.status === 'attention'
+                      ? 'is-attention'
+                      : th.status === 'canceled'
+                        ? 'is-canceled'
+                        : 'is-error';
               top.appendChild(el('span', `braid-wb-dot ${dotCls}`));
               top.appendChild(
                 el('span', 'braid-wb-card-title', th.prompt_preview || th.head_job_id)
