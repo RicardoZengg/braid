@@ -251,4 +251,4 @@ export default async ({ prompt }) => {
 ## 致谢与开源许可
 
 - **开源协议**：[MIT License](LICENSE) — Copyright © 2026 Keli Wen, Copyright © 2026 RicardoZeng。
-- **项目渊源**：Braid 基于 Keli Wen 的 MIT 开源项目 [`cospan`](https://github.com/keli-wen/cospan) 深度演进与重构而来，在此基础上全面升级了 Claude 风格 6 色主题纯白工作台、项目→父会话→线程层级树与宿主父标题解析、Needs You 收件箱与键盘分诊、行级交互式 Diff 审查、受管 Git Worktree 隔离、跨 Harness `handoff`、实证 `verify` 与过期检测、30 天用量账本、脱敏护栏、分段持久化工作流以及全五端 `install`/`uninstall` 闭环。
+- **项目渊源**：Braid 基于 Keli Wen 的 MIT 开源跨 Harness 编排工作深度演进与重构而来，在此基础上全面升级了 Claude 风格 6 色主题纯白工作台、项目→父会话→线程层级树与宿主父标题解析、Needs You 收件箱与键盘分诊、行级交互式 Diff 审查、受管 Git Worktree 隔离、跨 Harness `handoff`、实证 `verify` 与过期检测、30 天用量账本、脱敏护栏、分段持久化工作流以及全五端 `install`/`uninstall` 闭环。

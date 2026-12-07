@@ -64,7 +64,7 @@ function buildFixtureTrajectories(deletedTrajectories) {
   if (!deletedTrajectories.includes('traj-ghost-empty')) {
     list.push({
       id: 'traj-ghost-empty',
-      workspace_root: '/repo/cospan',
+      workspace_root: '/repo/braid',
       workspace_exists: false,
       is_active: false,
       can_delete: true,

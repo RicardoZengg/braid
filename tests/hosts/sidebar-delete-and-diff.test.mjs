@@ -320,7 +320,7 @@ test('sidecar Phase 3/3.5 guards bad ports, flow_trace, and worktree isolation',
 
 test('trajectory deletion guards unsafe paths and works via Sidecar', async () => {
   await withSidecarWorkspace(async ({ repo, home, sidecar }) => {
-    const ghostDir = path.join(home, 'ghost-cospan');
+    const ghostDir = path.join(home, 'ghost-braid');
     fs.mkdirSync(ghostDir, { recursive: true });
     updateState((st) => {
       st.jobs.push({

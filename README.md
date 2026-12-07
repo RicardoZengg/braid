@@ -251,4 +251,4 @@ export default async ({ prompt }) => {
 ## Acknowledgements & License
 
 - **License**: [MIT](LICENSE) — Copyright © 2026 Keli Wen, Copyright © 2026 RicardoZeng.
-- **Origin & Inspiration**: Braid builds upon the MIT-licensed [`cospan`](https://github.com/keli-wen/cospan) project by Keli Wen, extended with a Claude-style multi-palette Workbench UI, hierarchical host parent-session tree, Needs You triage inbox, line-level Diff review, managed Git worktree isolation, structured cross-harness handoff, verification evidence tracking, 30-day usage ledger, secret redaction guardrails, staged persistent workflows, and full 5-host install/uninstall parity.
+- **Origin & Inspiration**: Braid builds upon the MIT-licensed cross-harness orchestration work by Keli Wen, extended with a Claude-style multi-palette Workbench UI, hierarchical host parent-session tree, Needs You triage inbox, line-level Diff review, managed Git worktree isolation, structured cross-harness handoff, verification evidence tracking, 30-day usage ledger, secret redaction guardrails, staged persistent workflows, and full 5-host install/uninstall parity.
