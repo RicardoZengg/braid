@@ -299,13 +299,14 @@ function renderFormattedMarkdown(rawText, opts) {
     const line = lines[i];
     const trimmed = line.trim();
 
-    const fenceMatch = /^(`{3,}|~{3,})\s*([A-Za-z0-9_.+-]*)\s*$/u.exec(trimmed);
+    // CommonMark: the info string may hold several tokens; only the first one is the language.
+    const fenceMatch = /^(`{3,})\s*([^`]*)$/u.exec(trimmed) || /^(~{3,})\s*(.*)$/u.exec(trimmed);
     if (fenceMatch) {
       flushList();
       flushQuote();
       const fenceChar = fenceMatch[1][0];
       const fenceLen = fenceMatch[1].length;
-      const lang = fenceMatch[2] || '';
+      const lang = (fenceMatch[2] || '').trim().split(/\s+/u)[0] || '';
       const codeLines = [];
       i += 1;
       while (i < lines.length) {

@@ -16,7 +16,9 @@ import {
   runUninstall,
 } from '../../src/installer.mjs';
 import { PACKAGE_VERSION } from '../../src/update-check.mjs';
-import { BRAID_BIN, FAKE_FILES, MCP_SERVER } from '../helpers/paths.mjs';
+import { renderCodexFlowSkill } from '../../src/flow/skill-template.mjs';
+import { guardPackageRootWrite } from '../../src/installer-hosts.mjs';
+import { BRAID_BIN, FAKE_FILES, MCP_SERVER, ROOT_DIR } from '../helpers/paths.mjs';
 
 function makeEnvSandbox(prefix) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -264,6 +266,36 @@ test('installForAgyHost updates sidecar and skills in place while pruning stale 
     else process.env.BRAID_CONFIG_DIR = savedCfgDir;
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test('skills/flow/SKILL.md matches its template and read-only package roots are skipped', () => {
+  const skillPath = path.join(ROOT_DIR, 'skills', 'flow', 'SKILL.md');
+  const expected = renderCodexFlowSkill({ braidBin: '<skill-dir>/../../bin/braid.mjs' });
+  assert.equal(fs.readFileSync(skillPath, 'utf8'), expected);
+  assert.match(expected, /resumable via `braid flow resume <flow-id>`/u);
+  assert.match(expected, /structured JSON outputs \(`schema`\)/u);
+  assert.doesNotMatch(expected, /resultSchema|braid flow --resume/u);
+
+  for (const code of ['EACCES', 'EPERM', 'EROFS']) {
+    assert.equal(
+      guardPackageRootWrite(() => {
+        throw Object.assign(new Error(code), { code });
+      }, 'test bundle'),
+      null,
+      `${code} must be skipped`
+    );
+  }
+  assert.throws(
+    () =>
+      guardPackageRootWrite(() => {
+        throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      }, 'test bundle'),
+    /disk full/u
+  );
+  assert.equal(
+    guardPackageRootWrite(() => 42, 'test bundle'),
+    42
+  );
 });
 
 function setupFakeDshSandbox(prefix) {

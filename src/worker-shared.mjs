@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { JOB_EXIT_CODES, setWorkerMode } from './cli-args.mjs';
@@ -106,8 +107,19 @@ export function resolveJobAttribution(
 
 function classifyFailedStatus(job, reason) {
   if (job.status === 'canceled' || reason === 'canceled') return 'canceled';
+  // A staged workflow waiting on the operator is not a failure: keep exit 5 / status attention.
+  if (reason === 'attention') return 'attention';
   if (isTimeoutReason(reason) && job.conversation_id) return 'attention';
   return 'error';
+}
+
+// Windows keeps a directory handle for the process cwd, so a terminal state written while
+// sitting inside `job.cwd` makes the caller's teardown (`braid wait` + rmdir) fail with EBUSY.
+export function releaseWorkerCwd() {
+  if (process.platform !== 'win32') return;
+  try {
+    process.chdir(os.tmpdir());
+  } catch {}
 }
 
 export function recordWorkerFailure(jobId, error, root) {
@@ -119,6 +131,7 @@ export function recordWorkerFailure(jobId, error, root) {
       ? 'canceled'
       : error.reason || 'target_error';
   const status = keepExplicitError ? 'error' : classifyFailedStatus(existing, reason);
+  releaseWorkerCwd();
   const job = finishJob(
     jobId,
     (completed) => {
@@ -224,13 +237,14 @@ export async function runWorkerLifecycle(
     onAbort ? () => onAbort({ job, spec, root }) : null,
     { ownerPid: spec.owner_pid || null, ownerIdentity: spec.owner_identity || null }
   );
-  publishWorkerStartup(jobId, root);
-
   try {
+    // Honor an early cancel before the blocking startup probe (Windows CIM query), otherwise
+    // the 10s cancel grace window can expire before the worker ever notices it was canceled.
     cancelGuard.checkCancel();
     if (cancelGuard.controller.signal.aborted) {
       throw Object.assign(new Error('Execution canceled.'), { reason: 'canceled' });
     }
+    publishWorkerStartup(jobId, root);
     await run({ job, spec, root, signal: cancelGuard.controller.signal });
   } catch (error) {
     if (onError) await onError({ error, job, spec, root });
@@ -238,5 +252,6 @@ export async function runWorkerLifecycle(
   } finally {
     if (onFinally) await onFinally({ job, spec, root });
     cancelGuard.dispose();
+    releaseWorkerCwd();
   }
 }

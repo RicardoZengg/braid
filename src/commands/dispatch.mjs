@@ -25,7 +25,7 @@ import {
   resolveJob,
 } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
-import { createManagedWorktree } from '../worktree.mjs';
+import { createManagedWorktree, cleanupManagedWorktree } from '../worktree.mjs';
 import { processTable, stopExecution } from '../process-tree.mjs';
 import { consumeCachedUpdateNotice, triggerBackgroundUpdateCheck } from '../update-check.mjs';
 import { waitForSingleJob } from './lifecycle.mjs';
@@ -78,23 +78,34 @@ export async function cmdSend(opts) {
     });
     targetCwd = worktreeMeta.path;
   }
-  const record = launchDetachedJob({
-    target: opts.to,
-    prompt,
-    readonly: Boolean(opts.readonly || config.defaultReadonly),
-    permissions,
-    explicitConfigPath: opts.config,
-    raw: Boolean(opts.raw),
-    model: opts.model,
-    effort: opts.effort,
-    timeout,
-    worktreeMeta,
-    verifyCmd: opts.verify || null,
-    cwd: targetCwd,
-    callerHost: opts.callerHost || null,
-    callerSessionId: opts.callerSession || null,
-    callerSessionTitle: opts.callerTitle || null,
-  });
+  let record;
+  try {
+    record = launchDetachedJob({
+      target: opts.to,
+      prompt,
+      readonly: opts.readonly ?? Boolean(config.defaultReadonly),
+      permissions,
+      explicitConfigPath: opts.config,
+      raw: Boolean(opts.raw),
+      model: opts.model,
+      effort: opts.effort,
+      timeout,
+      worktreeMeta,
+      verifyCmd: opts.verify || null,
+      cwd: targetCwd,
+      callerHost: opts.callerHost || null,
+      callerSessionId: opts.callerSession || null,
+      callerSessionTitle: opts.callerTitle || null,
+    });
+  } catch (err) {
+    // Validation/binary failures must not leak the worktree we just created.
+    if (worktreeMeta) {
+      try {
+        cleanupManagedWorktree(root, worktreeMeta.path, { force: true });
+      } catch {}
+    }
+    throw err;
+  }
 
   const access = record.readonly ? 'readonly' : 'writable';
   const summary =

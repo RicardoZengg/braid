@@ -155,20 +155,25 @@ function groupActivitiesForTimeline(activities) {
 function parseUnifiedDiffSections(diffText) {
   const sections = [];
   let cur = null;
+  let inHunk = false;
   for (const line of String(diffText || '').split(/\r?\n/u)) {
     const hdr = /^diff --git a\/(.+?) b\/(.+)$/u.exec(line);
     if (hdr) {
       cur = { path: hdr[2], added: 0, removed: 0, lines: [] };
       sections.push(cur);
+      inHunk = false;
       continue;
     }
     if (!cur) continue;
+    // Only the file header precedes a hunk: inside one, "-- x" / "++ x" are real content lines.
+    if (line.startsWith('@@ ')) inHunk = true;
     if (
-      line.startsWith('index ') ||
-      line.startsWith('--- ') ||
-      line.startsWith('+++ ') ||
-      line.startsWith('new file') ||
-      line.startsWith('deleted file')
+      !inHunk &&
+      (line.startsWith('index ') ||
+        line.startsWith('--- ') ||
+        line.startsWith('+++ ') ||
+        line.startsWith('new file') ||
+        line.startsWith('deleted file'))
     ) {
       continue;
     }
@@ -313,7 +318,9 @@ function renderLiveStream(timeline, tr, isRunning, liveState) {
   const openKeys = liveState && liveState.openKeys;
   const onToggle = liveState && liveState.onToggle;
   if (items.length === 0) {
-    body.appendChild(el('div', 'braid-ins-muted', tr.liveStreamEmpty));
+    // A job that has only streamed plain text so far still has something to show.
+    const streamingText = (timeline && timeline.streaming_text) || '';
+    body.appendChild(el('div', 'braid-ins-muted', streamingText || tr.liveStreamEmpty));
   } else {
     items.forEach((item, idx) => {
       if (item.kind === 'thinking') {
@@ -366,10 +373,12 @@ function createInspectorController(container, opts) {
     detailJobId: null,
     detailStamp: '',
     detailLoading: false,
+    detailSeq: 0,
     fullLoading: false,
     diff: null,
     diffJobId: null,
     diffStamp: '',
+    diffSeq: 0,
     diffLoading: false,
     rawReply: false,
     rawDiagOpen: false,
@@ -457,13 +466,17 @@ function createInspectorController(container, opts) {
     if (!st.job || !adapter || !adapter.fetchDetail) return;
     const jobId = st.job.id;
     const stamp = jobContentStamp(st.job);
-    if (!full && st.detailJobId === jobId && st.detail && st.detailStamp === stamp) return;
+    // Never let a background refresh downgrade an already-full reply back to the truncated one.
+    const useFull =
+      Boolean(full) || (st.detailJobId === jobId && Boolean(st.detail && st.detail.full));
+    if (!useFull && st.detailJobId === jobId && st.detail && st.detailStamp === stamp) return;
     if (full) st.fullLoading = true;
     else if (!silent) st.detailLoading = true;
     if (!silent) render();
+    const seq = (st.detailSeq += 1);
     try {
       const res = await adapter.fetchDetail(jobId, {
-        full: Boolean(full),
+        full: useFull,
         trajectoryId: trajectoryId || undefined,
       });
       if (st.destroyed || !st.job || st.job.id !== jobId) return;
@@ -476,9 +489,11 @@ function createInspectorController(container, opts) {
     } catch {
       /* keep prior state */
     } finally {
-      st.detailLoading = false;
-      st.fullLoading = false;
-      if (!st.destroyed) render({ deferIfTyping: true });
+      if (seq === st.detailSeq) {
+        st.detailLoading = false;
+        st.fullLoading = false;
+        if (!st.destroyed) render({ deferIfTyping: true });
+      }
     }
   }
 
@@ -491,17 +506,22 @@ function createInspectorController(container, opts) {
       st.diffLoading = true;
       render();
     }
+    const seq = (st.diffSeq += 1);
     try {
       const res = await adapter.fetchDiff(jobId, { trajectoryId: trajectoryId || undefined });
+      if (seq !== st.diffSeq) return;
       if (st.destroyed || !st.job || st.job.id !== jobId) return;
       st.diff = res;
       st.diffJobId = jobId;
       st.diffStamp = stamp;
     } catch (err) {
+      if (seq !== st.diffSeq) return;
       st.diff = { ok: false, error: (err && err.message) || 'Diff error' };
     } finally {
-      st.diffLoading = false;
-      if (!st.destroyed) render({ deferIfTyping: true });
+      if (seq === st.diffSeq) {
+        st.diffLoading = false;
+        if (!st.destroyed) render({ deferIfTyping: true });
+      }
     }
   }
 
@@ -520,26 +540,31 @@ function createInspectorController(container, opts) {
   async function handleArchiveToggle() {
     if (!st.job || !adapter || !adapter.archiveJobs || st.archiving) return;
     const tr = t();
+    const targetJobId = st.job.id;
     const nextArchived = !st.job.archived_at;
     st.archiving = true;
     render();
     try {
       const res = await adapter.archiveJobs({
-        ids: [st.job.id],
+        ids: [targetJobId],
         trajectoryId: trajectoryId || undefined,
         includeThread: true,
         archived: nextArchived,
       });
       if (res && res.ok) {
-        st.job = Object.assign({}, st.job, {
-          archived_at: nextArchived ? new Date().toISOString() : null,
-        });
+        if (!st.destroyed && st.job && st.job.id === targetJobId) {
+          st.job = Object.assign({}, st.job, {
+            archived_at: nextArchived ? new Date().toISOString() : null,
+          });
+        }
         showBraidToast(nextArchived ? tr.archivedToast : tr.unarchivedToast, 'ok');
         if (typeof onChanged === 'function') onChanged();
       }
+    } catch (err) {
+      showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
     } finally {
       st.archiving = false;
-      if (!st.destroyed) render();
+      if (!st.destroyed && st.job && st.job.id === targetJobId) render();
     }
   }
 
@@ -841,6 +866,8 @@ function createInspectorController(container, opts) {
       } else {
         showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
       }
+    } catch (err) {
+      showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
     } finally {
       st.dispatchingAction = false;
       if (!st.destroyed) render();
@@ -938,6 +965,8 @@ function createInspectorController(container, opts) {
           } else {
             showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
           }
+        } catch (err) {
+          showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
         } finally {
           st.dispatchingAction = false;
           if (!st.destroyed) render();
@@ -968,6 +997,8 @@ function createInspectorController(container, opts) {
         } else {
           showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
         }
+      } catch (err) {
+        showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
       } finally {
         st.dispatchingAction = false;
         if (!st.destroyed) render();
@@ -1247,26 +1278,31 @@ function createInspectorController(container, opts) {
     const sendFollowup = async () => {
       const prompt = String(st.followupDraft || '').trim();
       if (!prompt || st.dispatchingAction) return;
+      const targetJobId = st.job.id;
       st.dispatchingAction = true;
       render();
       try {
         const res = await adapter.continueJob({
-          id: st.job.id,
+          id: targetJobId,
           prompt,
           trajectoryId: trajectoryId || undefined,
         });
         if (res && res.ok) {
-          st.followupDraft = '';
-          st.followupDraftStamp = '';
-          saveJobDraft(st.job.id, { followupDraft: '', followupDraftStamp: '' });
+          saveJobDraft(targetJobId, { followupDraft: '', followupDraftStamp: '' });
+          if (!st.destroyed && st.job && st.job.id === targetJobId) {
+            st.followupDraft = '';
+            st.followupDraftStamp = '';
+          }
           showBraidToast(tr.quickFollowupSentToast, 'ok');
           if (typeof onChanged === 'function') onChanged(res.job_id);
         } else {
           showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
         }
+      } catch (err) {
+        showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
       } finally {
         st.dispatchingAction = false;
-        if (!st.destroyed) render();
+        if (!st.destroyed && st.job && st.job.id === targetJobId) render();
       }
     };
     ta.addEventListener('input', (ev) => {
@@ -1323,7 +1359,12 @@ function createInspectorController(container, opts) {
       // 5-activity progress.json cap.
       timelineItems.forEach((item, idx) => {
         if (item.kind === 'thinking') {
-          wrap.appendChild(renderLiveThinkingBlock(item, tr, `tt${idx}`, st.liveOpenKeys, null));
+          wrap.appendChild(
+            renderLiveThinkingBlock(item, tr, `tt${idx}`, st.liveOpenKeys, (key, open) => {
+              if (open) st.liveOpenKeys.add(key);
+              else st.liveOpenKeys.delete(key);
+            })
+          );
         } else if (item.kind === 'tool') wrap.appendChild(renderLiveToolRow(item, tr));
         else if (item.kind === 'text') {
           wrap.appendChild(el('div', 'braid-trace-row is-step', item.text || ''));
@@ -1586,12 +1627,9 @@ function createInspectorController(container, opts) {
     }
     aside.appendChild(card);
 
-    const acts =
-      (st.detail && st.detail.progress && st.detail.progress.activities) ||
-      (st.job && st.job.recent_activities) ||
-      [];
+    const steps = resolveToolCallCount();
     const usage = extractUsageSummary(st.job);
-    if (usage || acts.length > 0) {
+    if (usage || steps > 0) {
       const uCard = el('div', 'braid-ins-meta-card');
       uCard.appendChild(el('div', 'braid-ins-aside-title', tr.insUsageTitle));
       const uList = el('div', 'braid-ins-kv-list');
@@ -1601,7 +1639,7 @@ function createInspectorController(container, opts) {
         r.appendChild(el('span', 'braid-ins-v braid-mono', v));
         uList.appendChild(r);
       };
-      if (acts.length > 0) addU(tr.insUsageSteps, String(acts.length));
+      if (steps > 0) addU(tr.insUsageSteps, String(steps));
       if (usage && usage.input !== null) addU(tr.insUsageIn, formatNumberCompact(usage.input));
       if (usage && usage.output !== null) addU(tr.insUsageOut, formatNumberCompact(usage.output));
       if (usage && usage.cached !== null) addU(tr.insUsageCache, formatNumberCompact(usage.cached));
@@ -1767,6 +1805,8 @@ function createInspectorController(container, opts) {
         try {
           await adapter.cancelJob(st.job.id, { trajectoryId: trajectoryId || undefined });
           if (typeof onChanged === 'function') onChanged();
+        } catch (err) {
+          showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
         } finally {
           st.canceling = false;
           if (!st.destroyed) render();
@@ -1795,25 +1835,30 @@ function createInspectorController(container, opts) {
       delBtn.title = tr.deleteTip;
       if (!st.deleteConfirm) delBtn.appendChild(svgNode(TRASH_GLYPH_SVG));
       delBtn.addEventListener('click', async () => {
-        if (!st.deleteConfirm) {
-          st.deleteConfirm = true;
-          st.deleteTimer = setTimeout(() => {
-            st.deleteConfirm = false;
-            st.deleteTimer = null;
-            if (!st.destroyed) render();
-          }, DELETE_CONFIRM_MS);
-          render();
-          return;
-        }
-        clearDelTimer();
-        const res = await adapter.deleteJobs({
-          ids: [st.job.id],
-          trajectoryId: trajectoryId || undefined,
-          cancelRunning: st.job.status === 'running',
-        });
-        if (res && res.ok) {
-          showBraidToast(`${tr.deleteBtn} ✓`, 'ok');
-          if (typeof onDeleted === 'function') onDeleted(st.job.id);
+        try {
+          if (!st.deleteConfirm) {
+            st.deleteConfirm = true;
+            st.deleteTimer = setTimeout(() => {
+              st.deleteConfirm = false;
+              st.deleteTimer = null;
+              if (!st.destroyed) render();
+            }, DELETE_CONFIRM_MS);
+            render();
+            return;
+          }
+          clearDelTimer();
+          const targetJobId = st.job.id;
+          const res = await adapter.deleteJobs({
+            ids: [targetJobId],
+            trajectoryId: trajectoryId || undefined,
+            cancelRunning: st.job.status === 'running',
+          });
+          if (res && res.ok) {
+            showBraidToast(`${tr.deleteBtn} ✓`, 'ok');
+            if (typeof onDeleted === 'function') onDeleted(targetJobId);
+          }
+        } catch (err) {
+          showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
         }
       });
       tools.appendChild(delBtn);
@@ -2029,7 +2074,8 @@ function createInspectorController(container, opts) {
     },
     refresh() {
       if (st.job) {
-        st.detailJobId = null;
+        // Keep detailJobId: clearing the stamp already forces the refetch, and the id is what lets
+        // ensureDetail() keep serving the full reply the user loaded.
         st.detailStamp = '';
         st.diffStamp = '';
         void ensureDetail(false, true);

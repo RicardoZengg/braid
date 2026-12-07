@@ -344,8 +344,30 @@ function pushControlChange(sseHub, cwd, action, res, { before = null, trajectory
   else sseHub.notifyTrajectoriesChanged(action);
 }
 
+// Global actions that still read or write ONE workspace: sessionless Workbench/Settings must
+// resolve the active workspace instead of leaking the daemon `process.cwd()`.
+const WORKSPACE_SCOPED_GLOBAL_ACTIONS = new Set([
+  'trajectories:list',
+  'trajectory:delete',
+  'models',
+  'settings:get',
+  'settings:patch',
+  'usage',
+]);
+
+async function resolveGlobalActionCwd(connCtx, action, sessionId, payload) {
+  const fromSession = sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null;
+  if (fromSession || !WORKSPACE_SCOPED_GLOBAL_ACTIONS.has(action)) return fromSession;
+  const trajId = String(payload?.trajectoryId || '').trim();
+  return (
+    (trajId ? resolveTrajectoryWorkspaceById(trajId) : null) ||
+    resolveLatestWorkspaceCwd(connCtx).cwd ||
+    null
+  );
+}
+
 async function handleGlobalCtlAction(connCtx, sseHub, action, sessionId, payload) {
-  const cwd = sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null;
+  const cwd = await resolveGlobalActionCwd(connCtx, action, sessionId, payload);
   const liveTitles = action === 'trajectories:list' ? collectLiveDshTitles(connCtx) : {};
   const trajId = String(payload?.trajectoryId || payload?.id || '').trim();
   const deleting = action === 'trajectory:delete' && trajId && !payload?.dryRun;
@@ -436,11 +458,14 @@ async function handleSessionlessCtl(connCtx, sseHub, action, payload, liveTitles
   }
   const fallback = resolveLatestWorkspaceCwd(connCtx);
   if (!fallback.cwd) {
-    return ctlHttpJson({ ok: true, workspace: '', jobs: [], session_titles: {} }, 200);
+    return ctlHttpJson(
+      { ok: true, workspace: '', jobs: [], session_titles: {}, resolved_session_id: null },
+      200
+    );
   }
   const res = await runCtlAction(fallback.cwd, null, payload, liveTitles);
-  if (action === 'list' && fallback.sessionId && res.ok) {
-    res.body = { ...res.body, resolved_session_id: fallback.sessionId };
+  if (action === 'list' && res.ok) {
+    res.body = { ...res.body, resolved_session_id: fallback.sessionId || null };
   }
   pushControlChange(sseHub, fallback.cwd, action, res);
   return ctlHttpJson(res.body, res.status);

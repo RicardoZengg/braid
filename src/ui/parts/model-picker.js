@@ -290,6 +290,8 @@ function createModelPicker({
     if (state.destroyed || !state.openMenuKey) return;
     if (ev && ev.key === 'Escape') {
       if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      // Closing the popover must not also close the Settings / Quick Settings modal behind it.
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
       closeModelMenu(true);
     }
   }
@@ -337,8 +339,18 @@ function createModelPicker({
     closeModelMenu(false);
   }
 
-  function onModelMenuReposition() {
+  function onModelMenuReposition(ev) {
     if (state.destroyed || !state.openMenuKey || !openPopoverEl || !openTriggerEl) return;
+    // Scrolling inside the portaled popover itself must never close or move it.
+    const evTarget = ev && ev.target;
+    if (
+      evTarget &&
+      evTarget.nodeType &&
+      typeof openPopoverEl.contains === 'function' &&
+      openPopoverEl.contains(evTarget)
+    ) {
+      return;
+    }
     if (
       typeof scrollEl.getBoundingClientRect === 'function' &&
       typeof openTriggerEl.getBoundingClientRect === 'function'
@@ -376,6 +388,8 @@ function createModelPicker({
         if (typeof scrollEl.addEventListener === 'function') {
           scrollEl.addEventListener('scroll', onModelMenuReposition);
         }
+        // Portaled popovers live outside scrollEl; catch page/modal scrolls in the capture phase.
+        document.addEventListener('scroll', onModelMenuReposition, true);
         if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
           window.addEventListener('resize', onModelMenuReposition);
           window.addEventListener('blur', onModelMenuWindowBlur);
@@ -387,6 +401,7 @@ function createModelPicker({
         document.removeEventListener('keydown', onModelMenuKeyDown, true);
         document.removeEventListener('pointerdown', onModelMenuPointerDown, true);
         document.removeEventListener('pointermove', onModelMenuPointerMove);
+        document.removeEventListener('scroll', onModelMenuReposition, true);
       }
       if (
         document.documentElement &&

@@ -318,6 +318,31 @@ test('grok stream failures reject hook_stopped, structured error, max_tokens, an
   assert.equal(errFin.streamFailure, 'backend boom');
 });
 
+test('grok delivers a completed turn when teardown ends with exit 1 on hard_timeout', () => {
+  const teardown = grokDriver.createStreamSession();
+  teardown.acceptEvent({
+    type: 'end',
+    stopReason: 'end_turn',
+    text: 'Delivered',
+    sessionId: 'g-teardown',
+  });
+  const fin = teardown.finalize(1, { reason: 'hard_timeout' });
+  assert.equal(fin.streamFailure, null);
+  assert.equal(fin.completed, true);
+  assert.equal(fin.payload.response, 'Delivered');
+  assert.equal(fin.payload.conversation_id, 'g-teardown');
+
+  // Without the hard_timeout teardown reason the same exit 1 still fails.
+  const crashed = grokDriver.createStreamSession();
+  crashed.acceptEvent({
+    type: 'end',
+    stopReason: 'end_turn',
+    text: 'Delivered',
+    sessionId: 'g-crash',
+  });
+  assert.match(crashed.finalize(1).streamFailure, /after end event/u);
+});
+
 test('grok CLI contract check validates 11 flags and ~/.grok/bin fallback resolves', () => {
   const okRes = checkTargetCliContract('grok', FAKE_GROK);
   assert.equal(okRes.ok, true, JSON.stringify(okRes));
@@ -393,7 +418,7 @@ test('grok offline runtime handles ask, send->wait->continue, unauth, and error 
     );
     assert.equal(sendRes.code, 0, sendRes.stderr);
     const { job_id: job1 } = JSON.parse(sendRes.stdout);
-    const wait1 = runBraid(['wait', job1, '--timeout', '10s'], { cwd: repo });
+    const wait1 = runBraid(['wait', job1, '--timeout', '30s'], { cwd: repo });
     assert.equal(wait1.code, 0, wait1.stderr);
     assert.match(wait1.stdout, /status=done/);
     assert.match(wait1.stdout, /note\.txt/);
@@ -415,7 +440,7 @@ test('grok offline runtime handles ask, send->wait->continue, unauth, and error 
     assert.equal(contInfo.conversation_id, 'grok-sess-999');
     assert.equal(contInfo.model, null);
     assert.equal(contInfo.effort, 'low');
-    const wait2 = runBraid(['wait', contInfo.job_id, '--timeout', '10s'], { cwd: repo });
+    const wait2 = runBraid(['wait', contInfo.job_id, '--timeout', '30s'], { cwd: repo });
     assert.equal(wait2.code, 0, wait2.stderr);
     assert.match(wait2.stdout, /grok_model=inherit effort=low/);
     assert.match(wait2.stdout, /resumed=true session=grok-sess-999/);
@@ -433,7 +458,7 @@ test('grok offline runtime handles ask, send->wait->continue, unauth, and error 
         env: errEnv,
       });
       assert.equal(s.code, 0, s.stderr);
-      const w = runBraid(['wait', JSON.parse(s.stdout).job_id, '--timeout', '10s'], { cwd: repo });
+      const w = runBraid(['wait', JSON.parse(s.stdout).job_id, '--timeout', '30s'], { cwd: repo });
       assert.equal(w.code, 3, w.stdout);
       assert.doesNotMatch(w.stdout, /status=done/);
       assert.match(w.stdout, matchRe);

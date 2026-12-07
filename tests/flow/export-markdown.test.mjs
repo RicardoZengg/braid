@@ -238,6 +238,64 @@ test('B1 extractWorkspaceDeltaPaths falls back to the result .status.json deltas
   });
 });
 
+test('legacy flow export reads a drifted trajectory trace without dying', async () => {
+  await withTempWorkspace(({ repo, home }) => {
+    const trajDir = path.join(home, 'trajectories', 'legacy-drifted');
+    fs.mkdirSync(path.join(trajDir, 'jobs'), { recursive: true });
+    const resultFile = path.join(trajDir, 'jobs', 'flow-legacy.result.md');
+    fs.writeFileSync(resultFile, 'Legacy flow reply body');
+    const startedAt = '2026-12-06T00:00:00.000Z';
+    const finishedAt = '2026-12-06T00:01:00.000Z';
+    fs.writeFileSync(
+      path.join(trajDir, 'jobs', 'flow-legacy.trace.json'),
+      JSON.stringify({
+        version: 1,
+        flowId: 'flow-legacy',
+        flowName: 'legacy flow',
+        startedAt,
+        finishedAt,
+        steps: [
+          {
+            stage: 'fix',
+            role: 'implement',
+            target: 'codex',
+            model: 'sol',
+            status: 'done',
+            summary: 'Applied the fix',
+            startedAt,
+            finishedAt,
+          },
+        ],
+      })
+    );
+    fs.writeFileSync(
+      path.join(trajDir, 'state.json'),
+      JSON.stringify({
+        workspace_root: repo,
+        jobs: [
+          {
+            id: 'flow-legacy',
+            target: 'flow',
+            status: 'done',
+            cwd: repo,
+            model: 'legacy-flow',
+            started_at: startedAt,
+            finished_at: finishedAt,
+            result_file: resultFile,
+          },
+        ],
+      })
+    );
+    // The recorded cwd hashes to a different trajectory dir than this moved one.
+    assert.notEqual(workspaceTrajectoryDir(repo), trajDir);
+    const exported = buildRedactedMarkdownExport(null, 'flow-legacy', { trajectoryDir: trajDir });
+    assert.equal(exported.ok, true);
+    assert.equal(exported.kind, 'flow');
+    assert.match(exported.markdown, /Legacy flow reply body/u);
+    assert.match(exported.markdown, /Step-by-step timing breakdown/u);
+  });
+});
+
 test('B9 legacy trajectory export tolerates a null workspace and a cwd-less job', async () => {
   await withTempWorkspace(({ home }) => {
     const trajDir = path.join(home, 'trajectories', 'legacy-null-workspace');

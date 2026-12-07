@@ -46,6 +46,20 @@ function postJson(url, body) {
   });
 }
 
+// macOS FSEvents drops a single write made <1ms after `fs.watch()` on a new directory.
+function repeatWrite(files, intervalMs = 100, content = '{}\n') {
+  const write = () => {
+    for (const file of files) {
+      try {
+        fs.writeFileSync(file, content);
+      } catch {}
+    }
+  };
+  write();
+  const timer = setInterval(write, intervalMs);
+  return () => clearInterval(timer);
+}
+
 function initGitCommit(repo) {
   spawnSync('git', ['config', 'user.email', 'test@braid.local'], { cwd: repo, windowsHide: true });
   spawnSync('git', ['config', 'user.name', 'Braid Test'], { cwd: repo, windowsHide: true });
@@ -204,6 +218,54 @@ test('B9 legacy trajectory without root or cwd never adopts the daemon cwd', asy
   });
 });
 
+test('W2-3 /api/events rejects an unknown trajectoryId with 404 instead of streaming', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    await withSidecar(async ({ url }) => {
+      const res = await fetch(`${url}/api/events?trajectoryId=does-not-exist`);
+      assert.equal(res.status, 404);
+      const body = await res.json();
+      assert.equal(body.ok, false);
+      assert.match(body.error, /trajectoryId/u);
+
+      // A known trajectory streams on its own dir only.
+      const trajDir = workspaceTrajectoryDir(repo);
+      fs.mkdirSync(path.join(trajDir, 'jobs'), { recursive: true });
+      fs.writeFileSync(
+        path.join(trajDir, 'state.json'),
+        JSON.stringify({ workspace_root: repo, jobs: [], sessions: {} })
+      );
+      const abort = new AbortController();
+      const stream = await fetch(
+        `${url}/api/events?trajectoryId=${encodeURIComponent(path.basename(trajDir))}`,
+        { signal: abort.signal }
+      );
+      try {
+        assert.equal(stream.status, 200);
+        assert.equal((await createSseReader(stream).next()).event, 'ready');
+      } finally {
+        abort.abort();
+      }
+    });
+  });
+});
+
+test('W2-3 config:set rejects a missing value instead of persisting "undefined"', async () => {
+  await withTempWorkspace(async ({ home }) => {
+    await withSidecar(async ({ url }) => {
+      for (const payload of [
+        { target: 'codex', key: 'model' },
+        { target: 'codex', key: 'model', value: '' },
+      ]) {
+        const res = await postJson(`${url}/api/config`, payload);
+        assert.equal(res.status, 400);
+      }
+      const cfgFile = path.join(home, 'config.json');
+      const raw = fs.existsSync(cfgFile) ? fs.readFileSync(cfgFile, 'utf8') : '';
+      assert.equal(raw.includes('undefined'), false);
+    });
+  });
+});
+
 function nonGitTempRoot() {
   const root = process.env.TEMP || process.env.TMPDIR || '/tmp';
   return root;
@@ -256,8 +318,13 @@ test('B4 deleting a watched trajectory releases the fs.watch handles first', asy
           workspace: repo,
         });
         assert.equal(blocked.status, 409);
-        fs.writeFileSync(path.join(primaryTraj, 'state.json'), '{"jobs":[]}\n');
-        const live = await reader.next(5000, (f) => f.data?.file === 'state.json');
+        const stopWrite = repeatWrite([path.join(primaryTraj, 'state.json')], 100, '{"jobs":[]}\n');
+        let live;
+        try {
+          live = await reader.next(5000, (f) => f.data?.file === 'state.json');
+        } finally {
+          stopWrite();
+        }
         assert.equal(live.event, 'board_changed');
       } finally {
         abort.abort();

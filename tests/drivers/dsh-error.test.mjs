@@ -171,6 +171,100 @@ test('dsh/codex/claude finalize distinguishes completed turns from mid-turn narr
   assert.equal(claudePartial.finalize(0).completed, true);
 });
 
+test('crashed runs with mid-turn narration are rejected instead of delivered', async () => {
+  const dsh = dshDriver.createStreamSession();
+  dsh.acceptEvent({ type: 'text', text: 'Working on it...' });
+  const dshFin = dsh.finalize(1);
+  assert.deepEqual(
+    { payload: dshFin.payload, completed: dshFin.completed },
+    { payload: null, completed: false }
+  );
+
+  const dshKilled = dshDriver.createStreamSession();
+  dshKilled.acceptEvent({ type: 'text', text: 'Working...' });
+  assert.equal(dshKilled.finalize(0, { killedSignal: 'SIGKILL' }).payload, null);
+
+  const codex = codexDriver.createStreamSession();
+  codex.acceptEvent({
+    type: 'item.completed',
+    item: { type: 'agent_message', text: 'Inspecting files...' },
+  });
+  const codexFin = codex.finalize(1);
+  assert.deepEqual(
+    { payload: codexFin.payload, completed: codexFin.completed },
+    { payload: null, completed: false }
+  );
+
+  const claude = claudeDriver.createStreamSession();
+  claude.acceptEvent({
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: 'Working...' }] },
+  });
+  const claudeFin = claude.finalize(1);
+  assert.deepEqual(
+    { payload: claudeFin.payload, completed: claudeFin.completed },
+    { payload: null, completed: false }
+  );
+
+  // A clean exit without a terminal event keeps the documented fallback.
+  const cleanExit = dshDriver.createStreamSession();
+  cleanExit.acceptEvent({ type: 'text', text: 'Fallback text' });
+  assert.equal(cleanExit.finalize(0).payload.response, 'Fallback text');
+
+  // Foreground (`ask`) rejects the same crash for dsh and codex.
+  const dshStdout = JSON.stringify({ type: 'text', text: 'Working...' }) + '\n';
+  assert.throws(
+    () => dshDriver.parseForegroundOutput({ stdout: dshStdout, stderr: 'boom', exitCode: 1 }),
+    /did not return a completed turn/u
+  );
+  assert.equal(
+    dshDriver.parseForegroundOutput({ stdout: dshStdout, stderr: '', exitCode: 0 }).response,
+    'Working...'
+  );
+  const codexStdout =
+    JSON.stringify({
+      type: 'item.completed',
+      item: { type: 'agent_message', text: 'Inspecting files...' },
+    }) + '\n';
+  assert.throws(
+    () => codexDriver.parseForegroundOutput({ stdout: codexStdout, stderr: 'boom', exitCode: 1 }),
+    /did not return a completed turn/u
+  );
+  assert.equal(
+    codexDriver.parseForegroundOutput({ stdout: codexStdout, stderr: '', exitCode: 0 }).response,
+    'Inspecting files...'
+  );
+
+  // Stream level: a crashed run must reject rather than resolve as `done`.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-crash-'));
+  try {
+    const script =
+      'process.stdout.write(JSON.stringify({type:"text",sessionId:"s-crash",' +
+      'text:"mid-turn narration"})+"\\n"); process.exitCode = 1;';
+    await assert.rejects(
+      () =>
+        runStreaming({
+          driver: dshDriver,
+          binary: process.execPath,
+          args: ['-e', script],
+          cwd: tmp,
+          job: {
+            id: 'crash-1',
+            events_file: path.join(tmp, 'crash.events.jsonl'),
+            progress_file: path.join(tmp, 'crash.progress.json'),
+          },
+          budget: 10000,
+          signal: new AbortController().signal,
+          update() {},
+          conversation() {},
+        }),
+      (err) => err?.reason === 'target_error' && /before completing the turn/u.test(err.message)
+    );
+  } finally {
+    rmTree(tmp);
+  }
+});
+
 test('hard_timeout rejects mid-turn narration and only delivers completed turns', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-timeout-'));
   const makeJob = (name) => ({

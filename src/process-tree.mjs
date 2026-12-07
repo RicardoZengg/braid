@@ -1,10 +1,16 @@
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
+
+// Windows OS probes must not inherit the caller's cwd: a lingering handle on the workspace
+// directory makes the job/test teardown fail with EBUSY.
+const probeCwd = () => ({ cwd: os.tmpdir() });
 
 export function signalGroup(pid, signal, runner = spawnSync, platform = process.platform) {
   if (!Number.isInteger(pid) || pid <= 1) return;
   if (platform === 'win32') {
     try {
       const res = runner('taskkill', ['/PID', String(pid), '/F'], {
+        ...probeCwd(),
         windowsHide: true,
         stdio: 'ignore',
       });
@@ -70,6 +76,7 @@ export function windowsProcessTable(runner = spawnSync) {
     "{ $_.CreationDate.ToString('o') } else { '' }}}";
   try {
     res = runner('powershell', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', psScript], {
+      ...probeCwd(),
       encoding: 'utf8',
       timeout: 15000,
       windowsHide: true,
@@ -80,6 +87,7 @@ export function windowsProcessTable(runner = spawnSync) {
   if (res?.error || res?.status !== 0) {
     try {
       res = runner('wmic', ['process', 'get', 'ProcessId,ParentProcessId,CreationDate'], {
+        ...probeCwd(),
         encoding: 'utf8',
         timeout: 15000,
         windowsHide: true,

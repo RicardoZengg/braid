@@ -47,13 +47,18 @@ export function sh(cmd, args, opts = {}) {
 }
 
 // Uses -uall so nested untracked files appear; revisit if huge untracked dirs stall status.
+// `core.quotepath=false` keeps CJK paths literal so delta/porcelain consumers can match them.
 export function gitPorcelain(cwd) {
-  const r = spawnSync('git', ['--no-optional-locks', 'status', '--porcelain=v1', '-uall'], {
-    cwd,
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024,
-    windowsHide: true,
-  });
+  const r = spawnSync(
+    'git',
+    ['--no-optional-locks', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall'],
+    {
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      windowsHide: true,
+    }
+  );
   return (r.status ?? -1) === 0 ? (r.stdout || '').trimEnd() : null;
 }
 

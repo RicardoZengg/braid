@@ -124,7 +124,7 @@ function flowTraceFile(job, root) {
   return root ? traceFilePath(job.id, root) : '';
 }
 
-function renderFlow(job, root, allJobs, redact) {
+function renderFlow(job, root, allJobs, redact, { trajectoryDir = null } = {}) {
   const prompt = redact(jobPrompt(job));
   const lines = [
     `# Flow debrief: ${redact(job.flow_name || job.model || job.id)}`,
@@ -138,7 +138,9 @@ function renderFlow(job, root, allJobs, redact) {
   const traceFile = flowTraceFile(job, root);
   if (traceFile && fs.existsSync(traceFile)) {
     // A legacy dir has no repo root to look the flow up in: read the saved trace directly.
-    const trace = root ? loadFlowTrace(job.id, root) : JSON.parse(readTextRetry(traceFile));
+    // `loadFlowTrace` would re-hash `job.cwd` and `die()` when the trajectory moved.
+    const trace =
+      trajectoryDir || !root ? JSON.parse(readTextRetry(traceFile)) : loadFlowTrace(job.id, root);
     // 在 trace renderer 截短单元格前脱敏，避免留下密钥片段。
     const redactedTrace = JSON.parse(
       JSON.stringify(trace, (_key, value) => (typeof value === 'string' ? redact(value) : value))
@@ -203,7 +205,7 @@ export function buildRedactedMarkdownExport(
   let markdown;
   let turnCount = 1;
   if (job.target === 'flow') {
-    markdown = renderFlow(job, root, allJobs, redact);
+    markdown = renderFlow(job, root, allJobs, redact, { trajectoryDir });
   } else {
     const ids = includeThread ? new Set(collectThreadJobIds(allJobs, job)) : new Set([job.id]);
     const turns = allJobs

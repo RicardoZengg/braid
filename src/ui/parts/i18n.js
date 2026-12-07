@@ -112,7 +112,15 @@ function applyBraidAppearance(palette, themeMode, extraNode) {
   for (const node of targets) {
     if (typeof node.setAttribute !== 'function') continue;
     node.setAttribute('data-braid-palette', pal);
-    if (mode === 'light' || mode === 'dark') node.setAttribute('data-braid-theme', mode);
+    if (mode === 'light' || mode === 'dark') {
+      node.setAttribute('data-braid-theme', mode);
+      continue;
+    }
+    // `system` must fall back to the host polarity, not erase it.
+    const hostTheme =
+      typeof node.getAttribute === 'function' ? node.getAttribute('data-braid-host-theme') : null;
+    if (hostTheme === 'light' || hostTheme === 'dark')
+      node.setAttribute('data-braid-theme', hostTheme);
     else if (typeof node.removeAttribute === 'function') node.removeAttribute('data-braid-theme');
   }
 }

@@ -242,6 +242,9 @@ window.__ModuleLoader__.load({
       // Sessionless mounts read the newest live session, but writes must not follow that moving
       // target: the last board response pins the trajectory every mutation operates on.
       const resolveSid = () => getSid();
+      // Sessionless views have no live session id, so the pinned one keeps reads and the SSE
+      // stream on the workspace they actually rendered.
+      const pinnedSid = () => getSid() || pinnedSessionId;
       const fallbackPayload = () => (allowFallbackLatest ? { fallbackLatest: true } : {});
       const withFallback = (payload) => Object.assign(payload, fallbackPayload());
       const ctlOpts = (allowSessionless) => ({
@@ -249,6 +252,7 @@ window.__ModuleLoader__.load({
       });
       let pinnedTrajectoryId = null;
       let pinnedSessionId = null;
+      let reviveSse = null;
       const pinBoard = (res) => {
         if (getSid()) {
           pinnedTrajectoryId = null;
@@ -256,10 +260,14 @@ window.__ModuleLoader__.load({
           return res;
         }
         // Sessionless mounts pin the board they rendered: a newer session must not drift them.
+        const prevTraj = pinnedTrajectoryId;
+        const prevSid = pinnedSessionId;
         if (res && res.trajectory_id !== undefined) pinnedTrajectoryId = res.trajectory_id || null;
-        if (res && res.resolved_session_id !== undefined) {
-          pinnedSessionId = res.resolved_session_id || null;
-        }
+        // A fallback transition must not retain a stale pin.
+        if (res) pinnedSessionId = res.resolved_session_id || null;
+        // SSE may have been disabled by a 404 before any workspace resolved; retry once pinned.
+        if (reviveSse && (pinnedTrajectoryId !== prevTraj || pinnedSessionId !== prevSid))
+          reviveSse();
         return res;
       };
       const hasPin = () => Boolean(getSid() || pinnedSessionId || pinnedTrajectoryId);
@@ -383,11 +391,13 @@ window.__ModuleLoader__.load({
             ) {
               return;
             }
-            const sid = resolveSid();
-            if (!sid && !allowFallbackLatest) return;
+            const sid = pinnedSid();
+            const traj = getSid() ? null : pinnedTrajectoryId;
+            if (!sid && !traj && !allowFallbackLatest) return;
             const q = new window.URLSearchParams();
             if (sid) q.set('sessionId', sid);
-            else if (allowFallbackLatest) q.set('fallbackLatest', '1');
+            if (traj) q.set('trajectoryId', traj);
+            if (!sid && !traj && allowFallbackLatest) q.set('fallbackLatest', '1');
             q.set('clientId', clientId);
             try {
               const nextEs = new window.EventSource(`api/braid/events?${q.toString()}`);
@@ -412,6 +422,12 @@ window.__ModuleLoader__.load({
                 } catch {}
                 onChange(data);
               });
+              nextEs.addEventListener('evicted', () => {
+                if (es !== nextEs) return;
+                // Lost the sidecar client pool: degrade to polling instead of reconnect thrash.
+                disabled = true;
+                closeEs();
+              });
               nextEs.addEventListener('error', () => {
                 if (es !== nextEs) return;
                 errorStreak += 1;
@@ -429,6 +445,12 @@ window.__ModuleLoader__.load({
 
           const onSessionPatch = () => {
             if (closed || disabled) return;
+            errorStreak = 0;
+            connectEs();
+          };
+          reviveSse = () => {
+            if (closed || !disabled || es) return;
+            disabled = false;
             errorStreak = 0;
             connectEs();
           };
@@ -453,6 +475,7 @@ window.__ModuleLoader__.load({
 
           return () => {
             closed = true;
+            reviveSse = null;
             localEventListeners.delete(onChange);
             if (listenersRef && listenersRef.current) listenersRef.current.delete(onSessionPatch);
             if (
@@ -473,7 +496,7 @@ window.__ModuleLoader__.load({
         },
         async fetchUsage(opts) {
           return postBraidCtl(
-            resolveSid(),
+            pinnedSid(),
             {
               action: 'usage',
               allWorkspaces: Boolean(opts && opts.all),
@@ -484,7 +507,7 @@ window.__ModuleLoader__.load({
         },
         async listTrajectories() {
           return postBraidCtl(
-            resolveSid(),
+            pinnedSid(),
             { action: 'trajectories:list' },
             { allowSessionless: true }
           );
@@ -499,7 +522,7 @@ window.__ModuleLoader__.load({
         async deleteTrajectory(opts) {
           const p = opts || {};
           return postBraidCtl(
-            resolveSid(),
+            pinnedSid(),
             {
               action: 'trajectory:delete',
               trajectoryId: p.trajectoryId || p.id || '',
@@ -595,25 +618,25 @@ window.__ModuleLoader__.load({
             fast: Boolean(fast),
           };
           if (target) payload.target = target;
-          return postBraidCtl(resolveSid(), payload, { allowSessionless: true });
+          return postBraidCtl(pinnedSid(), payload, { allowSessionless: true });
         },
         async saveConfig({ target, key, value }) {
           return postBraidCtl(
-            resolveSid(),
+            pinnedSid(),
             { action: 'config', target, key, value },
             { allowSessionless: true }
           );
         },
         async getSettings(opts) {
           return postBraidCtl(
-            resolveSid(),
+            pinnedSid(),
             { action: 'settings:get', includeTargets: Boolean(opts && opts.includeTargets) },
             { allowSessionless: true }
           );
         },
         async patchSettings(patch) {
           return postBraidCtl(
-            resolveSid(),
+            pinnedSid(),
             { action: 'settings:patch', patch },
             { allowSessionless: true }
           );

@@ -143,6 +143,7 @@ function finalizeCodexStream({
   lastAgentMessage,
   threadId,
   usage,
+  meta = {},
 }) {
   const recoveredTransient = Boolean(
     !turnFailedMessage && transientErrorMessage && turnCompleted && exitCode === 0
@@ -159,6 +160,10 @@ function finalizeCodexStream({
   };
   if (fatalStreamError) {
     return { payload: null, streamFailure: fatalStreamError, native };
+  }
+  // Mid-turn narration from a crashed run is not a reply: drop it unless the turn completed.
+  if (!turnCompleted && (exitCode !== 0 || Boolean(meta.killedSignal))) {
+    return { payload: null, completed: false, streamFailure: null, native };
   }
   if (turnCompleted || (typeof lastAgentMessage === 'string' && lastAgentMessage.length > 0)) {
     return {
@@ -342,7 +347,7 @@ export const codexDriver = {
         dispatchItemEvent(type, event?.item);
         return false;
       },
-      finalize(exitCode) {
+      finalize(exitCode, meta = {}) {
         return finalizeCodexStream({
           exitCode,
           turnFailedMessage,
@@ -352,6 +357,7 @@ export const codexDriver = {
           lastAgentMessage,
           threadId,
           usage,
+          meta,
         });
       },
     };

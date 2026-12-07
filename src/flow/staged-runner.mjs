@@ -10,7 +10,7 @@ import {
   updateState,
 } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
-import { createManagedWorktree } from '../worktree.mjs';
+import { cleanupManagedWorktree, createManagedWorktree } from '../worktree.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import { formatVerificationFooter } from '../verify-runner.mjs';
 import { spawnDetachedWorkerProcess } from '../worker-shared.mjs';
@@ -172,29 +172,40 @@ function dispatchSingleStagedTask({ flowJobId, def, item, spec, outputs, root, c
     });
     taskCwd = worktreeMeta.path;
   }
-  const rec = launchDetachedJob({
-    jobId: claimed.jobId,
-    target: item.task.target,
-    prompt,
-    readonly: item.task.readonly,
-    permissions: spec.permissions || null,
-    explicitConfigPath: spec.explicit_config_path || null,
-    model: item.task.model || undefined,
-    effort: item.task.effort || undefined,
-    timeout,
-    worktreeMeta,
-    verifyCmd: item.task.verify || null,
-    flowMeta: {
-      flowId: flowJobId,
-      parentJobId: flowJobId,
-      flowStage: item.stageKey,
-      flowRole: item.task.key,
-      workflowTask: { flow_id: flowJobId, stage_key: item.stageKey, task_key: item.task.key },
-      ownerPid: ctx?.ownerPid || process.pid,
-      ownerIdentity: ctx?.ownerIdentity || null,
-    },
-    cwd: taskCwd,
-  });
+  let rec;
+  try {
+    rec = launchDetachedJob({
+      jobId: claimed.jobId,
+      target: item.task.target,
+      prompt,
+      readonly: item.task.readonly,
+      permissions: spec.permissions || null,
+      explicitConfigPath: spec.explicit_config_path || null,
+      model: item.task.model || undefined,
+      effort: item.task.effort || undefined,
+      timeout,
+      worktreeMeta,
+      verifyCmd: item.task.verify || null,
+      flowMeta: {
+        flowId: flowJobId,
+        parentJobId: flowJobId,
+        flowStage: item.stageKey,
+        flowRole: item.task.key,
+        workflowTask: { flow_id: flowJobId, stage_key: item.stageKey, task_key: item.task.key },
+        ownerPid: ctx?.ownerPid || process.pid,
+        ownerIdentity: ctx?.ownerIdentity || null,
+      },
+      cwd: taskCwd,
+    });
+  } catch (err) {
+    // Validation/binary failures must not leak the worktree we just created.
+    if (worktreeMeta) {
+      try {
+        cleanupManagedWorktree(root, worktreeMeta.path, { force: true });
+      } catch {}
+    }
+    throw err;
+  }
   markStagedTaskRunning(flowJobId, item.stageKey, item.task.key, rec.id, root);
   return true;
 }
@@ -345,6 +356,9 @@ export function resumeStagedFlowWorker(
   if (!found.job.workflow) {
     return { ok: false, error: `Job "${flowId}" is not a resumable staged workflow.` };
   }
+  if (found.job.workflow.phase === 'done') {
+    return { ok: false, error: `Flow job "${flowId}" already finished.` };
+  }
   let approvedStage = null;
   if (approveStageKey !== null || found.job.workflow.phase === 'waiting_approval') {
     const app = approveStagedWorkflow(flowId, approveStageKey, { approvedVia, root: targetRoot });
@@ -362,6 +376,12 @@ export function resumeStagedFlowWorker(
       fs.unlinkSync(`${found.job.result_file}.status.json`);
     } catch {}
   }
+  // A stale cancel marker would make the new worker abort on its first poll.
+  if (found.job.spec_file) {
+    try {
+      fs.unlinkSync(`${found.job.spec_file}.cancel`);
+    } catch {}
+  }
   const child = spawnDetachedWorkerProcess(
     flowId,
     found.job.cwd || targetRoot,
@@ -375,6 +395,11 @@ export function resumeStagedFlowWorker(
     j.pid = child.pid;
     j.finished_at = null;
     j.reason = null;
+    // Drop the previous run's cancel request and identity so a quick cancel-after-resume
+    // passes the new worker's PID/identity check.
+    j.cancel_requested_at = null;
+    j.worker_identity = null;
+    j.worker_started_at = null;
     if (j.workflow && j.workflow.phase !== 'done') {
       j.workflow.phase = 'running';
       j.workflow.execution_seq = (Number(j.workflow.execution_seq) || 1) + 1;

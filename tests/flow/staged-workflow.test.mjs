@@ -14,8 +14,32 @@ import {
   validateStagedWorkflowDefinition,
 } from '../../src/flow/staged.mjs';
 import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
-import { runStagedWorkflow } from '../../src/flow/staged-runner.mjs';
+import { resumeStagedFlowWorker, runStagedWorkflow } from '../../src/flow/staged-runner.mjs';
+import { recordWorkerFailure } from '../../src/worker-shared.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+
+function saveFlowJob(repo, id, overrides = {}) {
+  const dir = path.join(workspaceStateDir(repo), 'jobs');
+  fs.mkdirSync(dir, { recursive: true });
+  const specFile = path.join(dir, `${id}.spec.json`);
+  fs.writeFileSync(specFile, '{}');
+  const job = {
+    id,
+    target: 'flow',
+    status: 'running',
+    cwd: repo,
+    started_at: '2026-12-06T00:00:00.000Z',
+    spec_file: specFile,
+    result_file: path.join(dir, `${id}.result.md`),
+    progress_file: path.join(dir, `${id}.progress.json`),
+    log_file: path.join(dir, `${id}.log`),
+    events_file: path.join(dir, `${id}.events.jsonl`),
+    workflow: { phase: 'running', stages: [], tasks: {} },
+    ...overrides,
+  };
+  updateState((state) => state.jobs.push(job), repo);
+  return job;
+}
 
 test('staged workflow validation rejects forward refs and reducer honors pools & approvals', () => {
   assert.throws(
@@ -341,5 +365,58 @@ test('stage outputs retain verification after stripping workspace delta footers'
     assert.equal(result.kind, 'staged_done');
     assert.match(result.outputs.fix.code, /\[braid verification: PASS in 1\.0s\] `npm test`/u);
     assert.doesNotMatch(result.outputs.fix.code, /workspace delta/u);
+  });
+});
+
+test('attention terminal status persists attention and exits 5', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const job = saveFlowJob(repo, 'flow-attn', {
+      workflow: { phase: 'attention', stages: [], tasks: {} },
+    });
+    const prevCwd = process.cwd();
+    const prevExitCode = process.exitCode;
+    try {
+      recordWorkerFailure(
+        job.id,
+        Object.assign(new Error('Staged workflow ended in "attention".'), { reason: 'attention' }),
+        repo
+      );
+      const saved = loadState(repo).jobs.find((entry) => entry.id === job.id);
+      assert.equal(saved.status, 'attention');
+      assert.equal(saved.reason, 'attention');
+      assert.equal(process.exitCode, 5);
+    } finally {
+      process.exitCode = prevExitCode;
+      if (process.cwd() !== prevCwd) process.chdir(prevCwd);
+    }
+  });
+});
+
+test('resumeStagedFlowWorker rejects done flows and clears stale cancel state', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    saveFlowJob(repo, 'flow-done', {
+      status: 'done',
+      workflow: { phase: 'done', stages: [], tasks: {} },
+    });
+    const canceled = saveFlowJob(repo, 'flow-canceled', {
+      status: 'canceled',
+      cancel_requested_at: '2026-12-06T00:02:00.000Z',
+      worker_identity: { pid: 424242, born: '2026-12-06T00:01:00.000Z' },
+      worker_started_at: '2026-12-06T00:01:00.000Z',
+    });
+
+    const doneRes = resumeStagedFlowWorker('flow-done', repo);
+    assert.equal(doneRes.ok, false);
+    assert.match(doneRes.error, /already finished/u);
+
+    fs.writeFileSync(`${canceled.spec_file}.cancel`, '1');
+    const resumed = resumeStagedFlowWorker('flow-canceled', repo);
+    assert.equal(resumed.ok, true, resumed.error);
+    assert.equal(fs.existsSync(`${canceled.spec_file}.cancel`), false);
+    const after = loadState(repo).jobs.find((entry) => entry.id === 'flow-canceled');
+    assert.equal(after.status, 'running');
+    assert.equal(after.cancel_requested_at, null);
+    assert.equal(after.worker_identity, null);
+    assert.equal(after.worker_started_at, null);
   });
 });

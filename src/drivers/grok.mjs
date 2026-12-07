@@ -279,7 +279,7 @@ function dispatchGrokStreamEvent(event, state) {
   return false;
 }
 
-function finalizeGrokStream(state, exitCode) {
+function finalizeGrokStream(state, exitCode, meta = {}) {
   const native = formatGrokNative(state.endEvent, exitCode, state.streamError);
   if (state.streamError) return { payload: null, streamFailure: state.streamError, native };
   const nonZero = exitCode !== null && exitCode !== undefined && exitCode !== 0;
@@ -295,7 +295,9 @@ function finalizeGrokStream(state, exitCode) {
       native: formatGrokNative(state.endEvent, exitCode, stderrDetail || `exit ${exitCode}`),
     };
   }
-  if (nonZero) {
+  // A completed turn whose teardown hung is delivered: Windows `taskkill /F` then reports exit 1.
+  const teardownOnly = meta.reason === 'hard_timeout';
+  if (nonZero && !teardownOnly) {
     const msg = stderrDetail
       ? `Grok Build exited with code ${exitCode} after end event: ` +
         `${excerpt(stderrDetail, 512).text}`
@@ -443,8 +445,8 @@ export const grokDriver = {
         captureSession(event);
         return dispatchGrokStreamEvent(event, state);
       },
-      finalize(exitCode) {
-        return finalizeGrokStream(state, exitCode);
+      finalize(exitCode, meta = {}) {
+        return finalizeGrokStream(state, exitCode, meta);
       },
     };
   },

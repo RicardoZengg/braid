@@ -12,7 +12,13 @@ import { loadEffectiveConfig } from './config.mjs';
 import { getDriver } from './drivers/index.mjs';
 import { sh, stripDeliverableFooter } from './envelope.mjs';
 import { readTail } from './job-diagnostics.mjs';
-import { jobLaunchContinuity, liveJobStatus, lookupJob, repoRoot } from './job-store.mjs';
+import {
+  jobLaunchContinuity,
+  liveJobStatus,
+  loadTrajectoryJobs,
+  lookupJob,
+  repoRoot,
+} from './job-store.mjs';
 import { launchDetachedJob } from './job-worker.mjs';
 import { excerpt } from './observation.mjs';
 import { readTextRetry } from './state-lock.mjs';
@@ -99,7 +105,7 @@ function failHandoff(status, error) {
   return { ok: false, status, body: { ok: false, error } };
 }
 
-function resolveHandoffInputs({ workspace, jobId, to }) {
+function resolveHandoffInputs({ workspace, jobId, to, trajectoryDir = null }) {
   const id = String(jobId || '').trim();
   const targetRaw = String(to || '')
     .trim()
@@ -112,7 +118,10 @@ function resolveHandoffInputs({ workspace, jobId, to }) {
   } catch (err) {
     return { err: failHandoff(400, err?.message || 'Invalid target.') };
   }
-  const found = lookupJob(id, repoRoot(resolveBoardWorkspace(workspace)));
+  // With a trajectory dir the job must be read from that dir: never adopt the daemon cwd.
+  const found = trajectoryDir
+    ? findTrajectoryJob(trajectoryDir, id)
+    : lookupJob(id, repoRoot(resolveBoardWorkspace(workspace)));
   if (!found?.job) return { err: failHandoff(404, `Job "${id}" not found.`) };
   const prev = found.job;
   if (prev.target === 'flow')
@@ -120,11 +129,20 @@ function resolveHandoffInputs({ workspace, jobId, to }) {
   if (liveJobStatus(prev) === 'running') {
     return { err: failHandoff(409, `Job "${prev.id}" is still running.`) };
   }
-  const targetCwd = prev.cwd && fs.existsSync(prev.cwd) ? prev.cwd : found.root;
+  const root = found.root || prev.cwd || null;
+  const targetCwd = prev.cwd && fs.existsSync(prev.cwd) ? prev.cwd : root;
+  if (!targetCwd) {
+    return { err: failHandoff(400, `Job "${prev.id}" has no recorded working directory.`) };
+  }
   if (!fs.existsSync(targetCwd)) {
     return { err: failHandoff(400, `Working directory "${targetCwd}" no longer exists.`) };
   }
-  return { driver, found, prev, targetCwd };
+  return { driver, found: { ...found, root }, prev, targetCwd };
+}
+
+function findTrajectoryJob(trajectoryDir, id) {
+  const job = loadTrajectoryJobs(trajectoryDir).find((entry) => entry?.id === id);
+  return job ? { job, root: job.cwd || null } : null;
 }
 
 function buildHandoffPriorCarry(prev, sameTarget) {
@@ -147,7 +165,7 @@ function buildHandoffPriorCarry(prev, sameTarget) {
 }
 
 export function launchHandoffJob({
-  workspace = process.cwd(),
+  workspace = null,
   jobId,
   to,
   prompt = '',
@@ -157,8 +175,9 @@ export function launchHandoffJob({
   readonly,
   permissions = null,
   explicitConfigPath = null,
+  trajectoryDir = null,
 } = {}) {
-  const resolved = resolveHandoffInputs({ workspace, jobId, to });
+  const resolved = resolveHandoffInputs({ workspace, jobId, to, trajectoryDir });
   if (resolved.err) return resolved.err;
   const { driver, found, prev, targetCwd } = resolved;
   try {
@@ -229,7 +248,7 @@ export async function cmdHandoff(opts) {
     model: opts.model,
     effort: opts.effort,
     timeout: opts.timeout,
-    readonly: opts.readonly !== undefined ? Boolean(opts.readonly) : undefined,
+    readonly: opts.readonly,
     permissions: pickExplicitPermission(opts, null),
     explicitConfigPath: opts.config || null,
   });

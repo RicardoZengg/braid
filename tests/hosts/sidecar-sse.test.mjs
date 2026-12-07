@@ -40,6 +40,21 @@ function parseSseFrame(raw) {
   return { event: event[1], data: JSON.parse(data ? data[1] : 'null') };
 }
 
+// macOS FSEvents drops a single write made <1ms after `fs.watch()` on a new directory, so keep
+// rewriting until the frame lands instead of asserting on one shot.
+function repeatWrite(files, intervalMs = 100) {
+  const write = () => {
+    for (const file of files) {
+      try {
+        fs.writeFileSync(file, '{}\n');
+      } catch {}
+    }
+  };
+  write();
+  const timer = setInterval(write, intervalMs);
+  return () => clearInterval(timer);
+}
+
 function createFakeSseClient() {
   const req = new EventEmitter();
   const waiters = new Set();
@@ -114,8 +129,13 @@ test('sidecar SSE watches repo-family sibling worktree jobs and extracts jobId',
       // primary + sibling trajectory dirs, each with its `jobs/` subdir.
       assert.ok(hub.watcherCount() >= 4, `expected family watchers, got ${hub.watcherCount()}`);
 
-      fs.writeFileSync(path.join(siblingJobs, 'codex-wt123.events.jsonl'), '{}\n');
-      const frame = await client.next(5000, (f) => f.data?.jobId === 'codex-wt123');
+      const stopWrite = repeatWrite([path.join(siblingJobs, 'codex-wt123.events.jsonl')]);
+      let frame;
+      try {
+        frame = await client.next(5000, (f) => f.data?.jobId === 'codex-wt123');
+      } finally {
+        stopWrite();
+      }
       assert.equal(frame.event, 'board_changed');
       assert.equal(frame.data.file, 'codex-wt123.events.jsonl');
       assert.equal(frame.data.type, 'board_changed');
@@ -138,9 +158,16 @@ test('sidecar SSE coalesces concurrent job writes into one frame with jobIds', a
       hub.handleRequest(client.req, client.res, { workspace: repo });
       await client.next();
 
-      fs.writeFileSync(path.join(jobs, 'agy-a1.events.jsonl'), '{}\n');
-      fs.writeFileSync(path.join(jobs, 'agy-b2.events.jsonl'), '{}\n');
-      const frame = await client.next(5000, (f) => Array.isArray(f.data?.jobIds));
+      const stopWrite = repeatWrite([
+        path.join(jobs, 'agy-a1.events.jsonl'),
+        path.join(jobs, 'agy-b2.events.jsonl'),
+      ]);
+      let frame;
+      try {
+        frame = await client.next(5000, (f) => Array.isArray(f.data?.jobIds));
+      } finally {
+        stopWrite();
+      }
       assert.deepEqual([...frame.data.jobIds].sort(), ['agy-a1', 'agy-b2']);
       assert.equal(frame.data.jobId, undefined, 'multi-job frames must not fake a single jobId');
     } finally {
@@ -249,8 +276,13 @@ test('sidecar SSE picks up new sibling worktrees and reference-counts watchers',
       first.disconnect();
       assert.equal(hub.clientCount(), 1);
       const watching = hub.watcherCount();
-      fs.writeFileSync(jobFile, '{}\n');
-      const alive = await second.next(5000, (f) => f.data?.jobId === 'flow-xyz789');
+      const stopAlive = repeatWrite([jobFile]);
+      let alive;
+      try {
+        alive = await second.next(5000, (f) => f.data?.jobId === 'flow-xyz789');
+      } finally {
+        stopAlive();
+      }
       assert.equal(alive.event, 'board_changed');
       assert.equal(hub.watcherCount(), watching);
 
@@ -317,6 +349,60 @@ test('sidecar SSE evicts duplicate clientId and oldest client to avoid pool dead
       assert.equal(a2.res.writableEnded, true);
       assert.equal(b1.res.writableEnded, false);
       assert.equal(c1.res.writableEnded, false);
+      assert.equal(hub.clientCount(), 2);
+    } finally {
+      hub.close();
+    }
+  });
+});
+
+test('W2-1 sidecar SSE watches the trajectories parent for a first-job dir', async () => {
+  await withTempWorkspaces(1, async ({ repos: [repo] }) => {
+    initGitCommit(repo);
+    const trajDir = workspaceTrajectoryDir(repo);
+    assert.equal(fs.existsSync(trajDir), false, 'precondition: no trajectory dir yet');
+    const hub = createSidecarSseHub({ heartbeatMs: 60_000, debounceMs: 20 });
+    const client = createFakeSseClient();
+    try {
+      hub.handleRequest(client.req, client.res, { workspace: repo });
+      assert.equal((await client.next()).event, 'ready');
+      assert.equal(hub.watcherCount(), 0, 'nothing is watchable before the dir exists');
+
+      const jobs = path.join(trajDir, 'jobs');
+      fs.mkdirSync(jobs, { recursive: true });
+      const stopWrite = repeatWrite([path.join(jobs, 'agy-first.events.jsonl')]);
+      let frame;
+      try {
+        frame = await client.next(10_000, (f) => f.event === 'board_changed');
+      } finally {
+        stopWrite();
+      }
+      assert.equal(frame.event, 'board_changed');
+      assert.ok(hub.watcherCount() >= 2, 'dir + jobs watchers must attach after creation');
+    } finally {
+      hub.close();
+    }
+  });
+});
+
+test('W2-5 sidecar SSE tells a different view it was evicted before closing it', async () => {
+  await withTempWorkspaces(1, async ({ repos: [repo] }) => {
+    const hub = createSidecarSseHub({ maxClients: 2, evictOldest: true, heartbeatMs: 60_000 });
+    const a1 = createFakeSseClient();
+    const b1 = createFakeSseClient();
+    const c1 = createFakeSseClient();
+    try {
+      hub.handleRequest(a1.req, a1.res, { workspace: repo, clientId: 'tab-a' });
+      hub.handleRequest(b1.req, b1.res, { workspace: repo, clientId: 'tab-b' });
+      await a1.next();
+      await b1.next();
+
+      hub.handleRequest(c1.req, c1.res, { workspace: repo, clientId: 'tab-c' });
+      const frame = await a1.next(2000, (f) => f.event === 'evicted');
+      assert.equal(frame.event, 'evicted');
+      assert.equal(frame.data.reason, 'max_clients');
+      assert.equal(typeof frame.data.ts, 'number');
+      assert.equal(a1.res.writableEnded, true);
       assert.equal(hub.clientCount(), 2);
     } finally {
       hub.close();

@@ -93,6 +93,20 @@ function postJson(route, body) {
   );
 }
 
+// macOS FSEvents drops a single write made <1ms after `fs.watch()` on a new directory.
+function repeatWrite(files, intervalMs = 100) {
+  const write = () => {
+    for (const file of files) {
+      try {
+        fs.writeFileSync(file, '{}\n');
+      } catch {}
+    }
+  };
+  write();
+  const timer = setInterval(write, intervalMs);
+  return () => clearInterval(timer);
+}
+
 function launchHangingJob(cwd, home, sessionId) {
   const res = runBraidInHome(
     ['send', '--to', 'codex', '--json', '--prompt', `Job for ${sessionId}`],
@@ -250,13 +264,18 @@ test('DSH /api/braid/events streams SSE, isolates sessions, and pushes mutations
       // Live `jobs/` writes carry the extracted jobId hint.
       const jobsDir = path.join(workspaceTrajectoryDir(repoA), 'jobs');
       fs.mkdirSync(jobsDir, { recursive: true });
-      fs.writeFileSync(path.join(jobsDir, 'codex-abc123.events.jsonl'), '{}\n');
-      const jobFrame = await reader.next(
-        5000,
-        (frame) =>
-          frame.data?.jobId === 'codex-abc123' ||
-          (frame.data?.jobIds || []).includes('codex-abc123')
-      );
+      const stopWrite = repeatWrite([path.join(jobsDir, 'codex-abc123.events.jsonl')]);
+      let jobFrame;
+      try {
+        jobFrame = await reader.next(
+          5000,
+          (frame) =>
+            frame.data?.jobId === 'codex-abc123' ||
+            (frame.data?.jobIds || []).includes('codex-abc123')
+        );
+      } finally {
+        stopWrite();
+      }
       assert.equal(jobFrame.event, 'board_changed');
       assert.equal(jobFrame.data.file, 'codex-abc123.events.jsonl');
 
@@ -479,6 +498,8 @@ test('DSH /api/braid/ctl resolves fallbackLatest without a sessionId', async () 
       ]),
       sandboxPolicy: { workspaceRoot: repoB },
     });
+    let policyOnly = null;
+    let bare = null;
 
     try {
       // Omitted fallbackLatest stays a strict 400.
@@ -495,7 +516,7 @@ test('DSH /api/braid/ctl resolves fallbackLatest without a sessionId', async () 
       assert.ok(latestJson.jobs.some((j) => j.id === jobA));
 
       // With no live sessions, the sandbox workspace root is used.
-      const policyOnly = mountConnectionFetch({
+      policyOnly = mountConnectionFetch({
         sessions: new Map(),
         sandboxPolicy: { workspaceRoot: repoB },
       });
@@ -503,12 +524,15 @@ test('DSH /api/braid/ctl resolves fallbackLatest without a sessionId', async () 
       assert.equal(policyRes.status, 200);
 
       // With no live sessions and no sandbox policy, the newest trajectory workspace is used.
-      const bare = mountConnectionFetch({});
+      bare = mountConnectionFetch({});
       const bareRes = await postJson(bare.route, { action: 'list', fallbackLatest: true });
       assert.equal(bareRes.status, 200);
       const bareJson = await bareRes.json();
       assert.ok(bareJson.jobs.some((j) => j.id === jobA));
     } finally {
+      mounted.dispose();
+      policyOnly?.dispose();
+      bare?.dispose();
       await cancelBoardJob(repoA, jobA);
     }
   });

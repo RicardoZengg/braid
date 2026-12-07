@@ -72,6 +72,7 @@ const OPTIONAL_VALUE_FLAGS = new Set(['--worktree', '--trajectory']);
 
 const BOOL_FLAGS = new Set([
   '--readonly',
+  '--writable',
   '--mirror-env',
   '--foreground',
   '--restricted',
@@ -190,6 +191,12 @@ export function parseCliArgs(argv) {
     opts._.push(token);
     i += 1;
   }
+  // `--writable` is the explicit negation of `--readonly`: it must override an inherited
+  // readonly parent, while an omitted flag keeps `opts.readonly === undefined` (inherit).
+  if (opts.writable) {
+    if (opts.readonly) die('cannot combine `--readonly` and `--writable`');
+    opts.readonly = false;
+  }
   return { subcmd, opts };
 }
 
@@ -272,9 +279,10 @@ export function printHelp() {
       'headless session primitive',
     '',
     'Usage:',
-    '  braid send --to <agy|codex|claude|dsh|grok> [--readonly] [--restricted|--unrestricted]',
-    '    [--worktree [name]] [--mirror-env] [--verify <cmd>] [--wait] [--raw] [--model <id>]',
-    '    [--effort <low|medium|high|xhigh|max>] [--timeout <dur>] [--config <path>]',
+    '  braid send --to <agy|codex|claude|dsh|grok> [--readonly|--writable]',
+    '    [--restricted|--unrestricted] [--worktree [name]] [--mirror-env] [--verify <cmd>]',
+    '    [--wait] [--raw] [--model <id>] [--effort <low|medium|high|xhigh|max>]',
+    '    [--timeout <dur>] [--config <path>]',
     '    [--caller-host <host>] [--caller-session <id>] [--caller-title <title>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
     '  braid ask  --to <agy|codex|claude|dsh|grok> [--restricted|--unrestricted]',
@@ -290,7 +298,8 @@ export function printHelp() {
     '  braid cancel <job-id>',
     '  braid restart <job-id> [--wait] [--timeout <dur>]',
     '  braid handoff <job-id> --to <agy|codex|claude|dsh|grok> [--prompt <note>]',
-    '    [--readonly] [--model <id>] [--effort <lvl>] [--timeout <dur>] [--wait] [--json]',
+    '    [--readonly|--writable] [--model <id>] [--effort <lvl>] [--timeout <dur>]',
+    '    [--wait] [--json]',
     '  braid status [<job-id>]',
     '  braid flow <name|path> [--wait] [--foreground] [--restricted|--unrestricted]',
     '    [--timeout <dur>] [--config <path>] [--json] (--prompt <t> | --prompt-file <p> | --stdin)',

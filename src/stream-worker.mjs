@@ -91,6 +91,42 @@ function buildMissingResultError({ driver, job, outcome, stdoutTail, stderr, nat
   });
 }
 
+/**
+ * Resolve a stop reason. Only a `hard_timeout` whose turn actually completed is delivered
+ * (e.g. the child hung during teardown); a mid-turn narration fragment never becomes `done`.
+ */
+function applyStopReason({ reason, finalized, session, stderr }) {
+  const hasCompletedResponse =
+    finalized.completed !== false &&
+    typeof finalized.payload?.response === 'string' &&
+    Boolean(finalized.payload.response.trim());
+  if (reason === 'hard_timeout' && hasCompletedResponse) {
+    const warning =
+      'Worker hard execution limit reached after a response was received; ' +
+      'delivering the response with a cleanup warning.';
+    session.warn(warning);
+    process.stderr.write(`braid warning: ${warning}\n`);
+    return `${stderr}\n${warning}`.trim();
+  }
+  if (reason) {
+    const msg =
+      reason === 'hard_timeout' ? 'Worker hard execution limit reached.' : 'Execution canceled.';
+    throw Object.assign(new Error(msg), { reason, native: finalized.native });
+  }
+  return stderr;
+}
+
+function incompleteCrashError({ driver, outcome, stderr, stdoutTail, native }) {
+  const how = `exit ${outcome.exit ?? 'none'}, signal ${outcome.killedSignal || 'none'}`;
+  return Object.assign(
+    new Error(
+      `${driver.id} ended before completing the turn (${how}); mid-turn output was discarded.` +
+        (stderr ? `\nstderr: ${excerpt(stderr, 512).text}` : '')
+    ),
+    { reason: 'target_error', diagnosticText: `${stdoutTail}\n${stderr}`, native }
+  );
+}
+
 function evaluateFinalizedStream({
   driver,
   binary,
@@ -107,26 +143,7 @@ function evaluateFinalizedStream({
   if (streamError)
     throw Object.assign(streamError, { reason: 'stream_error', native: finalized.native });
 
-  let nextStderr = stderr;
-  // Only deliver on hard_timeout if the driver actually completed the turn (e.g. hung during
-  // teardown) — never promote a mid-turn narration fragment from a killed run to `done`.
-  const hasCompletedResponse =
-    finalized.completed !== false &&
-    typeof finalized.payload?.response === 'string' &&
-    Boolean(finalized.payload.response.trim());
-  if (reason === 'hard_timeout' && hasCompletedResponse) {
-    const warning =
-      'Worker hard execution limit reached after a response was received; ' +
-      'delivering the response with a cleanup warning.';
-    session.warn(warning);
-    nextStderr = `${nextStderr}\n${warning}`.trim();
-    process.stderr.write(`braid warning: ${warning}\n`);
-  } else if (reason) {
-    const msg =
-      reason === 'hard_timeout' ? 'Worker hard execution limit reached.' : 'Execution canceled.';
-    throw Object.assign(new Error(msg), { reason, native: finalized.native });
-  }
-
+  const nextStderr = applyStopReason({ reason, finalized, session, stderr });
   if (spawnError) {
     const hint = spawnError.code === 'ENOENT' ? `\n${driver.installHint || ''}` : '';
     throw Object.assign(
@@ -141,6 +158,17 @@ function evaluateFinalizedStream({
     throw Object.assign(new Error(finalized.streamFailure), {
       reason: 'target_error',
       diagnosticText: `${stdoutTail}\n${nextStderr}`,
+      native: finalized.native,
+    });
+  }
+  // Defensive: a driver that never emitted a terminal event but returned mid-turn narration
+  // must not be reported as `done` just because the payload was non-empty.
+  if (isIncompleteCrash(finalized, outcome, reason)) {
+    throw incompleteCrashError({
+      driver,
+      outcome,
+      stderr: nextStderr,
+      stdoutTail,
       native: finalized.native,
     });
   }
@@ -162,6 +190,14 @@ function evaluateFinalizedStream({
     observationWarnings: session.snapshot().warnings,
     native: finalized.native,
   };
+}
+
+function isIncompleteCrash(finalized, outcome, reason) {
+  return (
+    !reason &&
+    finalized.completed === false &&
+    (outcome.exit !== 0 || Boolean(outcome.killedSignal))
+  );
 }
 
 function spawnTargetChild(binary, args, { cwd, env, stdinText, windowsVerbatimArguments = false }) {
@@ -339,7 +375,10 @@ async function finishChildExecution(opts, ctx, { exited, closed, parser }) {
   await state.stopping;
   await drainChildStreams(state.child, closed, session, driver.displayName);
   safely(() => parser.end());
-  const finalized = session.finalize(state.exitCode);
+  const finalized = session.finalize(state.exitCode, {
+    reason: state.reason,
+    killedSignal: outcome.killedSignal,
+  });
   clearTimeout(state.publishTimer);
   if (isInspectionUnavailable()) {
     session.warn(

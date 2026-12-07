@@ -377,6 +377,8 @@ export function deleteTrajectoryById(
     fs.rmSync(quarantined, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   } catch (err) {
     try {
+      // Never resurrect a deadlocked live-PID lock from the quarantined copy.
+      fs.rmSync(path.join(quarantined, 'state.lock'), { recursive: true, force: true });
       fs.renameSync(quarantined, trajDir);
     } catch {}
     return {

@@ -160,9 +160,9 @@ function renderPrimitivesBody() {
     `- **Shared Briefing**: Inject a concise context brief (relevant files, contract paths, ` +
     `verification command, known dead ends) once so parallel workers avoid repeating discovery.\n` +
     `- **Staged Persistent Workflows (Opt-In)**: Export \`export const workflow = { stages, ` +
-    `pools }\` for checkpointed stages, structured JSON outputs (\`resultSchema\`), and ` +
+    `pools }\` for checkpointed stages, structured JSON outputs (\`schema\`), and ` +
     `pre-stage approval gates (\`requiresApproval: true\`), resumable via \`braid flow ` +
-    `--resume <flow-id>\` and \`braid flow approve <flow-id> <stage-key>\`.\n\n` +
+    `resume <flow-id>\` and \`braid flow approve <flow-id> <stage-key>\`.\n\n` +
     `## Chainable Example (\`.braid/flows/dev/flow.mjs\` + colocated \`./dev.md\`)\n\n` +
     `${FLOW_EXAMPLE_SNIPPET}\n`
   );

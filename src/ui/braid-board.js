@@ -116,7 +116,15 @@ const BraidBoard = (function () {
     for (const node of targets) {
       if (typeof node.setAttribute !== 'function') continue;
       node.setAttribute('data-braid-palette', pal);
-      if (mode === 'light' || mode === 'dark') node.setAttribute('data-braid-theme', mode);
+      if (mode === 'light' || mode === 'dark') {
+        node.setAttribute('data-braid-theme', mode);
+        continue;
+      }
+      // `system` must fall back to the host polarity, not erase it.
+      const hostTheme =
+        typeof node.getAttribute === 'function' ? node.getAttribute('data-braid-host-theme') : null;
+      if (hostTheme === 'light' || hostTheme === 'dark')
+        node.setAttribute('data-braid-theme', hostTheme);
       else if (typeof node.removeAttribute === 'function') node.removeAttribute('data-braid-theme');
     }
   }
@@ -1699,13 +1707,14 @@ const BraidBoard = (function () {
       const line = lines[i];
       const trimmed = line.trim();
 
-      const fenceMatch = /^(`{3,}|~{3,})\s*([A-Za-z0-9_.+-]*)\s*$/u.exec(trimmed);
+      // CommonMark: the info string may hold several tokens; only the first one is the language.
+      const fenceMatch = /^(`{3,})\s*([^`]*)$/u.exec(trimmed) || /^(~{3,})\s*(.*)$/u.exec(trimmed);
       if (fenceMatch) {
         flushList();
         flushQuote();
         const fenceChar = fenceMatch[1][0];
         const fenceLen = fenceMatch[1].length;
-        const lang = fenceMatch[2] || '';
+        const lang = (fenceMatch[2] || '').trim().split(/\s+/u)[0] || '';
         const codeLines = [];
         i += 1;
         while (i < lines.length) {
@@ -2312,6 +2321,8 @@ const BraidBoard = (function () {
       if (state.destroyed || !state.openMenuKey) return;
       if (ev && ev.key === 'Escape') {
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        // Closing the popover must not also close the Settings / Quick Settings modal behind it.
+        if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
         closeModelMenu(true);
       }
     }
@@ -2359,8 +2370,18 @@ const BraidBoard = (function () {
       closeModelMenu(false);
     }
 
-    function onModelMenuReposition() {
+    function onModelMenuReposition(ev) {
       if (state.destroyed || !state.openMenuKey || !openPopoverEl || !openTriggerEl) return;
+      // Scrolling inside the portaled popover itself must never close or move it.
+      const evTarget = ev && ev.target;
+      if (
+        evTarget &&
+        evTarget.nodeType &&
+        typeof openPopoverEl.contains === 'function' &&
+        openPopoverEl.contains(evTarget)
+      ) {
+        return;
+      }
       if (
         typeof scrollEl.getBoundingClientRect === 'function' &&
         typeof openTriggerEl.getBoundingClientRect === 'function'
@@ -2398,6 +2419,8 @@ const BraidBoard = (function () {
           if (typeof scrollEl.addEventListener === 'function') {
             scrollEl.addEventListener('scroll', onModelMenuReposition);
           }
+          // Portaled popovers live outside scrollEl; catch page/modal scrolls in the capture phase.
+          document.addEventListener('scroll', onModelMenuReposition, true);
           if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
             window.addEventListener('resize', onModelMenuReposition);
             window.addEventListener('blur', onModelMenuWindowBlur);
@@ -2409,6 +2432,7 @@ const BraidBoard = (function () {
           document.removeEventListener('keydown', onModelMenuKeyDown, true);
           document.removeEventListener('pointerdown', onModelMenuPointerDown, true);
           document.removeEventListener('pointermove', onModelMenuPointerMove);
+          document.removeEventListener('scroll', onModelMenuReposition, true);
         }
         if (
           document.documentElement &&
@@ -4408,14 +4432,28 @@ const BraidBoard = (function () {
     function updateTraceBox(detailRec, job, detail) {
       const tr = t();
       const isRunning = job.status === 'running';
+      const progress = (detail && detail.progress) || {};
+      const timeline = detail && detail.timeline;
+      // A clean done can unlink progress.json, so fall back to the event timeline / git delta.
+      const timelineTools =
+        timeline && Array.isArray(timeline.items)
+          ? timeline.items.filter((item) => item && item.kind === 'tool')
+          : [];
       const acts =
-        (detail && detail.progress && detail.progress.activities) ||
-        (detail && detail.progress && detail.progress.recent_activities) ||
+        (progress.activities && progress.activities.length ? progress.activities : null) ||
+        (timelineTools.length > 0 ? timelineTools : null) ||
+        (progress.recent_activities && progress.recent_activities.length
+          ? progress.recent_activities
+          : null) ||
         job.recent_activities ||
         [];
       const files =
-        (detail && detail.progress && detail.progress.touched_files) || job.touched_files || [];
-      const timeline = detail && detail.timeline;
+        (progress.touched_files && progress.touched_files.length ? progress.touched_files : null) ||
+        (detail && detail.workspace_delta && detail.workspace_delta.length
+          ? detail.workspace_delta
+          : null) ||
+        job.touched_files ||
+        [];
       const toolTotal =
         timeline && Number.isFinite(timeline.total_tool_calls)
           ? timeline.total_tool_calls
@@ -4749,7 +4787,10 @@ const BraidBoard = (function () {
       traceSteps.hidden = true;
       traceToggle.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        const currentlyOpen = state.expandedTraces.has(jobId) || !state.collapsedTraces.has(jobId);
+        // aria-expanded is the rendered truth: a collapsed finished trace must open on the first click.
+        const currentlyOpen =
+          traceToggle.getAttribute('aria-expanded') === 'true' ||
+          (traceBox.dataset.running === 'true' && !state.collapsedTraces.has(jobId));
         if (currentlyOpen) {
           state.expandedTraces.delete(jobId);
           state.collapsedTraces.add(jobId);
@@ -4829,6 +4870,7 @@ const BraidBoard = (function () {
           detail: state.details.get(detailRec.jobRef.id) || null,
           adapter,
           getLang: () => state.lang,
+          getEnabledAgents: () => state.enabledAgents,
           getParentTitle: (j) => findParentSessionTitleForJob(state.sessionTree, j, t()),
           onDeleted: () => void refresh({ force: true }),
           onChanged: () => void refresh({ force: true }),
@@ -5165,6 +5207,7 @@ const BraidBoard = (function () {
           detail: state.details.get(rec.jobRef.id) || null,
           adapter,
           getLang: () => state.lang,
+          getEnabledAgents: () => state.enabledAgents,
           getParentTitle: (j) => findParentSessionTitleForJob(state.sessionTree, j, t()),
           onDeleted: () => void refresh({ force: true }),
           onChanged: () => void refresh({ force: true }),
@@ -5536,12 +5579,7 @@ const BraidBoard = (function () {
 
     function isVisible() {
       if (state.destroyed) return false;
-      if (typeof document !== 'undefined' && document.hidden) return false;
-      if ('isConnected' in container && !container.isConnected) return false;
-      if (typeof container.getClientRects === 'function' && container.getClientRects().length === 0) {
-        return false;
-      }
-      return true;
+      return visibilityMonitor.isVisible();
     }
 
     function stopTimers() {
@@ -5618,7 +5656,7 @@ const BraidBoard = (function () {
         const prevStatuses = new Map(state.jobs.map((j) => [j.id, j.status]));
         state.jobs = Array.isArray(board && board.jobs) ? board.jobs : [];
         state.sessionTree = resolveSessionTree(board, state.jobs);
-        state.workspace = (board && board.workspace) || state.workspace;
+        if (board && typeof board.workspace === 'string') state.workspace = board.workspace;
         state.callerSessionId = (board && board.caller_session_id) || state.callerSessionId || null;
         if (board && board.enabled_agents && typeof board.enabled_agents === 'object') {
           state.enabledAgents = { ...defaultEnabledAgents(), ...board.enabled_agents };
@@ -5809,6 +5847,10 @@ const BraidBoard = (function () {
   const DIFF_GENERATED_PATH_RE =
     /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|Gemfile\.lock|poetry\.lock|uv\.lock|composer\.lock|go\.sum|Podfile\.lock|[^/]+\.lock|[^/]+\.min\.(?:js|css)|[^/]+\.(?:js|css)\.map|dsh\/client\.js|src\/ui\/braid-board\.(?:js|css))$|(?:^|\/)(?:dist|build|\.next|coverage)\//iu;
 
+  // Diff metadata carries no reviewable content: no comment gutter, no line numbers.
+  const DIFF_META_LINE_RE =
+    /^(?:\\ No newline at end of file|Binary files .* differ|old mode |new mode |index )/u;
+
   function isGeneratedDiffSection(sec) {
     const fp = String((sec && sec.path) || '').replaceAll('\\', '/');
     if (!fp) return false;
@@ -5912,6 +5954,10 @@ const BraidBoard = (function () {
         out.push({ idx: i, text, kind: 'hunk', oldNum: null, newNum: null });
         continue;
       }
+      if (DIFF_META_LINE_RE.test(text)) {
+        out.push({ idx: i, text, kind: 'meta', oldNum: null, newNum: null });
+        continue;
+      }
       if (text.startsWith('+')) {
         const cur = newNum || 1;
         out.push({ idx: i, text, kind: 'add', oldNum: null, newNum: cur });
@@ -5965,6 +6011,10 @@ const BraidBoard = (function () {
     const emptyMsg = st.job && st.job.readonly ? tr.insDiffReadonlyEmpty : tr.insDiffEmpty;
     if (!d) {
       wrap.appendChild(el('div', 'braid-ins-muted', emptyMsg));
+      return wrap;
+    }
+    if (d.ok === false && d.error) {
+      wrap.appendChild(el('div', 'braid-ins-notice', String(d.error)));
       return wrap;
     }
     if (!d.is_git) {
@@ -6142,11 +6192,12 @@ const BraidBoard = (function () {
         const annotated = annotateDiffSectionLines(sec.lines);
         for (const item of annotated) {
           const lineKey = `${sec.path}#${item.idx}`;
+          const annotatable = item.kind !== 'hunk' && item.kind !== 'meta';
           const row = el(
             'div',
-            `braid-diff-line is-${item.kind}${item.kind !== 'hunk' ? ' is-annotatable' : ''}`
+            `braid-diff-line is-${item.kind}${annotatable ? ' is-annotatable' : ''}`
           );
-          if (item.kind !== 'hunk') {
+          if (annotatable) {
             const gutter = el('button', 'braid-diff-gutter', '+');
             gutter.type = 'button';
             gutter.title = tr.diffAddCommentTip;
@@ -6262,22 +6313,31 @@ const BraidBoard = (function () {
       sendBtn.addEventListener('click', async () => {
         const prompt = composeDiffReviewPrompt(st.diffComments);
         if (!prompt) return;
+        const targetJobId = st.job.id;
         if (canDirectContinue) {
           st.sendingReview = true;
           render();
           try {
             const res = await adapter.continueJob({
-              id: st.job.id,
+              id: targetJobId,
               prompt,
               trajectoryId: trajectoryId || undefined,
             });
             if (res && res.ok) {
-              st.diffComments = [];
-              st.activeCommentKey = null;
-              st.activeCommentDraft = '';
-              st.diffDraftSignature = '';
-              st.diffDraftBaseHead = '';
-              persistDiffDraft('');
+              saveJobDraft(targetJobId, {
+                diffComments: [],
+                activeCommentKey: null,
+                activeCommentDraft: '',
+                diffDraftSignature: '',
+                diffDraftBaseHead: '',
+              });
+              if (!st.destroyed && st.job && st.job.id === targetJobId) {
+                st.diffComments = [];
+                st.activeCommentKey = null;
+                st.activeCommentDraft = '';
+                st.diffDraftSignature = '';
+                st.diffDraftBaseHead = '';
+              }
               showBraidToast(tr.diffReviewSentToast, 'ok');
               if (typeof onContinueLaunched === 'function') onContinueLaunched(res.job_id);
             } else {
@@ -6287,10 +6347,10 @@ const BraidBoard = (function () {
             showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
           } finally {
             st.sendingReview = false;
-            if (!st.destroyed) render();
+            if (!st.destroyed && st.job && st.job.id === targetJobId) render();
           }
         } else {
-          emitCmd(`braid continue --id ${st.job.id} --prompt "${shellQuotePrompt(prompt)}"`);
+          emitCmd(`braid continue --id ${targetJobId} --prompt "${shellQuotePrompt(prompt)}"`);
         }
       });
       acts.appendChild(clearBtn);
@@ -6458,20 +6518,25 @@ const BraidBoard = (function () {
   function parseUnifiedDiffSections(diffText) {
     const sections = [];
     let cur = null;
+    let inHunk = false;
     for (const line of String(diffText || '').split(/\r?\n/u)) {
       const hdr = /^diff --git a\/(.+?) b\/(.+)$/u.exec(line);
       if (hdr) {
         cur = { path: hdr[2], added: 0, removed: 0, lines: [] };
         sections.push(cur);
+        inHunk = false;
         continue;
       }
       if (!cur) continue;
+      // Only the file header precedes a hunk: inside one, "-- x" / "++ x" are real content lines.
+      if (line.startsWith('@@ ')) inHunk = true;
       if (
-        line.startsWith('index ') ||
-        line.startsWith('--- ') ||
-        line.startsWith('+++ ') ||
-        line.startsWith('new file') ||
-        line.startsWith('deleted file')
+        !inHunk &&
+        (line.startsWith('index ') ||
+          line.startsWith('--- ') ||
+          line.startsWith('+++ ') ||
+          line.startsWith('new file') ||
+          line.startsWith('deleted file'))
       ) {
         continue;
       }
@@ -6616,7 +6681,9 @@ const BraidBoard = (function () {
     const openKeys = liveState && liveState.openKeys;
     const onToggle = liveState && liveState.onToggle;
     if (items.length === 0) {
-      body.appendChild(el('div', 'braid-ins-muted', tr.liveStreamEmpty));
+      // A job that has only streamed plain text so far still has something to show.
+      const streamingText = (timeline && timeline.streaming_text) || '';
+      body.appendChild(el('div', 'braid-ins-muted', streamingText || tr.liveStreamEmpty));
     } else {
       items.forEach((item, idx) => {
         if (item.kind === 'thinking') {
@@ -6669,10 +6736,12 @@ const BraidBoard = (function () {
       detailJobId: null,
       detailStamp: '',
       detailLoading: false,
+      detailSeq: 0,
       fullLoading: false,
       diff: null,
       diffJobId: null,
       diffStamp: '',
+      diffSeq: 0,
       diffLoading: false,
       rawReply: false,
       rawDiagOpen: false,
@@ -6760,13 +6829,17 @@ const BraidBoard = (function () {
       if (!st.job || !adapter || !adapter.fetchDetail) return;
       const jobId = st.job.id;
       const stamp = jobContentStamp(st.job);
-      if (!full && st.detailJobId === jobId && st.detail && st.detailStamp === stamp) return;
+      // Never let a background refresh downgrade an already-full reply back to the truncated one.
+      const useFull =
+        Boolean(full) || (st.detailJobId === jobId && Boolean(st.detail && st.detail.full));
+      if (!useFull && st.detailJobId === jobId && st.detail && st.detailStamp === stamp) return;
       if (full) st.fullLoading = true;
       else if (!silent) st.detailLoading = true;
       if (!silent) render();
+      const seq = (st.detailSeq += 1);
       try {
         const res = await adapter.fetchDetail(jobId, {
-          full: Boolean(full),
+          full: useFull,
           trajectoryId: trajectoryId || undefined,
         });
         if (st.destroyed || !st.job || st.job.id !== jobId) return;
@@ -6779,9 +6852,11 @@ const BraidBoard = (function () {
       } catch {
         /* keep prior state */
       } finally {
-        st.detailLoading = false;
-        st.fullLoading = false;
-        if (!st.destroyed) render({ deferIfTyping: true });
+        if (seq === st.detailSeq) {
+          st.detailLoading = false;
+          st.fullLoading = false;
+          if (!st.destroyed) render({ deferIfTyping: true });
+        }
       }
     }
 
@@ -6794,17 +6869,22 @@ const BraidBoard = (function () {
         st.diffLoading = true;
         render();
       }
+      const seq = (st.diffSeq += 1);
       try {
         const res = await adapter.fetchDiff(jobId, { trajectoryId: trajectoryId || undefined });
+        if (seq !== st.diffSeq) return;
         if (st.destroyed || !st.job || st.job.id !== jobId) return;
         st.diff = res;
         st.diffJobId = jobId;
         st.diffStamp = stamp;
       } catch (err) {
+        if (seq !== st.diffSeq) return;
         st.diff = { ok: false, error: (err && err.message) || 'Diff error' };
       } finally {
-        st.diffLoading = false;
-        if (!st.destroyed) render({ deferIfTyping: true });
+        if (seq === st.diffSeq) {
+          st.diffLoading = false;
+          if (!st.destroyed) render({ deferIfTyping: true });
+        }
       }
     }
 
@@ -6823,26 +6903,31 @@ const BraidBoard = (function () {
     async function handleArchiveToggle() {
       if (!st.job || !adapter || !adapter.archiveJobs || st.archiving) return;
       const tr = t();
+      const targetJobId = st.job.id;
       const nextArchived = !st.job.archived_at;
       st.archiving = true;
       render();
       try {
         const res = await adapter.archiveJobs({
-          ids: [st.job.id],
+          ids: [targetJobId],
           trajectoryId: trajectoryId || undefined,
           includeThread: true,
           archived: nextArchived,
         });
         if (res && res.ok) {
-          st.job = Object.assign({}, st.job, {
-            archived_at: nextArchived ? new Date().toISOString() : null,
-          });
+          if (!st.destroyed && st.job && st.job.id === targetJobId) {
+            st.job = Object.assign({}, st.job, {
+              archived_at: nextArchived ? new Date().toISOString() : null,
+            });
+          }
           showBraidToast(nextArchived ? tr.archivedToast : tr.unarchivedToast, 'ok');
           if (typeof onChanged === 'function') onChanged();
         }
+      } catch (err) {
+        showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
       } finally {
         st.archiving = false;
-        if (!st.destroyed) render();
+        if (!st.destroyed && st.job && st.job.id === targetJobId) render();
       }
     }
 
@@ -7144,6 +7229,8 @@ const BraidBoard = (function () {
         } else {
           showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
         }
+      } catch (err) {
+        showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
       } finally {
         st.dispatchingAction = false;
         if (!st.destroyed) render();
@@ -7241,6 +7328,8 @@ const BraidBoard = (function () {
             } else {
               showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
             }
+          } catch (err) {
+            showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
           } finally {
             st.dispatchingAction = false;
             if (!st.destroyed) render();
@@ -7271,6 +7360,8 @@ const BraidBoard = (function () {
           } else {
             showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
           }
+        } catch (err) {
+          showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
         } finally {
           st.dispatchingAction = false;
           if (!st.destroyed) render();
@@ -7550,26 +7641,31 @@ const BraidBoard = (function () {
       const sendFollowup = async () => {
         const prompt = String(st.followupDraft || '').trim();
         if (!prompt || st.dispatchingAction) return;
+        const targetJobId = st.job.id;
         st.dispatchingAction = true;
         render();
         try {
           const res = await adapter.continueJob({
-            id: st.job.id,
+            id: targetJobId,
             prompt,
             trajectoryId: trajectoryId || undefined,
           });
           if (res && res.ok) {
-            st.followupDraft = '';
-            st.followupDraftStamp = '';
-            saveJobDraft(st.job.id, { followupDraft: '', followupDraftStamp: '' });
+            saveJobDraft(targetJobId, { followupDraft: '', followupDraftStamp: '' });
+            if (!st.destroyed && st.job && st.job.id === targetJobId) {
+              st.followupDraft = '';
+              st.followupDraftStamp = '';
+            }
             showBraidToast(tr.quickFollowupSentToast, 'ok');
             if (typeof onChanged === 'function') onChanged(res.job_id);
           } else {
             showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
           }
+        } catch (err) {
+          showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
         } finally {
           st.dispatchingAction = false;
-          if (!st.destroyed) render();
+          if (!st.destroyed && st.job && st.job.id === targetJobId) render();
         }
       };
       ta.addEventListener('input', (ev) => {
@@ -7626,7 +7722,12 @@ const BraidBoard = (function () {
         // 5-activity progress.json cap.
         timelineItems.forEach((item, idx) => {
           if (item.kind === 'thinking') {
-            wrap.appendChild(renderLiveThinkingBlock(item, tr, `tt${idx}`, st.liveOpenKeys, null));
+            wrap.appendChild(
+              renderLiveThinkingBlock(item, tr, `tt${idx}`, st.liveOpenKeys, (key, open) => {
+                if (open) st.liveOpenKeys.add(key);
+                else st.liveOpenKeys.delete(key);
+              })
+            );
           } else if (item.kind === 'tool') wrap.appendChild(renderLiveToolRow(item, tr));
           else if (item.kind === 'text') {
             wrap.appendChild(el('div', 'braid-trace-row is-step', item.text || ''));
@@ -7889,12 +7990,9 @@ const BraidBoard = (function () {
       }
       aside.appendChild(card);
 
-      const acts =
-        (st.detail && st.detail.progress && st.detail.progress.activities) ||
-        (st.job && st.job.recent_activities) ||
-        [];
+      const steps = resolveToolCallCount();
       const usage = extractUsageSummary(st.job);
-      if (usage || acts.length > 0) {
+      if (usage || steps > 0) {
         const uCard = el('div', 'braid-ins-meta-card');
         uCard.appendChild(el('div', 'braid-ins-aside-title', tr.insUsageTitle));
         const uList = el('div', 'braid-ins-kv-list');
@@ -7904,7 +8002,7 @@ const BraidBoard = (function () {
           r.appendChild(el('span', 'braid-ins-v braid-mono', v));
           uList.appendChild(r);
         };
-        if (acts.length > 0) addU(tr.insUsageSteps, String(acts.length));
+        if (steps > 0) addU(tr.insUsageSteps, String(steps));
         if (usage && usage.input !== null) addU(tr.insUsageIn, formatNumberCompact(usage.input));
         if (usage && usage.output !== null) addU(tr.insUsageOut, formatNumberCompact(usage.output));
         if (usage && usage.cached !== null) addU(tr.insUsageCache, formatNumberCompact(usage.cached));
@@ -8070,6 +8168,8 @@ const BraidBoard = (function () {
           try {
             await adapter.cancelJob(st.job.id, { trajectoryId: trajectoryId || undefined });
             if (typeof onChanged === 'function') onChanged();
+          } catch (err) {
+            showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
           } finally {
             st.canceling = false;
             if (!st.destroyed) render();
@@ -8098,25 +8198,30 @@ const BraidBoard = (function () {
         delBtn.title = tr.deleteTip;
         if (!st.deleteConfirm) delBtn.appendChild(svgNode(TRASH_GLYPH_SVG));
         delBtn.addEventListener('click', async () => {
-          if (!st.deleteConfirm) {
-            st.deleteConfirm = true;
-            st.deleteTimer = setTimeout(() => {
-              st.deleteConfirm = false;
-              st.deleteTimer = null;
-              if (!st.destroyed) render();
-            }, DELETE_CONFIRM_MS);
-            render();
-            return;
-          }
-          clearDelTimer();
-          const res = await adapter.deleteJobs({
-            ids: [st.job.id],
-            trajectoryId: trajectoryId || undefined,
-            cancelRunning: st.job.status === 'running',
-          });
-          if (res && res.ok) {
-            showBraidToast(`${tr.deleteBtn} ✓`, 'ok');
-            if (typeof onDeleted === 'function') onDeleted(st.job.id);
+          try {
+            if (!st.deleteConfirm) {
+              st.deleteConfirm = true;
+              st.deleteTimer = setTimeout(() => {
+                st.deleteConfirm = false;
+                st.deleteTimer = null;
+                if (!st.destroyed) render();
+              }, DELETE_CONFIRM_MS);
+              render();
+              return;
+            }
+            clearDelTimer();
+            const targetJobId = st.job.id;
+            const res = await adapter.deleteJobs({
+              ids: [targetJobId],
+              trajectoryId: trajectoryId || undefined,
+              cancelRunning: st.job.status === 'running',
+            });
+            if (res && res.ok) {
+              showBraidToast(`${tr.deleteBtn} ✓`, 'ok');
+              if (typeof onDeleted === 'function') onDeleted(targetJobId);
+            }
+          } catch (err) {
+            showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
           }
         });
         tools.appendChild(delBtn);
@@ -8332,7 +8437,8 @@ const BraidBoard = (function () {
       },
       refresh() {
         if (st.job) {
-          st.detailJobId = null;
+          // Keep detailJobId: clearing the stamp already forces the refetch, and the id is what lets
+          // ensureDetail() keep serving the full reply the user loaded.
           st.detailStamp = '';
           st.diffStamp = '';
           void ensureDetail(false, true);
@@ -9380,6 +9486,7 @@ const BraidBoard = (function () {
                         trajectoryId: traj.id,
                         adapter,
                         getLang: () => st.lang,
+                        getEnabledAgents: () => st.enabledAgents,
                         onDeleted: () => {
                           void loadTrajectoryJobs(traj.id);
                           void loadTrajectories();
@@ -10148,6 +10255,8 @@ const BraidBoard = (function () {
         } else {
           showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
         }
+      } catch (err) {
+        showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
       } finally {
         st.batchArchiving = false;
         if (!st.destroyed) renderSidebar();
@@ -10680,8 +10789,9 @@ const BraidBoard = (function () {
       renderSidebarExpandAffordance();
     }
 
-    async function refreshBoard() {
+    async function refreshBoard(opts) {
       if (st.destroyed || !adapter || !adapter.fetchBoard) return;
+      if (!(opts && opts.force) && !isVisible()) return;
       if (st.inFlight) {
         st.queuedRefresh = true;
         return;
@@ -10692,8 +10802,8 @@ const BraidBoard = (function () {
         const board = await adapter.fetchBoard({ scope: 'workspace' });
         if (st.destroyed) return;
         st.jobs = Array.isArray(board && board.jobs) ? board.jobs : [];
-        st.workspace = (board && board.workspace) || st.workspace;
-        if (board && board.project && board.project.name) st.projectName = board.project.name;
+        if (board && typeof board.workspace === 'string') st.workspace = board.workspace;
+        st.projectName = (board && board.project && board.project.name) || '';
         st.sessionTree = resolveSessionTree(board, st.jobs);
         if (board && board.enabled_agents && typeof board.enabled_agents === 'object') {
           st.enabledAgents = Object.assign(defaultEnabledAgents(), board.enabled_agents);
@@ -10814,7 +10924,7 @@ const BraidBoard = (function () {
       adapter && typeof adapter.subscribe === 'function'
         ? adapter.subscribe((patch) => {
             if (patch && patch.workspaceLabel) st.workspace = patch.workspaceLabel;
-            void refreshBoard();
+            if (isVisible()) void refreshBoard();
           })
         : null;
 

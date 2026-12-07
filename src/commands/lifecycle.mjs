@@ -90,7 +90,7 @@ export async function waitForSingleJob(
     const pollMs = 200;
     const start = Date.now();
     const effectiveBudget =
-      Number.isFinite(budget) && budget > 0 ? budget : durationToMs(DEFAULT_WAIT_TIMEOUT);
+      Number.isFinite(budget) && budget >= 0 ? budget : durationToMs(DEFAULT_WAIT_TIMEOUT);
     let status = liveJobStatus(job);
     while (status === 'running') {
       const limit = sig?.state.deadline ?? start + effectiveBudget;

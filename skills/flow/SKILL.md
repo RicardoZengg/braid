@@ -36,7 +36,7 @@ Mapped directly to Anthropic's effective agent workflow patterns:
 
 - **Contract-First Freeze**: For deep multi-layer tasks, freeze interfaces/types before fanning out implementation workers.
 - **Shared Briefing**: Inject a concise context brief (relevant files, contract paths, verification command, known dead ends) once so parallel workers avoid repeating discovery.
-- **Staged Persistent Workflows (Opt-In)**: Export `export const workflow = { stages, pools }` for checkpointed stages, structured JSON outputs (`resultSchema`), and pre-stage approval gates (`requiresApproval: true`), resumable via `braid flow --resume <flow-id>` and `braid flow approve <flow-id> <stage-key>`.
+- **Staged Persistent Workflows (Opt-In)**: Export `export const workflow = { stages, pools }` for checkpointed stages, structured JSON outputs (`schema`), and pre-stage approval gates (`requiresApproval: true`), resumable via `braid flow resume <flow-id>` and `braid flow approve <flow-id> <stage-key>`.
 
 ## Chainable Example (`.braid/flows/dev/flow.mjs` + colocated `./dev.md`)
 

@@ -167,6 +167,8 @@ function mountWorkbench(container, adapter) {
       } else {
         showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
       }
+    } catch (err) {
+      showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
     } finally {
       st.batchArchiving = false;
       if (!st.destroyed) renderSidebar();
@@ -699,8 +701,9 @@ function mountWorkbench(container, adapter) {
     renderSidebarExpandAffordance();
   }
 
-  async function refreshBoard() {
+  async function refreshBoard(opts) {
     if (st.destroyed || !adapter || !adapter.fetchBoard) return;
+    if (!(opts && opts.force) && !isVisible()) return;
     if (st.inFlight) {
       st.queuedRefresh = true;
       return;
@@ -711,8 +714,8 @@ function mountWorkbench(container, adapter) {
       const board = await adapter.fetchBoard({ scope: 'workspace' });
       if (st.destroyed) return;
       st.jobs = Array.isArray(board && board.jobs) ? board.jobs : [];
-      st.workspace = (board && board.workspace) || st.workspace;
-      if (board && board.project && board.project.name) st.projectName = board.project.name;
+      if (board && typeof board.workspace === 'string') st.workspace = board.workspace;
+      st.projectName = (board && board.project && board.project.name) || '';
       st.sessionTree = resolveSessionTree(board, st.jobs);
       if (board && board.enabled_agents && typeof board.enabled_agents === 'object') {
         st.enabledAgents = Object.assign(defaultEnabledAgents(), board.enabled_agents);
@@ -833,7 +836,7 @@ function mountWorkbench(container, adapter) {
     adapter && typeof adapter.subscribe === 'function'
       ? adapter.subscribe((patch) => {
           if (patch && patch.workspaceLabel) st.workspace = patch.workspaceLabel;
-          void refreshBoard();
+          if (isVisible()) void refreshBoard();
         })
       : null;
 

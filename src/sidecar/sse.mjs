@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { braidHomeDir, workspaceTrajectoryDir } from '../config.mjs';
+import { braidHomeDir, isSameDirPath, workspaceTrajectoryDir } from '../config.mjs';
 import { repoRoot } from '../job-store.mjs';
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
 import { resolveBoardWorkspace } from '../sidebar-state.mjs';
@@ -66,10 +66,7 @@ function dirWatchTargets(dirKey) {
 }
 
 function isSameDirKey(a, b) {
-  return (
-    (process.platform === 'win32' ? a.toLowerCase() : a) ===
-    (process.platform === 'win32' ? b.toLowerCase() : b)
-  );
+  return isSameDirPath(a, b);
 }
 
 function subscribes(client, dirKey) {
@@ -93,10 +90,42 @@ function sendToMatchingClients(clients, dirKeys, frame, removeClient) {
   }
 }
 
+// One lazily attached watch on a registry-owned directory (`repo-index`, `trajectories`).
+function createRefreshWatch() {
+  let watcher = null;
+  const close = () => {
+    if (!watcher) return;
+    try {
+      watcher.close();
+    } catch {}
+    watcher = null;
+  };
+  return {
+    ensure(dir, onChange) {
+      if (watcher) return;
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        watcher = fs.watch(dir, { persistent: false }, onChange);
+        watcher.on('error', close);
+      } catch {}
+    },
+    close,
+  };
+}
+
 function createDirWatcherRegistry({ debounceMs, isClosed, broadcastToDir, refreshFamily }) {
   const watchers = new Map();
-  let indexWatcher = null;
+  const indexWatch = createRefreshWatch();
+  const trajectoriesWatch = createRefreshWatch();
   let refreshTimer = null;
+
+  function scheduleRefresh() {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      refreshFamily();
+    }, REFRESH_DEBOUNCE_MS);
+  }
 
   function closeWatcher(dir) {
     const entry = watchers.get(dir);
@@ -155,14 +184,19 @@ function createDirWatcherRegistry({ debounceMs, isClosed, broadcastToDir, refres
           }
         },
       });
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function ensureWatcher(dirKey) {
-    if (!dirKey || isClosed()) return;
+    if (!dirKey || isClosed()) return 0;
+    let added = 0;
     for (const dir of dirWatchTargets(dirKey)) {
-      if (!watchers.has(dir)) addWatcher(dirKey, dir);
+      if (!watchers.has(dir) && addWatcher(dirKey, dir)) added += 1;
     }
+    return added;
   }
 
   function closeDirWatchers(dirKey) {
@@ -178,33 +212,30 @@ function createDirWatcherRegistry({ debounceMs, isClosed, broadcastToDir, refres
       clearTimeout(refreshTimer);
       refreshTimer = null;
     }
-    if (!indexWatcher) return;
-    try {
-      indexWatcher.close();
-    } catch {}
-    indexWatcher = null;
+    indexWatch.close();
   }
 
   // New sibling worktrees register into `~/.braid/repo-index`; refresh family dirs on that write.
   function ensureIndexWatcher() {
-    if (isClosed() || indexWatcher) return;
-    const indexDir = path.join(braidHomeDir(), 'repo-index');
-    try {
-      fs.mkdirSync(indexDir, { recursive: true });
-      indexWatcher = fs.watch(indexDir, { persistent: false }, () => {
-        if (refreshTimer) clearTimeout(refreshTimer);
-        refreshTimer = setTimeout(() => {
-          refreshTimer = null;
-          refreshFamily();
-        }, REFRESH_DEBOUNCE_MS);
-      });
-      indexWatcher.on('error', () => closeIndexWatcher());
-    } catch {}
+    if (isClosed()) return;
+    indexWatch.ensure(path.join(braidHomeDir(), 'repo-index'), scheduleRefresh);
+  }
+
+  function closeTrajectoriesWatcher() {
+    trajectoriesWatch.close();
+  }
+
+  // A first job creates `~/.braid/trajectories/<key>` after the client connected, so no dir key
+  // was watchable yet; watch the parent and re-resolve watchers on creation.
+  function ensureTrajectoriesWatcher() {
+    if (isClosed()) return;
+    trajectoriesWatch.ensure(path.join(braidHomeDir(), 'trajectories'), scheduleRefresh);
   }
 
   function closeAll() {
     for (const key of [...watchers.keys()]) closeWatcher(key);
     closeIndexWatcher();
+    closeTrajectoriesWatcher();
   }
 
   return {
@@ -212,16 +243,19 @@ function createDirWatcherRegistry({ debounceMs, isClosed, broadcastToDir, refres
     closeDirWatchers,
     ensureIndexWatcher,
     closeIndexWatcher,
+    ensureTrajectoriesWatcher,
+    closeTrajectoriesWatcher,
     closeAll,
     count: () => watchers.size,
   };
 }
 
-function createNodeSseClient(res, workspace, dirKeys, clientId = null) {
+function createNodeSseClient(res, workspace, dirKeys, clientId = null, pinnedDir = null) {
   return {
     clientId,
     workspace,
     dirKeys,
+    pinnedDir,
     heartbeat: null,
     send(chunk) {
       try {
@@ -240,7 +274,15 @@ function createNodeSseClient(res, workspace, dirKeys, clientId = null) {
   };
 }
 
-function createWebSseClient({ workspace, dirKeys, clientId = null, signal, attach, remove }) {
+function createWebSseClient({
+  workspace,
+  dirKeys,
+  clientId = null,
+  pinnedDir = null,
+  signal,
+  attach,
+  remove,
+}) {
   const encoder = new TextEncoder();
   let client = null;
   const stream = new ReadableStream({
@@ -249,6 +291,7 @@ function createWebSseClient({ workspace, dirKeys, clientId = null, signal, attac
         clientId,
         workspace,
         dirKeys,
+        pinnedDir,
         heartbeat: null,
         send(chunk) {
           try {
@@ -284,6 +327,11 @@ function evictMatchingOrOldest(clients, maxClients, evictOldest, clientId, remov
   while (evictOldest && clients.size >= maxClients) {
     const oldest = clients.values().next().value;
     if (!oldest) break;
+    // Tell a different view it lost the pool so it degrades to polling instead of reconnecting
+    // in a 3s ping-pong storm with the other views.
+    if (!clientId || oldest.clientId !== clientId) {
+      oldest.send(formatSseFrame('evicted', { reason: 'max_clients', ts: Date.now() }));
+    }
     removeClient(oldest);
   }
 }
@@ -291,6 +339,31 @@ function evictMatchingOrOldest(clients, maxClients, evictOldest, clientId, remov
 function broadcastBoardChanged(clients, dirKeys, reason, removeClient) {
   const frame = formatSseFrame('board_changed', { type: 'board_changed', reason, ts: Date.now() });
   sendToMatchingClients(clients, dirKeys && dirKeys.length ? dirKeys : null, frame, removeClient);
+}
+
+function watchChangedFrame() {
+  return formatSseFrame('board_changed', {
+    type: 'board_changed',
+    reason: 'watch',
+    ts: Date.now(),
+  });
+}
+
+// Re-resolve one client's watched dirs; returns how many watchers were newly attached.
+function refreshClientDirs(client, clients, registry) {
+  const next = client.pinnedDir
+    ? new Set([client.pinnedDir])
+    : new Set(resolveFamilyDirKeys(client.workspace));
+  let attached = 0;
+  for (const dirKey of next) attached += registry.ensureWatcher(dirKey);
+  const stale = [...client.dirKeys].filter(
+    (dirKey) => ![...next].some((key) => isSameDirKey(key, dirKey))
+  );
+  client.dirKeys = next;
+  for (const dirKey of stale) {
+    if (!subscribedByAnyone(clients, dirKey)) registry.closeDirWatchers(dirKey);
+  }
+  return attached;
 }
 
 export function createSidecarSseHub({
@@ -316,15 +389,10 @@ export function createSidecarSseHub({
   function refreshClients() {
     if (closed) return;
     for (const client of [...clients]) {
-      const next = new Set(resolveFamilyDirKeys(client.workspace));
-      for (const dirKey of next) registry.ensureWatcher(dirKey);
-      const stale = [...client.dirKeys].filter(
-        (dirKey) => ![...next].some((key) => isSameDirKey(key, dirKey))
-      );
-      client.dirKeys = next;
-      for (const dirKey of stale) {
-        if (!subscribedByAnyone(clients, dirKey)) registry.closeDirWatchers(dirKey);
-      }
+      // Writes made while the dir was not watchable (FSEvents startup, debounce) are invisible,
+      // so a newly attached watcher must still make the client re-read the board.
+      if (refreshClientDirs(client, clients, registry) === 0) continue;
+      if (!client.send(watchChangedFrame())) removeClient(client);
     }
   }
 
@@ -336,13 +404,17 @@ export function createSidecarSseHub({
     for (const dirKey of client.dirKeys) {
       if (!subscribedByAnyone(clients, dirKey)) registry.closeDirWatchers(dirKey);
     }
-    if (clients.size === 0) registry.closeIndexWatcher();
+    if (clients.size === 0) {
+      registry.closeIndexWatcher();
+      registry.closeTrajectoriesWatcher();
+    }
   }
 
   function attachClient(client) {
     clients.add(client);
     for (const dirKey of client.dirKeys) registry.ensureWatcher(dirKey);
     registry.ensureIndexWatcher();
+    registry.ensureTrajectoriesWatcher();
     client.send(formatSseFrame('ready', { ok: true, ts: Date.now() }));
     client.heartbeat = setInterval(() => {
       if (!client.send(': heartbeat\n\n')) removeClient(client);
@@ -350,16 +422,17 @@ export function createSidecarSseHub({
     client.heartbeat.unref?.();
   }
 
-  function handleRequest(req, res, { workspace, clientId = null } = {}) {
+  function handleRequest(req, res, { workspace, trajectoryDir = null, clientId = null } = {}) {
     if (closed) return writeSseError(res, 'Sidecar SSE hub is closed.');
     const cid = typeof clientId === 'string' && clientId.trim() ? clientId.trim() : null;
     evictMatchingOrOldest(clients, maxClients, evictOldest, cid, removeClient);
     if (clients.size >= maxClients) return writeSseError(res, 'Too many SSE subscribers.');
-    const dirKeys = new Set(resolveFamilyDirKeys(workspace));
+    const pinnedDir = trajectoryDir || null;
+    const dirKeys = new Set(pinnedDir ? [pinnedDir] : resolveFamilyDirKeys(workspace));
     req.socket?.setNoDelay?.(true);
     res.writeHead(200, { ...SSE_HEADERS, Connection: 'keep-alive' });
     res.flushHeaders?.();
-    const client = createNodeSseClient(res, workspace, dirKeys, cid);
+    const client = createNodeSseClient(res, workspace, dirKeys, cid, pinnedDir);
     attachClient(client);
     const cleanup = () => removeClient(client);
     req.on('close', cleanup);

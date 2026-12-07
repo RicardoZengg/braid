@@ -974,6 +974,7 @@ function mountSettings(container, adapter, opts) {
                       trajectoryId: traj.id,
                       adapter,
                       getLang: () => st.lang,
+                      getEnabledAgents: () => st.enabledAgents,
                       onDeleted: () => {
                         void loadTrajectoryJobs(traj.id);
                         void loadTrajectories();

@@ -396,6 +396,46 @@ test('trajectory deletion guards unsafe paths and works via Sidecar', async () =
   });
 });
 
+test('deleteTrajectoryById rollback drops the quarantined live-PID lock', async () => {
+  await withTempWorkspace(async ({ home }) => {
+    const trajDir = path.join(home, 'trajectories', 'rollback-lock-4242');
+    fs.mkdirSync(trajDir, { recursive: true });
+    fs.writeFileSync(path.join(trajDir, 'state.json'), '{"jobs":[]}\n');
+
+    const originalRm = fs.rmSync;
+    fs.rmSync = (target, opts) => {
+      const raw = String(target);
+      if (raw.includes(`${path.sep}.trash-`) && !raw.endsWith('state.lock')) {
+        throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+      }
+      return originalRm(target, opts);
+    };
+    let res;
+    try {
+      res = deleteTrajectoryById('rollback-lock-4242');
+    } finally {
+      fs.rmSync = originalRm;
+    }
+
+    assert.equal(res.deleted, false);
+    assert.equal(res.status, 500);
+    assert.equal(
+      fs.existsSync(path.join(trajDir, 'state.json')),
+      true,
+      'rollback restores the dir'
+    );
+    assert.equal(
+      fs.existsSync(path.join(trajDir, 'state.lock')),
+      false,
+      'a live-PID lock must not be resurrected by the rollback'
+    );
+    // The restored trajectory must be deletable again (a resurrected live lock would deadlock it).
+    const retry = deleteTrajectoryById('rollback-lock-4242');
+    assert.equal(retry.deleted, true, JSON.stringify(retry));
+    assert.equal(fs.existsSync(trajDir), false);
+  });
+});
+
 test('CLI prune handles empty workspaces, config guard, and flow protection', async () => {
   await withSidecarWorkspace(async ({ repo, home }) => {
     const trajRoot = path.join(home, 'trajectories');

@@ -16,6 +16,7 @@ import {
   loadTrajectoryJobs,
   normalizeWorkspaceDeltaPath,
   repoRoot,
+  stripWorkspaceDeltaPrefix,
   unlinkJobArtifacts,
   updateState,
   updateTrajectoryState,
@@ -406,12 +407,7 @@ function readJsonQuiet(filePath) {
 }
 
 function normalizeJobFilePath(raw, root) {
-  let s = String(raw || '').replace(/[\r\n]+$/u, '');
-  if (!s.trim()) return '';
-  s = s.replace(/^[ MADRCU?!]{2}\s+/u, '').trim();
-  const arrow = s.indexOf(' -> ');
-  if (arrow >= 0) s = s.slice(arrow + 4).trim();
-  s = s.replace(/^["']|["']$/gu, '');
+  let s = stripWorkspaceDeltaPrefix(raw);
   if (!s) return '';
   if (path.isAbsolute(s) && root) {
     const rel = path.relative(root, s);

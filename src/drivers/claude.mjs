@@ -175,11 +175,16 @@ function finalizeClaudeStream({
   streamError,
   lastAssistantText,
   sessionId,
+  meta = {},
 }) {
   const native = formatClaudeNative(resultEvent, exitCode, streamError);
   if (streamError) return { payload: null, streamFailure: streamError, native };
   const responseText =
     typeof resultEvent?.result === 'string' ? resultEvent.result : lastAssistantText;
+  // Mid-turn narration from a crashed run is not a reply: drop it unless the turn completed.
+  if (!resultEvent && (exitCode !== 0 || Boolean(meta.killedSignal))) {
+    return { payload: null, completed: false, streamFailure: null, native };
+  }
   if (resultEvent || (typeof responseText === 'string' && responseText.length > 0)) {
     return {
       payload: {
@@ -331,13 +336,14 @@ export const claudeDriver = {
         }
         return false;
       },
-      finalize(exitCode) {
+      finalize(exitCode, meta = {}) {
         return finalizeClaudeStream({
           resultEvent,
           exitCode,
           streamError,
           lastAssistantText,
           sessionId,
+          meta,
         });
       },
     };

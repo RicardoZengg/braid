@@ -45,6 +45,23 @@ export function realpathNative(targetPath) {
   return (fs.realpathSync.native || fs.realpathSync)(targetPath);
 }
 
+// `~/.braid` may be a symlink (`/var` vs `/private/var`) and Windows drive letters drift in case,
+// so compare canonical directories, never raw strings.
+export function canonicalDirPath(targetPath) {
+  const abs = path.resolve(String(targetPath || ''));
+  try {
+    return realpathNative(abs);
+  } catch {
+    return abs;
+  }
+}
+
+export function isSameDirPath(a, b) {
+  const left = canonicalDirPath(a);
+  const right = canonicalDirPath(b);
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
 export function workspaceTrajectoryDir(workspaceRoot) {
   let canonical = workspaceRoot || process.cwd();
   try {

@@ -24,6 +24,7 @@ import { die, durationToMs } from './cli-args.mjs';
 import {
   finishJob,
   makeJobId,
+  normalizeWorkspaceDeltaPath,
   repoRoot,
   updateJob,
   updateState,
@@ -31,6 +32,7 @@ import {
 } from './job-store.mjs';
 import {
   buildJobArtifactPaths,
+  releaseWorkerCwd,
   resolveJobAttribution,
   runWorkerLifecycle,
   spawnDetachedWorkerProcess,
@@ -189,7 +191,7 @@ function appendWorkspaceDeltaReport(baseDeliverable, spec, delta, initialWarning
   return { deliverable, hasWarnings };
 }
 
-function mergeDeltaEntries(porcelainDelta, manifestFiles) {
+export function mergeDeltaEntries(porcelainDelta, manifestFiles) {
   const seen = new Set();
   const out = [];
   for (const line of porcelainDelta || []) {
@@ -198,13 +200,7 @@ function mergeDeltaEntries(porcelainDelta, manifestFiles) {
     seen.add(key);
     out.push(line);
   }
-  const coveredPaths = new Set(
-    out.map((line) =>
-      String(line)
-        .replace(/^[A-Z?!\s]{1,3}/u, '')
-        .trim()
-    )
-  );
+  const coveredPaths = new Set(out.map((line) => normalizeWorkspaceDeltaPath(line)));
   for (const file of manifestFiles || []) {
     if (!file || coveredPaths.has(file)) continue;
     coveredPaths.add(file);
@@ -281,6 +277,9 @@ function finalizeCompletedWorkerJob({
     verification,
     delta,
   });
+  // Workspace delta and --verify are done and every remaining path is absolute: release the
+  // cwd directory handle before the terminal write so `braid wait` teardown is not EBUSY.
+  releaseWorkerCwd();
   const job = finishJob(jobId, deliverable + '\n', patch, root);
   if (job.status === 'done' && !job.warnings && job.progress_file) {
     try {

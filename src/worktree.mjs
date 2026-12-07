@@ -194,7 +194,6 @@ function removeWorktreeDirectory(root, candidate, force) {
     lastErr = (res.err || res.out || '').trim();
     pause(120);
   }
-  gitExec(['worktree', 'prune'], root);
   if (!removed && fs.existsSync(candidate)) {
     try {
       fs.rmSync(candidate, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
@@ -203,6 +202,9 @@ function removeWorktreeDirectory(root, candidate, force) {
       lastErr = err?.message || lastErr;
     }
   }
+  // Prune only after the directory is gone, otherwise `.git/worktrees/<name>` survives and the
+  // following `git branch -d/-D` still refuses to delete the branch.
+  gitExec(['worktree', 'prune'], root);
   return { removed: removed || !fs.existsSync(candidate), lastErr };
 }
 

@@ -5,9 +5,9 @@ import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { inspectLocalHygiene, pruneExpiredJobs } from '../../src/doctor-hygiene.mjs';
 import { detectSensitiveMatches, redactSensitiveText } from '../../src/guardrails.mjs';
-import { buildHandoffPrompt } from '../../src/handoff.mjs';
+import { buildHandoffPrompt, launchHandoffJob } from '../../src/handoff.mjs';
 import { loadState, updateState } from '../../src/job-store.mjs';
-import { TOOLS } from '../../src/mcp/tools.mjs';
+import { callTool, TOOLS } from '../../src/mcp/tools.mjs';
 import { readBoardJobDetail } from '../../src/sidebar-state.mjs';
 import { startSidecarServer } from '../../src/sidecar/server.mjs';
 import { collectUsageLedger, normalizeJobUsage } from '../../src/usage-ledger.mjs';
@@ -15,7 +15,7 @@ import {
   computeVerificationFreshness,
   runWorkspaceVerification,
 } from '../../src/verify-runner.mjs';
-import { FAKE_FILES } from '../helpers/paths.mjs';
+import { BRAID_BIN, FAKE_FILES } from '../helpers/paths.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 function initCommit(repo) {
@@ -238,6 +238,108 @@ test('P2.3: guardrails redact secrets, usage ledger normalizes, prune safe', asy
     } finally {
       if (prevHome === undefined) delete process.env.BRAID_HOME;
       else process.env.BRAID_HOME = prevHome;
+    }
+  });
+});
+
+test('W1-7 braid_handoff readonly:false overrides a readonly parent job', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const prevHome = process.env.BRAID_HOME;
+    const prevCfg = process.env.BRAID_CONFIG_DIR;
+    const prevCodex = process.env.CODEX_BIN;
+    process.env.BRAID_HOME = home;
+    process.env.BRAID_CONFIG_DIR = home;
+    process.env.CODEX_BIN = FAKE_FILES.codex;
+    try {
+      initCommit(repo);
+      const sent = runBraidInHome(
+        ['send', '--to', 'agy', '--readonly', '--json', '--prompt', 'Inspect only'],
+        { cwd: repo, home }
+      );
+      assert.equal(sent.code, 0, sent.stderr);
+      const id = JSON.parse(sent.stdout).job_id;
+      assert.equal(runBraidInHome(['wait', id, '--timeout', '10s'], { cwd: repo, home }).code, 0);
+      assert.equal(loadState(repo).jobs.find((j) => j.id === id).readonly, true);
+
+      const both = runBraidInHome(
+        ['handoff', id, '--to', 'codex', '--readonly', '--writable', '--json'],
+        { cwd: repo, home }
+      );
+      assert.equal(both.code, 1);
+      assert.match(both.stderr, /cannot combine `--readonly` and `--writable`/u);
+
+      const res = await callTool(
+        BRAID_BIN,
+        'braid_handoff',
+        { cwd: repo, id, to: 'codex', readonly: false },
+        { env: { ...process.env, BRAID_HOME: home, BRAID_CONFIG_DIR: home } }
+      );
+      assert.ok(res.content?.length, JSON.stringify(res));
+      const handed = loadState(repo).jobs.find((j) => j.handed_off_from === id);
+      assert.ok(handed, `handoff job must be recorded: ${JSON.stringify(res)}`);
+      assert.equal(handed.readonly, false, 'explicit readonly:false must override the parent');
+      assert.equal(
+        runBraidInHome(['wait', handed.id, '--timeout', '10s'], { cwd: repo, home }).code,
+        0
+      );
+    } finally {
+      if (prevHome === undefined) delete process.env.BRAID_HOME;
+      else process.env.BRAID_HOME = prevHome;
+      if (prevCfg === undefined) delete process.env.BRAID_CONFIG_DIR;
+      else process.env.BRAID_CONFIG_DIR = prevCfg;
+      if (prevCodex === undefined) delete process.env.CODEX_BIN;
+      else process.env.CODEX_BIN = prevCodex;
+    }
+  });
+});
+
+test('W1-7 launchHandoffJob reads prev jobs from a trajectory dir', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const prevHome = process.env.BRAID_HOME;
+    const prevCfg = process.env.BRAID_CONFIG_DIR;
+    const prevCodex = process.env.CODEX_BIN;
+    process.env.BRAID_HOME = home;
+    process.env.BRAID_CONFIG_DIR = home;
+    process.env.CODEX_BIN = FAKE_FILES.codex;
+    const trajDir = path.join(home, 'trajectories', 'legacy-handoff');
+    const writeTrajectory = (workspaceRoot, job) =>
+      fs.writeFileSync(
+        path.join(trajDir, 'state.json'),
+        JSON.stringify({ workspace_root: workspaceRoot, jobs: [job] })
+      );
+    const prevJob = {
+      id: 'legacy-ho',
+      target: 'agy',
+      status: 'done',
+      started_at: '2026-12-06T00:00:00.000Z',
+      finished_at: '2026-12-06T00:01:00.000Z',
+    };
+    try {
+      initCommit(repo);
+      fs.mkdirSync(trajDir, { recursive: true });
+
+      // No workspace and no recorded cwd: never fall back to the daemon cwd.
+      writeTrajectory(null, prevJob);
+      const missing = launchHandoffJob({ trajectoryDir: trajDir, jobId: 'legacy-ho', to: 'codex' });
+      assert.equal(missing.ok, false);
+      assert.equal(missing.status, 400);
+      assert.match(missing.body.error, /no recorded working directory/u);
+
+      writeTrajectory(null, { ...prevJob, cwd: repo });
+      const res = launchHandoffJob({ trajectoryDir: trajDir, jobId: 'legacy-ho', to: 'codex' });
+      assert.equal(res.ok, true, JSON.stringify(res.body));
+      assert.equal(res.body.handed_off_from, 'legacy-ho');
+      assert.equal(
+        runBraidInHome(['wait', res.body.job_id, '--timeout', '10s'], { cwd: repo, home }).code,
+        0
+      );
+    } finally {
+      if (prevHome === undefined) delete process.env.BRAID_HOME;
+      else process.env.BRAID_HOME = prevHome;
+      if (prevCfg === undefined) delete process.env.BRAID_CONFIG_DIR;
+      else process.env.BRAID_CONFIG_DIR = prevCfg;
+      if (prevCodex === undefined) delete process.env.CODEX_BIN;
+      else process.env.CODEX_BIN = prevCodex;
     }
   });
 });

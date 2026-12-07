@@ -72,6 +72,7 @@ function finalizeDshStreamState({
   turnCompleted,
   sessionId,
   usage,
+  meta = {},
 }) {
   const native = {
     target: 'dsh',
@@ -79,6 +80,10 @@ function finalizeDshStreamState({
     ...(streamError ? { stream_error: excerpt(streamError, 512).text } : {}),
   };
   if (streamError) return { payload: null, streamFailure: streamError, native };
+  // Mid-turn narration from a crashed run is not a reply: drop it unless the turn completed.
+  if (!turnCompleted && (exitCode !== 0 || Boolean(meta.killedSignal))) {
+    return { payload: null, completed: false, streamFailure: null, native };
+  }
   const resolvedText = finalResponse ?? (accumulatedText.length > 0 ? accumulatedText : null);
   if (turnCompleted || resolvedText !== null) {
     return {
@@ -292,8 +297,8 @@ export const dshDriver = {
           projectDshToolResult(event, { tracker, toolNames });
         return false;
       },
-      finalize(exitCode) {
-        return finalizeDshStreamState({ exitCode, ...state });
+      finalize(exitCode, meta = {}) {
+        return finalizeDshStreamState({ exitCode, ...state, meta });
       },
     };
   },

@@ -278,6 +278,117 @@ test('B3 settings deletes an empty trajectory that only holds config.json', asyn
   });
 });
 
+test('W2-6 a failing archive surfaces an error toast instead of a rejection', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const job = {
+      id: 'agy-arch-1',
+      target: 'agy',
+      status: 'done',
+      model: 'gemini-4-neon',
+      started_at: '2026-12-04T10:00:00Z',
+      finished_at: '2026-12-04T10:05:00Z',
+      prompt_preview: 'archive me',
+    };
+    const adapter = makeAdapter([job], {
+      archiveJobs: async () => {
+        throw new Error('sidecar archive exploded');
+      },
+    });
+    const ctrl = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('[data-wb-nav="completed"]').click();
+    await flushMicrotasks();
+    container.querySelector('.braid-wb-card').click();
+    await flushMicrotasks();
+    const btn = container.querySelector('[data-action="archive-job"]');
+    assert.ok(btn, 'archive button must render for a finished job');
+    btn.click();
+    await flushMicrotasks();
+    const toast = globalThis.document.body.querySelector('.braid-toast-error');
+    assert.ok(toast, 'a failed archive must surface an error toast');
+    assert.match(collectText(toast), /sidecar archive exploded/u);
+    ctrl.destroy();
+  });
+});
+
+test('W2-7 a workspace-less board clears the stale workspace label', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    let board = {
+      workspace: '/tmp/zzz-proj',
+      project: { name: '' },
+      jobs: [],
+      session_titles: {},
+    };
+    const adapter = makeAdapter([], { fetchBoard: async () => board });
+    const ctrl = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    assert.match(collectText(container.querySelector('.braid-wb-tree-ws')), /zzz-proj/u);
+    board = { workspace: '', project: null, jobs: [], session_titles: {} };
+    ctrl.refresh();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const label = collectText(container.querySelector('.braid-wb-tree-ws'));
+    assert.doesNotMatch(label, /zzz-proj/u, 'an empty workspace must clear the stale label');
+    ctrl.destroy();
+  });
+});
+
+test('W2-8 a diff HTTP error is not reported as a non-Git workspace', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const job = {
+      id: 'agy-diff-err-1',
+      target: 'agy',
+      status: 'done',
+      started_at: '2026-12-04T10:00:00Z',
+      finished_at: '2026-12-04T10:05:00Z',
+      prompt_preview: 'diff me',
+    };
+    const adapter = makeAdapter([job], {
+      fetchDiff: async () => ({ ok: false, error: 'sidecar diff exploded' }),
+    });
+    const ctrl = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('[data-wb-nav="completed"]').click();
+    await flushMicrotasks();
+    container.querySelector('.braid-wb-card').click();
+    await flushMicrotasks();
+    container.querySelector('[data-ins-tab="diff"]').click();
+    await flushMicrotasks();
+    const notice = container.querySelector('.braid-ins-notice');
+    assert.ok(notice, 'diff errors must render a notice');
+    assert.match(collectText(notice), /sidecar diff exploded/u);
+    assert.doesNotMatch(collectText(notice), /not a Git repo/u);
+    ctrl.destroy();
+  });
+});
+
+test('W2-8 fenced code with a multi-token info string keeps its language', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const job = {
+      id: 'agy-md-1',
+      target: 'agy',
+      status: 'done',
+      started_at: '2026-12-04T10:00:00Z',
+      finished_at: '2026-12-04T10:05:00Z',
+      prompt_preview: 'md',
+    };
+    const fence = '```js title="demo.mjs"';
+    const reply = ['### Result', '', fence, 'const x = 1;', '```', ''].join('\n');
+    const adapter = makeAdapter([job], {
+      fetchDetail: async () => Object.assign(makeDetail(job), { result_text: reply }),
+    });
+    const ctrl = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('.braid-wb-card').click();
+    await flushMicrotasks();
+    const lang = container.querySelector('.braid-md-codelang');
+    assert.ok(lang, 'a multi-token info string must still open a code block');
+    assert.equal(collectText(lang).trim(), 'js');
+    assert.match(collectText(container.querySelector('.braid-md-pre')), /const x = 1;/u);
+    ctrl.destroy();
+  });
+});
+
 test('Inspector collapses Job needs attention diagnostic JSON into a callout', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const payload = {

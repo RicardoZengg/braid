@@ -154,7 +154,16 @@ export function readGitDiff(cwd, baseHead, files, maxDiffBytes = DEFAULT_MAX_DIF
   const root = repoRoot(cwd);
   const res = sh(
     'git',
-    ['--no-optional-locks', 'diff', '--no-ext-diff', baseHead, '--', ...files],
+    [
+      '--no-optional-locks',
+      '-c',
+      'core.quotepath=false',
+      'diff',
+      '--no-ext-diff',
+      baseHead,
+      '--',
+      ...files,
+    ],
     {
       cwd: root,
     }

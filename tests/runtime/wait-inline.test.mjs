@@ -99,6 +99,39 @@ test('send/continue/restart --wait settle in one command and propagate exit code
 });
 
 test(
+  'wait --timeout 0 polls once and returns exit 2 instead of the default budget',
+  { timeout: 60000 },
+  () => {
+    const repo = makeTempGitRepo();
+    const cfgDir = `${repo}-braid-cfg`;
+    const env = { BRAID_HOME: cfgDir, BRAID_NO_UPDATE_CHECK: '1', FAKE_CODEX_HANG: '1' };
+    try {
+      const hang = runBraid(['send', '--to', 'codex', '--json', '--prompt', 'Hang for zero'], {
+        cwd: repo,
+        env,
+      });
+      assert.equal(hang.code, 0, hang.stderr);
+      const jobId = JSON.parse(hang.stdout).job_id;
+
+      const started = Date.now();
+      const zero = runBraid(['wait', jobId, '--timeout', '0s'], { cwd: repo, env });
+      const elapsed = Date.now() - started;
+      assert.equal(zero.code, 2, `stdout=${zero.stdout}\nstderr=${zero.stderr}`);
+      assert.equal(JSON.parse(zero.stdout).status, 'running');
+      assert.ok(
+        elapsed < 10000,
+        `--timeout 0 must not fall back to the default budget (${elapsed}ms)`
+      );
+
+      runBraid(['cancel', jobId], { cwd: repo, env });
+    } finally {
+      rmTree(repo);
+      rmTree(cfgDir);
+    }
+  }
+);
+
+test(
   'send --wait forwards SIGTERM to cancel running job cleanly on POSIX',
   { skip: process.platform === 'win32', timeout: 20000 },
   async () => {

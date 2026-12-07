@@ -32,6 +32,8 @@ export function normalizeJobUsage(job) {
 function collectJobsForLedger(workspace, allWorkspaces) {
   const seen = new Set();
   const jobs = [];
+  // No workspace and no explicit "all" scope means "nothing to report" — never the daemon cwd.
+  if (!allWorkspaces && !workspace) return jobs;
   const pushJob = (j) => {
     if (!j?.id || seen.has(j.id)) return;
     seen.add(j.id);

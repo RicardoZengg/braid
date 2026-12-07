@@ -24,6 +24,25 @@ function writeJsonFile(filePath, data) {
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf8');
 }
 
+const READONLY_FS_CODES = new Set(['EACCES', 'EPERM', 'EROFS']);
+
+/**
+ * Regenerating the in-package bundle is best-effort: a global install can live in a read-only
+ * prefix (npm -g, pnpm store, nix), and skipping it must not abort the user-home bundle install.
+ */
+export function guardPackageRootWrite(write, label) {
+  try {
+    return write();
+  } catch (err) {
+    if (!READONLY_FS_CODES.has(err?.code)) throw err;
+    process.stderr.write(
+      `braid: skipped in-package ${label} (read-only install: ${err.code}); ` +
+        'user-home bundles were still installed.\n'
+    );
+    return null;
+  }
+}
+
 function runHostCli(binary, args, timeout = 20000) {
   const spawnCmd = buildSpawnCommand(binary, args);
   return spawnSync(spawnCmd.cmd, spawnCmd.args, {
@@ -179,8 +198,10 @@ export function installForClaudeHost({ dryRun = false, packageRoot = PACKAGE_ROO
     ],
   };
   if (!dryRun) {
-    writeJsonFile(pluginPath, plugin);
-    writeJsonFile(marketPath, market);
+    guardPackageRootWrite(() => {
+      writeJsonFile(pluginPath, plugin);
+      writeJsonFile(marketPath, market);
+    }, 'claude plugin manifests');
   }
   return {
     host: 'claude',
@@ -234,8 +255,10 @@ export function installForGrokHost({ dryRun = false, packageRoot = PACKAGE_ROOT 
     ],
   };
   if (!dryRun) {
-    writeJsonFile(pluginPath, plugin);
-    writeJsonFile(marketPath, market);
+    guardPackageRootWrite(() => {
+      writeJsonFile(pluginPath, plugin);
+      writeJsonFile(marketPath, market);
+    }, 'grok plugin manifests');
   }
   return {
     host: 'grok',

@@ -6,6 +6,10 @@ let draftPersistTimer = null;
 const DIFF_GENERATED_PATH_RE =
   /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|Gemfile\.lock|poetry\.lock|uv\.lock|composer\.lock|go\.sum|Podfile\.lock|[^/]+\.lock|[^/]+\.min\.(?:js|css)|[^/]+\.(?:js|css)\.map|dsh\/client\.js|src\/ui\/braid-board\.(?:js|css))$|(?:^|\/)(?:dist|build|\.next|coverage)\//iu;
 
+// Diff metadata carries no reviewable content: no comment gutter, no line numbers.
+const DIFF_META_LINE_RE =
+  /^(?:\\ No newline at end of file|Binary files .* differ|old mode |new mode |index )/u;
+
 function isGeneratedDiffSection(sec) {
   const fp = String((sec && sec.path) || '').replaceAll('\\', '/');
   if (!fp) return false;
@@ -109,6 +113,10 @@ function annotateDiffSectionLines(lines) {
       out.push({ idx: i, text, kind: 'hunk', oldNum: null, newNum: null });
       continue;
     }
+    if (DIFF_META_LINE_RE.test(text)) {
+      out.push({ idx: i, text, kind: 'meta', oldNum: null, newNum: null });
+      continue;
+    }
     if (text.startsWith('+')) {
       const cur = newNum || 1;
       out.push({ idx: i, text, kind: 'add', oldNum: null, newNum: cur });
@@ -162,6 +170,10 @@ function renderInteractiveDiffTab({
   const emptyMsg = st.job && st.job.readonly ? tr.insDiffReadonlyEmpty : tr.insDiffEmpty;
   if (!d) {
     wrap.appendChild(el('div', 'braid-ins-muted', emptyMsg));
+    return wrap;
+  }
+  if (d.ok === false && d.error) {
+    wrap.appendChild(el('div', 'braid-ins-notice', String(d.error)));
     return wrap;
   }
   if (!d.is_git) {
@@ -339,11 +351,12 @@ function renderInteractiveDiffTab({
       const annotated = annotateDiffSectionLines(sec.lines);
       for (const item of annotated) {
         const lineKey = `${sec.path}#${item.idx}`;
+        const annotatable = item.kind !== 'hunk' && item.kind !== 'meta';
         const row = el(
           'div',
-          `braid-diff-line is-${item.kind}${item.kind !== 'hunk' ? ' is-annotatable' : ''}`
+          `braid-diff-line is-${item.kind}${annotatable ? ' is-annotatable' : ''}`
         );
-        if (item.kind !== 'hunk') {
+        if (annotatable) {
           const gutter = el('button', 'braid-diff-gutter', '+');
           gutter.type = 'button';
           gutter.title = tr.diffAddCommentTip;
@@ -459,22 +472,31 @@ function renderInteractiveDiffTab({
     sendBtn.addEventListener('click', async () => {
       const prompt = composeDiffReviewPrompt(st.diffComments);
       if (!prompt) return;
+      const targetJobId = st.job.id;
       if (canDirectContinue) {
         st.sendingReview = true;
         render();
         try {
           const res = await adapter.continueJob({
-            id: st.job.id,
+            id: targetJobId,
             prompt,
             trajectoryId: trajectoryId || undefined,
           });
           if (res && res.ok) {
-            st.diffComments = [];
-            st.activeCommentKey = null;
-            st.activeCommentDraft = '';
-            st.diffDraftSignature = '';
-            st.diffDraftBaseHead = '';
-            persistDiffDraft('');
+            saveJobDraft(targetJobId, {
+              diffComments: [],
+              activeCommentKey: null,
+              activeCommentDraft: '',
+              diffDraftSignature: '',
+              diffDraftBaseHead: '',
+            });
+            if (!st.destroyed && st.job && st.job.id === targetJobId) {
+              st.diffComments = [];
+              st.activeCommentKey = null;
+              st.activeCommentDraft = '';
+              st.diffDraftSignature = '';
+              st.diffDraftBaseHead = '';
+            }
             showBraidToast(tr.diffReviewSentToast, 'ok');
             if (typeof onContinueLaunched === 'function') onContinueLaunched(res.job_id);
           } else {
@@ -484,10 +506,10 @@ function renderInteractiveDiffTab({
           showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
         } finally {
           st.sendingReview = false;
-          if (!st.destroyed) render();
+          if (!st.destroyed && st.job && st.job.id === targetJobId) render();
         }
       } else {
-        emitCmd(`braid continue --id ${st.job.id} --prompt "${shellQuotePrompt(prompt)}"`);
+        emitCmd(`braid continue --id ${targetJobId} --prompt "${shellQuotePrompt(prompt)}"`);
       }
     });
     acts.appendChild(clearBtn);

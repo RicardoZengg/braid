@@ -13,6 +13,7 @@ import {
   savePinnedTargets,
 } from './targets.mjs';
 import {
+  guardPackageRootWrite,
   installForClaudeHost,
   installForDshHost,
   installForGrokHost,
@@ -407,14 +408,18 @@ export function installForCodexHost({
     };
   }
   const isSourceRepo = path.resolve(packageRoot) === path.resolve(PACKAGE_ROOT);
-  writeCodexBundleAtRoot({
-    bundleRoot: packageRoot,
-    discovered,
-    force: force || isSourceRepo,
-    config: effectiveConfig,
-    respectEnabled: !isSourceRepo,
-    braidBin: '<skill-dir>/../../bin/braid.mjs',
-  });
+  guardPackageRootWrite(
+    () =>
+      writeCodexBundleAtRoot({
+        bundleRoot: packageRoot,
+        discovered,
+        force: force || isSourceRepo,
+        config: effectiveConfig,
+        respectEnabled: !isSourceRepo,
+        braidBin: '<skill-dir>/../../bin/braid.mjs',
+      }),
+    'codex plugin bundle'
+  );
 
   const marketPluginRoot = path.join(marketplaceRoot, 'plugins', 'braid');
   fs.rmSync(marketPluginRoot, { recursive: true, force: true });

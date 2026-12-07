@@ -359,7 +359,8 @@ const TOOL_HANDLERS = {
 
   async braid_handoff(braidBin, args, cwd, env) {
     const cliArgs = ['handoff', String(args.id || ''), '--to', String(args.to || ''), '--json'];
-    if (args.readonly) cliArgs.push('--readonly');
+    if (args.readonly === true) cliArgs.push('--readonly');
+    else if (args.readonly === false) cliArgs.push('--writable');
     if (args.prompt) cliArgs.push('--stdin');
     appendCommonExecFlags(cliArgs, args);
     const res = await runCliAsync(braidBin, cliArgs, {

@@ -554,12 +554,20 @@ export async function cmdFlow(opts) {
 
   if (opts.foreground) {
     updateState((state) => state.jobs.push(created.record), root);
+    // The worker lifecycle releases the cwd on win32; foreground runs must keep the CLI's
+    // own cwd so later relative lookups (repoRoot) still resolve this repo.
+    const cwdBefore = process.cwd();
     try {
       await cmdFlowWorker(created.id);
     } finally {
       setWorkerMode(false);
+      if (process.cwd() !== cwdBefore) {
+        try {
+          process.chdir(cwdBefore);
+        } catch {}
+      }
     }
-    return renderJobResponse(created.record);
+    return renderJobResponse(created.record, { root });
   }
 
   const child = spawnDetachedWorkerProcess(created.id, cwd, created.paths.log_file, '_flow_worker');

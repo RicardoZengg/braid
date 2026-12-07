@@ -12,7 +12,7 @@ import {
 } from '../../src/host-sessions.mjs';
 import { archiveWorkspaceJobs } from '../../src/job-manage.mjs';
 import { loadState, updateState } from '../../src/job-store.mjs';
-import { buildSessionTree } from '../../src/session-tree.mjs';
+import { buildSessionTree, buildThreadSizeIndex } from '../../src/session-tree.mjs';
 import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
 import { resolveJobAttribution } from '../../src/worker-shared.mjs';
 import { withTempWorkspace } from '../helpers/sidebar.mjs';
@@ -122,6 +122,35 @@ test('buildSessionTree groups cli dispatches separately from legacy jobs', () =>
   assert.equal(legacy.kind, 'legacy');
   assert.equal(legacy.host, null);
   assert.equal(legacy.threads[0].head_job_id, 'legacy-1');
+});
+
+test('buildSessionTree keeps a legacy job and its thread_id continuation in one row', () => {
+  const legacy = {
+    id: 'codex-legacy-1',
+    target: 'codex',
+    status: 'done',
+    started_at: '2026-12-01T10:00:00.000Z',
+    finished_at: '2026-12-01T10:01:00.000Z',
+  };
+  const continuation = {
+    id: 'codex-legacy-2',
+    target: 'codex',
+    status: 'done',
+    thread_id: 'codex-legacy-1',
+    continued_from: 'codex-legacy-1',
+    started_at: '2026-12-01T10:02:00.000Z',
+    finished_at: '2026-12-01T10:03:00.000Z',
+  };
+  const sizes = buildThreadSizeIndex([legacy, continuation]);
+  assert.equal(sizes.get('codex-legacy-1'), 2);
+  assert.equal(sizes.get('codex-legacy-2'), 2);
+
+  const tree = buildSessionTree([legacy, continuation]);
+  const threads = tree.sessions.flatMap((s) => s.threads);
+  assert.equal(threads.length, 1, JSON.stringify(threads.map((t) => t.thread_key)));
+  assert.equal(threads[0].thread_key, 'tid:codex-legacy-1');
+  assert.equal(threads[0].head_job_id, 'codex-legacy-2');
+  assert.equal(threads[0].turn_count, 2);
 });
 
 test('decodePbtxtTitle decodes UTF-8, octal escapes, quotes, and rejects junk', () => {

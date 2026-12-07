@@ -58,6 +58,9 @@
       '';
     const lum = parseCssColorLuminance(bgSample);
     if (lum !== null) {
+      // Remember the host's polarity so `theme=system` can fall back to it instead of erasing it.
+      const hostTheme = lum < 0.5 ? 'dark' : 'light';
+      document.documentElement.dataset.braidHostTheme = hostTheme;
       let explicit = '';
       try {
         explicit = window.localStorage
@@ -65,7 +68,7 @@
           : '';
       } catch {}
       if (explicit !== 'light' && explicit !== 'dark') {
-        document.documentElement.dataset.braidTheme = lum < 0.5 ? 'dark' : 'light';
+        document.documentElement.dataset.braidTheme = hostTheme;
       }
     }
   }
@@ -414,6 +417,12 @@
                 payload = ev && ev.data ? JSON.parse(ev.data) : null;
               } catch {}
               onChange(payload);
+            });
+            nextEs.addEventListener('evicted', () => {
+              if (es !== nextEs) return;
+              // Lost the sidecar client pool: degrade to polling instead of reconnect thrash.
+              disabled = true;
+              closeEs();
             });
             nextEs.addEventListener('error', () => {
               if (es !== nextEs) return;

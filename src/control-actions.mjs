@@ -1,6 +1,7 @@
 import {
   enabledAgentsMap,
   globalConfigFilePath,
+  isSameDirPath,
   loadEffectiveConfig,
   patchGlobalConfig,
   setGlobalConfigValue,
@@ -74,7 +75,7 @@ function extractJobId(payload) {
 
 function readEffectiveModelConfig(workspace) {
   try {
-    const opts = workspace ? { workspaceRoot: resolveBoardWorkspace(workspace) } : {};
+    const opts = { workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null };
     const loaded = loadEffectiveConfig(opts);
     return {
       defaults: loaded.config.defaults || {},
@@ -119,14 +120,14 @@ function shouldIsolateTrajectory(workspace, trajDir, action) {
   if (action === 'trajectory:jobs') return true;
   if (!workspace) return true;
   try {
-    return workspaceTrajectoryDir(repoRoot(workspace)) !== trajDir;
+    return !isSameDirPath(workspaceTrajectoryDir(repoRoot(workspace)), trajDir);
   } catch {
     return true;
   }
 }
 
 async function handleSettingsGet(workspace, payload) {
-  const opts = workspace ? { workspaceRoot: resolveBoardWorkspace(workspace) } : {};
+  const opts = { workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null };
   const loaded = loadEffectiveConfig(opts);
   const body = {
     ok: true,
@@ -150,7 +151,7 @@ function handleSettingsPatch(workspace, payload) {
   }
   try {
     const applied = patchGlobalConfig(patch);
-    const opts = workspace ? { workspaceRoot: resolveBoardWorkspace(workspace) } : {};
+    const opts = { workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null };
     const loaded = loadEffectiveConfig(opts);
     return {
       ok: true,
@@ -176,6 +177,14 @@ function handleConfigSet(payload) {
       ok: false,
       status: 400,
       body: { ok: false, error: 'Config requires both target and key.' },
+    };
+  }
+  // `JSON.stringify` drops `undefined`; persisting it would write the literal string "undefined".
+  if (value === undefined || value === '') {
+    return {
+      ok: false,
+      status: 400,
+      body: { ok: false, error: 'Config requires a non-empty value.' },
     };
   }
   try {
@@ -233,6 +242,9 @@ function handleWorkflowApprove(workspace, payload, host) {
   if (!flowId) {
     return { ok: false, status: 400, body: { ok: false, error: 'Missing flowId.' } };
   }
+  if (!workspace) {
+    return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };
+  }
   const res = resumeStagedFlowWorker(flowId, resolveBoardWorkspace(workspace), {
     approveStageKey: payload?.stageKey || null,
     approvedVia: host === 'dsh' ? 'dsh' : 'ui',
@@ -281,9 +293,10 @@ async function handleCancelAction({ workspace, trajectoryDir, payload, currentHo
   return { ok: res.ok, status, body: res };
 }
 
-function handleHandoffAction({ workspace, payload }) {
+function handleHandoffAction({ workspace, trajectoryDir, payload }) {
   const res = launchHandoffJob({
     workspace,
+    trajectoryDir,
     jobId: payload?.id || payload?.jobId,
     to: payload?.to,
     prompt: payload?.prompt || '',
@@ -296,6 +309,9 @@ function handleHandoffAction({ workspace, payload }) {
 }
 
 function handleWorktreeCleanup({ workspace, payload }) {
+  if (!workspace) {
+    return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };
+  }
   const res = cleanupManagedWorktree(
     resolveBoardWorkspace(workspace),
     payload?.name || payload?.path || '',
@@ -351,10 +367,15 @@ const CONTROL_ACTION_HANDLERS = {
     handleDelete(workspace, payload, trajectoryDir),
   archive: ({ workspace, trajectoryDir, payload }) =>
     handleArchive(workspace, payload, trajectoryDir),
-  continue: ({ workspace, payload }) => continueJobFromControl({ workspace, payload }),
-  restart: ({ workspace, payload }) => restartJobFromControl({ workspace, payload }),
+  continue: ({ workspace, trajectoryDir, payload }) =>
+    continueJobFromControl({ workspace, trajectoryDir, payload }),
+  restart: ({ workspace, trajectoryDir, payload }) =>
+    restartJobFromControl({ workspace, trajectoryDir, payload }),
   handoff: handleHandoffAction,
   'worktree:list': ({ workspace }) => {
+    if (!workspace) {
+      return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };
+    }
     const res = listManagedWorktrees(resolveBoardWorkspace(workspace));
     return { ok: res.ok, status: 200, body: res };
   },

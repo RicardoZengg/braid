@@ -437,9 +437,14 @@ export function startSidecarServer({
           trajectoryId: trajParam,
           fallback: workspaceFallback,
         });
+        if (!resolved.ok) {
+          sendJson(res, 404, { ok: false, error: resolved.error });
+          return;
+        }
         const clientId = String(url.searchParams.get('clientId') || '').trim() || null;
         sseHub.handleRequest(req, res, {
-          workspace: resolved.ok ? resolved.workspace : workspaceFallback,
+          workspace: resolved.workspace,
+          trajectoryDir: resolved.trajectoryDir,
           clientId,
         });
         return;

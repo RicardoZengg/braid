@@ -9,7 +9,7 @@ import {
   createManagedWorktree,
   listManagedWorktrees,
 } from '../../src/worktree.mjs';
-import { withTempWorkspace } from '../helpers/sidebar.mjs';
+import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 function git(repo, args) {
   const res = spawnSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true });
@@ -42,6 +42,43 @@ test('BUG-19 cleanup from inside the worktree removes it and deletes its branch'
       listed.worktrees.some((entry) => entry.name === 'self-wt'),
       false
     );
+  });
+});
+
+test('forced cleanup prunes worktree metadata only after the directory is gone', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    initCommittedRepo(repo);
+    const wt = createManagedWorktree(repo, { name: 'prune-order' });
+    assert.ok(fs.existsSync(wt.path), 'worktree must be created');
+
+    // Make `git worktree remove` fail while the directory still exists: the admin entry is
+    // still valid, so a prune that runs before the rm keeps it and the branch stays undeletable.
+    fs.rmSync(path.join(wt.path, '.git'), { force: true });
+    fs.mkdirSync(path.join(wt.path, '.git'));
+
+    const res = cleanupManagedWorktree(repo, 'prune-order', { force: true });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(fs.existsSync(wt.path), false, 'worktree directory must be gone');
+    assert.equal(res.branch_deleted, true, 'branch must be deletable after the prune');
+    assert.equal(fs.existsSync(path.join(repo, '.git', 'worktrees', 'prune-order')), false);
+    assert.equal(git(repo, ['branch', '--list', 'braid/prune-order']), '');
+  });
+});
+
+test('failed --worktree dispatch cleans up the freshly created worktree', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    initCommittedRepo(repo);
+    const res = runBraidInHome(
+      ['send', '--to', 'nope', '--worktree', '--prompt', 'Should never launch'],
+      { cwd: repo, home }
+    );
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /unknown target/u);
+    const bucketRoot = path.join(home, 'worktrees');
+    const buckets = fs.existsSync(bucketRoot) ? fs.readdirSync(bucketRoot) : [];
+    const leaked = buckets.flatMap((name) => fs.readdirSync(path.join(bucketRoot, name)));
+    assert.deepEqual(leaked, [], `worktree must not leak: ${leaked.join(', ')}`);
+    assert.equal(git(repo, ['branch', '--list', 'braid/*']), '');
   });
 });
 

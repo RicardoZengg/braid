@@ -799,14 +799,28 @@ function mount(container, adapter) {
   function updateTraceBox(detailRec, job, detail) {
     const tr = t();
     const isRunning = job.status === 'running';
+    const progress = (detail && detail.progress) || {};
+    const timeline = detail && detail.timeline;
+    // A clean done can unlink progress.json, so fall back to the event timeline / git delta.
+    const timelineTools =
+      timeline && Array.isArray(timeline.items)
+        ? timeline.items.filter((item) => item && item.kind === 'tool')
+        : [];
     const acts =
-      (detail && detail.progress && detail.progress.activities) ||
-      (detail && detail.progress && detail.progress.recent_activities) ||
+      (progress.activities && progress.activities.length ? progress.activities : null) ||
+      (timelineTools.length > 0 ? timelineTools : null) ||
+      (progress.recent_activities && progress.recent_activities.length
+        ? progress.recent_activities
+        : null) ||
       job.recent_activities ||
       [];
     const files =
-      (detail && detail.progress && detail.progress.touched_files) || job.touched_files || [];
-    const timeline = detail && detail.timeline;
+      (progress.touched_files && progress.touched_files.length ? progress.touched_files : null) ||
+      (detail && detail.workspace_delta && detail.workspace_delta.length
+        ? detail.workspace_delta
+        : null) ||
+      job.touched_files ||
+      [];
     const toolTotal =
       timeline && Number.isFinite(timeline.total_tool_calls)
         ? timeline.total_tool_calls
@@ -1140,7 +1154,10 @@ function mount(container, adapter) {
     traceSteps.hidden = true;
     traceToggle.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      const currentlyOpen = state.expandedTraces.has(jobId) || !state.collapsedTraces.has(jobId);
+      // aria-expanded is the rendered truth: a collapsed finished trace must open on the first click.
+      const currentlyOpen =
+        traceToggle.getAttribute('aria-expanded') === 'true' ||
+        (traceBox.dataset.running === 'true' && !state.collapsedTraces.has(jobId));
       if (currentlyOpen) {
         state.expandedTraces.delete(jobId);
         state.collapsedTraces.add(jobId);
@@ -1220,6 +1237,7 @@ function mount(container, adapter) {
         detail: state.details.get(detailRec.jobRef.id) || null,
         adapter,
         getLang: () => state.lang,
+        getEnabledAgents: () => state.enabledAgents,
         getParentTitle: (j) => findParentSessionTitleForJob(state.sessionTree, j, t()),
         onDeleted: () => void refresh({ force: true }),
         onChanged: () => void refresh({ force: true }),
@@ -1556,6 +1574,7 @@ function mount(container, adapter) {
         detail: state.details.get(rec.jobRef.id) || null,
         adapter,
         getLang: () => state.lang,
+        getEnabledAgents: () => state.enabledAgents,
         getParentTitle: (j) => findParentSessionTitleForJob(state.sessionTree, j, t()),
         onDeleted: () => void refresh({ force: true }),
         onChanged: () => void refresh({ force: true }),
@@ -1927,12 +1946,7 @@ function mount(container, adapter) {
 
   function isVisible() {
     if (state.destroyed) return false;
-    if (typeof document !== 'undefined' && document.hidden) return false;
-    if ('isConnected' in container && !container.isConnected) return false;
-    if (typeof container.getClientRects === 'function' && container.getClientRects().length === 0) {
-      return false;
-    }
-    return true;
+    return visibilityMonitor.isVisible();
   }
 
   function stopTimers() {
@@ -2009,7 +2023,7 @@ function mount(container, adapter) {
       const prevStatuses = new Map(state.jobs.map((j) => [j.id, j.status]));
       state.jobs = Array.isArray(board && board.jobs) ? board.jobs : [];
       state.sessionTree = resolveSessionTree(board, state.jobs);
-      state.workspace = (board && board.workspace) || state.workspace;
+      if (board && typeof board.workspace === 'string') state.workspace = board.workspace;
       state.callerSessionId = (board && board.caller_session_id) || state.callerSessionId || null;
       if (board && board.enabled_agents && typeof board.enabled_agents === 'object') {
         state.enabledAgents = { ...defaultEnabledAgents(), ...board.enabled_agents };

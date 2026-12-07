@@ -119,10 +119,16 @@ function handleDshProviderLine(state, body, indent) {
     state.currentProvider = null;
     return true;
   }
+  // Leaving the providers block must not leak the last provider into later models.
+  if (state.providersIndent >= 0 && indent <= state.providersIndent) {
+    state.providersIndent = -1;
+    state.currentProvider = null;
+    return false;
+  }
   if (state.providersIndent >= 0 && indent === state.providersIndent + 2) {
-    const keyMatch = /^([A-Za-z0-9._-]+):\s*$/u.exec(body);
+    const keyMatch = /^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+)):\s*$/u.exec(body);
     if (keyMatch) {
-      state.currentProvider = keyMatch[1];
+      state.currentProvider = keyMatch[1] || keyMatch[2] || keyMatch[3];
       return true;
     }
   }
@@ -158,13 +164,13 @@ function handleDshModelLine(state, body, indent) {
   }
   if (!state.entry) return;
   if (state.effortIndent >= 0) {
-    if (indent <= state.effortIndent) {
-      state.effortIndent = -1;
+    if (indent > state.effortIndent) {
+      const effortMatch = /^([A-Za-z0-9_-]+):/u.exec(body);
+      if (effortMatch) state.entry.efforts.push(effortMatch[1]);
       return;
     }
-    const effortMatch = /^([A-Za-z0-9_-]+):/u.exec(body);
-    if (effortMatch) state.entry.efforts.push(effortMatch[1]);
-    return;
+    // Dedented out of `reasoningEfforts:`: keep parsing this same line (e.g. `name:`).
+    state.effortIndent = -1;
   }
   const nameMatch = /^name:\s*(.+)$/u.exec(body);
   if (nameMatch) {

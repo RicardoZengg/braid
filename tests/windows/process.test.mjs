@@ -183,6 +183,9 @@ test('windowsProcessTable: requests 100ns ISO-8601 via PowerShell and falls back
   assert.equal(calls[0].opts.windowsHide, true);
   assert.equal(calls[1].cmd, 'wmic');
   assert.equal(calls[1].opts.windowsHide, true);
+  // OS probes must not inherit the caller cwd: that lock breaks Windows rmdir with EBUSY.
+  assert.equal(calls[0].opts.cwd, os.tmpdir());
+  assert.equal(calls[1].opts.cwd, os.tmpdir());
   assert.equal(rows.length, 1);
   assert.equal(rows[0].pid, 1234);
 
@@ -206,6 +209,7 @@ test('signalGroup: win32 calls taskkill /PID /F (no /T) + fallback; POSIX signal
   assert.deepEqual(calls[0].args, ['/PID', '4321', '/F']);
   assert.equal(calls[0].opts.windowsHide, true);
   assert.equal(calls[0].opts.stdio, 'ignore');
+  assert.equal(calls[0].opts.cwd, os.tmpdir());
 
   const origKill = process.kill;
   let fallbackPid = null;

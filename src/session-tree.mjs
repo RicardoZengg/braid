@@ -105,26 +105,6 @@ function classifyParentSession(job, hostSessionsByKey, currentSessionId, current
   };
 }
 
-function resolveStableThreadKey(job, jobsById) {
-  if (job.thread_id) return `tid:${job.thread_id}`;
-  let cur = job;
-  const seen = new Set();
-  while (cur && !seen.has(cur.id)) {
-    seen.add(cur.id);
-    const prevId = cur.continued_from || cur.restarted_from || cur.handed_off_from;
-    if (prevId && jobsById.has(prevId)) {
-      cur = jobsById.get(prevId);
-      if (cur.thread_id) return `tid:${cur.thread_id}`;
-      continue;
-    }
-    break;
-  }
-  if (cur.conversation_id && cur.target) {
-    return `conv:${cur.target}:${cur.conversation_id}`;
-  }
-  return `job:${cur.id}`;
-}
-
 function threadNeedsAttention(head) {
   return (
     head.status === 'error' ||
@@ -227,8 +207,8 @@ export function buildSessionTree(
   { hostSessionsByKey = {}, currentSessionId = null, currentHost = null } = {}
 ) {
   const list = Array.isArray(jobs) ? jobs : [];
-  const jobsById = new Map(list.map((j) => [j.id, j]));
   const sessionMap = new Map();
+  const threadKeyOf = buildThreadKeyResolver(list);
 
   for (const job of list) {
     const parent = classifyParentSession(job, hostSessionsByKey, currentSessionId, currentHost);
@@ -245,7 +225,7 @@ export function buildSessionTree(
     const stamp = job.finished_at || job.started_at || '';
     if (stamp > sNode.latest_at) sNode.latest_at = stamp;
 
-    const tKey = resolveStableThreadKey(job, jobsById);
+    const tKey = threadKeyOf(job);
     if (!sNode.threadBuckets.has(tKey)) sNode.threadBuckets.set(tKey, []);
     sNode.threadBuckets.get(tKey).push(job);
   }
@@ -327,7 +307,7 @@ function linkThreadLineage(allJobs, byId, union, { tidLeader, convLeader }) {
   }
 }
 
-export function buildThreadSizeIndex(allJobs) {
+function buildThreadComponents(allJobs) {
   const parent = new Map();
   const find = (x) => {
     let r = x;
@@ -354,6 +334,40 @@ export function buildThreadSizeIndex(allJobs) {
     byId.add(j.id);
   }
   linkThreadLineage(allJobs, byId, union, { tidLeader, convLeader });
+  return { byId, find };
+}
+
+// One row per connected component, so a legacy job and its `thread_id: legacyId` continuation
+// never split into two rows while `buildThreadSizeIndex` counts them as a single thread.
+function buildThreadKeyResolver(allJobs) {
+  const { byId, find } = buildThreadComponents(allJobs);
+  const members = new Map();
+  for (const job of allJobs) {
+    if (!job?.id || !byId.has(job.id)) continue;
+    const root = find(job.id);
+    if (!members.has(root)) members.set(root, []);
+    members.get(root).push(job);
+  }
+  const keys = new Map();
+  for (const [root, group] of members) keys.set(root, componentThreadKey(group));
+  return (job) => (job?.id && byId.has(job.id) ? keys.get(find(job.id)) : `job:${job?.id}`);
+}
+
+function componentThreadKey(group) {
+  const ordered = [...group].sort(
+    (a, b) =>
+      String(a.started_at || '').localeCompare(String(b.started_at || '')) ||
+      String(a.id).localeCompare(String(b.id))
+  );
+  const withThread = ordered.find((job) => job.thread_id);
+  if (withThread) return `tid:${withThread.thread_id}`;
+  const withConv = ordered.find((job) => job.conversation_id && job.target);
+  if (withConv) return `conv:${withConv.target}:${withConv.conversation_id}`;
+  return `job:${ordered[0].id}`;
+}
+
+export function buildThreadSizeIndex(allJobs) {
+  const { byId, find } = buildThreadComponents(allJobs);
   const counts = new Map();
   for (const id of byId) {
     const r = find(id);

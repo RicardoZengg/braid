@@ -288,16 +288,28 @@ export function jobLaunchContinuity(job, { readonly = Boolean(job?.readonly) } =
   };
 }
 
+// Porcelain prefixes come in three shapes: the 2-column `git status --porcelain` form
+// (`"M  path"`, `" M path"`), the 1-column trimmed form written by `computePorcelainDelta`
+// (`"M path"`), and the synthetic `"reverted/cleaned path"` marker for reverted files.
+const DELTA_STATUS_PREFIX =
+  /^(?:reverted\/cleaned\s+|(?:[MADRCU?!][ MADRCU?!]| [MADRCU?!])\s+|[MADRCU?!]\s+)/u;
+
+/** Drop a porcelain status prefix, rename arrow and quotes, keeping the path itself intact. */
+export function stripWorkspaceDeltaPrefix(raw) {
+  let s = String(raw ?? '')
+    .replace(/[\r\n]+$/u, '')
+    .replace(DELTA_STATUS_PREFIX, '')
+    .trim();
+  const arrow = s.indexOf(' -> ');
+  if (arrow >= 0) s = s.slice(arrow + 4).trim();
+  return s.replace(/^["']|["']$/gu, '');
+}
+
 /** Normalize a git porcelain entry (or a plain path) into a repo-relative path. */
 export function normalizeWorkspaceDeltaPath(raw) {
   // Never trim the leading space first: `git status --porcelain=v1` marks unstaged changes
   // as `" M path"` / `" D path"`, so trimming would leave a path that still starts with `M `.
-  let s = String(raw ?? '').replace(/[\r\n]+$/u, '');
-  if (!s.trim()) return '';
-  s = s.replace(/^[ MADRCU?!]{2}\s+/u, '').trim();
-  const arrow = s.indexOf(' -> ');
-  if (arrow >= 0) s = s.slice(arrow + 4).trim();
-  s = s.replace(/^["']|["']$/gu, '');
+  const s = stripWorkspaceDeltaPrefix(raw);
   if (!s) return '';
   const clean = s.replaceAll('\\', '/').replace(/^\.\//u, '');
   if (!clean || clean.startsWith('..') || clean.startsWith('/') || /^[A-Za-z]:\//u.test(clean)) {

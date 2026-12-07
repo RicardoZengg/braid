@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
 import { loadEffectiveConfig } from '../config.mjs';
-import { jobLaunchContinuity, liveJobStatus, lookupJob, repoRoot } from '../job-store.mjs';
+import {
+  jobLaunchContinuity,
+  liveJobStatus,
+  loadTrajectoryJobs,
+  lookupJob,
+  repoRoot,
+} from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { resolveBoardWorkspace } from '../sidebar-state.mjs';
 
@@ -28,14 +34,28 @@ function failAction(status, error) {
   return { ok: false, status, body: { ok: false, error } };
 }
 
-function resolveStoppedTargetJob(workspace, payload, verb) {
+function findTrajectoryJob(trajectoryDir, id) {
+  const job = loadTrajectoryJobs(trajectoryDir).find((entry) => entry?.id === id);
+  return job ? { job, root: job.cwd || null } : null;
+}
+
+function resolveStoppedTargetJob(workspace, payload, verb, trajectoryDir = null) {
   const jobId = String(payload.id || payload.jobId || '').trim();
   const capVerb = verb[0].toUpperCase() + verb.slice(1);
   if (!jobId) return { err: failAction(400, `${capVerb} requires a job id.`) };
-  const ws = resolveBoardWorkspace(workspace || process.cwd());
-  const found = lookupJob(jobId, repoRoot(ws));
+  let found;
+  if (trajectoryDir) {
+    // The job must be read from the pinned trajectory dir; never adopt the daemon cwd.
+    found = findTrajectoryJob(trajectoryDir, jobId);
+  } else {
+    const ws = resolveBoardWorkspace(workspace || process.cwd());
+    found = lookupJob(jobId, repoRoot(ws));
+  }
   if (!found?.job) return { err: failAction(404, `Job "${jobId}" not found.`) };
   const prev = found.job;
+  if (trajectoryDir && !prev.cwd && !workspace) {
+    return { err: failAction(400, `Job "${prev.id}" has no recorded workspace.`) };
+  }
   if (prev.target === 'flow')
     return { err: failAction(400, `Cannot ${verb} flow job "${prev.id}".`) };
   if (liveJobStatus(prev) === 'running') {
@@ -56,13 +76,13 @@ function buildRestartControlPrior(prev, spec) {
   };
 }
 
-export function continueJobFromControl({ workspace, payload = {} } = {}) {
+export function continueJobFromControl({ workspace, trajectoryDir = null, payload = {} } = {}) {
   const prompt = String(payload.prompt || '').trim();
   if (!prompt) return failAction(400, 'Continue requires a non-empty prompt.');
   if (Buffer.byteLength(prompt, 'utf8') > MAX_CONTROL_PROMPT_BYTES) {
     return failAction(400, 'Continue prompt exceeds 32 KiB limit.');
   }
-  const resolved = resolveStoppedTargetJob(workspace, payload, 'continue');
+  const resolved = resolveStoppedTargetJob(workspace, payload, 'continue', trajectoryDir);
   if (resolved.err) return resolved.err;
   const { found, prev } = resolved;
   if (!prev.conversation_id) {
@@ -106,8 +126,8 @@ export function continueJobFromControl({ workspace, payload = {} } = {}) {
   }
 }
 
-export function restartJobFromControl({ workspace, payload = {} } = {}) {
-  const resolved = resolveStoppedTargetJob(workspace, payload, 'restart');
+export function restartJobFromControl({ workspace, trajectoryDir = null, payload = {} } = {}) {
+  const resolved = resolveStoppedTargetJob(workspace, payload, 'restart', trajectoryDir);
   if (resolved.err) return resolved.err;
   const { found, prev } = resolved;
   if (!prev.spec_file || !fs.existsSync(prev.spec_file)) {
