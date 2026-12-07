@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "braid",
   "displayName": "Braid",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Unified orchestration across coding agents — connect Antigravity (agy), OpenAI Codex, Claude Code, DeepSeek Harness (dsh), and Grok Build (grok) via async delegation and programmable cross-harness workflows (braid-flow).",
   "logo": "assets/icon.svg",
   "author": "RicardoZeng",
