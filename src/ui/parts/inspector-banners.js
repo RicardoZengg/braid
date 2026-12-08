@@ -135,8 +135,16 @@ function renderRecoveryDiagnosticsFoot(failure, tr, rawOpen, onToggleRaw) {
 }
 
 function createInspectorBanners(ctx) {
-  const { st, adapter, trajectoryId, render, emitCmd, getEnabledAgents, onSelectJobId, onChanged } =
-    ctx;
+  const {
+    st,
+    adapter,
+    activeTrajectoryId,
+    render,
+    emitCmd,
+    getEnabledAgents,
+    onSelectJobId,
+    onChanged,
+  } = ctx;
 
   function renderApprovalBanner(tr) {
     const wf = (st.detail && st.detail.workflow) || (st.job && st.job.workflow) || null;
@@ -329,7 +337,7 @@ function createInspectorBanners(ctx) {
             id: st.job.id,
             prompt: 'Continue after inspecting partial workspace changes.',
             timeout: (rec && rec.suggested_timeout) || undefined,
-            trajectoryId: trajectoryId || undefined,
+            trajectoryId: activeTrajectoryId(),
           });
           if (res && res.ok) {
             showBraidToast(tr.quickFollowupSentToast, 'ok');
@@ -363,7 +371,7 @@ function createInspectorBanners(ctx) {
         const res = await adapter.restartJob({
           id: st.job.id,
           timeout: (rec && rec.suggested_timeout) || undefined,
-          trajectoryId: trajectoryId || undefined,
+          trajectoryId: activeTrajectoryId(),
         });
         if (res && res.ok) {
           showBraidToast(tr.directRestartSentToast, 'ok');

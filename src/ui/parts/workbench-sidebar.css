@@ -177,7 +177,15 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
+  min-width: 0;
+  flex: none;
+}
+
+.braid-wb-tree-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   flex: none;
 }
 

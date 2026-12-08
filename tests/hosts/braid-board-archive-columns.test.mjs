@@ -103,3 +103,30 @@ test('running cards hide the archive shortcut', async () => {
     board.destroy();
   });
 });
+
+test('scope counters follow collapsed threads, so multi-turn jobs never inflate them', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const jobs = [
+      makeJob('t1-turn-1', { prompt_preview: 'Thread one' }),
+      makeJob('t1-turn-2', { prompt_preview: 'Thread one', continued_from: 't1-turn-1' }),
+      makeJob('t2-turn-1', { prompt_preview: 'Thread two' }),
+      makeJob('t2-turn-2', { prompt_preview: 'Thread two', continued_from: 't2-turn-1' }),
+      ...Array.from({ length: 9 }, (_, i) => makeJob(`single-${i}`, { prompt_preview: `S${i}` })),
+      makeJob('a1-turn-1', { archived_at: '2026-12-06T03:00:00Z' }),
+      makeJob('a1-turn-2', { continued_from: 'a1-turn-1', archived_at: '2026-12-06T03:00:00Z' }),
+      makeJob('a2-single', { archived_at: '2026-12-06T03:00:00Z' }),
+    ];
+    const board = BraidBoard.mount(container, createAdapter(jobs, []));
+    await flushMicrotasks();
+
+    // 13 raw jobs collapse into 11 workspace threads (two of them are 2-turn conversations).
+    assert.equal(segCount(container, 0), '11');
+    assert.equal(countCards(container), 11, 'badge count equals the visible card count');
+    assert.equal(segCount(container, 1), '2', 'the archived pair counts once');
+
+    segButtons(container)[1].click();
+    await flushMicrotasks();
+    assert.equal(countCards(container), 2);
+    board.destroy();
+  });
+});

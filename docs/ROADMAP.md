@@ -1,6 +1,6 @@
 # Braid 后续演进路线图（Roadmap）
 
-> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-07，当前最新正式发布 **`v1.2.0`**）。
+> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-08，当前最新正式发布 **`v1.2.0`**，tag 指向最终收口提交 `90b22bd`；`main` 另有已验收、尚未发版的增量：`35a3561` + 当前工作区改动）。
 >
 > 本版路线图已**移除旧规划中边际收益偏低的外围项**（独立美元预算账本、跨项目全局收件箱、自定义脱敏规则、批量接入新 CLI 等统一降级至 Backlog），按依赖顺序拆分为 **4 个可独立发版、可量化验收的主线小版本（`v1.2 → v1.5`）**，由底向上稳步演进：
 
@@ -41,13 +41,27 @@
   - **克制恢复卡片与全站 `attention` 语义统一**：恢复卡片改为中性底 + 暖琥珀/克制红左侧色条、自然中/英人类文案（不再透出给外层 Agent 的英文提示）、单卡折叠原始诊断无重复框，并统一步骤条、侧边栏圆点与状态胶囊的 `attention` 琥珀色调。
   - **严格工作区隔离与跨平台 CI 稳态**：修复 Windows 盘符大小写/macOS 软链路径规范化（`canonicalDirPath`）、清零多处 `process.cwd()` 泄漏与 DSH 无会话删除保护绕过、修复 8 处变更按钮吞错与切换任务竞态、修复 Windows `EBUSY`（探针 `cwd: os.tmpdir()` + 终态前释放 worker `cwd`）与 macOS SSE 首写抖动，并在全部宿主机技能模板默认提醒子 Agent 仅跑定向测试、避免反复跑全量测试导致超时。
 
-### 已发布基线 · `v1.2.0` ✅（2026-12-07，性能瘦身与极速响应）
+### 已发布基线 · `v1.2.0` ✅（2026-12-08 最终收口，性能瘦身与极速响应）
 
-> 按 `v1.2` 验收门禁交付：只读 MCP 热态中位数 `0.15–2.96 ms`（同机 CLI 子进程 `183.5 ms`）、`dsh/client.js` 体积 `-21.6%`、前端四重护栏全绿；三平台全量离线测试由发版门禁在 `v1.2.0` 标签上统一执行。
+> 按 `v1.2` 验收门禁交付：只读 MCP 热态中位数 `0.15–2.96 ms`（同机 CLI 子进程 `183.5 ms`）、`dsh/client.js` 体积 `-21.6%`、前端四重护栏全绿；385 项离线测试三平台全绿。tag `v1.2.0` 指向最终收口提交 `90b22bd`（2026-12-08），GitHub Actions `Release #47968061607` 五项任务（`Verify version` + Ubuntu / macOS / Windows 全量测试 + `Publish release`）全部通过。
 
 - **低延迟底座与 MCP 瘦身**：`src/cli.mjs` 全子命令懒加载；`braid_observe` / `braid_status`（默认精简，`verbose: true` 展开全量）/ 新增 `braid_models` / `braid_flow`（`list` / `trace`）经 `src/mcp/in-process.mjs` 进程内直调（保留无同级 `src/` 时的 CLI 回退，兼容 Codex 独立打包）；`tools/list` Schema `10,680 B → 7,488 B`（`-29.9%`）并加字节预算单测；`src/watch-wait.mjs` 事件驱动等待替代 `batch-wait` 与 `staged-runner` 的 100–250ms 忙轮询；`/api/job` 与 DSH `detail` 增量拉取（`sinceOffset` / `timelineOnly`）、看板 `(filePath, mtimeMs, size)` 缓存 + `ETag` / `304` / `not_modified` + 陈旧 busy 兜底、`repo-family` 120s 长缓存 + `fs.watch` 失效（含 Windows 退出防挂死）。
 - **前端护栏、拆模块与零闪烁增量渲染**：`src/ui/parts/**` 正式纳入 ESLint；`lineRatchet` / `colorGuard` / `i18nParity` / `lazyInit` 四重自动化护栏；`inspector.js`、`board-main.js`、`settings-panel.js`、`model-picker.js`、`workbench.css`、`board.css` 六个巨石文件全部拆为 `<= 500` 行子模块，Settings / ModelPicker 改为按需初始化；Sidecar 静态资源内存缓存 + `ETag` / `304` + `node:zlib` gzip（`/board.js` `-74%`、`/board.css` `-84%`）；零依赖词法安全打包压缩使 `dsh/client.js` 从 `18,833 → 2,906` 行、`659,932 B → 517,404 B`（`-21.6%`）；Keyed DOM Patcher 替换三处全量重绘、SSE 健康时停 1.5s 冗余轮询、隐藏页零刷新。
 - **安静语义实时时间线与回复语言控制**：右侧时间线把工具入参解析为中/英可读胶囊（`读取` / `搜索` / `编辑` / `新建` / `运行` + 文件名/命令短胶囊，默认收起、点击展开原始入参输出），连续只读步骤自动聚合，整体对齐安静中性浅灰视觉；新增 `ui.responseLanguage`（`auto | zh | en | off`）配置与设置页开关，按配置向委派信封注入回复语言约定。
+- **发版收口修复（`90b22bd`）**：
+  - **macOS FSEvents 历史事件噪声**：`src/watch-wait.mjs` 改为「裸 fs 事件绝不结束等待」——防抖后必须 `check()` 为真才唤醒，macOS 对新监听目录回放历史创建事件时不再虚假唤醒；`src/flow/staged-runner.mjs` 相应改用子任务 `state.json` 的 `mtimeMs:size` 签名作为推进判据。
+  - **5 宿主统一 `dsh-claude-style` 实时输出**：新增 `src/ui/parts/timeline-format.js`（工具族识别、入参容错解析、安静单行摘要），`inspector-timeline.js` 由 467 行收敛至 257 行（格式逻辑抽至 `timeline-format.js`），`inspector-conversation.js`、`workbench-live.css`、`markdown.css` 同步——两行极简折叠过程头、淡出无边框分隔列表 + `›` 展开、思考首行摘要、语义 `动作 · 摘要` 工具行、Claude 风格圆角 Markdown 表格。
+
+### `main` 主干已落地增量（未发版 · 待随 `v1.2.1` / `v1.3` 收口）
+
+> 发版后两批提交（`35a3561` + 当前工作区未提交改动）已由协调方全量验收通过：**403 项离线测试 / 400 通过 / 0 失败 / 3 项 POSIX-only 跳过**。
+
+- **未归档任务 5 天自动清理（`35a3561`）**：新增 `maxRetainedDays`（默认 `5`，合法 `0..365`，`0` 为关闭；设置页「超时与历史保留」新增输入项）。写入路径（`job-store.updateState` 的 `pruneOldJobs`）与看板加载路径（`maybePruneExpiredJobs`，5 分钟节流 + 命中前零写盘快检）双触发；按线程根聚合判定，保护运行中 / 已归档 / 未结束 flow 子任务 / 活跃多轮线程，绝不让 5 天淘汰把一段对话拆散。
+- **右侧侧边栏「工作区 / 已归档」两栏（`35a3561`）**：归档任务不再混入常规任务列表（`state.scope` 分流，空态文案明示「归档任务不参与 5 天自动清理」）；卡片保留「本会话」小徽章，并新增一键归档 / 移回工作区图标按钮（运行中不可归档）。
+- **计数口径统一**：`board-header.js` 两栏计数改用 `collapseThreadedJobs(..., new Set())` 按折叠后的线程计行，修复右侧 `13` vs 左侧 `11` 的错位——差值正是 2 条 `2 轮` 多轮线程。
+- **父工作区自动聚合嵌套子 Git 仓**：`src/repo-family.mjs` 补扫 `~/.braid/trajectories/` 下的严格子目录轨迹（120s 缓存 + `watchFamilyDir` 失效），壳目录工作区（如 `dsjgch-cloud`）可直接看到并操作嵌套子仓（如 `gchgz-backend`）的运行中与历史任务；嵌套仓只记 `nested_repo_name`，**不设** `worktree_name`，避免假 `wt:` 徽标与误清理。
+- **左侧 Workbench 批量栏重构 + 空黑方块根因修复**：`patchKeyedChildren` 复用节点只走 `update()`，批量按钮在首次 `create()` 时未写 label 与 disabled 态，导致空节点闪烁成黑方块——改为建节点即 `paintBatchBtn()` 画全。批量操作同步改为紧凑圆角内联条（`.braid-wb-batch-bar`，样式拆入新增 `src/ui/parts/workbench-tree.css`），补齐「全选 / 取消全选（`x/y`）」「归档 / 恢复（`N`）」「带行内二次确认的批量删除（`N`）」。
+- **左侧全页跨工作区两级树**：新增 `src/ui/parts/workbench-workspaces.js`（`workbench.js` 由 503 行瘦身至 480 行，并移除 `LEGACY_LINE_BASELINES` 中原有的 534 行基线），聚合全部非空工作区（当前工作区置顶、其余按最新活动排序，按 `job.id` / `trajectory_id` 去重防父子仓重复）；`workbench-threads.js` 渲染「工作区 → 挂载会话 → 线程卡片」两级可折叠树（仅当存在第二个有内容的工作区才升起工作区头）；`inspector.js` 与 `inspector-*.js` 统一改为动态 `activeTrajectoryId()` 路由，跨工作区选中、归档、删除、Diff 与批量操作全部精准落到对应轨迹。`dsh/client.js` 因此增加约 `12 KB`，体积棘轮由 `524,288 B` 上调至 `536,576 B`（现 `536,248 B`）。
 
 ---
 
@@ -60,7 +74,7 @@
 - **CLI 全子命令懒加载（`src/cli.mjs`）**：将顶层静态全量导入的 `commands/admin.mjs`、`dispatch.mjs`、`lifecycle.mjs`、`job-worker.mjs`、`update-check.mjs` 改为按子命令动态 `await import()`，消除高频短命令（`--version` / `observe` / `status`）的 ~49ms 模块冷启动税。
 - **MCP & DSH 只读工具进程内直调（In-Process Fast Path）**：改造 `src/mcp/tools.mjs`、`src/mcp/exec.mjs` 与 `dsh/index.mjs`；对 `braid_observe`、`braid_status`、`braid_models`、`braid_flow(list/trace)` 跳过 `spawn(node, [bin/braid.mjs])` 子进程冷启动（当前单次 ~133ms+），进程内直调核心 ESM 函数，将响应压至 `< 15ms`。
 - **MCP Schema 与返回值双重瘦身**：剔除 `src/mcp/tools.mjs` 跨工具重复粘贴的冗长参数说明（如 4 处重复的 `MODEL_PARAM_DESC`），每个工具 description 压至 1–2 句，详细用法下沉至按需加载的 Skill 正文；`braid_status` 等列表返回默认精简字段（`verbose: true` 才展开全量），并加 `tools/list` 字节/Token 预算回归单测防反弹。
-- **事件驱动等待替代忙轮询**：采用 `snapshot → fs.watch subscribe → 二次 snapshot` 防丢事件模式，替换 `src/batch-wait.mjs`（200ms 轮询）与 `src/flow/staged-runner.mjs`（100–250ms 轮询）的定时扫盘，压低磁盘 I/O 与唤醒延迟。
+- **事件驱动等待替代忙轮询**：采用 `snapshot → fs.watch subscribe → 二次 snapshot` 防丢事件模式，替换 `src/batch-wait.mjs`（200ms 轮询）与 `src/flow/staged-runner.mjs`（100–250ms 轮询）的定时扫盘，压低磁盘 I/O 与唤醒延迟；发版收口（`90b22bd`）再补一层「裸 fs 事件不结束等待」防护，挡掉 macOS FSEvents 对新监听目录的历史创建事件回放。
 - **增量详情与看板状态缓存**：
   - `/api/job` 与 DSH `detail` 支持 `sinceOffset` / `timelineOnly` 增量拉取：任务运行期间 SSE 仅拉取 `events.jsonl` 新增条目与精简状态，不再每 350ms 全量重传 `prompt`、`envelope`、`result_text` 与 250 条历史 timeline；
   - `listWorkspaceBoard()`（`src/sidebar-state.mjs`）增加 `(filePath, mtimeMs, size)` 摘要缓存、Board 指纹 / `ETag` 短路以及**陈旧 busy 查询层兜底**（超静默阈值无事件时防止 UI 状态灯长期假死）；`repo-family.mjs` 同步 `git` 探测改长缓存 + `fs.watch` 驱动失效。
@@ -85,8 +99,10 @@
 ## 2. `v1.3`：会话管理、精细状态监控与工作台交互升级
 
 > 把日常最高频的「管理会话、盯实时状态、读流式输出、就地发起/对比/审查」打磨到顺手且克制的完成度。
+>
+> **进度（2026-12-08）**：`main` 已提前落地 Wave 2 的批量删除 / 卡片一键归档 / 跨工作区两级树与嵌套子仓聚合、Wave 3 的结构化折叠过程流与 Claude 风格呈现，以及未归档任务 5 天自动清理；其余项均未开始。以下清单已按当前代码核对，不再保留已完成的滞后描述。
 
-### Wave 1 · 细粒度状态监控与可靠回调
+### Wave 1 · 细粒度状态监控与可靠回调（未开始）
 
 - **无头 NDJSON 细粒度状态机（零 Hook 入侵）**：在 `src/observation.mjs` 与 `src/job-events-stream.mjs` 统一输出细粒度实时态——`initializing / thinking / tool_running(tool, summary) / reconnecting(attempt) / stalled / waiting_approval / responding / done / error`——配套单调 `turn_seq`、前端每秒本地 tick 耗时、**距上次事件秒数（Heartbeat Age）**、实时工具调用数与改动文件数。
 - **长工具计时区分与上下文水位感知**：对 `tool_running`（测试/构建命令）与 `thinking` 采用不同停滞阈值，避免正常长命令被误报卡死；结合原生 `usage` 与模型上限表展示轻量**上下文占用进度条**（如 `62% · 124k/200k`，超 80% 提示建议 Handoff），并在 Claude 驱动支持 `[1m]` 等大上下文窗口后缀透传。
@@ -99,22 +115,23 @@
   - `src/job-worker.mjs` 在进入终态或 `waiting_approval` 时支持可选轻量 Webhook / 本地脚本回调（零常驻进程，低成本对接飞书/钉钉/企微/Slack/自定义脚本）；
   - 为 DSH 场景提供可选「完成回注」（将 `< 500 字` 结构化 `[braid-report]` 摘要回插至原父会话），采用 `(job_id, revision, target_session)` 幂等键并记录 `delivered / dropped` 可见状态，绝不静默丢报告。
 
-### Wave 2 · 会话管理与高效组织
+### Wave 2 · 会话管理与高效组织（部分落地）
 
-- **多维筛选与 Flow 内联聚合**：侧栏新增 **全部 / Flow / 独立任务** 过滤及按 Harness / 模型 / Worktree 筛选；Flow 卡片支持在列表内联展开/收起子任务状态摘要。
-- **置顶（Pin）与自定义备注标题**：支持重点线程置顶，以及为 `__cli__` 或无标题父会话设置本地自定义标题。
-- **多轮连贯对话流 & 串行预排续问队列**：
+- **多维筛选与 Flow 内联聚合**（待做 · 现状仅状态过滤：进行中 / 待你处理 / 已完成 / 台账归档）：侧栏新增 **全部 / Flow / 独立任务** 过滤及按 Harness / 模型 / Worktree 筛选；Flow 卡片支持在列表内联展开/收起子任务状态摘要。
+- **置顶（Pin）与自定义备注标题**（待做）：支持重点线程置顶，以及为 `__cli__` 或无标题父会话设置本地自定义标题。
+- **多轮连贯对话流 & 串行预排续问队列**（待做）：
   - 支持在「单轮聚焦」与「纵向连贯对话流（第 `1 → N` 轮连续阅读）」间切换；Handoff 时支持同步选目标模型与 Effort；
   - 运行中任务底部支持预排 1–N 条**待发续问（Queued Follow-up）**，当前轮次成功 `done` 后自动衔接 `continue` 发出，若命中 `error / attention / canceled` 则自动暂停队列交由人工处理。
-- **批量清理与 Monorepo Worktree 锚点**：在批量归档之外补齐**批量删除**（自动跳过运行中任务），卡片悬停提供一键取消/归档/删除；从 Monorepo 子目录发起 `--worktree` 时自动保留对应相对子目录工作路径。
+- **批量清理与 Monorepo Worktree 锚点**（批量删除与卡片操作已完成 · `main` 未发版；Monorepo 锚点待做）：批量归档之外已补齐**批量删除**（左侧 Workbench 行内二次确认、右侧 board 同一套确认逻辑，自动跳过运行中任务），卡片提供一键归档 / 移回工作区图标按钮与删除入口；从 Monorepo 子目录发起 `--worktree` 时保留对应相对子目录工作路径仍未实现。
+- **跨工作区组织与嵌套子仓可见性**（已完成 · `main` 未发版）：左侧 Workbench 聚合全部非空工作区为「工作区 → 挂载会话 → 线程卡片」两级可折叠树（当前工作区置顶、按 `job.id` / `trajectory_id` 去重），父工作区自动聚合严格子目录下的嵌套子 Git 仓轨迹；右侧 inspector 改为动态 `activeTrajectoryId()` 路由，跨工作区的选中、归档、删除与 Diff 均落在正确轨迹。
 
-### Wave 3 · 流式输出观感、三范围 Diff 与实用工作台功能
+### Wave 3 · 流式输出观感、三范围 Diff 与实用工作台功能（部分落地）
 
 - **流式阅读与代码呈现**：
-  - **智能贴底滚动（Sticky Auto-Scroll）**：在底部平滑跟随，上滑回看自动锁视口并浮出「↓ 回到最新」按钮；
-  - **结构化可折叠工具卡片**：连续读/搜自动聚合折叠，命令卡片展示命令与退出码（点击展开 stdout/stderr），文件改动卡片点击直达 Diff 对应文件；
-  - **排版与引用交互**：拉大「指令 / 执行轨迹 / 最终交付物」视觉层次；思考块默认折叠且增量刷新不丢展开态；新增**零依赖轻量代码高亮**（JS/TS/Python/Shell/JSON/Diff）、行号、长代码块折叠、长回复目录（TOC）及**可点击 `file:line` 引用胶囊**。
-- **高实用性工作台视图**：
+  - **智能贴底滚动（Sticky Auto-Scroll）**（待做）：在底部平滑跟随，上滑回看自动锁视口并浮出「↓ 回到最新」按钮；
+  - **结构化可折叠工具卡片**（已完成 · `90b22bd`）：两行极简折叠过程头、淡出无边框分隔列表 + `›` 展开、思考首行摘要、语义 `动作 · 摘要` 工具行，连续只读步骤自动聚合；**剩余**：命令卡片展示退出码与 stdout/stderr 展开、文件改动卡片点击直达 Diff 对应文件；
+  - **排版与引用交互**（部分完成）：指令 / 执行轨迹 / 交付物视觉层次与思考块默认折叠（增量刷新不丢展开态）已就位，并已收口 Claude 风格圆角 Markdown 表格；**剩余**：零依赖轻量代码高亮（JS/TS/Python/Shell/JSON/Diff）、行号、长代码块折叠、长回复目录（TOC）与可点击 `file:line` 引用胶囊。
+- **高实用性工作台视图**（全部待做）：
   - **轻量发起面板（Quick Composer / Flow Launcher）**：侧栏「+」直接选 Harness + 模型/Effort 或 Flow 模板发起任务并进入实时流式监控，无需切回聊天框敲命令；
   - **三范围 Diff 审阅切换**：Diff Tab 支持 **本轮改动（Turn） / 任务累计（Workspace，含未跟踪文件） / 分支基线（`merge-base..HEAD` 固定提交对比）**，补齐并排 Split Diff 与文件树导航；
   - **双栏并排对比视图（Side-by-Side Compare）**：选中任意 2 个任务或 `synthesize()` 多个盲评提案在主舞台并排对照（展示耗时、Token、改动文件与结论差异）；
@@ -198,9 +215,10 @@
 
 ## 5. 穿插清理的运维与质量项（随版本顺手收口）
 
-1. **打通 npmjs 自动发包**：配置 `NPM_TOKEN`（或 npm OIDC Trusted Publishing）并验证一次 `workflow_dispatch` 正式发布，让 `npm install -g @ricardozengg/braid` 开箱即用。
-2. **升级 GitHub Actions 运行时**：同步升级 `actions/checkout`、`actions/setup-node` 主版本消除 Node 20 弃用告警，并将测试矩阵收敛到活跃 LTS（Node 22 / 24）。
+1. **打通 npmjs 自动发包（仍未发布）**：截至 2026-12-08，`@ricardozengg/braid` 在公共 registry 上仍为 404。`.github/workflows/release.yml` 已内置 `npm publish --access public`（预发布版本走 `--tag next`），未配置 `NPM_TOKEN` 时跳过并在 job summary 明示、GitHub Release 照常发布。待配置 `NPM_TOKEN`（或 npm OIDC Trusted Publishing）后跑一次 `workflow_dispatch` 验证 `npm install -g @ricardozengg/braid` 开箱即用。
+2. **升级 GitHub Actions 运行时**：测试矩阵已统一为 Node 22（活跃 LTS），`actions/checkout` 与 `actions/setup-node` 仍为 `v4`，需再升主版本以消除 Node 20 运行时弃用告警。
 3. **设置页多宿主一键同步与诊断懒加载**：在设置页提供一键检测并同步 5 端宿主机插件/技能（可视化触发 `braid install` 预览与执行），同时将 `doctor` 与模型目录探测改为异步懒加载，消除进入设置页卡顿。
+4. **`v1.2.1` 小步收口建议**：把 `main` 上已验收的发版后增量（5 天自动清理、右侧两栏、计数统一、嵌套子仓聚合、批量栏重构、跨工作区两级树）按 patch 版本发出，发版前依次执行 `npm run sync:ui`（本批 UI 已使 `dsh/client.js` 增至 `536,248 B`，棘轮同步上调至 `536,576 B`）、`npm run lint` / `format:check`、全量测试（本机当前 403 项）与 `node bin/braid.mjs install` 5 宿主同步，再由 Release 工作流跑三平台矩阵；无契约变更，可直接复用 `v1.2.0` 的 Release 流程。
 
 ---
 

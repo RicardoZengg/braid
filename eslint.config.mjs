@@ -108,6 +108,7 @@ const SHARED_UI_GLOBALS = Object.fromEntries(
     'createVisibilityMonitor',
     'createWorkbenchSidebar',
     'createWorkbenchThreads',
+    'createWorkbenchWorkspaces',
     'defaultEnabledAgents',
     'deriveSecurityMode',
     'describeRecoveryCopy',

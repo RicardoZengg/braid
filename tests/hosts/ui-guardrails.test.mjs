@@ -19,7 +19,6 @@ const LEGACY_LINE_BASELINES = {
   'model-picker.css': 1024,
   'settings.css': 816,
   'tokens.css': 809,
-  'workbench.js': 534,
 };
 
 // Guardrail 2 — theme tokens. The token source of truth plus brand artwork

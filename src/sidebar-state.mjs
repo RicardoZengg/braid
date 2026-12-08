@@ -361,6 +361,8 @@ export function listWorkspaceBoard(
     guardStaleBusy(item, job, { thresholdMs: staleBusyThresholdMs });
     return {
       ...item,
+      // Family rows (sibling worktree or nested repo) stay operable from the parent board.
+      trajectory_id: entry?.trajectory_dir ? path.basename(entry.trajectory_dir) : null,
       thread_size: threadSizes.get(job.id) || 1,
       flow_child_count: job.target === 'flow' ? flowCounts.get(job.id) || 0 : 0,
     };

@@ -14,17 +14,22 @@ function mountWorkbench(container, adapter) {
     workspace: initial.workspaceLabel || '',
     projectName: '',
     jobs: [],
+    workspaceBoards: [],
     sessionTree: {
       sessions: [],
       stats: { total: 0, active: 0, archived: 0, running: 0, attention: 0 },
     },
     collapsedSessions: new Set(),
+    collapsedWorkspaces: new Set(),
     enabledAgents: defaultEnabledAgents(),
     uiPrefs: { groupThreads: true, notifyOnFinish: false, soundOnFinish: 'off' },
     selectedId: null,
     selectMode: false,
     selectedThreadIds: new Set(),
     batchArchiving: false,
+    batchDeleting: false,
+    batchDeleteArmed: false,
+    batchDeleteArmedFor: '',
     filter: 'all',
     query: '',
     sseConnected: false,
@@ -93,39 +98,6 @@ function mountWorkbench(container, adapter) {
     st.pollTimer = setTimeout(() => void refreshBoard(), pollPeriodMs());
   }
 
-  async function runBatchArchive(ids, archived) {
-    if (!adapter || typeof adapter.archiveJobs !== 'function' || st.batchArchiving) return;
-    const cleanIds = [...new Set((ids || []).filter(Boolean))];
-    if (cleanIds.length === 0) return;
-    const tr = t();
-    st.batchArchiving = true;
-    renderSidebar();
-    try {
-      const res = await adapter.archiveJobs({
-        ids: cleanIds,
-        includeThread: true,
-        archived: Boolean(archived),
-      });
-      if (res && res.ok) {
-        const count = Array.isArray(res.updated) ? res.updated.length : cleanIds.length;
-        st.selectMode = false;
-        st.selectedThreadIds.clear();
-        showBraidToast(
-          archived ? tr.batchArchivedToast(count) : tr.batchUnarchivedToast(count),
-          'ok'
-        );
-        void refreshBoard();
-      } else {
-        showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
-      }
-    } catch (err) {
-      showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
-    } finally {
-      st.batchArchiving = false;
-      if (!st.destroyed) renderSidebar();
-    }
-  }
-
   function toggleSidebar() {
     st.sidebarCollapsed = !st.sidebarCollapsed;
     if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
@@ -174,49 +146,14 @@ function mountWorkbench(container, adapter) {
     }
   }
 
-  function collectBucketThreads(predicate) {
-    const out = [];
-    for (const sess of (st.sessionTree && st.sessionTree.sessions) || []) {
-      for (const th of sess.threads || []) {
-        if (predicate(th)) out.push(th);
-      }
-    }
-    out.sort((a, b) => String(b.latest_at || '').localeCompare(String(a.latest_at || '')));
-    return out;
-  }
-
-  function collectNeedsYouThreads() {
-    return collectBucketThreads(isNeedsYouThread);
-  }
-
-  function collectVisibleThreads() {
-    const isLedger = st.nav === 'ledger';
-    const isNeedsYou = st.nav === 'needs_you';
-    const isCompleted = st.nav === 'completed';
-    const tr = t();
-    const groups = [];
-    for (const sess of (st.sessionTree && st.sessionTree.sessions) || []) {
-      const sTitle = formatParentSessionTitle(sess, tr);
-      const threads = (sess.threads || []).filter((th) => {
-        if (isLedger) {
-          if (!th.archived) return false;
-          return threadMatchesFilter(th, st.filter, st.query, sTitle);
-        }
-        if (isNeedsYou) {
-          if (!isNeedsYouThread(th)) return false;
-          return threadMatchesFilter(th, 'all', st.query, sTitle);
-        }
-        if (isCompleted) {
-          if (!isCompletedThread(th)) return false;
-          return threadMatchesFilter(th, 'all', st.query, sTitle);
-        }
-        if (!isRunningThread(th)) return false;
-        return threadMatchesFilter(th, 'all', st.query, sTitle);
-      });
-      if (threads.length > 0) groups.push({ sess, title: sTitle, threads });
-    }
-    return groups;
-  }
+  // Multi-workspace aggregation owns the visible-thread tree and the per-trajectory batch routing.
+  const workspaces = createWorkbenchWorkspaces({
+    st,
+    t,
+    adapter,
+    onRerender: () => renderSidebar(),
+    onRefresh: () => void refreshBoard(),
+  });
 
   // The sidebar owns its own DOM skeleton and reconciles it in place on every refresh.
   const sidebarUi = createWorkbenchSidebar({
@@ -228,11 +165,13 @@ function mountWorkbench(container, adapter) {
     toggleQuickTheme,
     selectJob,
     switchNav,
-    runBatchArchive,
+    runBatchArchive: workspaces.runBatchArchive,
+    runBatchDelete: workspaces.runBatchDelete,
     refreshBoard,
-    collectVisibleThreads,
-    collectBucketThreads,
-    collectNeedsYouThreads,
+    collectVisibleThreads: workspaces.collectVisibleThreads,
+    collectBucketThreads: workspaces.collectBucketThreads,
+    collectNeedsYouThreads: workspaces.collectNeedsYouThreads,
+    collectVisibleWorkspaces: workspaces.collectVisibleWorkspaces,
     renderSidebarExpandAffordance,
     onLangPicked: () => {
       if (inspectorCtrl) inspectorCtrl.refresh();
@@ -249,6 +188,8 @@ function mountWorkbench(container, adapter) {
   function switchNav(next) {
     st.selectMode = false;
     st.selectedThreadIds.clear();
+    st.batchDeleteArmed = false;
+    st.batchDeleteArmedFor = '';
     st.nav =
       next === 'settings'
         ? 'settings'
@@ -288,7 +229,7 @@ function mountWorkbench(container, adapter) {
           void refreshBoard();
         },
       });
-      const visible = collectVisibleThreads();
+      const visible = workspaces.collectVisibleThreads();
       const firstId =
         visible[0] && visible[0].threads[0] ? visible[0].threads[0].head_job_id : null;
       const visibleIds = new Set();
@@ -342,11 +283,16 @@ function mountWorkbench(container, adapter) {
       const prevStatuses = new Map(st.jobs.map((j) => [j.id, j.status]));
       const board = await adapter.fetchBoard({ scope: 'workspace' });
       if (st.destroyed) return;
+      // Every trajectory's isolated board joins the primary one, so the sidebar can show every
+      // workspace while the stage still talks to the pinned primary session.
+      const merged = await workspaces.loadBoard(board);
+      if (st.destroyed) return;
       st.lastRefreshAt = Date.now();
-      st.jobs = Array.isArray(board && board.jobs) ? board.jobs : [];
-      if (board && typeof board.workspace === 'string') st.workspace = board.workspace;
       st.projectName = (board && board.project && board.project.name) || '';
-      st.sessionTree = resolveSessionTree(board, st.jobs);
+      if (board && typeof board.workspace === 'string') st.workspace = board.workspace;
+      st.workspaceBoards = merged.workspaceBoards;
+      st.jobs = merged.jobs;
+      st.sessionTree = merged.sessionTree;
       if (board && board.enabled_agents && typeof board.enabled_agents === 'object') {
         st.enabledAgents = Object.assign(defaultEnabledAgents(), board.enabled_agents);
       }
@@ -359,9 +305,9 @@ function mountWorkbench(container, adapter) {
       // Smart initial landing: if the user hasn't picked a nav tab yet and nothing is running,
       // land on the first non-empty bucket (needs_you -> completed) so the stage isn't blank.
       if (!st.userPickedNav && st.nav !== 'settings') {
-        const runningCnt = collectBucketThreads(isRunningThread).length;
-        const needsCnt = collectNeedsYouThreads().length;
-        const completedCnt = collectBucketThreads(isCompletedThread).length;
+        const runningCnt = workspaces.collectBucketThreads(isRunningThread).length;
+        const needsCnt = workspaces.collectNeedsYouThreads().length;
+        const completedCnt = workspaces.collectBucketThreads(isCompletedThread).length;
         const autoNav =
           runningCnt > 0
             ? 'tasks'
@@ -373,7 +319,7 @@ function mountWorkbench(container, adapter) {
         if (autoNav !== st.nav) st.nav = autoNav;
       }
       if (!st.selectedId || !st.jobs.some((j) => j.id === st.selectedId)) {
-        const vis = collectVisibleThreads();
+        const vis = workspaces.collectVisibleThreads();
         st.selectedId = vis[0] && vis[0].threads[0] ? vis[0].threads[0].head_job_id : null;
       }
       renderSidebar();
@@ -408,7 +354,7 @@ function mountWorkbench(container, adapter) {
       return;
     }
     if (ev.key === 'a' && !typing && !ev.ctrlKey && !ev.metaKey) {
-      const waiting = collectNeedsYouThreads();
+      const waiting = workspaces.collectNeedsYouThreads();
       if (waiting.length > 0) {
         ev.preventDefault?.();
         const curIdx = waiting.findIndex((th) => th.head_job_id === st.selectedId);
@@ -423,7 +369,7 @@ function mountWorkbench(container, adapter) {
       !typing
     ) {
       const flat = [];
-      for (const g of collectVisibleThreads())
+      for (const g of workspaces.collectVisibleThreads())
         for (const th of g.threads) flat.push(th.head_job_id);
       if (flat.length === 0) return;
       const idx = flat.indexOf(st.selectedId);

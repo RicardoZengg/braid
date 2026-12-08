@@ -10,10 +10,12 @@ function createWorkbenchSidebar(ctx) {
     selectJob,
     switchNav,
     runBatchArchive,
+    runBatchDelete,
     refreshBoard,
     collectVisibleThreads,
     collectBucketThreads,
     collectNeedsYouThreads,
+    collectVisibleWorkspaces,
     renderSidebarExpandAffordance,
     onLangPicked,
   } = ctx;
@@ -27,6 +29,8 @@ function createWorkbenchSidebar(ctx) {
   // caret, the text selection and every card node instead of being torn down and rebuilt.
   let sidebarSkeleton = null;
   let batchBar = null;
+  let batchLeft = null;
+  let batchRight = null;
   const navRefs = new Map();
 
   function ensureSkeleton() {
@@ -269,8 +273,11 @@ function createWorkbenchSidebar(ctx) {
 
   function paintTreeHeader(tr, canBatchArchive) {
     const sb = sidebarSkeleton;
+    const multiWs = st.workspaceBoards.length > 1;
     const projLabel = st.projectName || projectShortName(st.workspace, tr.setProjShortFallback);
-    const wsText = `${tr.scopeWorkspace} · ${projLabel}`;
+    const wsText = multiWs
+      ? `${tr.scopeWorkspace} · ${st.workspaceBoards.length}`
+      : `${tr.scopeWorkspace} · ${projLabel}`;
     if (sb.treeWs.textContent !== wsText) sb.treeWs.textContent = wsText;
     const acts = [];
     if (canBatchArchive && st.nav === 'completed' && !st.selectMode)
@@ -288,38 +295,111 @@ function createWorkbenchSidebar(ctx) {
     return collectVisibleHeadIds().filter((id) => st.selectedThreadIds.has(id));
   }
 
-  function paintBatchBar(tr, canBatchArchive) {
-    const show = Boolean(st.selectMode && canBatchArchive);
-    if (!show) {
+  function toggleSelectAll() {
+    const all = collectVisibleHeadIds();
+    const allSelected = all.length > 0 && all.every((id) => st.selectedThreadIds.has(id));
+    for (const id of all) {
+      if (allSelected) st.selectedThreadIds.delete(id);
+      else st.selectedThreadIds.add(id);
+    }
+    st.batchDeleteArmed = false;
+    st.batchDeleteArmedFor = '';
+    renderSidebar();
+  }
+
+  function runBatchAction(id) {
+    if (id === 'select-all') {
+      toggleSelectAll();
+      return;
+    }
+    const selected = selectedVisibleIds();
+    if (selected.length === 0) return;
+    if (id === 'archive') {
+      st.batchDeleteArmed = false;
+      st.batchDeleteArmedFor = '';
+      void runBatchArchive(selected, st.nav !== 'ledger');
+      return;
+    }
+    if (!st.batchDeleteArmed) {
+      st.batchDeleteArmed = true;
+      st.batchDeleteArmedFor = selected.join(',');
+      renderSidebar();
+      return;
+    }
+    void runBatchDelete(selected);
+  }
+
+  // Every button paints its label and disabled state on creation: patchKeyedChildren only calls
+  // update() on reused nodes, so a create-time placeholder would flash an empty black button.
+  function paintBatchBtn(node, tr, id) {
+    const selected = selectedVisibleIds();
+    const count = selected.length;
+    node.className = 'braid-wb-batch-btn';
+    if (id === 'select-all') {
+      const total = collectVisibleHeadIds().length;
+      const allSelected = total > 0 && count === total;
+      if (allSelected) node.classList.add('is-active');
+      node.textContent = `${allSelected ? tr.wbBatchCancelBtn : tr.setSessionsSelectAll} ${count}/${total}`;
+      return;
+    }
+    if (id === 'archive') {
+      node.textContent =
+        st.nav === 'ledger' ? tr.wbBatchUnarchiveBtn(count) : tr.wbBatchArchiveBtn(count);
+      node.disabled = count === 0 || Boolean(st.batchArchiving);
+      return;
+    }
+    node.classList.add('is-danger');
+    node.textContent = st.batchDeleteArmed
+      ? `${tr.deleteConfirmInline} (${count})`
+      : tr.setSessionsBatchDel(count);
+    node.disabled = count === 0 || Boolean(st.batchDeleting);
+  }
+
+  function buildBatchBtn(tr, id) {
+    const btn = el('button', 'braid-wb-batch-btn');
+    btn.type = 'button';
+    btn.setAttribute('data-action', `wb-batch-${id}`);
+    btn.addEventListener('click', () => runBatchAction(id));
+    paintBatchBtn(btn, tr, id);
+    return btn;
+  }
+
+  function paintBatchGroup(host, tr, defs) {
+    if (!host) return;
+    patchKeyedChildren(host, defs, {
+      getKey: (def) => def.id,
+      create: (def) => buildBatchBtn(tr, def.id),
+      update: (node, def) => paintBatchBtn(node, tr, def.id),
+    });
+  }
+
+  function paintBatchBar(tr, canBatch) {
+    if (!st.selectMode || !canBatch) {
       if (batchBar && batchBar.parentNode) batchBar.parentNode.removeChild(batchBar);
       batchBar = null;
+      batchLeft = null;
+      batchRight = null;
+      st.batchDeleteArmed = false;
+      st.batchDeleteArmedFor = '';
       return;
     }
     if (!batchBar) {
       batchBar = el('div', 'braid-wb-batch-bar');
+      batchLeft = el('div', 'braid-wb-batch-left');
+      batchRight = el('div', 'braid-wb-batch-right');
+      batchBar.append(batchLeft, batchRight);
       sidebar.insertBefore(batchBar, sidebarSkeleton.scroll);
     }
-    const isLedger = st.nav === 'ledger';
-    const selected = selectedVisibleIds();
-    patchKeyedChildren(batchBar, [{ id: 'batch-archive' }], {
-      getKey: (act) => act.id,
-      create: () => {
-        const btn = el('button', 'braid-ins-btn is-primary');
-        btn.type = 'button';
-        btn.setAttribute('data-action', 'wb-batch-archive');
-        btn.addEventListener(
-          'click',
-          () => void runBatchArchive(selectedVisibleIds(), st.nav !== 'ledger')
-        );
-        return btn;
-      },
-      update: (node) => {
-        node.textContent = isLedger
-          ? tr.wbBatchUnarchiveBtn(selected.length)
-          : tr.wbBatchArchiveBtn(selected.length);
-        node.disabled = selected.length === 0 || Boolean(st.batchArchiving);
-      },
-    });
+    // Leaving the checked set (or re-checking a row) disarms an unconfirmed delete.
+    const sig = selectedVisibleIds().join(',');
+    if (st.batchDeleteArmed && st.batchDeleteArmedFor !== sig) {
+      st.batchDeleteArmed = false;
+      st.batchDeleteArmedFor = '';
+    }
+    paintBatchGroup(batchLeft, tr, [{ id: 'select-all' }]);
+    const right = [{ id: 'archive' }];
+    if (adapter && typeof adapter.deleteJobs === 'function') right.push({ id: 'delete' });
+    paintBatchGroup(batchRight, tr, right);
   }
 
   function renderSidebar() {
@@ -390,7 +470,7 @@ function createWorkbenchSidebar(ctx) {
           : st.nav === 'tasks'
             ? tr.wbRunningEmpty
             : tr.emptyWorkspaceTitle;
-    threads.paintTree(sb.scroll, tr, groups, emptyText);
+    threads.paintTree(sb.scroll, tr, groups, collectVisibleWorkspaces(), emptyText);
     renderSidebarExpandAffordance();
   }
 

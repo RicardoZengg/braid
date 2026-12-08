@@ -24,6 +24,11 @@ function createInspectorController(container, opts) {
   const onChanged = opts.onChanged;
   const onClose = opts.onClose;
   const trajectoryId = opts.trajectoryId || null;
+  // A job picked from any workspace's block must be read and mutated in the trajectory that owns
+  // it, never in the workspace this controller was mounted for.
+  function activeTrajectoryId() {
+    return (st.job && st.job._trajectory_id) || trajectoryId || undefined;
+  }
 
   const st = {
     destroyed: false,
@@ -91,6 +96,7 @@ function createInspectorController(container, opts) {
     adapter,
     root,
     trajectoryId,
+    activeTrajectoryId,
     getEnabledAgents,
     getParentTitle,
     getSidebarCollapsed,
@@ -167,7 +173,7 @@ function createInspectorController(container, opts) {
     else if (!silent) st.detailLoading = true;
     if (!silent) render();
     const seq = (st.detailSeq += 1);
-    const reqOpts = { full: useFull, trajectoryId: trajectoryId || undefined };
+    const reqOpts = { full: useFull, trajectoryId: activeTrajectoryId() };
     if (incremental) {
       reqOpts.sinceOffset = Number(st.detail.timeline.byte_offset);
       reqOpts.timelineOnly = true;
@@ -211,7 +217,7 @@ function createInspectorController(container, opts) {
     }
     const seq = (st.diffSeq += 1);
     try {
-      const res = await adapter.fetchDiff(jobId, { trajectoryId: trajectoryId || undefined });
+      const res = await adapter.fetchDiff(jobId, { trajectoryId: activeTrajectoryId() });
       if (seq !== st.diffSeq) return;
       if (st.destroyed || !st.job || st.job.id !== jobId) return;
       st.diff = res;

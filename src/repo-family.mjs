@@ -9,6 +9,7 @@ const WORKTREE_CACHE_TTL_MS = 120000;
 const commonDirCache = new Map();
 const worktreeListCache = new Map();
 const registeredTrajectories = new Map();
+const nestedRepoCache = new Map();
 const familyWatchers = new Map();
 
 function closeFamilyWatcher(dirPath) {
@@ -176,6 +177,7 @@ export function clearRepoFamilyCaches() {
   commonDirCache.clear();
   worktreeListCache.clear();
   registeredTrajectories.clear();
+  nestedRepoCache.clear();
   closeAllFamilyWatchers();
 }
 
@@ -246,6 +248,52 @@ export function removeTrajectoryFromRepoIndex(trajDir) {
   return removed;
 }
 
+function readTrajectoryWorkspaceRoot(trajDir) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(readTextRetry(path.join(trajDir, 'state.json')));
+  } catch {}
+  const raw = typeof parsed?.workspace_root === 'string' ? parsed.workspace_root.trim() : '';
+  return raw || lookupWorkspaceRootInRepoIndex(trajDir);
+}
+
+// A shell workspace can hold independent nested Git repos with trajectories of their own. They
+// register into the same directory, so one cached scan lists every existing trajectory root; the
+// watcher invalidates it the moment a repo registers instead of waiting for the TTL.
+function listNestedRepoTrajectories() {
+  const cached = nestedRepoCache.get('scan');
+  if (cached && Date.now() - cached.at < WORKTREE_CACHE_TTL_MS) return cached.entries;
+  const dir = path.join(braidHomeDir(), 'trajectories');
+  let listed = [];
+  try {
+    listed = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {}
+  const entries = [];
+  for (const ent of listed) {
+    if (!ent.isDirectory()) continue;
+    const trajDir = path.join(dir, ent.name);
+    const root = readTrajectoryWorkspaceRoot(trajDir);
+    if (!root) continue;
+    const canonical = canonicalizeExistingPath(root);
+    try {
+      if (!fs.statSync(canonical).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    entries.push({ trajectory_dir: trajDir, workspace_root: canonical });
+  }
+  nestedRepoCache.set('scan', { entries, at: Date.now() });
+  watchFamilyDir(dir, [nestedRepoCache]);
+  return entries;
+}
+
+function isStrictDescendantDir(parentRoot, childRoot) {
+  if (!childRoot) return false;
+  const rel = path.relative(parentRoot, childRoot);
+  if (!rel || path.isAbsolute(rel)) return false;
+  return rel.split(path.sep)[0] !== '..';
+}
+
 export function resolveFamilyTrajectories(workspaceRoot) {
   const primaryRoot = canonicalizeExistingPath(workspaceRoot);
   const primaryTrajDir = workspaceTrajectoryDir(primaryRoot);
@@ -255,9 +303,6 @@ export function resolveFamilyTrajectories(workspaceRoot) {
     is_primary: true,
     worktree_name: null,
   };
-
-  const commonDir = gitCommonDir(primaryRoot);
-  if (!commonDir) return [primaryEntry];
 
   const byTrajDir = new Map([[primaryTrajDir, primaryEntry]]);
   const addSibling = (wtRoot, trajDir) => {
@@ -269,16 +314,34 @@ export function resolveFamilyTrajectories(workspaceRoot) {
       worktree_name: path.basename(wtRoot) || wtRoot,
     });
   };
+  const addNested = (childRoot, trajDir) => {
+    if (!trajDir || byTrajDir.has(trajDir)) return;
+    if (!isStrictDescendantDir(primaryRoot, childRoot)) return;
+    // Never a worktree_name: a nested repo is no managed worktree, so no `wt:` badge or cleanup.
+    byTrajDir.set(trajDir, {
+      workspace_root: childRoot,
+      trajectory_dir: trajDir,
+      is_primary: false,
+      worktree_name: null,
+      nested_repo_name: path.relative(primaryRoot, childRoot).split(path.sep).join('/'),
+    });
+  };
 
-  for (const wtRoot of listRepoWorktreeRoots(primaryRoot, commonDir)) {
-    addSibling(wtRoot, workspaceTrajectoryDir(wtRoot));
+  const commonDir = gitCommonDir(primaryRoot);
+  if (commonDir) {
+    for (const wtRoot of listRepoWorktreeRoots(primaryRoot, commonDir)) {
+      addSibling(wtRoot, workspaceTrajectoryDir(wtRoot));
+    }
+    const indexed = readRepoIndex(repoIndexFilePath(commonDir));
+    for (const item of indexed.trajectories) {
+      if (item && item.trajectory_dir && item.workspace_root) {
+        addSibling(item.workspace_root, item.trajectory_dir);
+      }
+    }
   }
 
-  const indexed = readRepoIndex(repoIndexFilePath(commonDir));
-  for (const item of indexed.trajectories) {
-    if (item && item.trajectory_dir && item.workspace_root) {
-      addSibling(item.workspace_root, item.trajectory_dir);
-    }
+  for (const item of listNestedRepoTrajectories()) {
+    addNested(item.workspace_root, item.trajectory_dir);
   }
 
   return [...byTrajDir.values()];

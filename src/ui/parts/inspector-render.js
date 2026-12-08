@@ -4,7 +4,7 @@ function createInspectorRender(ctx) {
     st,
     t,
     adapter,
-    trajectoryId,
+    activeTrajectoryId,
     root,
     ensureDiff,
     onClose,
@@ -61,7 +61,7 @@ function createInspectorRender(ctx) {
       st,
       tr,
       adapter,
-      trajectoryId,
+      trajectoryId: activeTrajectoryId(),
       root,
       render,
       emitCmd,
@@ -199,7 +199,7 @@ function createInspectorRender(ctx) {
         st.canceling = true;
         render();
         try {
-          await adapter.cancelJob(st.job.id, { trajectoryId: trajectoryId || undefined });
+          await adapter.cancelJob(st.job.id, { trajectoryId: activeTrajectoryId() });
           if (typeof onChanged === 'function') onChanged();
         } catch (err) {
           showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
@@ -246,7 +246,7 @@ function createInspectorRender(ctx) {
           const targetJobId = st.job.id;
           const res = await adapter.deleteJobs({
             ids: [targetJobId],
-            trajectoryId: trajectoryId || undefined,
+            trajectoryId: activeTrajectoryId(),
             cancelRunning: st.job.status === 'running',
           });
           if (res && res.ok) {

@@ -1,6 +1,6 @@
 /* Inspector user actions: archive, stage approval, handoff and the quick follow-up bar. */
 function createInspectorActions(ctx) {
-  const { st, t, adapter, trajectoryId, render, emitCmd, ensureDetail, onChanged } = ctx;
+  const { st, t, adapter, activeTrajectoryId, render, emitCmd, ensureDetail, onChanged } = ctx;
 
   async function handleArchiveToggle() {
     if (!st.job || !adapter || !adapter.archiveJobs || st.archiving) return;
@@ -12,7 +12,7 @@ function createInspectorActions(ctx) {
     try {
       const res = await adapter.archiveJobs({
         ids: [targetJobId],
-        trajectoryId: trajectoryId || undefined,
+        trajectoryId: activeTrajectoryId(),
         includeThread: true,
         archived: nextArchived,
       });
@@ -42,7 +42,7 @@ function createInspectorActions(ctx) {
       const res = await adapter.approveWorkflowStage({
         flowId: st.job.id,
         stageKey,
-        trajectoryId: trajectoryId || undefined,
+        trajectoryId: activeTrajectoryId(),
       });
       if (res && res.ok) {
         showBraidToast(tr.approvedStageToast, 'ok');
@@ -73,7 +73,7 @@ function createInspectorActions(ctx) {
       const res = await adapter.handoffJob({
         id: st.job.id,
         to: targetId,
-        trajectoryId: trajectoryId || undefined,
+        trajectoryId: activeTrajectoryId(),
       });
       if (res && res.ok) {
         st.showRetryMenu = false;
@@ -142,7 +142,7 @@ function createInspectorActions(ctx) {
         const res = await adapter.continueJob({
           id: targetJobId,
           prompt,
-          trajectoryId: trajectoryId || undefined,
+          trajectoryId: activeTrajectoryId(),
         });
         if (res && res.ok) {
           saveJobDraft(targetJobId, { followupDraft: '', followupDraftStamp: '' });

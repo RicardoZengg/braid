@@ -1,0 +1,212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
+
+const CLOUD = '/repo/dsjgch-cloud';
+const BACKEND = '/repo/dsjgch-cloud/gchgz-backend';
+
+function makeJob(id, extra = {}) {
+  return {
+    id,
+    target: 'agy',
+    status: 'done',
+    model: 'gemini-4-neon',
+    effort: 'low',
+    started_at: '2026-12-06T01:00:00Z',
+    finished_at: '2026-12-06T01:10:00Z',
+    ...extra,
+  };
+}
+
+function createFixture() {
+  const state = { detailCalls: [], archiveCalls: [], deleteCalls: [] };
+  const cloudJob = makeJob('cloud-done-1', {
+    prompt_preview: 'Ship the cloud shell',
+    caller_host: 'agy',
+    caller_session_id: 'sess-cloud',
+    caller_session_title: 'Cloud shell',
+    workspace_root: CLOUD,
+  });
+  const backendJob = makeJob('backend-done-1', {
+    prompt_preview: 'Build the backend',
+    caller_host: 'agy',
+    caller_session_id: 'sess-backend',
+    caller_session_title: 'Backend repo',
+    workspace_root: BACKEND,
+    finished_at: '2026-12-06T02:10:00Z',
+  });
+  const adapter = {
+    host: 'agy',
+    getInitialState: () => ({ workspaceLabel: CLOUD, sessionId: 'sess-cloud' }),
+    fetchBoard: async () => ({
+      workspace: CLOUD,
+      trajectory_id: 'traj-cloud',
+      project: { name: 'dsjgch-cloud' },
+      session_titles: {},
+      jobs: [cloudJob],
+    }),
+    listTrajectories: async () => ({
+      ok: true,
+      trajectories: [
+        { id: 'traj-cloud', workspace_root: CLOUD, is_active: true, total: 1 },
+        { id: 'traj-backend', workspace_root: BACKEND, is_active: false, total: 1 },
+        { id: 'traj-empty', workspace_root: '/repo/empty', is_active: false, total: 0 },
+      ],
+    }),
+    fetchTrajectoryJobs: async (trajectoryId) => {
+      if (trajectoryId === 'traj-backend') {
+        return {
+          ok: true,
+          workspace: BACKEND,
+          project: { name: 'gchgz-backend' },
+          jobs: [Object.assign({}, backendJob, { trajectory_id: 'traj-backend' })],
+        };
+      }
+      return {
+        ok: true,
+        workspace: CLOUD,
+        project: { name: 'dsjgch-cloud' },
+        jobs: [Object.assign({}, cloudJob, { trajectory_id: 'traj-cloud' })],
+      };
+    },
+    fetchDetail: async (id, opts) => {
+      state.detailCalls.push({ id, opts: opts || {} });
+      const job = id === backendJob.id ? backendJob : cloudJob;
+      return { ok: true, job_id: id, job, prompt: 'p', result_text: 'r' };
+    },
+    fetchDiff: async () => ({ ok: true, is_git: true, files: [], diff: '' }),
+    archiveJobs: async (opts) => {
+      state.archiveCalls.push(opts);
+      return { ok: true, updated: opts.ids };
+    },
+    deleteJobs: async (opts) => {
+      state.deleteCalls.push(opts);
+      return { ok: true, deleted: opts.ids };
+    },
+  };
+  return { adapter, cloudJob, backendJob, state };
+}
+
+test('workbench renders a two-level workspace tree with the active workspace first', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter } = createFixture();
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+
+    const groups = container.querySelectorAll('.braid-tree-ws');
+    assert.equal(groups.length, 2, 'a trajectory with zero jobs never renders a group');
+    assert.equal(groups[0].dataset.workspaceGroup, 'traj-cloud');
+    assert.equal(groups[1].dataset.workspaceGroup, 'traj-backend');
+    assert.match(collectText(groups[0]), /dsjgch-cloud/u);
+    assert.ok(groups[0].querySelector('.braid-tree-ws-active'), 'the active workspace is badged');
+    assert.equal(groups[1].querySelectorAll('.braid-wb-card').length, 1);
+
+    assert.ok(
+      container.querySelector('[data-parent-session="traj-cloud::agy:sess-cloud"]'),
+      'session keys are namespaced per workspace'
+    );
+    assert.ok(container.querySelector('[data-parent-session="traj-backend::agy:sess-backend"]'));
+    assert.match(
+      collectText(container.querySelector('.braid-wb-tree-ws')),
+      /工作区 · 2|Workspace · 2/u,
+      'the tree header summarizes every workspace'
+    );
+
+    groups[1].querySelector('.braid-tree-ws-hdr').click();
+    await flushMicrotasks();
+    const collapsed = container.querySelector('[data-workspace-group="traj-backend"]');
+    assert.ok(collapsed, 'a collapsed workspace keeps its header');
+    assert.equal(collapsed.querySelectorAll('.braid-wb-card').length, 0);
+    wb.destroy();
+  });
+});
+
+test('a card from another workspace reads and archives through its own trajectory', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, state } = createFixture();
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+
+    const backendGroup = container.querySelector('[data-workspace-group="traj-backend"]');
+    backendGroup.querySelector('.braid-wb-card').click();
+    await flushMicrotasks();
+    assert.equal(state.detailCalls.at(-1).opts.trajectoryId, 'traj-backend');
+
+    container.querySelector('[data-action="archive-job"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(state.archiveCalls.at(-1).ids, ['backend-done-1']);
+    assert.equal(state.archiveCalls.at(-1).trajectoryId, 'traj-backend');
+    wb.destroy();
+  });
+});
+
+test('the batch bar paints labels up front and deletes per trajectory', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, state } = createFixture();
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+
+    container.querySelector('[data-action="toggle-batch-select"]').click();
+    await flushMicrotasks();
+    const bar = container.querySelector('.braid-wb-batch-bar');
+    assert.ok(bar, 'the batch bar mounts inline above the tree');
+    const selectAll = bar.querySelector('[data-action="wb-batch-select-all"]');
+    const archiveBtn = bar.querySelector('[data-action="wb-batch-archive"]');
+    const deleteBtn = bar.querySelector('[data-action="wb-batch-delete"]');
+    assert.ok(selectAll && archiveBtn && deleteBtn);
+    assert.match(collectText(selectAll), /全选|Select all/u);
+    assert.match(collectText(selectAll), /0\/2/u, 'the counter shows selected/total');
+    assert.match(collectText(archiveBtn), /归档 \(0\)|Archive \(0\)/u);
+    assert.equal(archiveBtn.disabled, true, 'nothing selected disables archive');
+    assert.equal(deleteBtn.disabled, true, 'nothing selected disables delete');
+    assert.match(collectText(deleteBtn).trim(), /批量删除|Delete selected/u);
+
+    selectAll.click();
+    await flushMicrotasks();
+    assert.match(
+      collectText(container.querySelector('[data-action="wb-batch-select-all"]')),
+      /2\/2/u
+    );
+    assert.equal(container.querySelector('[data-action="wb-batch-archive"]').disabled, false);
+
+    container.querySelector('[data-action="wb-batch-delete"]').click();
+    await flushMicrotasks();
+    assert.match(
+      collectText(container.querySelector('[data-action="wb-batch-delete"]')),
+      /确认删除|Confirm/u
+    );
+    assert.equal(state.deleteCalls.length, 0, 'the first click only arms the confirm state');
+
+    // Re-checking a row disarms the pending delete.
+    container
+      .querySelector('[data-workspace-group="traj-cloud"]')
+      .querySelector('.braid-wb-card')
+      .click();
+    await flushMicrotasks();
+    assert.doesNotMatch(
+      collectText(container.querySelector('[data-action="wb-batch-delete"]')),
+      /确认删除|Confirm/u
+    );
+
+    container.querySelector('[data-action="wb-batch-select-all"]').click();
+    await flushMicrotasks();
+    container.querySelector('[data-action="wb-batch-delete"]').click();
+    await flushMicrotasks();
+    container.querySelector('[data-action="wb-batch-delete"]').click();
+    await flushMicrotasks();
+
+    assert.equal(state.deleteCalls.length, 2, 'one delete call per workspace bucket');
+    assert.deepEqual(state.deleteCalls.map((call) => [call.trajectoryId, call.ids]).sort(), [
+      ['traj-backend', ['backend-done-1']],
+      ['traj-cloud', ['cloud-done-1']],
+    ]);
+    assert.equal(
+      state.deleteCalls.every(
+        (call) => call.includeThread === true && call.cancelRunning === false
+      ),
+      true,
+      'batch delete keeps the safe no-cancel default'
+    );
+    wb.destroy();
+  });
+});

@@ -3,7 +3,7 @@ function createInspectorConversation(ctx) {
   const {
     st,
     adapter,
-    trajectoryId,
+    activeTrajectoryId,
     render,
     emitCmd,
     ensureDetail,
@@ -284,7 +284,7 @@ function createInspectorConversation(ctx) {
         render();
         try {
           const res = await adapter.exportMarkdown(st.job.id, {
-            trajectoryId: trajectoryId || undefined,
+            trajectoryId: activeTrajectoryId(),
             includeThread: true,
           });
           if (res && res.ok && typeof res.markdown === 'string') md = res.markdown;

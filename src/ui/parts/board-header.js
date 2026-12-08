@@ -124,10 +124,16 @@ function createBoardHeader(ctx) {
     }
 
     sectionTitleText.textContent = tr.tasksTitle;
-    const archivedCount = state.jobs.filter((j) => Boolean(j.archived_at)).length;
+    // Count the collapsed thread roots, not raw jobs: the list, the workbench and these two
+    // counters must agree even when a conversation has several turns. An empty expansion set
+    // keeps a user-expanded thread from making the header jump.
+    const groupThreads = state.uiPrefs.groupThreads !== false;
+    const countRows = (list) => collapseThreadedJobs(list, groupThreads, new Set()).length;
+    const activeCount = countRows(state.jobs.filter((j) => !j.archived_at));
+    const archivedCount = countRows(state.jobs.filter((j) => Boolean(j.archived_at)));
     workspaceBtnText.textContent = tr.scopeWorkspace;
     archivedBtnText.textContent = tr.scopeArchived;
-    workspaceCountEl.textContent = String(state.jobs.length - archivedCount);
+    workspaceCountEl.textContent = String(activeCount);
     archivedCountEl.textContent = String(archivedCount);
     workspaceBtn.dataset.active = String(state.scope === 'workspace');
     archivedBtn.dataset.active = String(state.scope === 'archived');

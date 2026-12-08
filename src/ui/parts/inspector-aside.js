@@ -38,7 +38,7 @@ function createInspectorAside(ctx) {
   const {
     st,
     adapter,
-    trajectoryId,
+    activeTrajectoryId,
     render,
     ensureDiff,
     getParentTitle,
@@ -126,7 +126,7 @@ function createInspectorAside(ctx) {
         const cleanup = (force) =>
           adapter.cleanupWorktree({
             path: st.job.worktree_path,
-            trajectoryId: trajectoryId || undefined,
+            trajectoryId: activeTrajectoryId(),
             force: Boolean(force),
           });
         try {
