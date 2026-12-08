@@ -432,7 +432,8 @@ test('slimmed bundles stay drift-free, mount cleanly and keep the size ratchet',
   // process head adds ~3 KB more. Keep the ratchet just above the current artifact so unexplained
   // growth still fails.
   const BASELINE = 659932;
-  const RATCHET = 521000;
+  // The archived column plus the per-card archive shortcut add ~2 KB.
+  const RATCHET = 524288;
   assert.ok(size <= RATCHET, `dsh/client.js grew past its ratchet: ${size} > ${RATCHET}`);
   assert.ok(
     size <= Math.floor(BASELINE * 0.8),

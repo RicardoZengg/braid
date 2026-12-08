@@ -97,6 +97,11 @@ function isValidRetainedJobs(value) {
   return Number.isInteger(value) && value >= 1 && value <= 500;
 }
 
+// 0 is legal and means "never auto-purge by age".
+function isValidRetainedDays(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 365;
+}
+
 export function isAgentEnabled(config, targetId) {
   const id = String(targetId || '')
     .trim()
@@ -187,6 +192,11 @@ function mergeConfigLayer(base, layer, { filePath, scope, overrides }) {
     out.maxRetainedJobs = layer.maxRetainedJobs;
     overrides.maxRetainedJobs = { value: layer.maxRetainedJobs, source: filePath, scope };
     keys.push('maxRetainedJobs');
+  }
+  if (isValidRetainedDays(layer.maxRetainedDays)) {
+    out.maxRetainedDays = layer.maxRetainedDays;
+    overrides.maxRetainedDays = { value: layer.maxRetainedDays, source: filePath, scope };
+    keys.push('maxRetainedDays');
   }
   const common = { filePath, scope, overrides, keys };
   for (const key of ['agents', 'defaults', 'mappings']) {
@@ -415,6 +425,12 @@ function applyTopLevelScalars(next, patch) {
     if (n === null) delete next.maxRetainedJobs;
     else if (isValidRetainedJobs(n)) next.maxRetainedJobs = n;
     else throw new Error('invalid maxRetainedJobs (expected integer 1..500)');
+  }
+  if (Object.hasOwn(patch, 'maxRetainedDays')) {
+    const n = patch.maxRetainedDays;
+    if (n === null) delete next.maxRetainedDays;
+    else if (isValidRetainedDays(n)) next.maxRetainedDays = n;
+    else throw new Error('invalid maxRetainedDays (expected integer 0..365)');
   }
 }
 

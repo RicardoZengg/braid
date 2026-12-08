@@ -91,14 +91,15 @@ test('BUG-02 & BUG-03 staged workflow with worktree + approval retains full trac
 
 test('BUG-06 restarted_from recovery clears attention and threads archive/delete', async () => {
   await withTempWorkspace(async ({ repo }) => {
+    const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000).toISOString();
     const jobA = {
       id: 'codex-r1',
       target: 'codex',
       status: 'error',
       reason: 'boom',
       cwd: repo,
-      started_at: '2026-12-01T10:00:00.000Z',
-      finished_at: '2026-12-01T10:01:00.000Z',
+      started_at: twoDaysAgo,
+      finished_at: twoDaysAgo,
     };
     const jobB = {
       id: 'codex-r2',
@@ -106,8 +107,8 @@ test('BUG-06 restarted_from recovery clears attention and threads archive/delete
       status: 'done',
       restarted_from: 'codex-r1',
       cwd: repo,
-      started_at: '2026-12-01T10:02:00.000Z',
-      finished_at: '2026-12-01T10:03:00.000Z',
+      started_at: twoDaysAgo,
+      finished_at: twoDaysAgo,
     };
     updateState((s) => s.jobs.push(jobA, jobB), repo);
 

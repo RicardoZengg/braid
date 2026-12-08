@@ -260,6 +260,7 @@ test('BraidBoard mountSettings renders 3 dense tabs, sessions delete, and palett
     sendToInp.emit('change');
     await flushMicrotasks();
     assert.deepEqual(state.patches[3], {
+      maxRetainedDays: 5,
       maxRetainedJobs: 50,
       timeouts: { send: '45m', ask: '2m' },
     });

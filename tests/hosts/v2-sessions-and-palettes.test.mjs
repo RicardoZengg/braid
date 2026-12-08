@@ -276,7 +276,10 @@ test('archiveWorkspaceJobs soft-archives and protects archived jobs from prune',
     const savedCfg = process.env.BRAID_CONFIG_DIR;
     const savedHome = process.env.BRAID_HOME;
     process.env.BRAID_HOME = home;
-    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ maxRetainedJobs: 2 }));
+    fs.writeFileSync(
+      path.join(home, 'config.json'),
+      JSON.stringify({ maxRetainedJobs: 2, maxRetainedDays: 0 })
+    );
     try {
       updateState((st) => {
         st.jobs.push(

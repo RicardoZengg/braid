@@ -153,7 +153,8 @@
 
 /* Hover / Inline Delete & Inspect Buttons on Card Row */
 .braid-row-del-btn,
-.braid-row-inspect-btn {
+.braid-row-inspect-btn,
+.braid-row-archive-btn {
   height: 24px;
   min-width: 24px;
   padding: 0 5px;
@@ -181,6 +182,9 @@
 .braid-task-card:focus-within .braid-row-del-btn,
 .braid-task-card:hover .braid-row-inspect-btn,
 .braid-task-card:focus-within .braid-row-inspect-btn,
+.braid-task-card:hover .braid-row-archive-btn,
+.braid-task-card:focus-within .braid-row-archive-btn,
+.braid-row-archive-btn[data-archived='true'],
 .braid-row-del-btn[data-confirm='true'] {
   opacity: 1;
 }
@@ -196,6 +200,12 @@
   border-color: color-mix(in srgb, var(--braid-red) 45%, transparent);
   background: var(--braid-red-tint);
   font-weight: 600;
+}
+
+.braid-row-archive-btn:hover,
+.braid-row-archive-btn[data-archived='true'] {
+  color: var(--braid-blue-ink);
+  background: var(--braid-blue-tint);
 }
 
 /* Inline Cascade / Running Delete Confirmation Strip */

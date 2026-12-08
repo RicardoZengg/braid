@@ -270,7 +270,10 @@ function renderSettingsRuntimeTab(ctx, tr) {
   const initSend = timeouts.send || '60m';
   const initAsk = timeouts.ask || '2m';
   const initRet = Math.max(1, Math.min(500, parseInt(cfg.maxRetainedJobs, 10) || 50));
-  const committed = { send: initSend, ask: initAsk, maxRet: initRet };
+  const parsedDays = parseInt(cfg.maxRetainedDays, 10);
+  // 0 is a legal "off" value, so it must not be swallowed by a fallback default.
+  const initDays = Number.isInteger(parsedDays) ? Math.max(0, Math.min(365, parsedDays)) : 5;
+  const committed = { send: initSend, ask: initAsk, maxRet: initRet, maxDays: initDays };
 
   const sendTo = el('input', 'braid-set-input braid-mono');
   sendTo.type = 'text';
@@ -292,20 +295,40 @@ function renderSettingsRuntimeTab(ctx, tr) {
   retInp.setAttribute('data-setting-input', 'max-retained');
   makeRow(tr.setMaxRetained, retInp, tr.setRetainedHint);
 
+  const daysInp = el('input', 'braid-set-input braid-mono');
+  daysInp.type = 'number';
+  daysInp.min = '0';
+  daysInp.max = '365';
+  daysInp.value = String(initDays);
+  daysInp.setAttribute('data-setting-input', 'max-retained-days');
+  makeRow(tr.setMaxRetainedDays, daysInp);
+
   const commitRuntimeFields = () => {
     const nextSend = sendTo.value.trim() || '60m';
     const nextAsk = askTo.value.trim() || '2m';
     const nextRet = Math.max(1, Math.min(500, parseInt(retInp.value, 10) || 50));
     retInp.value = String(nextRet);
-    if (nextSend === committed.send && nextAsk === committed.ask && nextRet === committed.maxRet) {
+    const nextParsedDays = parseInt(daysInp.value, 10);
+    const nextDays = Number.isInteger(nextParsedDays)
+      ? Math.max(0, Math.min(365, nextParsedDays))
+      : committed.maxDays;
+    daysInp.value = String(nextDays);
+    if (
+      nextSend === committed.send &&
+      nextAsk === committed.ask &&
+      nextRet === committed.maxRet &&
+      nextDays === committed.maxDays
+    ) {
       return;
     }
     const prev = { ...committed };
     committed.send = nextSend;
     committed.ask = nextAsk;
     committed.maxRet = nextRet;
+    committed.maxDays = nextDays;
     void ctx
       .applyPatch({
+        maxRetainedDays: nextDays,
         maxRetainedJobs: nextRet,
         timeouts: { send: nextSend, ask: nextAsk },
       })
@@ -313,7 +336,7 @@ function renderSettingsRuntimeTab(ctx, tr) {
         if (!ok) Object.assign(committed, prev);
       });
   };
-  for (const inp of [sendTo, askTo, retInp]) {
+  for (const inp of [sendTo, askTo, retInp, daysInp]) {
     inp.addEventListener('change', commitRuntimeFields);
     inp.addEventListener('blur', commitRuntimeFields);
     inp.addEventListener('keydown', (ev) => {

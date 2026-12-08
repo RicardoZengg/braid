@@ -13,6 +13,7 @@ export const BUILTIN_CONFIG = {
   defaultReadonly: false,
   updateCheck: true,
   maxRetainedJobs: 50,
+  maxRetainedDays: 5,
   agents: {
     agy: { enabled: true },
     codex: { enabled: true },

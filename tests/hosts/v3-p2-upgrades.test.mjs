@@ -184,6 +184,12 @@ test('P2.3: guardrails redact secrets, usage ledger normalizes, prune safe', asy
     process.env.BRAID_HOME = home;
     try {
       initCommit(repo);
+      // Keep the age sweep out of this test: it asserts on explicit `prune` behaviour only.
+      fs.mkdirSync(path.join(repo, '.braid'), { recursive: true });
+      fs.writeFileSync(
+        path.join(repo, '.braid', 'config.json'),
+        JSON.stringify({ maxRetainedDays: 0 })
+      );
       const oldIso = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
       const freshIso = new Date().toISOString();
       updateState((s) => {

@@ -16,12 +16,12 @@ function createBoardHeader(ctx) {
     agentsGrid,
     fullSettingsBtn,
     sectionTitleText,
-    sessionBtn,
-    sessionBtnText,
-    sessionCountEl,
     workspaceBtn,
     workspaceBtnText,
     workspaceCountEl,
+    archivedBtn,
+    archivedBtnText,
+    archivedCountEl,
     refreshBtn,
     workspaceStrip,
     errorBanner,
@@ -124,15 +124,15 @@ function createBoardHeader(ctx) {
     }
 
     sectionTitleText.textContent = tr.tasksTitle;
-    const sessionMatches = state.jobs.filter((j) => j.caller_match).length;
-    sessionBtnText.textContent = tr.scopeSession;
+    const archivedCount = state.jobs.filter((j) => Boolean(j.archived_at)).length;
     workspaceBtnText.textContent = tr.scopeWorkspace;
-    sessionCountEl.textContent = String(sessionMatches);
-    workspaceCountEl.textContent = String(state.jobs.length);
-    sessionBtn.dataset.active = String(state.scope === 'session');
+    archivedBtnText.textContent = tr.scopeArchived;
+    workspaceCountEl.textContent = String(state.jobs.length - archivedCount);
+    archivedCountEl.textContent = String(archivedCount);
     workspaceBtn.dataset.active = String(state.scope === 'workspace');
-    sessionBtn.setAttribute('aria-selected', String(state.scope === 'session'));
+    archivedBtn.dataset.active = String(state.scope === 'archived');
     workspaceBtn.setAttribute('aria-selected', String(state.scope === 'workspace'));
+    archivedBtn.setAttribute('aria-selected', String(state.scope === 'archived'));
 
     refreshBtn.dataset.refreshing = String(state.manualRefreshing);
     refreshBtn.title = tr.refreshTip;

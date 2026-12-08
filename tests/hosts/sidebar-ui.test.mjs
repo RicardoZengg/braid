@@ -20,7 +20,9 @@ const { codex: FAKE_CODEX } = FAKE_FILES;
 
 test('sidebar-state queries board, caller attribution, legacy jobs, and safe cancel', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
-    // 1. Insert a legacy job without caller_host / caller_session_id
+    // 1. Insert a legacy job without caller_host / caller_session_id (recent, so it is not
+    // swept by the 5-day unarchived auto-purge).
+    const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000).toISOString();
     const legacyResult = path.join(home, 'legacy.result.md');
     fs.writeFileSync(legacyResult, 'Legacy output\n');
     updateState((state) => {
@@ -30,8 +32,8 @@ test('sidebar-state queries board, caller attribution, legacy jobs, and safe can
         status: 'done',
         readonly: true,
         model: 'gpt-6.2-sol',
-        started_at: '2026-01-01T00:00:00.000Z',
-        finished_at: '2026-01-01T00:00:05.000Z',
+        started_at: twoDaysAgo,
+        finished_at: twoDaysAgo,
         result_file: legacyResult,
         log_file: path.join(home, 'legacy.log'),
       });

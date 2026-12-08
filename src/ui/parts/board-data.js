@@ -33,9 +33,42 @@ function createBoardData(ctx) {
   }
 
   function applyScopeSelection(nextScope, pinned) {
-    state.scope = nextScope === 'session' ? 'session' : 'workspace';
+    state.scope = nextScope === 'archived' ? 'archived' : 'workspace';
     if (pinned) state.userPinnedScope = true;
     ctx.renderAll();
+  }
+
+  // Archive one card in place. The server expands `includeThread`, so every sibling turn of the
+  // thread moves with it and the card leaves the workspace column on the next render.
+  async function toggleArchiveJob(job) {
+    if (!adapter || typeof adapter.archiveJobs !== 'function') return;
+    if (state.archivingIds.has(job.id)) return;
+    const nextArchived = !job.archived_at;
+    state.archivingIds.add(job.id);
+    ctx.renderCardById(job.id);
+    try {
+      const res = await adapter.archiveJobs({
+        ids: [job.id],
+        includeThread: true,
+        archived: nextArchived,
+      });
+      if (!res || res.ok === false) {
+        throw new Error((res && (res.error || res.message)) || 'Failed to update archive state.');
+      }
+      const updated = new Set(
+        Array.isArray(res.updated) && res.updated.length > 0 ? res.updated : [job.id]
+      );
+      const stamp = nextArchived ? new Date().toISOString() : null;
+      state.jobs = state.jobs.map((j) => (updated.has(j.id) ? { ...j, archived_at: stamp } : j));
+      state.error = '';
+    } catch (err) {
+      if (!state.destroyed) {
+        state.error = (err && err.message) || 'Failed to update archive state.';
+      }
+    } finally {
+      state.archivingIds.delete(job.id);
+    }
+    if (!state.destroyed) ctx.renderAll();
   }
 
   async function toggleAgentEnabled(agentId) {
@@ -213,6 +246,7 @@ function createBoardData(ctx) {
     markCopied,
     triggerDraftOrCopy,
     applyScopeSelection,
+    toggleArchiveJob,
     toggleAgentEnabled,
     toggleSettingsDrawer,
     loadDetail,

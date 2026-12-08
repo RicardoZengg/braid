@@ -479,7 +479,8 @@ test('CLI prune handles empty workspaces, config guard, and flow protection', as
     assert.equal(forceRes.code, 0, forceRes.stderr);
     assert.equal(fs.existsSync(path.join(trajRoot, cfgId)), false);
 
-    const oldIso = '2025-01-01T00:00:00.000Z';
+    // Older than `--older-than 1d` but well inside the 5-day auto-purge window.
+    const oldIso = new Date(Date.now() - 2 * 86_400_000).toISOString();
     updateState((st) => {
       st.jobs.push(
         {

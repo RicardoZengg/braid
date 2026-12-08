@@ -22,7 +22,14 @@ import { buildWorkflowApprovalEvidence } from './flow/approval-evidence.mjs';
 import { readFlowTraceSummary } from './flow/trace.mjs';
 import { readJobEventTimeline } from './job-events-stream.mjs';
 import { extractSessionRefsFromJobs, resolveHostSessions } from './host-sessions.mjs';
-import { liveJobStatus, loadState, loadTrajectoryJobs, pidAlive, repoRoot } from './job-store.mjs';
+import {
+  liveJobStatus,
+  loadState,
+  loadTrajectoryJobs,
+  maybePruneExpiredJobs,
+  pidAlive,
+  repoRoot,
+} from './job-store.mjs';
 import { excerpt } from './observation.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import {
@@ -339,6 +346,8 @@ export function listWorkspaceBoard(
   } = {}
 ) {
   const workspace = resolveBoardRoot(workspaceInput, trajectoryDir);
+  // Opening the board is the only trigger when a workspace went quiet: sweep expired jobs here.
+  if (!trajectoryDir && workspace) maybePruneExpiredJobs(workspace);
   const normalizedCaller =
     typeof callerSessionId === 'string' && callerSessionId.trim() ? callerSessionId.trim() : null;
   const { entries: familyEntries, primaryDir } = trajectoryDir

@@ -108,6 +108,10 @@ function createBoardCards(ctx) {
     rowInspectBtn.type = 'button';
     rowInspectBtn.appendChild(svgNode(EXPAND_GLYPH_SVG));
 
+    const rowArchiveBtn = el('button', 'braid-row-archive-btn');
+    rowArchiveBtn.type = 'button';
+    rowArchiveBtn.hidden = true;
+
     const rowDelBtn = el('button', 'braid-row-del-btn');
     rowDelBtn.type = 'button';
     rowDelBtn.hidden = !(adapter && typeof adapter.deleteJobs === 'function');
@@ -115,13 +119,14 @@ function createBoardCards(ctx) {
     const confirmBar = el('div', 'braid-del-confirm-bar');
     confirmBar.hidden = true;
 
-    headRow.append(summary, rowInspectBtn, rowDelBtn);
+    headRow.append(summary, rowInspectBtn, rowArchiveBtn, rowDelBtn);
     card.append(headRow, confirmBar);
 
     const rec = {
       card,
       summary,
       rowInspectBtn,
+      rowArchiveBtn,
       rowDelBtn,
       confirmBar,
       getChev: () => chevEl,
@@ -145,6 +150,7 @@ function createBoardCards(ctx) {
       statusPillSig: '',
       pillsSig: '',
       rowDelSig: '',
+      rowArchiveSig: '',
       confirmSig: '',
       jobRef: null,
       detail: null,
@@ -179,6 +185,11 @@ function createBoardCards(ctx) {
     rowDelBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       if (rec.jobRef) ctx.requestDeleteJob(rec.jobRef);
+    });
+
+    rowArchiveBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (rec.jobRef) void ctx.toggleArchiveJob(rec.jobRef);
     });
 
     return rec;
@@ -298,6 +309,24 @@ function createBoardCards(ctx) {
     }
 
     rec.rowInspectBtn.title = tr.inspectTip;
+    const canArchive = Boolean(adapter && typeof adapter.archiveJobs === 'function') && !isRunning;
+    rec.rowArchiveBtn.hidden = !canArchive;
+    if (canArchive) {
+      const isArchived = Boolean(job.archived_at);
+      const isArchiving = state.archivingIds.has(job.id);
+      const nextArchiveSig = `${isArchived}:${isArchiving}:${state.lang}`;
+      if (rec.rowArchiveSig !== nextArchiveSig) {
+        rec.rowArchiveSig = nextArchiveSig;
+        rec.rowArchiveBtn.disabled = isArchiving;
+        rec.rowArchiveBtn.dataset.archived = String(isArchived);
+        rec.rowArchiveBtn.title = isArchived ? tr.unarchiveBtn : tr.archiveBtn;
+        rec.rowArchiveBtn.textContent = '';
+        if (isArchiving) rec.rowArchiveBtn.textContent = '…';
+        else rec.rowArchiveBtn.appendChild(svgNode(ARCHIVE_GLYPH_SVG));
+      }
+    } else {
+      rec.rowArchiveSig = '';
+    }
     if (adapter && typeof adapter.deleteJobs === 'function') {
       const isConfirm = state.deleteConfirmId === job.id;
       const isDeleting = state.deletingIds.has(job.id);

@@ -109,15 +109,6 @@ function createBoardPoll(ctx) {
       state.notice = (board && board.notice) || '';
       state.error = '';
 
-      if (state.lastAutoSessionId !== null && state.callerSessionId !== state.lastAutoSessionId) {
-        state.userPinnedScope = false;
-      }
-      if (state.callerSessionId) state.lastAutoSessionId = state.callerSessionId;
-      if (!state.userPinnedScope) {
-        const hasMatch = Boolean(state.callerSessionId) && state.jobs.some((j) => j.caller_match);
-        state.scope = hasMatch ? 'session' : 'workspace';
-      }
-
       ctx.renderAll();
 
       for (const id of state.expanded) {

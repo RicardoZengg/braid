@@ -6,7 +6,7 @@ import { sh } from './envelope.mjs';
 import { registerRepoTrajectory, resolveFamilyTrajectories } from './repo-family.mjs';
 import { fileExistsRetry, readTextRetry, replaceFile, withStateLock } from './state-lock.mjs';
 import { atomicJSON } from './stream-worker.mjs';
-import { die, MAX_RETAINED_JOBS } from './cli-args.mjs';
+import { die, DEFAULT_MAX_RETAINED_DAYS, MAX_RETAINED_JOBS } from './cli-args.mjs';
 
 const TERMINAL_STATUSES = new Set(['done', 'canceled', 'error', 'attention']);
 const repoRootCache = new Map();
@@ -153,6 +153,15 @@ function resolveMaxRetainedJobs(root) {
   return MAX_RETAINED_JOBS;
 }
 
+function resolveMaxRetainedDays(root) {
+  try {
+    const n = loadEffectiveConfig({ workspaceRoot: root }).config?.maxRetainedDays;
+    // 0 is a legal "off" value here, so it must not be swallowed by a `|| 5` fallback.
+    if (Number.isInteger(n) && n >= 0) return n;
+  } catch {}
+  return DEFAULT_MAX_RETAINED_DAYS;
+}
+
 export function collectActiveFlowIds(jobs) {
   const activeFlowIds = new Set();
   for (const job of Array.isArray(jobs) ? jobs : []) {
@@ -173,26 +182,97 @@ export function isJobProtectedFromPrune(job, activeFlowIds = new Set()) {
   return false;
 }
 
-function pruneOldJobs(jobs, maxRetained = MAX_RETAINED_JOBS) {
-  if (!Array.isArray(jobs)) return [];
+// A multi-turn thread shares one fate: an archived, running or recent turn pins every sibling
+// turn, so the age sweep never splits a conversation apart.
+const THREAD_LINK_FIELDS = ['continued_from', 'handed_off_from', 'restarted_from', 'parent_job_id'];
+
+function collectThreadRoots(jobs) {
+  const parent = new Map(jobs.map((job) => [job.id, job.id]));
+  const rootOf = (id) => {
+    let cur = id;
+    while (parent.get(cur) !== cur) cur = parent.get(cur);
+    return cur;
+  };
+  const union = (a, b) => {
+    const ra = rootOf(a);
+    const rb = rootOf(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+  const firstOfKey = new Map();
+  for (const job of jobs) {
+    for (const field of THREAD_LINK_FIELDS) {
+      const from = job[field];
+      if (from && parent.has(from)) union(job.id, from);
+    }
+    const keys = [
+      job.thread_id ? `tid:${job.thread_id}` : '',
+      job.conversation_id ? `conv:${job.target}:${job.conversation_id}` : '',
+    ];
+    for (const key of keys) {
+      if (!key) continue;
+      const first = firstOfKey.get(key);
+      if (first) union(job.id, first);
+      else firstOfKey.set(key, job.id);
+    }
+  }
+  return rootOf;
+}
+
+function expiredJobIds(jobs, maxRetainedDays, nowMs, rootOf) {
+  const cutoffMs = nowMs - maxRetainedDays * 86_400_000;
   const activeFlowIds = collectActiveFlowIds(jobs);
+  const pinned = new Set();
+  const newestMs = new Map();
+  for (const job of jobs) {
+    const root = rootOf(job.id);
+    if (isJobProtectedFromPrune(job, activeFlowIds)) pinned.add(root);
+    const ms = terminalCompletedMs(job);
+    const prev = newestMs.get(root);
+    if (prev === undefined || ms > prev) newestMs.set(root, ms);
+  }
+  const expired = new Set();
+  for (const job of jobs) {
+    const root = rootOf(job.id);
+    const newest = newestMs.get(root);
+    // A thread with no readable timestamp has an unknown age: only count-pruning touches it.
+    if (newest > 0 && newest < cutoffMs && !pinned.has(root)) expired.add(job.id);
+  }
+  return expired;
+}
+
+function pruneOldJobs(
+  jobs,
+  maxRetained = MAX_RETAINED_JOBS,
+  maxRetainedDays = DEFAULT_MAX_RETAINED_DAYS,
+  nowMs = Date.now()
+) {
+  if (!Array.isArray(jobs)) return [];
+  let kept = jobs;
+  if (maxRetainedDays > 0 && kept.length > 0) {
+    const expired = expiredJobIds(kept, maxRetainedDays, nowMs, collectThreadRoots(kept));
+    if (expired.size > 0) {
+      for (const job of kept) if (expired.has(job.id)) unlinkJobArtifacts(job);
+      kept = kept.filter((job) => !expired.has(job.id));
+    }
+  }
+  const activeFlowIds = collectActiveFlowIds(kept);
   const terminal = [];
-  for (let i = 0; i < jobs.length; i++) {
-    if (!isJobProtectedFromPrune(jobs[i], activeFlowIds)) {
+  for (let i = 0; i < kept.length; i++) {
+    if (!isJobProtectedFromPrune(kept[i], activeFlowIds)) {
       terminal.push({
-        job: jobs[i],
+        job: kept[i],
         idx: i,
-        completedMs: terminalCompletedMs(jobs[i]),
-        seq: terminalCompletedSeq(jobs[i]),
+        completedMs: terminalCompletedMs(kept[i]),
+        seq: terminalCompletedSeq(kept[i]),
       });
     }
   }
-  if (terminal.length <= maxRetained) return jobs;
+  if (terminal.length <= maxRetained) return kept;
   terminal.sort((a, b) => a.completedMs - b.completedMs || a.seq - b.seq || a.idx - b.idx);
   const evictable = terminal.slice(0, terminal.length - maxRetained).map((e) => e.job);
   const evictedIds = new Set(evictable.map((j) => j.id));
   for (const old of evictable) unlinkJobArtifacts(old);
-  return jobs.filter((j) => !evictedIds.has(j.id));
+  return kept.filter((j) => !evictedIds.has(j.id));
 }
 
 function writeStateFile(file, state) {
@@ -201,10 +281,16 @@ function writeStateFile(file, state) {
   replaceFile(tmp, file);
 }
 
+function dropEvictedSessions(state, before) {
+  const kept = new Set(state.jobs.map((job) => job.id));
+  for (const job of before) if (!kept.has(job.id)) delete state.sessions[job.id];
+}
+
 export function updateState(mutator, root = repoRoot()) {
   const lock = lockDirPath(root);
   const file = stateFilePath(root);
   const maxRetained = resolveMaxRetainedJobs(root);
+  const maxRetainedDays = resolveMaxRetainedDays(root);
   return withStateLock(lock, () => {
     const state = loadStateFile(file);
     state.jobs ||= [];
@@ -213,13 +299,42 @@ export function updateState(mutator, root = repoRoot()) {
       state.workspace_root = path.normalize(path.resolve(root));
     }
     const result = mutator(state);
-    state.jobs = pruneOldJobs(state.jobs, maxRetained);
+    const before = state.jobs;
+    state.jobs = pruneOldJobs(before, maxRetained, maxRetainedDays);
+    dropEvictedSessions(state, before);
     writeStateFile(file, state);
     try {
       registerRepoTrajectory(root);
     } catch {}
     return result;
   });
+}
+
+const PRUNE_THROTTLE_MS = 5 * 60_000;
+const pruneThrottle = new Map();
+
+// Read paths call this so a board opened after a long idle stretch still self-cleans. The unlocked
+// read returns false without writing unless an unprotected job really is past the age cutoff.
+export function maybePruneExpiredJobs(
+  root,
+  { nowMs = Date.now(), minIntervalMs = PRUNE_THROTTLE_MS } = {}
+) {
+  const key = path.normalize(path.resolve(root));
+  const last = pruneThrottle.get(key);
+  if (minIntervalMs > 0 && last !== undefined && nowMs - last < minIntervalMs) return false;
+  pruneThrottle.set(key, nowMs);
+  const days = resolveMaxRetainedDays(root);
+  if (!(days > 0)) return false;
+  let jobs;
+  try {
+    jobs = loadStateFile(stateFilePath(root, { create: false })).jobs;
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(jobs) || jobs.length === 0) return false;
+  if (expiredJobIds(jobs, days, nowMs, collectThreadRoots(jobs)).size === 0) return false;
+  updateState(() => {}, root);
+  return true;
 }
 
 // Mutate one trajectory directory directly, for trajectories whose workspace_root

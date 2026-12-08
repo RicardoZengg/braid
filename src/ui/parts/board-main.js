@@ -14,7 +14,6 @@ function mount(container, adapter) {
     expandedThreadRoots: new Set(),
     scope: 'workspace',
     userPinnedScope: false,
-    lastAutoSessionId: initial.sessionId || null,
     workspace: initial.workspaceLabel || '',
     callerSessionId: initial.sessionId || null,
     jobs: [],
@@ -36,6 +35,7 @@ function mount(container, adapter) {
     detailQueued: new Set(),
     fullLoading: new Set(),
     canceling: new Set(),
+    archivingIds: new Set(),
     deletingIds: new Set(),
     deleteConfirmId: null,
     deleteConfirmTimer: null,
@@ -190,18 +190,18 @@ function mount(container, adapter) {
   const segmented = el('div', 'braid-segmented');
   segmented.setAttribute('role', 'tablist');
 
-  const sessionBtn = el('button', 'braid-seg-btn');
-  sessionBtn.type = 'button';
-  const sessionBtnText = el('span');
-  const sessionCountEl = el('span', 'braid-seg-count braid-mono', '0');
-  sessionBtn.append(sessionBtnText, sessionCountEl);
-
   const workspaceBtn = el('button', 'braid-seg-btn');
   workspaceBtn.type = 'button';
   const workspaceBtnText = el('span');
   const workspaceCountEl = el('span', 'braid-seg-count braid-mono', '0');
   workspaceBtn.append(workspaceBtnText, workspaceCountEl);
-  segmented.append(sessionBtn, workspaceBtn);
+
+  const archivedBtn = el('button', 'braid-seg-btn');
+  archivedBtn.type = 'button';
+  const archivedBtnText = el('span');
+  const archivedCountEl = el('span', 'braid-seg-count braid-mono', '0');
+  archivedBtn.append(archivedBtnText, archivedCountEl);
+  segmented.append(workspaceBtn, archivedBtn);
 
   const refreshBtn = el('button', 'braid-icon-btn braid-mono');
   refreshBtn.type = 'button';
@@ -259,12 +259,12 @@ function mount(container, adapter) {
     agentsGrid,
     fullSettingsBtn,
     sectionTitleText,
-    sessionBtn,
-    sessionBtnText,
-    sessionCountEl,
     workspaceBtn,
     workspaceBtnText,
     workspaceCountEl,
+    archivedBtn,
+    archivedBtnText,
+    archivedCountEl,
     refreshBtn,
     workspaceStrip,
     filterRow,
@@ -317,8 +317,8 @@ function mount(container, adapter) {
     ctx.renderAll();
   });
 
-  sessionBtn.addEventListener('click', () => ctx.applyScopeSelection('session', true));
   workspaceBtn.addEventListener('click', () => ctx.applyScopeSelection('workspace', true));
+  archivedBtn.addEventListener('click', () => ctx.applyScopeSelection('archived', true));
   refreshBtn.addEventListener('click', () => {
     void ctx.handleManualRefresh();
   });
@@ -336,7 +336,6 @@ function mount(container, adapter) {
             update.sessionId !== state.callerSessionId
           ) {
             state.callerSessionId = update.sessionId || null;
-            state.userPinnedScope = false;
           }
           if (ctx.isVisible()) void ctx.refresh();
         })

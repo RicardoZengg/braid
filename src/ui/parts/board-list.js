@@ -21,15 +21,11 @@ function createBoardList(ctx) {
         el('div', 'braid-empty-title', tr.waitingSessionTitle),
         el('div', 'braid-empty-sub', state.notice)
       );
-    } else if (state.scope === 'session' && state.jobs.length > 0) {
+    } else if (state.scope === 'archived') {
       box.append(
-        el('div', 'braid-empty-title', tr.emptySessionTitle),
-        el('div', 'braid-empty-sub', tr.emptySessionSub)
+        el('div', 'braid-empty-title', tr.emptyArchivedTitle),
+        el('div', 'braid-empty-sub', tr.emptyArchivedSub)
       );
-      const btn = el('button', 'braid-action-btn', tr.showWorkspaceBtn(state.jobs.length));
-      btn.type = 'button';
-      btn.addEventListener('click', () => ctx.applyScopeSelection('workspace', true));
-      box.appendChild(btn);
     } else {
       box.append(
         el('div', 'braid-empty-title', tr.emptyWorkspaceTitle),
@@ -58,7 +54,9 @@ function createBoardList(ctx) {
     filterInput.placeholder = tr.boardSearchPlaceholder;
     filterRow.hidden = state.jobs.length < 4 && !state.searchQuery;
     const scopedJobs =
-      state.scope === 'session' ? state.jobs.filter((j) => j.caller_match) : state.jobs;
+      state.scope === 'archived'
+        ? state.jobs.filter((j) => Boolean(j.archived_at))
+        : state.jobs.filter((j) => !j.archived_at);
     const q = state.searchQuery.trim().toLowerCase();
     const searched = q
       ? scopedJobs.filter((j) =>
