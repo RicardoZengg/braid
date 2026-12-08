@@ -75,6 +75,7 @@ function createInspectorController(container, opts) {
     lastRefreshAt: 0,
     missedWhileHidden: false,
     liveOpenKeys: new Set(),
+    liveProcOpen: null,
     renderDeferred: false,
     mainScrollEl: null,
   };
@@ -384,6 +385,7 @@ function createInspectorController(container, opts) {
         st.collapsedDiffFiles.clear();
         st.diffFilterQuery = '';
         st.liveOpenKeys.clear();
+        st.liveProcOpen = null;
         hydrateJobDraft(nextId);
       }
       // Board refreshes re-send the same job every few hundred ms; only rebuild when it changed.

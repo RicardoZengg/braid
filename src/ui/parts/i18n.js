@@ -279,6 +279,16 @@ const I18N = {
     insDiffTruncated: '改动较大，已截断至 64 KiB 预览上限。',
     insTraceEmpty: '暂无记录的工具调用轨迹。',
     liveStreamTitle: '实时流式输出',
+    liveProcDone: (dur) => (dur ? `已完成，用时 ${dur}` : '已完成'),
+    liveProcRunning: (dur) => (dur ? `执行中，已用时 ${dur}` : '执行中'),
+    liveProcSpan: (m, s) => (m > 0 ? `${m} 分 ${s} 秒` : `${s} 秒`),
+    liveProcStats: (thinks, tools) => {
+      const parts = [];
+      if (thinks > 0) parts.push(`执行 ${thinks} 次思考`);
+      if (tools > 0) parts.push(`调用 ${tools} 次工具`);
+      return parts.join('，') || '执行过程';
+    },
+    liveBurstLine: (n) => `查阅 · ${n} 项文件与检索`,
     liveStreamFooter: '实时流式输出中…',
     liveThinkingLabel: '思考',
     liveToolRunning: '执行中',
@@ -665,6 +675,16 @@ const I18N = {
     insDiffTruncated: 'Diff output truncated to 64 KiB preview cap.',
     insTraceEmpty: 'No tool activity recorded for this task.',
     liveStreamTitle: 'Live stream',
+    liveProcDone: (dur) => (dur ? `Done in ${dur}` : 'Done'),
+    liveProcRunning: (dur) => (dur ? `Running · ${dur} elapsed` : 'Running'),
+    liveProcSpan: (m, s) => (m > 0 ? `${m}m ${s}s` : `${s}s`),
+    liveProcStats: (thinks, tools) => {
+      const parts = [];
+      if (thinks > 0) parts.push(`${thinks} thoughts`);
+      if (tools > 0) parts.push(`${tools} tool calls`);
+      return parts.join(', ') || 'Execution log';
+    },
+    liveBurstLine: (n) => `Review · ${n} files & searches`,
     liveStreamFooter: 'Streaming live…',
     liveThinkingLabel: 'Thinking',
     liveToolRunning: 'Running',

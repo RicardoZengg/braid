@@ -23,9 +23,18 @@ function createInspectorStage(ctx) {
     return stage;
   }
 
+  function isRunningJob() {
+    return st.job ? st.job.status === 'running' || st.job.status === 'queued' : false;
+  }
+
   function liveState() {
     return {
       openKeys: st.liveOpenKeys,
+      elapsedMs: st.job ? st.job.elapsed_ms : 0,
+      procOpen: st.liveProcOpen,
+      onProcToggle: (open) => {
+        st.liveProcOpen = open;
+      },
       onToggle: (key, open) => {
         if (open) st.liveOpenKeys.add(key);
         else st.liveOpenKeys.delete(key);
@@ -221,6 +230,13 @@ function createInspectorStage(ctx) {
   function patchLiveTimeline(tr) {
     const body = stage.liveBody;
     if (!body) return;
+    syncLiveStreamHead(
+      stage.reply,
+      st.detail && st.detail.timeline,
+      tr,
+      isRunningJob(),
+      st.job ? st.job.elapsed_ms : 0
+    );
     const state = liveState();
     const entries = buildLiveEntries(timelineItems());
     patchKeyedChildren(body, entries, {

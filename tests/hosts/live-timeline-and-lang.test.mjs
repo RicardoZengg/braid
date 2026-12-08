@@ -27,9 +27,11 @@ function loadTimelineParts() {
   });
   const read = (name) => fs.readFileSync(path.join(PARTS_DIR, name), 'utf8');
   vm.runInContext(
-    `${read('i18n.js')}\n${read('dom-patch.js')}\n${read('inspector-timeline.js')}\n` +
+    `${read('i18n.js')}\n${read('dom-patch.js')}\n${read('timeline-format.js')}\n` +
+      `${read('inspector-timeline.js')}\n` +
       ';globalThis.__TL = { I18N, buildLiveEntries, renderLiveStream, renderLiveTimelineEntry, ' +
-      'renderLiveToolRow, adoptLiveEntryContent, patchKeyedChildren };',
+      'renderLiveToolRow, adoptLiveEntryContent, patchKeyedChildren, syncLiveStreamHead, ' +
+      'resolveTimelineStats };',
     context
   );
   const api = context.__TL;
@@ -189,7 +191,7 @@ test('finished read/search steps fold into a burst while running tools stay visi
   const burstKey = 'burst:tool:r1';
   assert.equal(burst.dataset.liveKey, burstKey);
   assert.equal(burst.querySelectorAll('.braid-live-tool').length, 2);
-  assert.match(collectText(burst.children[0]), /Reviewed 2 reads & searches/);
+  assert.match(collectText(burst.children[0]), /Review · 2 files & searches/);
 
   // Expanding the burst is remembered, then a delta appending one more read patches it in place.
   burst.open = true;
@@ -208,6 +210,78 @@ test('finished read/search steps fold into a burst while running tools stay visi
   assert.equal(burst.querySelectorAll('.braid-live-tool').length, 3);
   assert.match(collectText(burst.querySelectorAll('.braid-live-tool').at(2)), /a\.mjs/);
   assert.ok(body.children[0].classList.contains('is-running'));
+});
+
+test('the process fold keeps two quiet header lines and remembers a manual toggle', () => {
+  const parts = loadTimelineParts();
+  const timeline = {
+    items: [toolItem('t1', 'pwsh', 'done', '{"command":"npm run lint"}')],
+    total_thinking: 8,
+    total_tool_calls: 10,
+  };
+  const running = parts.renderLiveStream(timeline, parts.en, true, {
+    openKeys: new Set(),
+    elapsedMs: 91_000,
+  });
+  assert.equal(running.tagName, 'details');
+  assert.equal(running.open, true, 'a running process list reads open');
+  const head = running.querySelector('.braid-live-head');
+  assert.equal(head.children.length, 2, 'status line plus statistics line');
+  assert.match(collectText(head.children[0]), /Running · 1m 31s elapsed/);
+  assert.match(collectText(head.children[1]), /8 thoughts, 10 tool calls/);
+  assert.equal(running.querySelectorAll('.braid-live-chev').length, 2);
+
+  const settled = parts.renderLiveStream(timeline, parts.en, false, {
+    openKeys: new Set(),
+    elapsedMs: 91_000,
+  });
+  assert.equal(settled.open, false, 'a settled process list reads collapsed');
+  assert.match(collectText(settled.children[0]), /^Done in 1m 31s/);
+
+  // The head clock ticks in place; the mounted row list is left alone.
+  parts.syncLiveStreamHead(running, timeline, parts.en, true, 121_000);
+  assert.match(collectText(running.querySelector('.braid-live-head-status')), /2m 1s/);
+
+  // A manual toggle outranks both defaults and survives the next incremental render.
+  const state = { openKeys: new Set(), elapsedMs: 91_000 };
+  state.onProcToggle = (open) => {
+    state.procOpen = open;
+  };
+  const stream = parts.renderLiveStream(timeline, parts.en, true, state);
+  assert.equal(stream.open, true);
+  stream.open = false;
+  stream.emit('toggle');
+  assert.equal(state.procOpen, false);
+  assert.equal(
+    parts.renderLiveStream(timeline, parts.en, true, state).open,
+    false,
+    'the remembered collapse wins over the running default'
+  );
+});
+
+test('thinking and tool rows stay single-line summaries with the raw detail folded away', () => {
+  const parts = loadTimelineParts();
+  const item = { kind: 'thinking', text: 'Plan the refactor\n- rename helpers\n- rerun lint' };
+  const row = parts.renderLiveTimelineEntry({ key: 't0', idx: 0, item }, parts.en, {
+    openKeys: new Set(),
+  });
+  assert.equal(row.tagName, 'details');
+  assert.ok(!row.open, 'a thought reads as one gray line until clicked');
+  assert.match(collectText(row.children[0]), /Plan the refactor/);
+  assert.doesNotMatch(collectText(row.children[0]), /rename helpers/, 'only the first line peeks');
+  assert.match(collectText(row.children[1]), /rename helpers/, 'the full thought stays folded');
+
+  const read = parts.renderLiveToolRow(
+    toolItem(
+      'r9',
+      'read_file',
+      'done',
+      '{"file_path":"src/ui/parts/board-cache.mjs","offset":1,"limit":40}'
+    ),
+    parts.en
+  );
+  assert.match(collectText(read.children[0]), /Read·board-cache\.mjs \(L1–40\)/);
+  assert.equal(read.children.length, 2, 'raw input stays in the folded body');
 });
 
 test('ui.responseLanguage defaults, validation and envelope resolution', () => {

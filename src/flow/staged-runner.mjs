@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
 import { loadEffectiveConfig } from '../config.mjs';
 import { stripDeliverableFooter } from '../envelope.mjs';
@@ -39,6 +40,19 @@ import { recordTraceStep } from './trace.mjs';
 // fs.watch on the trajectory dir drives the loop; this is only the missed-event ceiling,
 // kept at the latency the old idle poll had.
 const STAGE_FALLBACK_MS = 250;
+
+// watchWait only wakes on a truthy check(): a bare fs event would spin on FSEvents replay.
+// Any child transition rewrites state.json, so its mtime/size is the cheap change signal.
+function stateFileSignature(job) {
+  const [dir] = jobWatchPaths(job);
+  if (!dir) return null;
+  try {
+    const stat = fs.statSync(path.join(dir, 'state.json'));
+    return `${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return null;
+  }
+}
 
 function collectStageOutputs(def, wf, root) {
   const outputs = {};
@@ -333,11 +347,12 @@ export async function runStagedWorkflow({
       }
     }
 
+    const waitedFrom = stateFileSignature(job);
     await watchWait({
       paths: jobWatchPaths(job),
       signal,
       fallbackMs: STAGE_FALLBACK_MS,
-      check: () => false,
+      check: () => stateFileSignature(job) !== waitedFrom,
     });
   }
 }

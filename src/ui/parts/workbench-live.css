@@ -86,71 +86,112 @@
   flex: none;
 }
 
-/* Live events.jsonl stream (thinking + text + tool steps) */
+/* Live events.jsonl stream: quiet Claude-style head, hairline rows, no cards. */
 .braid-live-stream {
   display: flex;
   flex-direction: column;
-  gap: 10px;
   min-width: 0;
-  border-radius: 12px;
-  border: 1px solid var(--braid-border);
-  background: var(--braid-surface);
-  padding: 12px 14px;
 }
 
-.braid-live-stream-title {
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
-  color: var(--braid-muted);
-}
-
-.braid-live-stream-body {
+.braid-live-head {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-}
-
-.braid-live-thinking {
-  border-radius: 8px;
-  border: 1px solid var(--braid-divider);
-  background: var(--braid-surface-subtle);
-  padding: 5px 9px;
-}
-
-.braid-live-thinking-summary {
+  gap: 3px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--braid-divider);
   cursor: pointer;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--braid-muted);
   list-style: none;
 }
 
-.braid-live-thinking-summary::-webkit-details-marker,
+.braid-live-head::-webkit-details-marker {
+  display: none;
+}
+
+.braid-live-head-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--braid-ink);
+}
+
+.braid-live-head-stats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--braid-muted);
+}
+
+.braid-live-chev {
+  flex: none;
+  font-size: 10px;
+  color: var(--braid-muted);
+  transition: transform 0.16s ease;
+}
+
+.braid-live-stream[open] .braid-live-chev {
+  transform: rotate(180deg);
+}
+
+/* Scrollable, borderless process list with a soft top fade. */
+.braid-live-stream-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 2px 0;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, black 14px);
+  mask-image: linear-gradient(to bottom, transparent, black 14px);
+}
+
+.braid-live-thinking,
+.braid-live-tool,
+.braid-live-burst {
+  min-width: 0;
+  border-bottom: 1px solid var(--braid-divider);
+  font-size: 11.5px;
+}
+
+.braid-live-tool-row,
+.braid-live-thinking-summary,
+.braid-live-burst-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 2px;
+  cursor: pointer;
+  list-style: none;
+}
+
 .braid-live-tool-row::-webkit-details-marker,
+.braid-live-thinking-summary::-webkit-details-marker,
 .braid-live-burst-summary::-webkit-details-marker {
   display: none;
 }
 
-.braid-live-thinking > summary::before,
-.braid-live-tool > summary::before,
-.braid-live-burst > summary::before {
-  content: '▸';
-  margin-right: 6px;
-  font-size: 9px;
-  color: var(--braid-muted);
+.braid-live-tool-row:hover,
+.braid-live-thinking-summary:hover,
+.braid-live-burst-summary:hover {
+  background: var(--braid-surface-hover);
 }
 
-.braid-live-thinking[open] > summary::before,
-.braid-live-tool[open] > summary::before,
-.braid-live-burst[open] > summary::before {
-  content: '▾';
+/* Quiet right chevron instead of a boxed card. */
+.braid-live-tool-row::after,
+.braid-live-thinking-summary::after,
+.braid-live-burst-summary::after {
+  content: '›';
+  margin-left: auto;
+  flex: none;
+  color: var(--braid-muted);
+  font-size: 11px;
 }
 
 .braid-live-thinking-text {
-  margin-top: 6px;
+  margin: 0 0 8px;
   font-size: 12px;
   line-height: 1.55;
   color: var(--braid-secondary);
@@ -158,139 +199,29 @@
   word-break: break-word;
 }
 
-.braid-live-text {
-  font-size: 12.5px;
-}
-
-/* Quiet, AGY-like tool step: one neutral line, raw input/output only on demand. */
-.braid-live-tool {
-  min-width: 0;
-  border-radius: 8px;
-  border: 1px solid var(--braid-divider);
-  background: var(--braid-surface-subtle);
-  font-size: 11.5px;
-}
-
-.braid-live-tool-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  padding: 5px 9px;
-  cursor: pointer;
-  list-style: none;
-}
-
-.braid-live-tool-mark {
+.braid-live-thinking-label {
   flex: none;
+  font-weight: 500;
   color: var(--braid-muted);
 }
 
-.braid-live-tool.is-done .braid-live-tool-mark {
-  color: var(--braid-green-ink);
-}
-
-.braid-live-tool.is-error .braid-live-tool-mark {
-  color: var(--braid-red-ink);
-}
-
-.braid-live-tool.is-running .braid-live-tool-mark {
-  color: var(--braid-amber-ink);
-  animation: braid-model-pulse 1.4s ease-in-out infinite;
-}
-
-.braid-live-tool-verb {
-  flex: none;
-  font-weight: 500;
-  color: var(--braid-secondary);
-  white-space: nowrap;
-}
-
-.braid-live-chip {
+.braid-live-thinking-peek {
   min-width: 0;
-  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 1px 7px;
-  border-radius: 6px;
-  border: 1px solid var(--braid-divider);
-  background: var(--braid-surface);
-  color: var(--braid-secondary);
-  font-size: 11px;
+  color: var(--braid-muted);
 }
 
-.braid-live-tool-raw {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  padding: 0 9px 8px;
-}
-
-.braid-live-tool-pre {
-  margin: 0;
-  max-height: 220px;
-  overflow: auto;
-  padding: 7px 9px;
-  border-radius: 6px;
-  border: 1px solid var(--braid-divider);
-  background: var(--braid-surface);
-  color: var(--braid-secondary);
-  font-size: 11px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.braid-live-tool-pre.is-output {
-  color: var(--braid-ink);
-}
-
-/* Consecutive finished read/search steps fold into one quiet line. */
-.braid-live-burst {
-  min-width: 0;
-  border-radius: 8px;
-  border: 1px solid var(--braid-divider);
-  background: var(--braid-surface-subtle);
-}
-
-.braid-live-burst-summary {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 9px;
-  cursor: pointer;
-  list-style: none;
-  font-size: 11.5px;
-  color: var(--braid-secondary);
-}
-
-.braid-live-burst-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  padding: 0 8px 8px 22px;
-}
-
-.braid-live-burst-list .braid-live-tool {
-  background: var(--braid-surface);
-}
-
-.braid-live-error {
-  padding: 6px 9px;
-  border-radius: 8px;
-  background: var(--braid-red-tint);
-  color: var(--braid-red-ink);
-  font-size: 12px;
-  word-break: break-word;
+.braid-live-text {
+  font-size: 12.5px;
 }
 
 .braid-live-stream-foot {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  padding-top: 7px;
   font-size: 11.5px;
   color: var(--braid-muted);
 }

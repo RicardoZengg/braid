@@ -51,8 +51,8 @@ function closeAll(watchers) {
 }
 
 /**
- * Resolve when `check()` is truthy, an fs event lands under `paths`, `signal` aborts, the
- * fallback heartbeat fires, or `deadline`/`timeoutMs` expires. Returns `check()`'s verdict.
+ * Resolve when `check()` is truthy, `signal` aborts, the fallback heartbeat fires, or
+ * `deadline`/`timeoutMs` expires. Returns `check()`'s verdict.
  *
  * The order matters: snapshot first (a satisfied condition pays no watcher cost), subscribe,
  * then snapshot again so a write landing between the two is never missed.
@@ -70,12 +70,27 @@ export async function watchWait({
   if (Date.now() >= limit) return false;
 
   let settle;
-  const finished = new Promise((resolve) => {
+  let fail;
+  const finished = new Promise((resolve, reject) => {
     settle = resolve;
+    fail = reject;
   });
   let debounce = null;
+  // An fs event alone must never end the wait: macOS FSEvents replays the creation history of a
+  // freshly watched dir, and unrelated writes land here too. Only a truthy check() may wake us.
   const notify = () => {
-    debounce ??= setTimeout(settle, EVENT_DEBOUNCE_MS);
+    if (debounce) return;
+    debounce = setTimeout(() => {
+      debounce = null;
+      let verdict;
+      try {
+        verdict = check();
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      if (verdict) settle();
+    }, EVENT_DEBOUNCE_MS);
   };
   const onAbort = () => settle();
   signal?.addEventListener('abort', onAbort, { once: true });

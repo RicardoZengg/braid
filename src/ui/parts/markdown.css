@@ -229,8 +229,8 @@
 
 .braid-md-table th,
 .braid-md-table td {
-  padding: 9px 13px;
-  border-bottom: 1px solid var(--braid-border);
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--braid-divider);
   vertical-align: top;
   text-align: left;
   min-width: 78px;
@@ -242,7 +242,7 @@
 
 .braid-md-table th {
   font-weight: 600;
-  background: var(--braid-table-head);
+  background: var(--braid-surface-subtle);
   color: var(--braid-ink);
   white-space: nowrap;
 }

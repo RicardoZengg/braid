@@ -54,6 +54,7 @@ const JS_PARTS = [
   'board-poll.js',
   'diff-review.js',
   'inspector-shared.js',
+  'timeline-format.js',
   'inspector-timeline.js',
   'inspector-actions.js',
   'inspector-conversation.js',

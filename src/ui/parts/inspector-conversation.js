@@ -174,6 +174,26 @@ function createInspectorConversation(ctx) {
     );
   }
 
+  function liveStreamState() {
+    return {
+      openKeys: st.liveOpenKeys,
+      elapsedMs: st.job.elapsed_ms,
+      procOpen: st.liveProcOpen,
+      onProcToggle: (open) => {
+        st.liveProcOpen = open;
+      },
+      onToggle: (key, open) => {
+        if (open) st.liveOpenKeys.add(key);
+        else st.liveOpenKeys.delete(key);
+      },
+    };
+  }
+
+  function timelineItems() {
+    const tl = st.detail && st.detail.timeline;
+    return tl && Array.isArray(tl.items) ? tl.items : [];
+  }
+
   function renderAssistantReply(tr, { absorbedFailure = false } = {}) {
     const replyText = (st.detail && st.detail.result_text) || '';
     const box = el('div', 'braid-msg-assistant');
@@ -186,19 +206,15 @@ function createInspectorConversation(ctx) {
     if (!replyText) {
       // A running job with recorded events must never sit on "waiting for output…".
       if (hasLiveStream()) {
-        box.appendChild(
-          renderLiveStream(st.detail.timeline, tr, isRunning, {
-            openKeys: st.liveOpenKeys,
-            onToggle: (key, open) => {
-              if (open) st.liveOpenKeys.add(key);
-              else st.liveOpenKeys.delete(key);
-            },
-          })
-        );
+        box.appendChild(renderLiveStream(st.detail.timeline, tr, isRunning, liveStreamState()));
         return box;
       }
       box.appendChild(el('div', 'braid-ins-muted', tr.noReplyYet));
       return box;
+    }
+    // A settled delegation keeps its process fold — collapsed — above the final answer.
+    if (timelineItems().length > 0) {
+      box.appendChild(renderLiveStream(st.detail.timeline, tr, isRunning, liveStreamState()));
     }
     const failure = !st.rawReply ? parseJobFailureReply(replyText) : null;
     if (st.rawReply) {

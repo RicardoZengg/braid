@@ -428,10 +428,11 @@ test('slimmed bundles stay drift-free, mount cleanly and keep the size ratchet',
   // v1.2 asked for <= 461952 B (30% below the 659932 B pre-v1.2 artifact). Comment/whitespace
   // slimming alone bottoms out well above that: the board JS token payload plus the pretty
   // printed bridge and CSS are irreducible without mangling identifiers or dropping features.
-  // The semantic live timeline (tool summaries + read bursts) adds ~7 KB; keep the ratchet just
-  // above the current artifact so unexplained growth still fails.
+  // The semantic live timeline (tool summaries + read bursts) adds ~7 KB; the Claude-style folded
+  // process head adds ~3 KB more. Keep the ratchet just above the current artifact so unexplained
+  // growth still fails.
   const BASELINE = 659932;
-  const RATCHET = 520000;
+  const RATCHET = 521000;
   assert.ok(size <= RATCHET, `dsh/client.js grew past its ratchet: ${size} > ${RATCHET}`);
   assert.ok(
     size <= Math.floor(BASELINE * 0.8),

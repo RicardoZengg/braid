@@ -19,10 +19,11 @@ function readJsonField(file, field) {
 
 test('wakes on an fs event well before the fallback heartbeat', async () => {
   const dir = makeTempDir();
+  let timer = null;
   try {
     const stateFile = path.join(dir, 'state.json');
     fs.writeFileSync(stateFile, '{"phase":"running"}');
-    setTimeout(() => fs.writeFileSync(stateFile, '{"phase":"done"}'), 60);
+    timer = setTimeout(() => fs.writeFileSync(stateFile, '{"phase":"done"}'), 60);
 
     const started = Date.now();
     const settled = await watchWait({
@@ -36,6 +37,7 @@ test('wakes on an fs event well before the fallback heartbeat', async () => {
     assert.equal(settled, true);
     assert.ok(elapsed < 1000, `expected an fs.watch wake, took ${elapsed}ms`);
   } finally {
+    clearTimeout(timer);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -103,8 +105,9 @@ test('a missing watch directory falls back to the heartbeat without throwing', a
 test('honors AbortSignal without waiting for the fallback heartbeat', async () => {
   const dir = makeTempDir();
   const controller = new AbortController();
+  let timer = null;
   try {
-    const timer = setTimeout(() => controller.abort(), 50);
+    timer = setTimeout(() => controller.abort(), 50);
     const started = Date.now();
     const settled = await watchWait({
       paths: [dir],
@@ -113,11 +116,11 @@ test('honors AbortSignal without waiting for the fallback heartbeat', async () =
       fallbackMs: 5000,
       deadline: Date.now() + 5000,
     });
-    clearTimeout(timer);
 
     assert.equal(settled, false);
     assert.ok(Date.now() - started < 1000, 'abort must wake the wait immediately');
   } finally {
+    clearTimeout(timer);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -144,10 +147,43 @@ test('an already-aborted signal degrades to the heartbeat instead of spinning', 
   }
 });
 
+test('ignores unrelated fs events instead of resolving on them', async () => {
+  const dir = makeTempDir();
+  let noiseTimer = null;
+  let doneTimer = null;
+  try {
+    const stateFile = path.join(dir, 'state.json');
+    fs.writeFileSync(stateFile, '{"phase":"running"}');
+    // macOS FSEvents replays dir-creation history; any unrelated write looks the same here.
+    noiseTimer = setTimeout(() => fs.writeFileSync(path.join(dir, 'unrelated.tmp'), 'noise'), 40);
+    doneTimer = setTimeout(() => fs.writeFileSync(stateFile, '{"phase":"done"}'), 300);
+
+    const started = Date.now();
+    const settled = await watchWait({
+      paths: [dir],
+      check: () => readJsonField(stateFile, 'phase') === 'done',
+      fallbackMs: 5000,
+      deadline: Date.now() + 5000,
+    });
+    const elapsed = Date.now() - started;
+
+    assert.equal(settled, true);
+    assert.ok(elapsed >= 250, `an unrelated fs event woke the wait early after ${elapsed}ms`);
+    assert.ok(elapsed < 1500, `expected the real change to wake it, took ${elapsed}ms`);
+  } finally {
+    clearTimeout(noiseTimer);
+    clearTimeout(doneTimer);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('honors the timeout deadline when the condition never becomes true', async () => {
   const dir = makeTempDir();
+  let noiseTimer = null;
   try {
     const started = Date.now();
+    // Unrelated writes must not cut the deadline short either.
+    noiseTimer = setTimeout(() => fs.writeFileSync(path.join(dir, 'unrelated.tmp'), 'noise'), 40);
     const settled = await watchWait({
       paths: [dir],
       check: () => false,
@@ -160,12 +196,14 @@ test('honors the timeout deadline when the condition never becomes true', async 
     assert.ok(elapsed >= 100, `expected to wait for the deadline, took ${elapsed}ms`);
     assert.ok(elapsed < 2000, `deadline must not be ignored, took ${elapsed}ms`);
   } finally {
+    clearTimeout(noiseTimer);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test('jobWatchPaths points at the trajectory dir holding state.json', async () => {
   const traj = makeTempDir();
+  let timer = null;
   try {
     const jobsDir = path.join(traj, 'jobs');
     fs.mkdirSync(jobsDir);
@@ -175,7 +213,7 @@ test('jobWatchPaths points at the trajectory dir holding state.json', async () =
 
     const stateFile = path.join(traj, 'state.json');
     fs.writeFileSync(stateFile, '{"phase":"starting"}');
-    setTimeout(() => fs.writeFileSync(stateFile, '{"phase":"done"}'), 60);
+    timer = setTimeout(() => fs.writeFileSync(stateFile, '{"phase":"done"}'), 60);
 
     const started = Date.now();
     const settled = await watchWait({
@@ -188,6 +226,7 @@ test('jobWatchPaths points at the trajectory dir holding state.json', async () =
     assert.equal(settled, true);
     assert.ok(Date.now() - started < 1000, 'a state.json rewrite must wake the wait');
   } finally {
+    clearTimeout(timer);
     fs.rmSync(traj, { recursive: true, force: true });
   }
 });
@@ -196,15 +235,19 @@ test('releases every FSWatcher before resolving so the directory is deletable', 
   const dir = makeTempDir();
   const stateFile = path.join(dir, 'state.json');
   fs.writeFileSync(stateFile, 'running');
-  setTimeout(() => fs.writeFileSync(stateFile, 'done'), 40);
+  const timer = setTimeout(() => fs.writeFileSync(stateFile, 'done'), 40);
 
-  const settled = await watchWait({
-    paths: [dir],
-    check: () => fs.readFileSync(stateFile, 'utf8') === 'done',
-    fallbackMs: 5000,
-    deadline: Date.now() + 5000,
-  });
-  assert.equal(settled, true);
+  try {
+    const settled = await watchWait({
+      paths: [dir],
+      check: () => fs.readFileSync(stateFile, 'utf8') === 'done',
+      fallbackMs: 5000,
+      deadline: Date.now() + 5000,
+    });
+    assert.equal(settled, true);
+  } finally {
+    clearTimeout(timer);
+  }
 
   // No retries: a still-open FSWatcher keeps the handle and fails this with EBUSY on Windows.
   assert.doesNotThrow(() => fs.rmSync(dir, { recursive: true, force: true }));
