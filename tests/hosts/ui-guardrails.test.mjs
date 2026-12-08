@@ -120,6 +120,22 @@ test('colorGuard: chrome styles and scripts use theme tokens, not raw colours', 
   assert.deepEqual(offenders, [], 'use var(--braid-*) tokens from tokens.css instead');
 });
 
+test('claudeTokens: warm parchment canvas and the editorial serif stack', () => {
+  const tokens = readPart('tokens.css');
+  assert.match(tokens, /--braid-bg:\s*#faf9f5;/u, 'the default canvas is warm parchment');
+  assert.match(tokens, /--braid-ink:\s*#141413;/u, 'the default ink is Anthropic carbon');
+  assert.match(tokens, /--braid-font-prose:[^;]*'Georgia'[^;]*'Noto Serif SC'/u);
+  assert.match(tokens, /--braid-font-code:[^;]*'Cascadia Code'/u);
+  assert.match(tokens, /--braid-code-inline-bg:/u, 'inline code has a semantic token');
+});
+
+test('markdownInlineCode: inline code stays borderless and token-driven', () => {
+  const block = readPart('markdown.css').match(/\.braid-md-code-inline\s*\{([^}]*)\}/u);
+  assert.ok(block, '.braid-md-code-inline must be declared');
+  assert.doesNotMatch(block[1], /border\s*:/u, 'no hairline border around inline code');
+  assert.match(block[1], /var\(--braid-code-inline-bg/u);
+});
+
 test('i18nParity: en and zh stay in lockstep', () => {
   const I18N = loadI18N();
   const enKeys = Object.keys(I18N.en);
@@ -238,5 +254,63 @@ test('lazyInit: first paint builds no Settings/ModelPicker DOM and fetches nothi
     assert.equal(container.querySelectorAll('.braid-set-tab').length, 3);
     assert.equal(directCalls.settings > 0, true);
     inst.destroy();
+  });
+});
+
+// The folded process head already reports duration, thoughts, tools and files, so the old
+// execution-summary bar must not stack a second near-identical line above it.
+function summaryAdapter(job, timeline) {
+  return {
+    host: 'agy',
+    getInitialState: () => ({ workspaceLabel: '/ws', sessionId: 's1' }),
+    fetchBoard: async () => ({ workspace: '/ws', jobs: [job] }),
+    fetchDetail: async () => ({
+      ok: true,
+      job_id: job.id,
+      job,
+      prompt: job.prompt_preview,
+      result_text: 'Answer.',
+      timeline,
+      progress: { activities: [], touched_files: [] },
+    }),
+    getSettings: async () => ({ ok: true, config: { ui: {} }, enabled_agents: {} }),
+    listModels: async () => ({ ok: true, targets: {}, defaults: {} }),
+  };
+}
+
+test('execSummary: yields to the process fold only when timeline data exists', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const job = {
+      id: 'summary-1',
+      target: 'agy',
+      status: 'done',
+      model: 'm',
+      prompt_preview: 'Audit the release',
+      started_at: '2026-12-06T00:00:00Z',
+    };
+    const withTimeline = BraidBoard.mountWorkbench(
+      container,
+      summaryAdapter(job, {
+        items: [{ kind: 'tool', id: 't1', tool: 'read_file', status: 'done' }],
+        byte_offset: 10,
+      })
+    );
+    await flushMicrotasks();
+    container.querySelector('.braid-wb-card').click();
+    await flushMicrotasks();
+    const hiddenSummary = container.querySelector('.braid-exec-summary');
+    assert.ok(hiddenSummary, 'the summary node stays mounted for keyed patching');
+    assert.equal(hiddenSummary.hidden, true, 'timeline data hides the duplicate bar');
+    assert.ok(container.querySelector('.braid-live-stream'), 'the process fold takes its place');
+    withTimeline.destroy();
+
+    const plain = BraidBoard.mountWorkbench(container, summaryAdapter(job, { items: [] }));
+    await flushMicrotasks();
+    container.querySelector('.braid-wb-card').click();
+    await flushMicrotasks();
+    const visibleSummary = container.querySelector('.braid-exec-summary');
+    assert.ok(visibleSummary, 'without a timeline the summary bar is the only process signal');
+    assert.equal(visibleSummary.hidden, false);
+    plain.destroy();
   });
 });

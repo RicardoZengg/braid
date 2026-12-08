@@ -10,36 +10,46 @@
   line-height: 1.68;
   color: var(--braid-ink);
   word-break: break-word;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-feature-settings:
+    'kern' 1,
+    'liga' 1;
 }
 
 .braid-ins-md .braid-md {
-  font-size: 15.5px;
-  line-height: 1.74;
+  font-size: 15px;
+  line-height: 1.78;
+  letter-spacing: 0.005em;
   gap: 13px;
 }
 
 .braid-md-h {
   font-family: var(--braid-font-prose);
-  font-weight: 700;
+  font-weight: 600;
   color: var(--braid-ink);
-  letter-spacing: -0.012em;
+  letter-spacing: -0.015em;
   line-height: 1.38;
-  margin: 8px 0 0;
+  margin: 18px 0 4px;
+}
+
+.braid-md-h:first-child {
+  margin-top: 0;
 }
 
 .braid-md-h[data-level='1'] {
-  font-size: 1.25em;
+  font-size: 1.32em;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--braid-divider);
 }
 
 .braid-md-h[data-level='2'] {
-  font-size: 1.14em;
+  font-size: 1.15em;
 }
 
 .braid-md-h[data-level='3'],
 .braid-md-h[data-level='4'] {
-  font-size: 1.03em;
+  font-size: 1.04em;
 }
 
 .braid-md-p {
@@ -52,7 +62,11 @@
   padding-left: 22px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
+}
+
+.braid-md-list > li::marker {
+  color: var(--braid-muted);
 }
 
 .braid-md-list.is-ordered {
@@ -94,10 +108,10 @@
 
 .braid-md-quote {
   margin: 4px 0;
-  padding: 10px 14px;
-  border-left: 3px solid var(--braid-border-strong);
-  border-radius: 0 10px 10px 0;
-  background: var(--braid-surface-subtle);
+  padding: 6px 14px;
+  border-left: 2.5px solid var(--braid-border-strong);
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--braid-surface-subtle) 65%, transparent);
   color: var(--braid-secondary);
   display: flex;
   flex-direction: column;
@@ -112,12 +126,12 @@
 
 .braid-md-code-inline {
   font-family: var(--braid-font-code);
-  font-size: 0.86em;
-  padding: 1.5px 5.5px;
+  background: var(--braid-code-inline-bg, color-mix(in srgb, var(--braid-ink) 5.5%, transparent));
+  color: var(--braid-code-inline-ink, var(--braid-ink));
+  padding: 0.12em 0.42em;
   border-radius: 5px;
-  background: var(--braid-surface-subtle);
-  border: 1px solid var(--braid-border);
-  color: var(--braid-ink);
+  font-size: 0.85em;
+  font-weight: 450;
 }
 
 .braid-md-link {
@@ -135,7 +149,6 @@
 
 .braid-md-link .braid-md-code-inline {
   color: inherit;
-  border-color: var(--braid-link-underline);
 }
 
 .braid-md-del {
@@ -147,7 +160,7 @@
 .braid-md-codeblock {
   min-width: 0;
   max-width: 100%;
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid var(--braid-border);
   background: var(--braid-code-bg);
   overflow: hidden;
@@ -159,7 +172,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 12px;
+  padding: 7px 14px;
   border-bottom: 1px solid var(--braid-divider);
   background: transparent;
   font-family: var(--braid-font-ui);
@@ -198,10 +211,10 @@
 
 .braid-md-pre {
   margin: 0;
-  padding: 12px 14px;
+  padding: 13px 16px;
   font-family: var(--braid-font-code);
   font-size: 12.5px;
-  line-height: 1.58;
+  line-height: 1.6;
   overflow-x: auto;
   white-space: pre;
   tab-size: 2;
@@ -242,7 +255,8 @@
 
 .braid-md-table th {
   font-weight: 600;
-  background: var(--braid-surface-subtle);
+  font-size: 12.5px;
+  background: var(--braid-table-head);
   color: var(--braid-ink);
   white-space: nowrap;
 }

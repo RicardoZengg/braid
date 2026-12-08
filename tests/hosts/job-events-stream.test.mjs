@@ -535,12 +535,12 @@ test('workbench inspector renders the live stream for a running job with a timel
     // Real tool-call total (219), not the 5-activity progress.json cap.
     assert.match(text, /219 次工具调用|219 tool calls/);
 
-    // Pulsing live footer while running.
-    assert.ok(container.querySelector('.braid-live-stream-foot'));
-    assert.match(
-      collectText(container.querySelector('.braid-live-stream-foot')),
-      /实时流式输出中…|Streaming live…/
-    );
+    // The single Claude-style fold head carries the live status and its pulsing dot.
+    const head = container.querySelector('.braid-live-head');
+    assert.ok(head, 'expected the folded process head');
+    assert.ok(head.querySelector('.braid-live-head-dot'), 'running jobs show a pulsing status dot');
+    assert.match(collectText(head), /执行中|Running/);
+    assert.equal(container.querySelector('.braid-live-stream-foot'), null, 'no duplicate footer');
 
     wbInst.destroy();
   });

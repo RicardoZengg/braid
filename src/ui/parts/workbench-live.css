@@ -86,7 +86,7 @@
   flex: none;
 }
 
-/* Live events.jsonl stream: quiet Claude-style head, hairline rows, no cards. */
+/* Live events.jsonl stream: one calm Claude-style fold head plus a vertical thinking rail. */
 .braid-live-stream {
   display: flex;
   flex-direction: column;
@@ -94,64 +94,81 @@
 }
 
 .braid-live-head {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding-bottom: 7px;
-  border-bottom: 1px solid var(--braid-divider);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  align-self: flex-start;
+  padding: 6px 10px;
+  margin: 0 -10px;
+  border-radius: 10px;
   cursor: pointer;
   list-style: none;
+}
+
+.braid-live-head:hover {
+  background: var(--braid-surface-hover);
 }
 
 .braid-live-head::-webkit-details-marker {
   display: none;
 }
 
+.braid-live-head-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--braid-border-strong);
+}
+
+.braid-live-stream.is-running .braid-live-head-dot {
+  background: var(--braid-accent);
+  animation: braid-model-pulse 1.4s ease-in-out infinite;
+}
+
 .braid-live-head-status {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
-  color: var(--braid-ink);
+  color: var(--braid-secondary);
 }
 
 .braid-live-head-stats {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--braid-muted);
+  min-width: 0;
+}
+
+.braid-live-head-stats::before {
+  content: '·';
+  margin-right: 6px;
 }
 
 .braid-live-chev {
   flex: none;
-  font-size: 10px;
+  font-size: 13px;
+  line-height: 1;
   color: var(--braid-muted);
-  transition: transform 0.16s ease;
+  transition: transform 0.18s ease;
 }
 
 .braid-live-stream[open] .braid-live-chev {
-  transform: rotate(180deg);
+  transform: rotate(90deg);
 }
 
-/* Scrollable, borderless process list with a soft top fade. */
+/* Expanded extended-thinking / tool-use rail, echoing claude.ai. */
 .braid-live-stream-body {
-  display: flex;
-  flex-direction: column;
   min-width: 0;
-  max-height: 260px;
+  margin: 4px 0 6px 6px;
+  padding: 2px 0 2px 14px;
+  border-left: 1.5px solid var(--braid-border);
+  max-height: 300px;
   overflow-y: auto;
-  padding: 2px 0;
-  -webkit-mask-image: linear-gradient(to bottom, transparent, black 14px);
-  mask-image: linear-gradient(to bottom, transparent, black 14px);
 }
 
 .braid-live-thinking,
 .braid-live-tool,
 .braid-live-burst {
   min-width: 0;
-  border-bottom: 1px solid var(--braid-divider);
   font-size: 11.5px;
 }
 
@@ -162,7 +179,8 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding: 6px 2px;
+  padding: 5px 6px;
+  border-radius: 6px;
   cursor: pointer;
   list-style: none;
 }
@@ -191,9 +209,9 @@
 }
 
 .braid-live-thinking-text {
-  margin: 0 0 8px;
-  font-size: 12px;
-  line-height: 1.55;
+  margin: 0 4px 8px;
+  font-size: 12.5px;
+  line-height: 1.65;
   color: var(--braid-secondary);
   white-space: pre-wrap;
   word-break: break-word;
@@ -215,23 +233,6 @@
 
 .braid-live-text {
   font-size: 12.5px;
-}
-
-.braid-live-stream-foot {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding-top: 7px;
-  font-size: 11.5px;
-  color: var(--braid-muted);
-}
-
-.braid-live-pulse {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--braid-amber);
-  animation: braid-model-pulse 1.4s ease-in-out infinite;
 }
 
 /* Wave 1 & Wave 2 UI ergonomics: Diff filter, stale draft notices, handoff badges, approval evidence, batch archive */

@@ -281,10 +281,11 @@ const I18N = {
     liveProcDone: (dur) => (dur ? `已完成，用时 ${dur}` : '已完成'),
     liveProcRunning: (dur) => (dur ? `执行中，已用时 ${dur}` : '执行中'),
     liveProcSpan: (m, s) => (m > 0 ? `${m} 分 ${s} 秒` : `${s} 秒`),
-    liveProcStats: (thinks, tools) => {
+    liveProcStats: (thinks, tools, files) => {
       const parts = [];
       if (thinks > 0) parts.push(`执行 ${thinks} 次思考`);
       if (tools > 0) parts.push(`调用 ${tools} 次工具`);
+      if (files > 0) parts.push(`${files} 个文件`);
       return parts.join('，') || '执行过程';
     },
     liveBurstLine: (n) => `查阅 · ${n} 项文件与检索`,
@@ -442,13 +443,10 @@ const I18N = {
     wbToggleSidebarTip: '折叠或展开侧栏',
     insToggleAsideTip: '显示或隐藏任务详情侧栏',
     insSplitToggle: '左右对照',
-    insExecSummary: (stLbl, dur, steps, files) => {
-      const parts = [stLbl];
-      if (dur) parts.push(`用时 ${dur}`);
-      if (steps > 0) parts.push(`${steps} 次工具调用`);
-      if (files > 0) parts.push(`${files} 个文件`);
-      return parts.join(' · ');
-    },
+    insExecSummary: (stLbl, dur, steps, files) =>
+      [stLbl, dur, steps > 0 && `${steps} 次工具调用`, files > 0 && `${files} 个文件`]
+        .filter(Boolean)
+        .join(' · '),
     insTurnChip: (idx, total) => `第 ${idx}/${total} 轮`,
     archiveBtn: '归档',
     unarchiveBtn: '移回进行中',
@@ -677,10 +675,11 @@ const I18N = {
     liveProcDone: (dur) => (dur ? `Done in ${dur}` : 'Done'),
     liveProcRunning: (dur) => (dur ? `Running · ${dur} elapsed` : 'Running'),
     liveProcSpan: (m, s) => (m > 0 ? `${m}m ${s}s` : `${s}s`),
-    liveProcStats: (thinks, tools) => {
+    liveProcStats: (thinks, tools, files) => {
       const parts = [];
       if (thinks > 0) parts.push(`${thinks} thoughts`);
       if (tools > 0) parts.push(`${tools} tool calls`);
+      if (files > 0) parts.push(`${files} files`);
       return parts.join(', ') || 'Execution log';
     },
     liveBurstLine: (n) => `Review · ${n} files & searches`,
@@ -840,13 +839,10 @@ const I18N = {
     wbToggleSidebarTip: 'Toggle sidebar',
     insToggleAsideTip: 'Toggle task details panel',
     insSplitToggle: 'Split',
-    insExecSummary: (stLbl, dur, steps, files) => {
-      const parts = [stLbl];
-      if (dur) parts.push(dur);
-      if (steps > 0) parts.push(`${steps} tool calls`);
-      if (files > 0) parts.push(`${files} files`);
-      return parts.join(' · ');
-    },
+    insExecSummary: (stLbl, dur, steps, files) =>
+      [stLbl, dur, steps > 0 && `${steps} tool calls`, files > 0 && `${files} files`]
+        .filter(Boolean)
+        .join(' · '),
     insTurnChip: (idx, total) => `Turn ${idx}/${total}`,
     archiveBtn: 'Archive',
     unarchiveBtn: 'Restore',

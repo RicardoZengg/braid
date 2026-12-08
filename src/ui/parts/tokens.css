@@ -219,11 +219,7 @@
   --braid-host-hover: rgba(128, 128, 128, 0.08);
 }
 
-/* =========================================================================
-   Claude Style Default Light Palette (aligned with Nwflower/dsh-claude-style)
-   Pure white canvas (#FFFFFF), quiet sidebar (#FAFAFA), warm bubble (#F4F2F3),
-   Ember Terracotta accent (#D97757), accessible prose link (#184F95).
-   ========================================================================= */
+/* Authentic Claude Light Palette: warm parchment canvas, carbon ink, Ember accent. */
 .braid-board,
 .braid-model-popover,
 .braid-settings-root,
@@ -231,45 +227,45 @@
 .braid-modal-overlay,
 .braid-toast-stack {
   --braid-font-ui:
-    'Anthropic Sans Web Text', 'Anthropic Sans', 'Claude Style Inter', 'Inter', 'Noto Sans SC',
-    'Source Han Sans SC', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB',
-    'Microsoft YaHei', 'Segoe UI', sans-serif;
+    'Anthropic Sans Web Text', 'Anthropic Sans', 'Inter', 'Segoe UI Variable Text', 'Noto Sans SC',
+    -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
   --braid-font-prose:
-    'Anthropic Serif Web Text', 'Anthropic Serif', 'Claude Style Noto Serif', 'Noto Serif',
-    'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
-    sans-serif;
+    'Anthropic Serif Web Text', 'Anthropic Serif', 'Tiempos Text', 'Georgia', 'Noto Serif SC',
+    'Source Han Serif SC', 'Songti SC', serif;
   --braid-font-code:
-    'Anthropic Mono Web', 'Anthropic Mono', 'JetBrains Mono', 'Cascadia Mono', ui-monospace,
-    'SF Mono', Consolas, Menlo, monospace;
+    'Anthropic Mono Web', 'Anthropic Mono', 'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono',
+    ui-monospace, 'SF Mono', Consolas, monospace;
 
-  --braid-bg: #ffffff;
-  --braid-sidebar-bg: #fafafa;
+  --braid-bg: #faf9f5;
+  --braid-sidebar-bg: #f5f4ee;
   --braid-surface: #ffffff;
-  --braid-surface-subtle: #f7f7f6;
+  --braid-surface-subtle: #f1efe7;
   --braid-surface-elevated: #ffffff;
-  --braid-surface-hover: rgba(22, 22, 22, 0.045);
-  --braid-prompt-bg: #f4f2f3;
-  --braid-code-bg: #fafafa;
-  --braid-table-head: #f6f6f5;
+  --braid-surface-hover: rgba(20, 20, 19, 0.045);
+  --braid-prompt-bg: #f0eee6;
+  --braid-code-bg: #f4f2ea;
+  --braid-table-head: #f3f1e9;
+  --braid-code-inline-bg: rgba(20, 20, 19, 0.055);
+  --braid-code-inline-ink: #383734;
 
   --braid-popover-bg: #ffffff;
-  --braid-popover-border: rgba(22, 22, 22, 0.1);
+  --braid-popover-border: rgba(20, 20, 19, 0.1);
   --braid-popover-shadow:
-    0 12px 32px -4px rgba(22, 22, 22, 0.12), 0 3px 10px -2px rgba(22, 22, 22, 0.06);
-  --braid-option-selected-bg: rgba(22, 22, 22, 0.055);
+    0 12px 32px -4px rgba(20, 20, 19, 0.12), 0 3px 10px -2px rgba(20, 20, 19, 0.06);
+  --braid-option-selected-bg: rgba(20, 20, 19, 0.055);
   --braid-option-icon-muted: #9a9396;
 
-  --braid-ink: #161616;
-  --braid-secondary: #686264;
-  --braid-muted: #8f878a;
-  --braid-border: #eaeae8;
-  --braid-border-strong: #dcdcd8;
-  --braid-divider: rgba(22, 22, 22, 0.06);
-  --braid-focus-ring: rgba(22, 22, 22, 0.35);
+  --braid-ink: #141413;
+  --braid-secondary: #5e5d59;
+  --braid-muted: #87867f;
+  --braid-border: #e6e3da;
+  --braid-border-strong: #d8d4c8;
+  --braid-divider: rgba(20, 20, 19, 0.08);
+  --braid-focus-ring: rgba(20, 20, 19, 0.35);
 
   --braid-accent: #d97757;
-  --braid-accent-hover: #c46343;
-  --braid-accent-ink: #b55436;
+  --braid-accent-hover: #c96442;
+  --braid-accent-ink: #b45334;
   --braid-accent-tint: rgba(217, 119, 87, 0.12);
   --braid-accent-border: rgba(217, 119, 87, 0.36);
 
@@ -286,16 +282,16 @@
   --braid-effort-card-bg: var(--braid-surface-subtle);
   --braid-effort-card-border: var(--braid-accent-border);
   --braid-effort-card-shadow: 0 2px 10px -4px rgba(217, 119, 87, 0.16);
-  --braid-effort-rail: rgba(22, 22, 22, 0.08);
-  --braid-effort-rail-border: rgba(22, 22, 22, 0.1);
-  --braid-effort-tick: rgba(22, 22, 22, 0.22);
+  --braid-effort-rail: rgba(20, 20, 19, 0.08);
+  --braid-effort-rail-border: rgba(20, 20, 19, 0.1);
+  --braid-effort-tick: rgba(20, 20, 19, 0.22);
   --braid-effort-tick-filled: rgba(255, 255, 255, 0.9);
   --braid-effort-knob-bg: #ffffff;
-  --braid-effort-knob-shadow: 0 1px 4px rgba(22, 22, 22, 0.24), 0 0 0 1px rgba(22, 22, 22, 0.06);
+  --braid-effort-knob-shadow: 0 1px 4px rgba(20, 20, 19, 0.24), 0 0 0 1px rgba(20, 20, 19, 0.06);
 
   --braid-qa-well: var(--braid-prompt-bg);
   --braid-qa-sheet: var(--braid-surface);
-  --braid-qa-sheet-shadow: 0 1px 2px rgba(22, 22, 22, 0.04);
+  --braid-qa-sheet-shadow: 0 1px 2px rgba(20, 20, 19, 0.04);
 
   --braid-family-gemini: #2563eb;
   --braid-family-claude: #d97757;
@@ -351,9 +347,7 @@
   overflow: hidden;
 }
 
-/* =========================================================================
-   Claude Default Dark Palette (#191919 canvas, #1F1F1F sidebar, #D97757)
-   ========================================================================= */
+/* Authentic Claude Dark Palette: warm carbon canvas (#262624), parchment ink, Ember accent. */
 body[data-ds-dark-theme] .braid-board,
 body[data-ds-dark-theme] .braid-model-popover,
 body[data-ds-dark-theme] .braid-settings-root,
@@ -372,28 +366,30 @@ body[data-ds-dark-theme] .braid-toast-stack,
 .braid-wb[data-braid-theme='dark'],
 .braid-modal-overlay[data-braid-theme='dark'] {
   color-scheme: dark;
-  --braid-bg: #191919;
-  --braid-sidebar-bg: #1f1f1f;
-  --braid-surface: #212121;
-  --braid-surface-subtle: #262625;
-  --braid-surface-elevated: #2a2a29;
+  --braid-bg: #262624;
+  --braid-sidebar-bg: #1f1e1d;
+  --braid-surface: #2e2d2b;
+  --braid-surface-subtle: #2b2a28;
+  --braid-surface-elevated: #343330;
   --braid-surface-hover: rgba(255, 255, 255, 0.06);
-  --braid-prompt-bg: rgba(255, 255, 255, 0.065);
-  --braid-code-bg: #20201f;
-  --braid-table-head: #242423;
+  --braid-prompt-bg: #30302e;
+  --braid-code-bg: #1c1b1a;
+  --braid-table-head: #2a2927;
+  --braid-code-inline-bg: rgba(236, 234, 228, 0.09);
+  --braid-code-inline-ink: #e6e4de;
 
-  --braid-popover-bg: #262625;
-  --braid-popover-border: rgba(255, 255, 255, 0.12);
+  --braid-popover-bg: #2e2d2b;
+  --braid-popover-border: rgba(236, 234, 228, 0.12);
   --braid-popover-shadow: 0 12px 34px rgba(0, 0, 0, 0.62), 0 3px 10px rgba(0, 0, 0, 0.42);
-  --braid-option-selected-bg: rgba(255, 255, 255, 0.09);
+  --braid-option-selected-bg: rgba(236, 234, 228, 0.09);
   --braid-option-icon-muted: #847e80;
 
-  --braid-ink: #fdfdfd;
-  --braid-secondary: #beb6b8;
-  --braid-muted: #938c8e;
-  --braid-border: rgba(255, 255, 255, 0.09);
-  --braid-border-strong: rgba(255, 255, 255, 0.18);
-  --braid-divider: rgba(255, 255, 255, 0.06);
+  --braid-ink: #eceae4;
+  --braid-secondary: #b5b3ab;
+  --braid-muted: #8a8880;
+  --braid-border: rgba(236, 234, 228, 0.11);
+  --braid-border-strong: rgba(236, 234, 228, 0.19);
+  --braid-divider: rgba(236, 234, 228, 0.08);
   --braid-focus-ring: rgba(250, 249, 245, 0.52);
 
   --braid-accent: #d97757;
@@ -783,25 +779,27 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   :root:not([data-braid-theme='light']):not([data-braid-theme='dark'])
     .braid-modal-overlay[data-braid-host='agy'] {
     color-scheme: dark;
-    --braid-bg: #191919;
-    --braid-sidebar-bg: #1f1f1f;
-    --braid-surface: #212121;
-    --braid-surface-subtle: #262625;
-    --braid-surface-elevated: #2a2a29;
+    --braid-bg: #262624;
+    --braid-sidebar-bg: #1f1e1d;
+    --braid-surface: #2e2d2b;
+    --braid-surface-subtle: #2b2a28;
+    --braid-surface-elevated: #343330;
     --braid-surface-hover: rgba(255, 255, 255, 0.06);
-    --braid-prompt-bg: rgba(255, 255, 255, 0.065);
-    --braid-code-bg: #20201f;
-    --braid-table-head: #242423;
-    --braid-popover-bg: #262625;
-    --braid-popover-border: rgba(255, 255, 255, 0.12);
+    --braid-prompt-bg: #30302e;
+    --braid-code-bg: #1c1b1a;
+    --braid-table-head: #2a2927;
+    --braid-code-inline-bg: rgba(236, 234, 228, 0.09);
+    --braid-code-inline-ink: #e6e4de;
+    --braid-popover-bg: #2e2d2b;
+    --braid-popover-border: rgba(236, 234, 228, 0.12);
     --braid-popover-shadow: 0 12px 34px rgba(0, 0, 0, 0.62), 0 3px 10px rgba(0, 0, 0, 0.42);
-    --braid-option-selected-bg: rgba(255, 255, 255, 0.09);
-    --braid-ink: #fdfdfd;
-    --braid-secondary: #beb6b8;
-    --braid-muted: #938c8e;
-    --braid-border: rgba(255, 255, 255, 0.09);
-    --braid-border-strong: rgba(255, 255, 255, 0.18);
-    --braid-divider: rgba(255, 255, 255, 0.06);
+    --braid-option-selected-bg: rgba(236, 234, 228, 0.09);
+    --braid-ink: #eceae4;
+    --braid-secondary: #b5b3ab;
+    --braid-muted: #8a8880;
+    --braid-border: rgba(236, 234, 228, 0.11);
+    --braid-border-strong: rgba(236, 234, 228, 0.19);
+    --braid-divider: rgba(236, 234, 228, 0.08);
     --braid-accent-ink: #eb9170;
     --braid-accent-tint: rgba(217, 119, 87, 0.2);
     --braid-link: #8ab4f8;

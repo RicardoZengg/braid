@@ -212,7 +212,7 @@ test('finished read/search steps fold into a burst while running tools stay visi
   assert.ok(body.children[0].classList.contains('is-running'));
 });
 
-test('the process fold keeps two quiet header lines and remembers a manual toggle', () => {
+test('the process fold keeps one quiet header line and remembers a manual toggle', () => {
   const parts = loadTimelineParts();
   const timeline = {
     items: [toolItem('t1', 'pwsh', 'done', '{"command":"npm run lint"}')],
@@ -226,10 +226,18 @@ test('the process fold keeps two quiet header lines and remembers a manual toggl
   assert.equal(running.tagName, 'details');
   assert.equal(running.open, true, 'a running process list reads open');
   const head = running.querySelector('.braid-live-head');
-  assert.equal(head.children.length, 2, 'status line plus statistics line');
-  assert.match(collectText(head.children[0]), /Running · 1m 31s elapsed/);
-  assert.match(collectText(head.children[1]), /8 thoughts, 10 tool calls/);
-  assert.equal(running.querySelectorAll('.braid-live-chev').length, 2);
+  assert.equal(head.children.length, 4, 'status dot, status line, counts and one chevron');
+  assert.match(collectText(head.children[1]), /Running · 1m 31s elapsed/);
+  assert.match(collectText(head.children[2]), /8 thoughts, 10 tool calls/);
+  assert.equal(running.querySelectorAll('.braid-live-chev').length, 1);
+
+  // Touched files ride along in the same quiet stats line instead of a second summary bar.
+  const withFiles = parts.renderLiveStream(timeline, parts.en, false, {
+    openKeys: new Set(),
+    elapsedMs: 91_000,
+    touchedFiles: 3,
+  });
+  assert.match(collectText(withFiles.querySelector('.braid-live-head-stats')), /3 files/);
 
   const settled = parts.renderLiveStream(timeline, parts.en, false, {
     openKeys: new Set(),
@@ -239,8 +247,9 @@ test('the process fold keeps two quiet header lines and remembers a manual toggl
   assert.match(collectText(settled.children[0]), /^Done in 1m 31s/);
 
   // The head clock ticks in place; the mounted row list is left alone.
-  parts.syncLiveStreamHead(running, timeline, parts.en, true, 121_000);
+  parts.syncLiveStreamHead(running, timeline, parts.en, true, 121_000, 2);
   assert.match(collectText(running.querySelector('.braid-live-head-status')), /2m 1s/);
+  assert.match(collectText(running.querySelector('.braid-live-head-stats')), /2 files/);
 
   // A manual toggle outranks both defaults and survives the next incremental render.
   const state = { openKeys: new Set(), elapsedMs: 91_000 };

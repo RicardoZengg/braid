@@ -195,40 +195,42 @@ function liveHeadStatusText(tr, isRunning, elapsedMs) {
   return isRunning ? tr.liveProcRunning(dur) : tr.liveProcDone(dur);
 }
 
-function liveHeadStatsText(tr, timeline) {
+function liveHeadStatsText(tr, timeline, touchedFiles) {
   const stats = resolveTimelineStats(timeline);
-  return tr.liveProcStats(stats.thoughts, stats.tools);
+  return tr.liveProcStats(stats.thoughts, stats.tools, touchedFiles || 0);
 }
 
-/** Two quiet lines: status + elapsed, then the collapsible process counts. */
-function renderLiveHead(timeline, tr, isRunning, elapsedMs) {
+/** One quiet claude.ai line: status dot, elapsed, counts and a single rotating chevron. */
+function renderLiveHead(timeline, tr, isRunning, elapsedMs, touchedFiles) {
   const head = el('summary', 'braid-live-head');
+  head.appendChild(el('span', 'braid-live-head-dot'));
   const status = el('span', 'braid-live-head-status');
   status.appendChild(
     el('span', 'braid-live-head-status-label', liveHeadStatusText(tr, isRunning, elapsedMs))
   );
-  status.appendChild(el('span', 'braid-live-chev', '⌃'));
   head.appendChild(status);
   const stats = el('span', 'braid-live-head-stats');
-  stats.appendChild(el('span', 'braid-live-chev', '⌃'));
-  stats.appendChild(el('span', 'braid-live-head-stats-label', liveHeadStatsText(tr, timeline)));
+  stats.appendChild(
+    el('span', 'braid-live-head-stats-label', liveHeadStatsText(tr, timeline, touchedFiles))
+  );
   head.appendChild(stats);
+  head.appendChild(el('span', 'braid-live-chev', '›'));
   return head;
 }
 
 // The head ticks with the job clock without repainting the whole reply.
-function syncLiveStreamHead(box, timeline, tr, isRunning, elapsedMs) {
+function syncLiveStreamHead(box, timeline, tr, isRunning, elapsedMs, touchedFiles) {
   if (!box || typeof box.querySelector !== 'function') return;
   const status = box.querySelector('.braid-live-head-status-label');
   if (status) status.textContent = liveHeadStatusText(tr, isRunning, elapsedMs);
   const stats = box.querySelector('.braid-live-head-stats-label');
-  if (stats) stats.textContent = liveHeadStatsText(tr, timeline);
+  if (stats) stats.textContent = liveHeadStatsText(tr, timeline, touchedFiles);
 }
 
 function renderLiveStream(timeline, tr, isRunning, liveState) {
   const state = liveState || {};
   const box = el('details', `braid-live-stream${isRunning ? ' is-running' : ' is-done'}`);
-  box.appendChild(renderLiveHead(timeline, tr, isRunning, state.elapsedMs));
+  box.appendChild(renderLiveHead(timeline, tr, isRunning, state.elapsedMs, state.touchedFiles));
   const items = resolveTimelineItems({ timeline });
   const body = el('div', 'braid-live-stream-body');
   if (items.length === 0) {
@@ -242,12 +244,6 @@ function renderLiveStream(timeline, tr, isRunning, liveState) {
     });
   }
   box.appendChild(body);
-  if (isRunning) {
-    const foot = el('div', 'braid-live-stream-foot');
-    foot.appendChild(el('span', 'braid-live-pulse'));
-    foot.appendChild(el('span', '', tr.liveStreamFooter));
-    box.appendChild(foot);
-  }
   // Running jobs read open, settled jobs read closed; a manual toggle wins over both.
   box.open = typeof state.procOpen === 'boolean' ? state.procOpen : Boolean(isRunning);
   if (typeof state.onProcToggle === 'function') {

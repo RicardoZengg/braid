@@ -205,6 +205,8 @@ test('minify-lite keeps regex, string and template literals while dropping comme
     '.braid-mini-btn { color: var(--braid-ink); }',
     '@media (max-width: 720px) { .a .b { margin: 0 auto; } }',
     '.x::after { content: "a  b"; background: url("a b.png"); }',
+    '.fade { transition: opacity 0.14s ease; }',
+    '.keep { content: "0.5"; }',
   ].join('\n');
   const slimCss = mod.minifyCss(css);
   assert.ok(!slimCss.includes('dropped'));
@@ -212,6 +214,8 @@ test('minify-lite keeps regex, string and template literals while dropping comme
   assert.ok(slimCss.includes('@media (max-width:720px)'), 'media prelude keeps its spacing');
   assert.ok(slimCss.includes('.a .b'), 'descendant combinators keep their space');
   assert.ok(slimCss.includes('content:"a  b"'), 'css strings stay verbatim');
+  assert.ok(slimCss.includes('opacity .14s'), 'leading zeros in numbers are dropped');
+  assert.ok(slimCss.includes('content:"0.5"'), 'quoted text is never rewritten');
   assert.ok(slimCss.includes('url("a b.png")'), 'url() stays verbatim');
 });
 

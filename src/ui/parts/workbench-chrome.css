@@ -9,6 +9,8 @@
   background: var(--braid-bg);
   overflow: hidden;
   position: relative;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 .braid-ins-empty {
@@ -81,36 +83,34 @@
   flex-wrap: wrap;
 }
 
-/* Claude-style top-right underlined tabs (matches dsh-claude-style 对话 / 轨迹) */
+/* Claude-style soft pill tabs (对话 / 轨迹) */
 .braid-ins-tabs {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 4px;
   min-width: 0;
   flex-wrap: wrap;
 }
 
 .braid-ins-tab {
   border: none;
-  border-bottom: 2px solid transparent;
-  padding: 10px 2px 8px;
+  border-radius: 8px;
+  padding: 5px 10px;
   font-size: 13px;
   font-weight: 500;
   background: transparent;
   color: var(--braid-secondary);
   cursor: pointer;
-  transition:
-    color 0.12s ease,
-    border-color 0.12s ease;
 }
 
 .braid-ins-tab:hover {
+  background: var(--braid-surface-hover);
   color: var(--braid-ink);
 }
 
 .braid-ins-tab.is-active {
-  color: var(--braid-accent-ink);
-  border-bottom-color: var(--braid-accent);
+  background: var(--braid-surface-subtle);
+  color: var(--braid-ink);
   font-weight: 600;
 }
 
@@ -206,7 +206,7 @@
   width: 28px;
   height: 28px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
   color: var(--braid-secondary);
   display: inline-flex;
@@ -244,13 +244,14 @@
   flex: 1;
   min-width: 0;
   overflow-y: auto;
-  padding: 20px 24px 48px;
+  padding: 0;
 }
 
 .braid-ins-stream {
   width: 100%;
-  max-width: 780px;
+  max-width: 720px;
   margin: 0 auto;
+  padding: 22px 28px 44px;
   display: flex;
   flex-direction: column;
   gap: 18px;

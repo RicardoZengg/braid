@@ -123,19 +123,26 @@ function createInspectorConversation(ctx) {
     return acts.length;
   }
 
-  function renderExecutionSummary(tr) {
-    const files =
+  function resolveTouchedFileCount() {
+    return (
       (st.detail && st.detail.workspace_delta && st.detail.workspace_delta.length) ||
       (st.detail &&
         st.detail.progress &&
         st.detail.progress.touched_files &&
         st.detail.progress.touched_files.length) ||
-      0;
+      0
+    );
+  }
+
+  function renderExecutionSummary(tr) {
+    const files = resolveTouchedFileCount();
     const steps = resolveToolCallCount();
     const dur = formatClockDuration(st.job.elapsed_ms);
     const label = tr.insExecSummary(formatStatusWord(st.job.status, tr), dur, steps, files);
 
     const wrap = el('div', 'braid-exec-summary');
+    // The folded process head already carries these counts, so the old bar steps aside.
+    wrap.hidden = timelineItems().length > 0;
     const btn = el('button', 'braid-exec-summary-btn');
     btn.type = 'button';
     btn.appendChild(statusIcon(st.job.status));
@@ -178,6 +185,7 @@ function createInspectorConversation(ctx) {
     return {
       openKeys: st.liveOpenKeys,
       elapsedMs: st.job.elapsed_ms,
+      touchedFiles: resolveTouchedFileCount(),
       procOpen: st.liveProcOpen,
       onProcToggle: (open) => {
         st.liveProcOpen = open;
@@ -192,6 +200,10 @@ function createInspectorConversation(ctx) {
   function timelineItems() {
     const tl = st.detail && st.detail.timeline;
     return tl && Array.isArray(tl.items) ? tl.items : [];
+  }
+
+  function hasLiveTimeline() {
+    return timelineItems().length > 0;
   }
 
   function renderAssistantReply(tr, { absorbedFailure = false } = {}) {
@@ -377,8 +389,10 @@ function createInspectorConversation(ctx) {
     renderTurnStrip,
     renderUserPromptBubble,
     resolveToolCallCount,
+    resolveTouchedFileCount,
     renderExecutionSummary,
     hasLiveStream,
+    hasLiveTimeline,
     renderAssistantReply,
     renderSplitView,
   };

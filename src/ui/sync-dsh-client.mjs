@@ -378,6 +378,15 @@ export function minifyCss(source) {
       continue;
     }
     flush(ch);
+    // Leading zeros are noise in CSS numbers (`0.5s` -> `.5s`). Strings and url() are consumed
+    // verbatim above, so this only ever rewrites real numeric tokens.
+    if (ch === '0' && src[i + 1] === '.' && DIGIT_RE.test(src[i + 2] || '')) {
+      const prev = out ? out[out.length - 1] : '';
+      if (!WORD_RE.test(prev) && prev !== '.') {
+        i += 1;
+        continue;
+      }
+    }
     if (ch === '}') {
       if (out.endsWith(';')) out = out.slice(0, -1);
       out += ch;

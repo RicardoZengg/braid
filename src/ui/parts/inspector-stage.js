@@ -31,6 +31,7 @@ function createInspectorStage(ctx) {
     return {
       openKeys: st.liveOpenKeys,
       elapsedMs: st.job ? st.job.elapsed_ms : 0,
+      touchedFiles: ctx.resolveTouchedFileCount(),
       procOpen: st.liveProcOpen,
       onProcToggle: (open) => {
         st.liveProcOpen = open;
@@ -235,7 +236,8 @@ function createInspectorStage(ctx) {
       st.detail && st.detail.timeline,
       tr,
       isRunningJob(),
-      st.job ? st.job.elapsed_ms : 0
+      st.job ? st.job.elapsed_ms : 0,
+      ctx.resolveTouchedFileCount()
     );
     const state = liveState();
     const entries = buildLiveEntries(timelineItems());
@@ -267,6 +269,8 @@ function createInspectorStage(ctx) {
       stage.summary = swapNode(stage.summary, ctx.renderExecutionSummary(tr));
       stage.sigs.summary = ssig;
     }
+    // The process fold can appear or vanish without changing the summary signature.
+    if (stage.summary) stage.summary.hidden = ctx.hasLiveTimeline();
     const bsig = bannerSig();
     if (bsig !== stage.sigs.banners) {
       patchBanners(tr);
