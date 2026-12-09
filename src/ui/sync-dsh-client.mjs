@@ -28,10 +28,12 @@ const CSS_PARTS = [
   'workbench-diff-trace.css',
   'workbench-overlays.css',
   'workbench-live.css',
+  'workbench-telemetry.css',
   'settings.css',
 ];
 const JS_PARTS = [
   'i18n.js',
+  'i18n-v13.js',
   'icons.js',
   'ui-shared.js',
   'dom-patch.js',
@@ -55,6 +57,7 @@ const JS_PARTS = [
   'board-poll.js',
   'diff-review.js',
   'inspector-shared.js',
+  'telemetry-strip.js',
   'timeline-format.js',
   'inspector-timeline.js',
   'inspector-actions.js',
@@ -70,6 +73,7 @@ const JS_PARTS = [
   'settings-data.js',
   'settings-agents.js',
   'settings-sessions.js',
+  'settings-callbacks.js',
   'settings-runtime.js',
   'settings-panel.js',
   'workbench-workspaces.js',

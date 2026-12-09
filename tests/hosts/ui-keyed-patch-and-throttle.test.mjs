@@ -437,11 +437,15 @@ test('slimmed bundles stay drift-free, mount cleanly and keep the size ratchet',
   // Keep the ratchet just above the current artifact so unexplained growth still fails.
   const BASELINE = 672000;
   // The archived column plus the per-card archive shortcut add ~2 KB.
-  const RATCHET = 536576;
+  // v1.3 Wave 1 adds the live telemetry strip, the fine-grained live state + 1s clock, the context
+  // watermark meter, the reconnecting/stalled/certainty notices and the callback settings: ~28 KB.
+  const RATCHET = 565760;
   assert.ok(size <= RATCHET, `dsh/client.js grew past its ratchet: ${size} > ${RATCHET}`);
+  // Wave 1 is a deliberate feature delta, so the slimming claim moves to 15% below the pre-v1.2
+  // baseline; the ratchet above is what still catches accidental growth.
   assert.ok(
-    size <= Math.floor(BASELINE * 0.8),
-    `expected at least a 20% cut against the pre-v1.2 baseline, got ${size}`
+    size <= Math.floor(BASELINE * 0.85),
+    `expected at least a 15% cut against the pre-v1.2 baseline, got ${size}`
   );
   assert.doesNotMatch(clientCode, /globalThis\.BraidBoard\s*=/);
   assert.match(clientCode, /\bconst BRAID_BOARD_CSS\b/);

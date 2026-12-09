@@ -34,6 +34,44 @@ function buildJobMarkdownExport(job, detail) {
   );
 }
 
+function reinjectStatusLabel(receipt, tr) {
+  if (!receipt || !receipt.status) return '';
+  if (receipt.status === 'delivered') return tr.reinjectDelivered;
+  if (receipt.status === 'pending') return tr.reinjectPending;
+  if (receipt.status === 'dropped') return tr.reinjectDropped(receipt.reason || '—');
+  return String(receipt.status);
+}
+
+/** Board rows ship a digest, the detail read ships the raw receipts: accept both shapes. */
+function summarizeCallbackStatus(raw) {
+  if (!raw) return null;
+  if (!Array.isArray(raw)) return raw.status ? raw : null;
+  if (raw.length === 0) return null;
+  const delivered = raw.filter((item) => item && item.status === 'delivered').length;
+  const failed = raw.length - delivered;
+  const status = failed === 0 ? 'delivered' : delivered === 0 ? 'failed' : 'partial';
+  return { count: raw.length, delivered, failed, status };
+}
+
+function callbackStatusLabel(summary, tr) {
+  if (!summary) return '';
+  const base =
+    summary.status === 'failed'
+      ? tr.callbackFailed
+      : summary.status === 'partial'
+        ? tr.callbackPartial
+        : tr.callbackDelivered;
+  return `${base} · ${summary.delivered || 0}/${summary.count || 0}`;
+}
+
+function appendAsideStatusRow(table, key, label, attr, status, tone) {
+  const row = el('div', 'braid-ins-kv');
+  row.setAttribute(attr, status);
+  row.appendChild(el('span', 'braid-ins-k', key));
+  row.appendChild(el('span', `braid-ins-v braid-mono${tone ? ` ${tone}` : ''}`, label));
+  table.appendChild(row);
+}
+
 function createInspectorAside(ctx) {
   const {
     st,
@@ -112,6 +150,42 @@ function createInspectorAside(ctx) {
       });
       if (sNode) sNode.setAttribute('data-copy-session', 'true');
     }
+    const reinject = (st.detail && st.detail.report_reinject) || st.job.report_reinject || null;
+    if (reinject && reinject.status) {
+      const tone =
+        reinject.status === 'delivered'
+          ? 'is-ok'
+          : reinject.status === 'dropped'
+            ? 'is-bad'
+            : 'is-warn';
+      appendAsideStatusRow(
+        table,
+        tr.reinjectTitle,
+        reinjectStatusLabel(reinject, tr),
+        'data-reinject-status',
+        reinject.status,
+        tone
+      );
+    }
+    const callbacks = summarizeCallbackStatus(
+      (st.detail && st.detail.callback_receipts) || st.job.callback_receipts
+    );
+    if (callbacks) {
+      const tone =
+        callbacks.status === 'delivered'
+          ? 'is-ok'
+          : callbacks.status === 'failed'
+            ? 'is-bad'
+            : 'is-warn';
+      appendAsideStatusRow(
+        table,
+        tr.callbackTitle,
+        callbackStatusLabel(callbacks, tr),
+        'data-callback-status',
+        callbacks.status,
+        tone
+      );
+    }
     card.appendChild(table);
     if (
       st.job.worktree_path &&
@@ -154,7 +228,8 @@ function createInspectorAside(ctx) {
 
     const steps = ctx.resolveToolCallCount();
     const usage = extractUsageSummary(st.job);
-    if (usage || steps > 0) {
+    const ctxWin = resolveContextWindow(st.job, st.detail);
+    if (usage || steps > 0 || ctxWin) {
       const uCard = el('div', 'braid-ins-meta-card');
       uCard.appendChild(el('div', 'braid-ins-aside-title', tr.insUsageTitle));
       const uList = el('div', 'braid-ins-kv-list');
@@ -169,6 +244,13 @@ function createInspectorAside(ctx) {
       if (usage && usage.output !== null) addU(tr.insUsageOut, formatNumberCompact(usage.output));
       if (usage && usage.cached !== null) addU(tr.insUsageCache, formatNumberCompact(usage.cached));
       uCard.appendChild(uList);
+      const meter = renderContextWatermarkBar(ctxWin, tr, {
+        onHandoff: () => {
+          st.showHandoffMenu = true;
+          render();
+        },
+      });
+      if (meter) uCard.appendChild(meter);
       aside.appendChild(uCard);
     }
 

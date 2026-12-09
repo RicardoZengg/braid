@@ -101,9 +101,11 @@ function createWorkbenchSidebar(ctx) {
     });
     foot.appendChild(langBtn);
 
-    sidebar.append(head, nav, searchWrap, filters, treeHdr, scroll, foot);
+    const telemetry = el('div', 'braid-wb-telemetry');
+    sidebar.append(head, telemetry, nav, searchWrap, filters, treeHdr, scroll, foot);
     sidebarSkeleton = {
       nav,
+      telemetry,
       searchWrap,
       searchInput,
       filters,
@@ -402,6 +404,12 @@ function createWorkbenchSidebar(ctx) {
     paintBatchGroup(batchRight, tr, right);
   }
 
+  // A strip click is a user pick: the smart landing must not bounce it back on the next poll.
+  function openNeedsYou() {
+    st.userPickedNav = true;
+    switchNav('needs_you');
+  }
+
   function renderSidebar() {
     // Rebuilding the search input mid-IME drops the composition buffer and its caret.
     if (searchComposing) {
@@ -415,7 +423,8 @@ function createWorkbenchSidebar(ctx) {
     if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
     else sidebar.classList.remove('is-collapsed');
 
-    // 1. Brand header + primary nav
+    // 1. Brand header + telemetry strip + primary nav
+    syncTelemetryStrip(sb.telemetry, st.jobs, tr, { onClickNeedsYou: openNeedsYou });
     patchKeyedChildren(sb.nav, navItemDefs(tr), {
       getKey: (item) => item.id,
       create: (item) => buildNavItem(tr, item),

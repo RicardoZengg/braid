@@ -190,8 +190,10 @@ function adoptLiveEntryContent(node, fresh) {
   return node;
 }
 
-function liveHeadStatusText(tr, isRunning, elapsedMs) {
+/** `思考中 · 1m 5s` while running; the settled copy stays exactly as it was. */
+function liveHeadStatusText(tr, isRunning, elapsedMs, liveLabel) {
   const dur = Number(elapsedMs) > 0 ? formatProcDuration(elapsedMs, tr) : '';
+  if (isRunning && liveLabel) return tr.liveStateWithDuration(liveLabel, dur);
   return isRunning ? tr.liveProcRunning(dur) : tr.liveProcDone(dur);
 }
 
@@ -200,37 +202,50 @@ function liveHeadStatsText(tr, timeline, touchedFiles) {
   return tr.liveProcStats(stats.thoughts, stats.tools, touchedFiles || 0);
 }
 
-/** One quiet claude.ai line: status dot, elapsed, counts and a single rotating chevron. */
-function renderLiveHead(timeline, tr, isRunning, elapsedMs, touchedFiles) {
+/** One quiet claude.ai line: live state + elapsed, counts, heartbeat and a single chevron. */
+function renderLiveHead(timeline, tr, isRunning, state) {
+  const view = state || {};
   const head = el('summary', 'braid-live-head');
   head.appendChild(el('span', 'braid-live-head-dot'));
   const status = el('span', 'braid-live-head-status');
   status.appendChild(
-    el('span', 'braid-live-head-status-label', liveHeadStatusText(tr, isRunning, elapsedMs))
+    el(
+      'span',
+      'braid-live-head-status-label',
+      liveHeadStatusText(tr, isRunning, view.elapsedMs, view.liveLabel)
+    )
   );
   head.appendChild(status);
   const stats = el('span', 'braid-live-head-stats');
   stats.appendChild(
-    el('span', 'braid-live-head-stats-label', liveHeadStatsText(tr, timeline, touchedFiles))
+    el('span', 'braid-live-head-stats-label', liveHeadStatsText(tr, timeline, view.touchedFiles))
   );
   head.appendChild(stats);
+  if (isRunning && view.heartbeatAgeSec !== null && view.heartbeatAgeSec !== undefined) {
+    head.appendChild(buildHeartbeatChip(view.heartbeatAgeSec, tr));
+  }
   head.appendChild(el('span', 'braid-live-chev', '›'));
   return head;
 }
 
 // The head ticks with the job clock without repainting the whole reply.
-function syncLiveStreamHead(box, timeline, tr, isRunning, elapsedMs, touchedFiles) {
+function syncLiveStreamHead(box, timeline, tr, isRunning, state) {
   if (!box || typeof box.querySelector !== 'function') return;
+  const view = state || {};
   const status = box.querySelector('.braid-live-head-status-label');
-  if (status) status.textContent = liveHeadStatusText(tr, isRunning, elapsedMs);
+  if (status) {
+    status.textContent = liveHeadStatusText(tr, isRunning, view.elapsedMs, view.liveLabel);
+  }
   const stats = box.querySelector('.braid-live-head-stats-label');
-  if (stats) stats.textContent = liveHeadStatsText(tr, timeline, touchedFiles);
+  if (stats) stats.textContent = liveHeadStatsText(tr, timeline, view.touchedFiles);
+  const beat = box.querySelector('.braid-live-heartbeat-label');
+  if (beat && isRunning) paintHeartbeatChip(beat, view.heartbeatAgeSec, tr);
 }
 
 function renderLiveStream(timeline, tr, isRunning, liveState) {
   const state = liveState || {};
   const box = el('details', `braid-live-stream${isRunning ? ' is-running' : ' is-done'}`);
-  box.appendChild(renderLiveHead(timeline, tr, isRunning, state.elapsedMs, state.touchedFiles));
+  box.appendChild(renderLiveHead(timeline, tr, isRunning, state));
   const items = resolveTimelineItems({ timeline });
   const body = el('div', 'braid-live-stream-body');
   if (items.length === 0) {

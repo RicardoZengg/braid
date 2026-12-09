@@ -211,8 +211,10 @@ function mount(container, adapter) {
   filterRow.appendChild(filterInput);
   const errorBanner = el('div', 'braid-error-banner');
   errorBanner.hidden = true;
+  const telemetryStrip = el('div', 'braid-board-telemetry');
+  telemetryStrip.hidden = true;
   const listEl = el('div', 'braid-task-list');
-  section.append(sectionBar, workspaceStrip, filterRow, errorBanner, listEl);
+  section.append(sectionBar, workspaceStrip, filterRow, errorBanner, telemetryStrip, listEl);
   scrollEl.append(capCard, section);
 
   const cardRecords = new Map();
@@ -253,6 +255,7 @@ function mount(container, adapter) {
     filterRow,
     filterInput,
     errorBanner,
+    telemetryStrip,
     listEl,
   };
 

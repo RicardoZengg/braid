@@ -420,5 +420,7 @@ function renderSettingsRuntimeTab(ctx, tr) {
     formCard.appendChild(el('pre', 'braid-ins-raw braid-mono', JSON.stringify(cfg, null, 2)));
   }
   frag.appendChild(formCard);
+
+  frag.appendChild(renderSettingsCallbacksSection(ctx, tr));
   return frag;
 }

@@ -181,10 +181,13 @@ function createInspectorConversation(ctx) {
     );
   }
 
-  function liveStreamState() {
+  function liveStreamState(tr) {
+    const clock = liveClockState(st.job, st.detail, tr, Date.now());
     return {
       openKeys: st.liveOpenKeys,
-      elapsedMs: st.job.elapsed_ms,
+      elapsedMs: clock.elapsedMs,
+      liveLabel: clock.label,
+      heartbeatAgeSec: clock.heartbeatAgeSec,
       touchedFiles: resolveTouchedFileCount(),
       procOpen: st.liveProcOpen,
       onProcToggle: (open) => {
@@ -218,7 +221,7 @@ function createInspectorConversation(ctx) {
     if (!replyText) {
       // A running job with recorded events must never sit on "waiting for output…".
       if (hasLiveStream()) {
-        box.appendChild(renderLiveStream(st.detail.timeline, tr, isRunning, liveStreamState()));
+        box.appendChild(renderLiveStream(st.detail.timeline, tr, isRunning, liveStreamState(tr)));
         return box;
       }
       box.appendChild(el('div', 'braid-ins-muted', tr.noReplyYet));
@@ -226,7 +229,7 @@ function createInspectorConversation(ctx) {
     }
     // A settled delegation keeps its process fold — collapsed — above the final answer.
     if (timelineItems().length > 0) {
-      box.appendChild(renderLiveStream(st.detail.timeline, tr, isRunning, liveStreamState()));
+      box.appendChild(renderLiveStream(st.detail.timeline, tr, isRunning, liveStreamState(tr)));
     }
     const failure = !st.rawReply ? parseJobFailureReply(replyText) : null;
     if (st.rawReply) {

@@ -75,6 +75,7 @@ function createInspectorController(container, opts) {
     canceling: false,
     archiving: false,
     liveTimer: null,
+    tickTimer: null,
     sseDetailTimer: null,
     lastSseDetailAt: 0,
     lastRefreshAt: 0,
@@ -286,6 +287,34 @@ function createInspectorController(container, opts) {
     }
   }
 
+  function stopTickTimer() {
+    if (st.tickTimer) {
+      clearInterval(st.tickTimer);
+      st.tickTimer = null;
+    }
+  }
+
+  // One local 1s tick: text-only, no fetch, and it dies the moment the tab hides or the job settles.
+  function startTickTimer() {
+    stopTickTimer();
+    if (!isDocVisible() || !st.job) return;
+    const status = String(st.job.status || '');
+    if (status !== 'running' && status !== 'queued') return;
+    st.tickTimer = setInterval(() => {
+      if (!isDocVisible() || !st.job) {
+        stopTickTimer();
+        return;
+      }
+      // `ensureDetail` can settle the job in place, so the tick must not outlive that transition.
+      const curStatus = String(st.job.status || '');
+      if (curStatus !== 'running' && curStatus !== 'queued') {
+        stopTickTimer();
+        return;
+      }
+      tickInspectorLiveClock(root, st.job, st.detail, t());
+    }, TICK_MS);
+  }
+
   function refreshLiveDetail() {
     if (!isDocVisible() || !st.job) return Promise.resolve();
     st.detailStamp = '';
@@ -296,6 +325,7 @@ function createInspectorController(container, opts) {
     if (st.destroyed) return;
     if (visible === false) {
       stopLivePoll();
+      stopTickTimer();
       st.missedWhileHidden = true;
       return;
     }
@@ -313,6 +343,7 @@ function createInspectorController(container, opts) {
       render({ deferIfTyping: true });
       startLivePoll();
     }
+    startTickTimer();
   }
 
   function hydrateJobDraft(jobId) {
@@ -404,8 +435,10 @@ function createInspectorController(container, opts) {
           if (st.activeTab === 'diff') void ensureDiff(prevId === nextId && Boolean(st.diff));
         }
         startLivePoll();
+        startTickTimer();
       } else {
         stopLivePoll();
+        stopTickTimer();
       }
     },
     notifyBoardEvent(payload) {
@@ -444,6 +477,7 @@ function createInspectorController(container, opts) {
       if (st.job && st.job.id) flushJobDraft(st.job.id);
       st.destroyed = true;
       stopLivePoll();
+      stopTickTimer();
       clearDelTimer();
       visibilityMonitor.destroy();
       container.textContent = '';

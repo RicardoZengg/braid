@@ -28,9 +28,12 @@ function createInspectorStage(ctx) {
   }
 
   function liveState() {
+    const clock = liveClockState(st.job, st.detail, t(), Date.now());
     return {
       openKeys: st.liveOpenKeys,
-      elapsedMs: st.job ? st.job.elapsed_ms : 0,
+      elapsedMs: clock.elapsedMs,
+      liveLabel: clock.label,
+      heartbeatAgeSec: clock.heartbeatAgeSec,
       touchedFiles: ctx.resolveTouchedFileCount(),
       procOpen: st.liveProcOpen,
       onProcToggle: (open) => {
@@ -76,8 +79,12 @@ function createInspectorStage(ctx) {
 
   function bannerSig() {
     const d = st.detail || {};
+    const ctxWin = resolveContextWindow(st.job, d);
     return [
       st.job.status,
+      liveStateSource(st.job, d),
+      st.job.stale_busy ? 1 : 0,
+      ctxWin ? ctxWin.percent : '',
       d.verification ? JSON.stringify(d.verification) : '',
       d.workflow ? JSON.stringify(d.workflow) : '',
       d.handed_off_from_meta ? 1 : 0,
@@ -187,6 +194,7 @@ function createInspectorStage(ctx) {
     if (verBox) out.push(verBox);
     const approval = ctx.renderApprovalBanner(tr);
     if (approval) out.push(approval);
+    for (const notice of ctx.renderLiveNotices(tr)) out.push(notice);
     const rec = ctx.renderRecoveryBanner(tr, failure);
     if (rec) out.push(rec);
     return out;
@@ -236,8 +244,7 @@ function createInspectorStage(ctx) {
       st.detail && st.detail.timeline,
       tr,
       isRunningJob(),
-      st.job ? st.job.elapsed_ms : 0,
-      ctx.resolveTouchedFileCount()
+      liveState()
     );
     const state = liveState();
     const entries = buildLiveEntries(timelineItems());

@@ -269,6 +269,26 @@ test('context watermark sums Anthropic cache tokens, not OpenAI cached input', (
   );
 });
 
+test('context watermark reads the normalized live usage snapshot, not raw provider keys', () => {
+  // `setUsage()` normalizes to `{ input_tokens, cached_tokens }`: never the raw provider key.
+  const at = (target, model, usage) => computeContextWatermark({ target, model, usage });
+  const liveClaude = at('claude', 'sonnet', { input_tokens: 120_000, cached_tokens: 40_000 });
+  assert.equal(liveClaude.used_tokens, 160_000, 'a normalized live Claude snapshot still sums');
+  // Slice 1B dogfooding: live DSH sent 344 uncached input tokens next to a 141824 token cache.
+  const liveDsh = at('dsh', 'deepseek-v4-flash', { input_tokens: 344, cached_tokens: 141_824 });
+  assert.deepEqual(liveDsh, {
+    used_tokens: 142_168,
+    limit_tokens: 131_072,
+    percent: 100,
+    suggest_handoff: true,
+  });
+  // OpenAI folds cached input into `input_tokens`; `cached > input` proves it cannot have.
+  const folded = { input_tokens: 100_000, cached_tokens: 50_000 };
+  assert.equal(at('codex', 'gpt-5.1-codex', folded).used_tokens, 100_000);
+  const impossible = { input_tokens: 1_000, cached_tokens: 200_000 };
+  assert.equal(at('grok', 'grok-4.7', impossible).used_tokens, 201_000);
+});
+
 test('claude passes an explicit context suffix through to --model verbatim', () => {
   const config = { defaults: {}, mappings: { claude: { sonnet: 'sonnet', 'opus-5.5': 'opus' } } };
   assert.equal(resolveClaudeModelAndEffort({ model: 'sonnet[1m]', config }).model, 'sonnet[1m]');

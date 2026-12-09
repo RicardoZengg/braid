@@ -136,6 +136,7 @@ function createBoardCards(ctx) {
       },
       iconBox,
       roleEl,
+      top,
       statusPill,
       pillsWrap,
       preview,
@@ -148,6 +149,8 @@ function createBoardCards(ctx) {
       iconTarget: '',
       statusSig: '',
       statusPillSig: '',
+      liveBadge: null,
+      liveBadgeSig: '',
       pillsSig: '',
       rowDelSig: '',
       rowArchiveSig: '',
@@ -234,6 +237,16 @@ function createBoardCards(ctx) {
                 : tr.statusDone;
       rec.statusPill.className = `braid-task-status ${pillTone}`;
       rec.statusPill.textContent = pillText;
+    }
+
+    // A running row shows the fine-grained live state (思考中 / 运行 bash / 重连中 #2) inline.
+    const liveBadge = formatLiveStateBadge(job, state.details.get(job.id) || null, tr);
+    const badgeSig = liveBadge ? `${liveBadge.dataset.liveState}:${liveBadge.textContent}` : '';
+    if (rec.liveBadgeSig !== badgeSig) {
+      rec.liveBadgeSig = badgeSig;
+      if (rec.liveBadge) rec.liveBadge.remove();
+      rec.liveBadge = liveBadge;
+      if (liveBadge) rec.top.appendChild(liveBadge);
     }
 
     const nextPillsSig = JSON.stringify([

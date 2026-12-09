@@ -1,6 +1,6 @@
 /* Board task list: scoped/search filtering, empty state and keyed card reconciliation. */
 function createBoardList(ctx) {
-  const { state, t, cardRecords, listEl, filterRow, filterInput } = ctx;
+  const { state, t, cardRecords, listEl, filterRow, filterInput, telemetryStrip } = ctx;
 
   function renderCardById(jobId) {
     const rec = cardRecords.get(jobId);
@@ -47,6 +47,7 @@ function createBoardList(ctx) {
     // This sidebar is the current conversation's mailbox: other sessions and archived turns live
     // in the left Workbench.
     const scopedJobs = state.jobs.filter((j) => Boolean(j.caller_match) && !j.archived_at);
+    syncTelemetryStrip(telemetryStrip, scopedJobs, tr);
     filterInput.placeholder = tr.boardSearchPlaceholder;
     filterRow.hidden = scopedJobs.length < 4 && !state.searchQuery;
     const q = state.searchQuery.trim().toLowerCase();

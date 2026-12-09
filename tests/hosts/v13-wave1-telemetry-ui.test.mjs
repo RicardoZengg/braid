@@ -1,0 +1,418 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
+
+// v1.3 Wave 1: the live telemetry strip, the fine-grained live state + 1s local clock, the context
+// watermark meter, the reconnecting/stalled/certainty notices and the callback settings.
+const NOW = '2026-12-09T00:00:00Z';
+
+function boardJob(over = {}) {
+  return {
+    id: 'job-1',
+    target: 'dsh',
+    status: 'running',
+    model: 'deepseek-v4-flash',
+    effort: 'low',
+    caller_host: 'dsh',
+    caller_session_id: 'sess-a',
+    caller_session_title: 'Parent session',
+    caller_match: true,
+    prompt_preview: 'Stream a long task',
+    started_at: NOW,
+    last_event_at: NOW,
+    elapsed_ms: 0,
+    ...over,
+  };
+}
+
+function makeAdapter(jobs, detail = {}, opts = {}) {
+  const calls = { settings: 0, models: 0, patches: [], diff: 0, cancel: 0, restart: 0 };
+  const config = opts.config || { ui: {} };
+  const adapter = {
+    host: 'agy',
+    getInitialState: () => ({ workspaceLabel: '/repo/braid', sessionId: 'sess-a' }),
+    fetchBoard: async () => ({ workspace: '/repo/braid', caller_session_id: 'sess-a', jobs }),
+    fetchDetail: async (id) => ({
+      ok: true,
+      job_id: id,
+      job: jobs.find((job) => job.id === id) || null,
+      prompt: 'Stream a long task',
+      result_text: 'Answer.',
+      timeline: { items: [{ kind: 'thinking', text: 'planning' }], byte_offset: 10 },
+      progress: { activities: [], touched_files: [] },
+      ...detail,
+    }),
+    fetchDiff: async () => {
+      calls.diff += 1;
+      return { ok: true, is_git: true, files: [], diff: '' };
+    },
+    getSettings: async () => {
+      calls.settings += 1;
+      return { ok: true, config, enabled_agents: {} };
+    },
+    patchSettings: async (patch) => {
+      calls.patches.push(patch);
+      if (patch.callbacks) {
+        config.callbacks = { ...(config.callbacks || {}), ...patch.callbacks };
+      }
+      if (typeof patch.dshReportReinject === 'boolean') {
+        config.dshReportReinject = patch.dshReportReinject;
+      }
+      return { ok: true, config, enabled_agents: {} };
+    },
+    listModels: async () => {
+      calls.models += 1;
+      return { ok: true, targets: {}, defaults: {} };
+    },
+    cancelJob: async () => {
+      calls.cancel += 1;
+      return { ok: true };
+    },
+    restartJob: async () => {
+      calls.restart += 1;
+      return { ok: true, job_id: 'job-restarted' };
+    },
+  };
+  return { adapter, calls };
+}
+
+function tickTimer(timeouts) {
+  return [...timeouts.entries()].find(([, entry]) => entry.interval && entry.ms === 1000) || null;
+}
+
+test('telemetry strip stays quiet when idle and counts busy jobs', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const idle = makeAdapter([boardJob({ status: 'done', finished_at: NOW })]);
+    const idleWb = BraidBoard.mountWorkbench(container, idle.adapter);
+    await flushMicrotasks();
+    const idleStrip = container.querySelector('[data-telemetry-strip="true"]');
+    assert.ok(idleStrip, 'the strip host is mounted even while idle');
+    assert.equal(idleStrip.hidden, true, 'idle is silent: no visual clutter');
+    assert.equal(idleStrip.children.length, 0);
+    idleWb.destroy();
+
+    const busy = makeAdapter([
+      boardJob({ id: 'run-a', target: 'dsh', status: 'running' }),
+      boardJob({ id: 'run-b', target: 'dsh', status: 'running' }),
+      boardJob({ id: 'run-c', target: 'codex', status: 'queued' }),
+      boardJob({ id: 'wait-1', target: 'claude', status: 'attention', finished_at: NOW }),
+    ]);
+    const wb = BraidBoard.mountWorkbench(container, busy.adapter);
+    await flushMicrotasks();
+    const strip = container.querySelector('[data-telemetry-strip="true"]');
+    assert.equal(strip.hidden, false);
+    assert.ok(container.querySelector('.braid-telemetry-row'));
+    const active = container.querySelector('.braid-telemetry-count');
+    assert.match(collectText(active), /3/);
+    assert.ok(container.querySelector('[data-telemetry-harness="dsh"]'));
+    assert.match(collectText(container.querySelector('[data-telemetry-harness="dsh"]')), /2/);
+    assert.match(collectText(container.querySelector('[data-telemetry-harness="codex"]')), /1/);
+    const needsYou = container.querySelector('[data-telemetry-needs-you="true"]');
+    assert.ok(needsYou, 'the attention pill is rendered');
+    assert.match(collectText(needsYou), /1/);
+    needsYou.click();
+    await flushMicrotasks();
+    assert.ok(
+      container.querySelector('[data-wb-nav="needs_you"]').classList.contains('is-active'),
+      'clicking the attention pill jumps to the needs-you bucket'
+    );
+    wb.destroy();
+  });
+});
+
+test('a 1s tick rewrites the live clock and heartbeat age, pausing while hidden', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc, timeouts }) => {
+    const realNow = Date.now;
+    let clock = Date.parse(NOW);
+    Date.now = () => clock;
+    try {
+      const { adapter } = makeAdapter([boardJob()], {
+        progress: {
+          activities: [],
+          touched_files: [],
+          live_state: 'thinking',
+          last_event_at: NOW,
+        },
+      });
+      const wb = BraidBoard.mountWorkbench(container, adapter);
+      await flushMicrotasks();
+
+      const statusLabel = container.querySelector('.braid-live-head-status-label');
+      const beatLabel = container.querySelector('.braid-live-heartbeat-label');
+      assert.ok(statusLabel, 'the running process head carries the live state');
+      assert.ok(beatLabel, 'the running process head carries a heartbeat chip');
+      assert.equal(beatLabel.dataset.heartbeatAge, 'true');
+      assert.doesNotMatch(statusLabel.textContent, /5/);
+      assert.equal(beatLabel.classList.contains('is-warn'), false);
+
+      const entry = tickTimer(timeouts);
+      assert.ok(entry, 'a 1s interval is armed while the job runs');
+      clock += 65_000;
+      entry[1].cb();
+      assert.match(statusLabel.textContent, /5/, 'the elapsed clock ticked in place');
+      assert.match(beatLabel.textContent, /65/);
+      assert.equal(beatLabel.classList.contains('is-warn'), true, '>= 60s is a warn heartbeat');
+
+      doc.hidden = true;
+      doc.emit('visibilitychange');
+      assert.equal(tickTimer(timeouts), null, 'hiding the tab clears the interval');
+
+      doc.hidden = false;
+      doc.emit('visibilitychange');
+      await flushMicrotasks();
+      assert.ok(tickTimer(timeouts), 'revealing the tab re-arms the interval');
+
+      // `ensureDetail` can settle the job in place: the next tick must stop the timer itself.
+      adapter.fetchDetail = async (id) => ({
+        ok: true,
+        job_id: id,
+        job: { ...boardJob(), status: 'done', finished_at: NOW },
+        prompt: 'p',
+        result_text: 'Answer.',
+        timeline: { items: [{ kind: 'thinking', text: 'done' }], byte_offset: 20 },
+        progress: { activities: [], touched_files: [] },
+      });
+      const poll = [...timeouts.entries()].find(([, item]) => !item.interval && item.ms === 1500);
+      assert.ok(poll, 'the fallback live poll is armed without SSE');
+      poll[1].cb();
+      await flushMicrotasks();
+      const settledTick = tickTimer(timeouts);
+      assert.ok(settledTick, 'the interval is still armed until its next tick');
+      settledTick[1].cb();
+      assert.equal(tickTimer(timeouts), null, 'a job settled in place stops the tick');
+
+      wb.destroy();
+      assert.equal(tickTimer(timeouts), null, 'destroy clears the interval');
+    } finally {
+      Date.now = realNow;
+    }
+  });
+});
+
+test('the context watermark meter renders the ratio and turns amber when high', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const calm = makeAdapter([
+      boardJob({
+        status: 'done',
+        finished_at: NOW,
+        context_window: {
+          used_tokens: 124_000,
+          limit_tokens: 200_000,
+          percent: 62,
+          suggest_handoff: false,
+        },
+      }),
+    ]);
+    const calmWb = BraidBoard.mountWorkbench(container, calm.adapter);
+    await flushMicrotasks();
+    const meter = container.querySelector('[data-context-watermark="true"]');
+    assert.ok(meter, 'the aside renders the watermark meter');
+    assert.equal(
+      container.querySelector('.braid-ctx-meter-label').textContent,
+      '62% · 124,000/200,000'
+    );
+    assert.equal(meter.classList.contains('is-high'), false);
+    assert.equal(container.querySelector('[data-action="context-handoff"]'), null);
+    calmWb.destroy();
+
+    const high = makeAdapter([
+      boardJob({
+        status: 'done',
+        finished_at: NOW,
+        context_window: {
+          used_tokens: 168_000,
+          limit_tokens: 200_000,
+          percent: 84,
+          suggest_handoff: true,
+        },
+      }),
+    ]);
+    const highWb = BraidBoard.mountWorkbench(container, high.adapter);
+    await flushMicrotasks();
+    const highMeter = container.querySelector('[data-context-watermark="true"]');
+    assert.equal(highMeter.classList.contains('is-high'), true);
+    assert.match(collectText(container.querySelector('.braid-ctx-meter-hint-text')), /Handoff/);
+    const handoff = container.querySelector('[data-action="context-handoff"]');
+    assert.ok(handoff, 'a high watermark offers the one-click handoff');
+    handoff.click();
+    await flushMicrotasks();
+    assert.ok(
+      container.querySelector('[data-handoff-agent="codex"]'),
+      'the click opens the inspector handoff menu'
+    );
+    highWb.destroy();
+  });
+});
+
+test('reconnecting, stalled and definite/unknown recovery notices stay distinct', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const reconnecting = makeAdapter([boardJob()], {
+      progress: { activities: [], touched_files: [], live_state: 'reconnecting' },
+    });
+    reconnecting.adapter.fetchDetail = async (id) => ({
+      ok: true,
+      job_id: id,
+      job: { ...boardJob(), live_state: 'reconnecting', reconnect_attempt: 2 },
+      prompt: 'p',
+      result_text: 'Answer.',
+      timeline: { items: [{ kind: 'thinking', text: 'retrying' }], byte_offset: 10 },
+      progress: {
+        activities: [],
+        touched_files: [],
+        live_state: 'reconnecting',
+        reconnect_attempt: 2,
+      },
+    });
+    const recWb = BraidBoard.mountWorkbench(container, reconnecting.adapter);
+    await flushMicrotasks();
+    const notice = container.querySelector('[data-live-notice="reconnecting"]');
+    assert.ok(notice, 'a reconnect renders its own calm notice');
+    assert.match(collectText(notice), /2/);
+    assert.equal(container.querySelector('[data-live-notice="stalled"]'), null);
+    recWb.destroy();
+
+    const stalled = makeAdapter([boardJob({ stale_busy: true, heartbeat_age_seconds: 240 })]);
+    const stalledWb = BraidBoard.mountWorkbench(container, stalled.adapter);
+    await flushMicrotasks();
+    const strip = container.querySelector('[data-live-notice="stalled"]');
+    assert.ok(strip, 'a stale running job gets the intervention strip');
+    assert.ok(strip.querySelector('[data-action="stalled-view-log"]'));
+    assert.ok(strip.querySelector('[data-action="stalled-handoff"]'));
+    const retryBtn = strip.querySelector('[data-action="stalled-cancel-retry"]');
+    assert.ok(retryBtn);
+    retryBtn.click();
+    retryBtn.click();
+    await flushMicrotasks();
+    assert.equal(stalled.calls.cancel, 1, 'cancel runs once: a double click is ignored');
+    assert.equal(stalled.calls.restart, 1);
+
+    // A refused cancel must never fall through to restart: that would spawn a second worker.
+    stalled.adapter.cancelJob = async () => {
+      stalled.calls.cancel += 1;
+      return { ok: false, error: 'cancel refused' };
+    };
+    container.querySelector('[data-action="stalled-cancel-retry"]').click();
+    await flushMicrotasks();
+    assert.equal(stalled.calls.cancel, 2);
+    assert.equal(stalled.calls.restart, 1, 'no restart after a failed cancel');
+    stalledWb.destroy();
+
+    const definite = makeAdapter([
+      boardJob({ status: 'error', finished_at: NOW, failure_certainty: 'definite' }),
+    ]);
+    const definiteWb = BraidBoard.mountWorkbench(container, definite.adapter);
+    await flushMicrotasks();
+    const definiteBox = container.querySelector('[data-failure-certainty="definite"]');
+    assert.ok(definiteBox, 'a definite failure is tagged');
+    assert.match(collectText(definiteBox), /workspace|工作区/u);
+    const primary = container
+      .querySelector('.braid-rec-actions')
+      .children.find((node) => String(node.className).includes('is-primary'));
+    assert.ok(primary, 'the definite rerun is the primary action');
+    assert.equal(container.querySelector('[data-action="recovery-view-diff"]'), null);
+    definiteWb.destroy();
+
+    const unknown = makeAdapter([
+      boardJob({ status: 'error', finished_at: NOW, failure_certainty: 'unknown' }),
+    ]);
+    const unknownWb = BraidBoard.mountWorkbench(container, unknown.adapter);
+    await flushMicrotasks();
+    const unknownBox = container.querySelector('[data-failure-certainty="unknown"]');
+    assert.ok(unknownBox, 'an unknown failure is tagged');
+    assert.match(collectText(unknownBox), /Diff/u);
+    const viewDiff = container.querySelector('[data-action="recovery-view-diff"]');
+    assert.ok(viewDiff, 'the unknown card offers the inline diff check');
+    viewDiff.click();
+    await flushMicrotasks();
+    assert.equal(unknown.calls.diff > 0, true, 'the diff tab loads on demand');
+    unknownWb.destroy();
+  });
+});
+
+test('the aside reports reinject/callback receipts and patches callbacks', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter } = makeAdapter([
+      boardJob({
+        status: 'done',
+        finished_at: NOW,
+        report_reinject: { status: 'delivered', target_session: 'sess-a' },
+        callback_receipts: { count: 2, delivered: 2, failed: 0, status: 'delivered' },
+      }),
+    ]);
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    assert.ok(container.querySelector('[data-reinject-status="delivered"]'));
+    assert.ok(container.querySelector('[data-callback-status="delivered"]'));
+    assert.equal(container.querySelector('[data-setting-input="callback-webhook"]'), null);
+    wb.destroy();
+
+    const dropped = makeAdapter([
+      boardJob({
+        status: 'done',
+        finished_at: NOW,
+        report_reinject: { status: 'dropped', reason: 'no_session' },
+        callback_receipts: { count: 2, delivered: 1, failed: 1, status: 'partial' },
+      }),
+    ]);
+    const droppedWb = BraidBoard.mountWorkbench(container, dropped.adapter);
+    await flushMicrotasks();
+    const droppedRow = container.querySelector('[data-reinject-status="dropped"]');
+    assert.ok(droppedRow);
+    assert.match(collectText(droppedRow), /no_session/u);
+    assert.ok(container.querySelector('[data-callback-status="partial"]'));
+    droppedWb.destroy();
+
+    // The runtime tab is the only place the callback settings are built: lazyInit stays intact.
+    const settings = makeAdapter(
+      [boardJob({ status: 'done', finished_at: NOW })],
+      {},
+      {
+        config: {
+          ui: {},
+          callbacks: { webhookUrl: 'https://old.example/hook', command: 'echo hi' },
+        },
+      }
+    );
+    const settingsWb = BraidBoard.mountWorkbench(container, settings.adapter);
+    await flushMicrotasks();
+    assert.equal(container.querySelector('[data-setting-input="callback-webhook"]'), null);
+    container.querySelector('[data-wb-nav="settings"]').click();
+    await flushMicrotasks();
+    container.querySelector('[data-settings-tab="runtime"]').click();
+    await flushMicrotasks();
+
+    const webhook = container.querySelector('[data-setting-input="callback-webhook"]');
+    const command = container.querySelector('[data-setting-input="callback-command"]');
+    assert.ok(webhook, 'the runtime tab renders the webhook field');
+    assert.ok(command, 'the runtime tab renders the local command field');
+    assert.equal(webhook.value, 'https://old.example/hook');
+
+    webhook.value = 'https://new.example/hook';
+    webhook.emit('change');
+    await flushMicrotasks();
+    assert.deepEqual(settings.calls.patches.at(-1), {
+      callbacks: { webhookUrl: 'https://new.example/hook' },
+    });
+
+    const cleared = container.querySelector('[data-setting-input="callback-webhook"]');
+    cleared.value = '   ';
+    cleared.emit('change');
+    await flushMicrotasks();
+    assert.deepEqual(settings.calls.patches.at(-1), { callbacks: { webhookUrl: null } });
+
+    const cmd = container.querySelector('[data-setting-input="callback-command"]');
+    cmd.value = '';
+    cmd.emit('change');
+    await flushMicrotasks();
+    assert.deepEqual(
+      settings.calls.patches.at(-1),
+      { callbacks: { command: null } },
+      'a cleared command sends null, never an empty string'
+    );
+
+    container.querySelector('[data-setting-toggle="dsh-report-reinject"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(settings.calls.patches.at(-1), { dshReportReinject: true });
+    settingsWb.destroy();
+  });
+});

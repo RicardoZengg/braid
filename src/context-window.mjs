@@ -5,6 +5,8 @@ const INPUT_KEYS = ['input_tokens', 'inputTokens', 'prompt_tokens'];
 const OUTPUT_KEYS = ['output_tokens', 'outputTokens', 'completion_tokens'];
 const CACHED_KEYS = [
   'cached_input_tokens',
+  // A live tracker normalizes every provider to `{ input_tokens, output_tokens, cached_tokens }`.
+  'cached_tokens',
   'cache_read_input_tokens',
   'cachedTokens',
   'cacheReadTokens',
@@ -90,21 +92,36 @@ export function resolveContextWindowLimit(target, model) {
   return resolver ? resolver(model) : null;
 }
 
+function sumOrTotal(sum, total) {
+  return sum > 0 ? sum : (total ?? 0);
+}
+
+/** Anthropic reports `input_tokens` separately from cache read/write, so all three add up. */
+function claudeUsedTokens(input, usage, cached) {
+  const cacheRead = firstFinite(usage, CACHE_READ_KEYS);
+  const cacheWrite = firstFinite(usage, CACHE_WRITE_KEYS);
+  const cacheSum =
+    cacheRead !== undefined || cacheWrite !== undefined
+      ? (cacheRead || 0) + (cacheWrite || 0)
+      : cached || 0;
+  return (input || 0) + cacheSum;
+}
+
 /**
- * Anthropic reports `input_tokens` separately from cache read/write, so the three add up.
- * OpenAI-style usage already folds cached input into `input_tokens`; adding it would double count.
+ * Anthropic and DeepSeek/DSH report the uncached `input_tokens` next to the cached prefix.
+ * OpenAI-style usage already folds cached input into `input_tokens`, so adding it would double
+ * count — unless `cached > input`, which proves `input` cannot already contain the cached part.
  */
 function resolveUsedTokens(target, usage) {
   const total = firstFinite(usage, TOTAL_KEYS);
   const input = firstFinite(usage, INPUT_KEYS);
-  if (String(target || '').toLowerCase() === 'claude') {
-    const cached =
-      (firstFinite(usage, CACHE_READ_KEYS) || 0) + (firstFinite(usage, CACHE_WRITE_KEYS) || 0);
-    const sum = (input || 0) + cached;
-    return sum > 0 ? sum : (total ?? 0);
-  }
-  if (input !== undefined && input > 0) return input;
-  return total ?? 0;
+  const cached = firstFinite(usage, CACHED_KEYS);
+  const kind = String(target || '').toLowerCase();
+  if (kind === 'claude') return sumOrTotal(claudeUsedTokens(input, usage, cached), total);
+  if (kind === 'dsh') return sumOrTotal((input || 0) + (cached || 0), total);
+  if (input === undefined || input <= 0) return total ?? 0;
+  if (cached !== undefined && cached > input) return input + cached;
+  return input;
 }
 
 /** `{ used_tokens, limit_tokens, percent, suggest_handoff }` or `null` when unknowable. */

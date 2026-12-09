@@ -5,6 +5,12 @@ function createWorkbenchThreads(ctx) {
   const cardRefs = new Map();
   const groupSigs = new Map();
   const wsSigs = new Map();
+  // Thread rows only carry the head id, so the live fields come from the merged job list.
+  let jobsById = new Map();
+
+  function headJobOf(thread) {
+    return jobsById.get(thread.head_job_id) || null;
+  }
 
   function buildWorkspaceHeader(tr, ws, isOpen) {
     const hdr = el('button', 'braid-tree-ws-hdr');
@@ -147,6 +153,8 @@ function createWorkbenchThreads(ctx) {
     const dotCls = thread.waiting_approval ? 'is-waiting' : statusTone(thread.status, 'is-error');
     top.appendChild(el('span', `braid-wb-dot ${dotCls}`));
     top.appendChild(el('span', 'braid-wb-card-title', thread.prompt_preview || thread.head_job_id));
+    const badge = formatLiveStateBadge(headJobOf(thread), null, tr);
+    if (badge) top.appendChild(badge);
     return top;
   }
 
@@ -173,6 +181,8 @@ function createWorkbenchThreads(ctx) {
   }
 
   function threadCardSig(thread) {
+    const job = headJobOf(thread);
+    const tool = (job && job.active_tool) || null;
     return [
       st.lang,
       st.selectMode ? 1 : 0,
@@ -190,6 +200,8 @@ function createWorkbenchThreads(ctx) {
       thread.worktree_name || '',
       thread.worktree_status || '',
       thread.needs_cleanup ? 1 : 0,
+      (job && job.live_state) || '',
+      (tool && tool.name) || '',
     ].join('|');
   }
 
@@ -250,6 +262,7 @@ function createWorkbenchThreads(ctx) {
   }
 
   function paintTree(host, tr, sessions, workspaces, emptyText) {
+    jobsById = new Map(st.jobs.map((job) => [job.id, job]));
     let items = [{ id: '__braid_empty__', text: emptyText }];
     if (sessions.length > 0) {
       items =

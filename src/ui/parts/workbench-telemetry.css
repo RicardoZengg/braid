@@ -1,0 +1,332 @@
+/* v1.3 Wave 1 telemetry chrome: live strip, fine-grained state pills, heartbeat and context meter. */
+
+/* ---- Top live telemetry strip ---- */
+.braid-wb-telemetry,
+.braid-board-telemetry {
+  padding: 0 10px;
+}
+
+.braid-wb-telemetry[hidden],
+.braid-board-telemetry[hidden] {
+  display: none;
+}
+
+.braid-telemetry-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--braid-border);
+  border-radius: 8px;
+  background: var(--braid-surface-subtle);
+  font-size: 11.5px;
+  line-height: 1.2;
+  overflow: hidden;
+}
+
+.braid-telemetry-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--braid-secondary);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.braid-telemetry-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--braid-accent);
+  animation: braid-model-pulse 1.4s ease-in-out infinite;
+}
+
+.braid-telemetry-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.braid-telemetry-harness {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  color: var(--braid-secondary);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.braid-telemetry-attention {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--braid-accent-border);
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+  font-family: var(--braid-font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.braid-telemetry-attention:hover {
+  background: var(--braid-surface-hover);
+}
+
+/* ---- Fine-grained live state pill ---- */
+.braid-live-state-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 220px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface-subtle);
+  color: var(--braid-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.braid-live-state-badge.is-active {
+  border-color: var(--braid-accent-border);
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+}
+
+.braid-live-state-badge.is-reconnecting {
+  border-color: var(--braid-accent-border);
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+}
+
+.braid-live-state-badge.is-stalled,
+.braid-live-state-badge.is-waiting {
+  border-color: var(--braid-accent-border);
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+}
+
+/* ---- Heartbeat age chip ---- */
+.braid-live-heartbeat-label {
+  font-size: 11px;
+  color: var(--braid-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.braid-live-heartbeat-label.is-warn {
+  color: var(--braid-amber-ink);
+  font-weight: 600;
+}
+
+/* ---- Context window watermark ---- */
+.braid-ctx-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--braid-border);
+  border-radius: 8px;
+  background: var(--braid-surface-subtle);
+}
+
+.braid-ctx-meter.is-compact {
+  padding: 5px 8px;
+  border-radius: 7px;
+}
+
+.braid-ctx-meter-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.braid-ctx-meter-title {
+  font-size: 11.5px;
+  color: var(--braid-secondary);
+  white-space: nowrap;
+}
+
+.braid-ctx-meter-label {
+  font-size: 11px;
+  color: var(--braid-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.braid-ctx-meter-track {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--braid-effort-rail);
+  overflow: hidden;
+}
+
+.braid-ctx-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--braid-accent);
+  transition: width 0.4s ease;
+}
+
+.braid-ctx-meter.is-high .braid-ctx-meter-fill {
+  background: var(--braid-amber);
+}
+
+.braid-ctx-meter.is-high .braid-ctx-meter-label {
+  color: var(--braid-amber-ink);
+  font-weight: 600;
+}
+
+.braid-ctx-meter-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.braid-ctx-meter-hint-text {
+  font-size: 11px;
+  color: var(--braid-amber-ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.braid-ctx-meter-btn {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--braid-accent-border);
+  background: var(--braid-surface);
+  color: var(--braid-accent-ink);
+  font-family: var(--braid-font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.braid-ctx-meter-btn:hover {
+  background: var(--braid-accent-tint);
+}
+
+/* ---- Reconnecting notice + stalled intervention strip ---- */
+.braid-live-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface-subtle);
+  font-size: 12px;
+  color: var(--braid-secondary);
+}
+
+.braid-live-notice.is-reconnecting {
+  border-color: var(--braid-accent-border);
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+}
+
+.braid-live-notice.is-stalled {
+  border-color: var(--braid-accent-border);
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+}
+
+.braid-live-notice-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--braid-amber);
+  animation: braid-model-pulse 1.4s ease-in-out infinite;
+}
+
+.braid-live-notice-copy {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.braid-live-notice-title {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.braid-live-notice-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.braid-live-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+/* ---- Failure-certainty note inside the recovery card ---- */
+.braid-rec-certainty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface-subtle);
+  font-size: 11.5px;
+  color: var(--braid-secondary);
+}
+
+.braid-rec-certainty.is-definite {
+  border-color: var(--braid-border-strong);
+}
+
+.braid-rec-certainty.is-unknown {
+  border-color: var(--braid-accent-border);
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+}
+
+.braid-rec-certainty-note {
+  min-width: 0;
+  flex: 1;
+}
+
+/* ---- Callback / reinject KV status tones ---- */
+.braid-ins-v.is-ok {
+  color: var(--braid-green-ink);
+}
+
+.braid-ins-v.is-warn {
+  color: var(--braid-amber-ink);
+}
+
+.braid-ins-v.is-bad {
+  color: var(--braid-red-ink);
+}

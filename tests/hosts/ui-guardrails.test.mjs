@@ -78,12 +78,24 @@ function colorLiteralLines(name) {
     );
 }
 
+// `i18n-v13.js` (and any later i18n part) only assigns onto the table `i18n.js` declares, so the
+// base file always loads first.
+function i18nPartNames() {
+  const extras = partNames('.js')
+    .filter((name) => /^i18n-.+\.js$/u.test(name))
+    .sort();
+  return ['i18n.js', ...extras];
+}
+
 function loadI18N() {
   const context = vm.createContext({
     localStorage: { getItem: () => null, setItem() {} },
     console,
   });
-  vm.runInContext(`${readPart('i18n.js')}\n;globalThis.__I18N = I18N;`, context);
+  const code = i18nPartNames()
+    .map((name) => readPart(name))
+    .join('\n');
+  vm.runInContext(`${code}\n;globalThis.__I18N = I18N;`, context);
   return context.__I18N;
 }
 

@@ -102,20 +102,20 @@
 
 > 把日常最高频的「管理会话、盯实时状态、读流式输出、就地发起/对比/审查」打磨到顺手且克制的完成度。
 >
-> **进度（2026-12-09）**：`main` 已提前落地 Wave 2 的批量删除 / 卡片一键归档 / 跨工作区两级树与嵌套子仓聚合 / 右侧收敛为仅当前会话，Wave 3 的结构化折叠过程流与正版 Claude 暖羊皮纸排版精修，以及未归档任务 5 天自动清理与 AGY/DSH 主会话删除联动清理；其余项均未开始。以下清单已按当前代码核对，不再保留已完成的滞后描述。
+> **进度（2026-12-09）**：**Wave 1 已全部落地（✅ 已完成 · `main` 未发版）**——无头 NDJSON 细粒度状态机与 1 秒本地 tick、双停滞阈值 + 上下文水位条 + Claude `[1m]` 透传、顶部 Live Telemetry Strip、5 驱动重连容错与确定性失败分层、`braid wait` 阻塞早退 / `--fail-fast`（MCP `fail_fast`）、模块化 `config-patch.mjs` + 轻量 Webhook/脚本回调 + DSH 幂等 `[braid-report]` 回注。`main` 亦已提前落地 Wave 2 的批量删除 / 卡片一键归档 / 跨工作区两级树与嵌套子仓聚合 / 右侧收敛为仅当前会话，Wave 3 的结构化折叠过程流与正版 Claude 暖羊皮纸排版精修，以及未归档任务 5 天自动清理与 AGY/DSH 主会话删除联动清理。以下清单已按当前代码核对，不再保留已完成的滞后描述。
 
-### Wave 1 · 细粒度状态监控与可靠回调（未开始）
+### Wave 1 · 细粒度状态监控与可靠回调（✅ 已完成）
 
-- **无头 NDJSON 细粒度状态机（零 Hook 入侵）**：在 `src/observation.mjs` 与 `src/job-events-stream.mjs` 统一输出细粒度实时态——`initializing / thinking / tool_running(tool, summary) / reconnecting(attempt) / stalled / waiting_approval / responding / done / error`——配套单调 `turn_seq`、前端每秒本地 tick 耗时、**距上次事件秒数（Heartbeat Age）**、实时工具调用数与改动文件数。
-- **长工具计时区分与上下文水位感知**：对 `tool_running`（测试/构建命令）与 `thinking` 采用不同停滞阈值，避免正常长命令被误报卡死；结合原生 `usage` 与模型上限表展示轻量**上下文占用进度条**（如 `62% · 124k/200k`，超 80% 提示建议 Handoff），并在 Claude 驱动支持 `[1m]` 等大上下文窗口后缀透传。
-- **顶部极简并发状态条（Live Telemetry Strip）**：实时呈现活跃任务数、待审批/需人工处理数与各 Harness 活跃占用。
-- **全驱动重连容错、确定性失败分层与 `wait` 阻塞早退**：
-  - 统一排查加固 5 驱动瞬时断流/重连容错，在 UI 内联明确区分「重连恢复中」与「真失败」，停滞超阈值时直接给出内联干预（看原始日志 / 取消重试 / 换模型接力）；
-  - 区分**明确未执行（`Definite`，如 `launch_error`，可安全一键重跑）**与**状态不确定（`Unknown`，中途断联/超时可能已有部分改动，先导览 diff 再决定 continue/restart）**；
-  - `braid wait` 新增 `--fail-fast` 与阻塞态早退（遇 `waiting_approval`、`attention` 或首个关键失败立即返回，不再干等超时）。
-- **轻量终态回调与 DSH 幂等回注**：
-  - `src/job-worker.mjs` 在进入终态或 `waiting_approval` 时支持可选轻量 Webhook / 本地脚本回调（零常驻进程，低成本对接飞书/钉钉/企微/Slack/自定义脚本）；
-  - 为 DSH 场景提供可选「完成回注」（将 `< 500 字` 结构化 `[braid-report]` 摘要回插至原父会话），采用 `(job_id, revision, target_session)` 幂等键并记录 `delivered / dropped` 可见状态，绝不静默丢报告。
+- **无头 NDJSON 细粒度状态机（零 Hook 入侵）**（✅ 已完成）：`src/observation.mjs` 与 `src/job-events-stream.mjs` 统一输出细粒度实时态——`initializing / thinking / tool_running(tool, summary) / reconnecting(attempt) / stalled / waiting_approval / responding / done / error`——配套单调 `turn_seq`、`active_tool`、前端 **1 秒本地 tick 耗时**（隐藏页即停、零网络零重建）与 **距上次事件秒数（Heartbeat Age，≥ 60s 转琥珀告警）**，实时工具调用数与改动文件数同行呈现；Board 卡片、Workbench 线程卡与 Inspector 过程头共用同一套细粒度状态徽章。
+- **长工具计时区分与上下文水位感知**（✅ 已完成）：`tool_running`（测试/构建命令）与 `thinking` 采用不同停滞阈值，正常长命令不再被误报卡死；新增 `src/context-window.mjs` 统一各家 `usage` 归一（识别 live tracker 的 `cached_tokens` 键，DSH/Claude 按 `input + cached` 求和，OpenAI 折叠式仅在 `cached > input` 时相加），Inspector 用量卡展示轻量**上下文占用进度条**（如 `62% · 124,000/200,000`），`≥ 80%` 转琥珀并给出「上下文偏高，建议 Handoff 交接」一键入口，对话区在 `≥ 80%` 时同样内联露出（aside 抽屉关闭也不丢警告）；Claude 驱动支持 `[1m]` / `[500k]` 等大上下文窗口后缀透传。
+- **顶部极简并发状态条（Live Telemetry Strip）**（✅ 已完成）：侧栏品牌头下与 Board 任务列表上方各挂一条单行条带，实时呈现活跃任务数（脉冲点）、需人工处理数（可点击直达「待你处理」分桶）与各 Harness 活跃占用（`dsh 2` / `codex 1`）；空闲时整体 `hidden`，零视觉噪音。
+- **全驱动重连容错、确定性失败分层与 `wait` 阻塞早退**（✅ 已完成）：
+  - 统一排查加固 5 驱动瞬时断流/重连容错，UI 内联明确区分「重连恢复中（第 N 次尝试）」与「真失败」，停滞超阈值时直接给出内联干预（看原始日志 / 取消重试 / 换模型接力），且取消失败绝不继续重启以免并发双 worker；
+  - `failure_certainty` 区分**明确未执行（`definite`，如 `launch_error`，可安全一键重跑，Restart 升为主按钮）**与**状态不确定（`unknown`，中途断联/超时可能已有部分改动，内联「查看 Diff」后再决定 continue/restart）**；
+  - `braid wait` 新增 `--fail-fast`（MCP 对应 `fail_fast`）与阻塞态早退（遇 `waiting_approval`、`attention` 或首个关键失败立即返回，不再干等超时）。
+- **轻量终态回调与 DSH 幂等回注**（✅ 已完成）：
+  - 配置写入收敛到模块化 `src/config-patch.mjs`（分层合并 + 字段白名单校验）；`src/job-callbacks.mjs` 在进入终态或 `waiting_approval` 时支持可选轻量 Webhook / 本地脚本回调（零常驻进程，低成本对接飞书/钉钉/企微/Slack/自定义脚本），回执落 `callback_receipts` 并在 Inspector 侧栏可见；
+  - `src/dsh-report-reinject.mjs` 为 DSH 场景提供可选「完成回注」（将 `< 500 字` 结构化 `[braid-report]` 摘要回插至原父会话），采用 `(job_id, revision, target_session)` 幂等键保证不重复投递，并在 Inspector 侧栏显示 `已回注 / 待回注 / 已丢弃 (原因)`，绝不静默丢报告；设置页 Runtime 页签可直接配置 Webhook URL、本地回调命令与「DSH 完成回注」开关。
 
 ### Wave 2 · 会话管理与高效组织（部分落地）
 

@@ -277,6 +277,7 @@ function createInspectorBanners(ctx) {
     const diag = st.detail && st.detail.diagnostics;
     const rec = (diag && diag.recovery) || (failure && failure.recovery) || null;
     const isFlow = st.job.target === 'flow';
+    const certainty = st.job.failure_certainty || (diag && diag.failure_certainty) || null;
     const copy = describeRecoveryCopy({ job: st.job, rec, failure, tr });
     const box = el(
       'div',
@@ -290,7 +291,7 @@ function createInspectorBanners(ctx) {
     head.appendChild(top);
     if (copy.desc) head.appendChild(el('div', 'braid-rec-msg', String(copy.desc)));
     box.appendChild(head);
-
+    attachCertaintyNote(box, certainty, tr, { onViewDiff: () => openTab('diff') });
     const actions = el('div', 'braid-rec-actions');
     const suggested = rec && rec.suggested_timeout ? String(rec.suggested_timeout) : '';
     if (isFlow) {
@@ -357,7 +358,8 @@ function createInspectorBanners(ctx) {
     const canRestart = Boolean(adapter && typeof adapter.restartJob === 'function');
     const retryLabel =
       !st.job.conversation_id && suggested ? tr.recRetryWithTimeout(suggested) : tr.recRetrySame;
-    const retryBtn = el('button', 'braid-ins-btn', retryLabel);
+    const retryPrimary = certainty === 'definite' && !st.job.conversation_id;
+    const retryBtn = el('button', `braid-ins-btn${retryPrimary ? ' is-primary' : ''}`, retryLabel);
     retryBtn.type = 'button';
     retryBtn.disabled = Boolean(st.dispatchingAction);
     retryBtn.addEventListener('click', async () => {
@@ -424,5 +426,73 @@ function createInspectorBanners(ctx) {
     return box;
   }
 
-  return { renderApprovalBanner, renderVerificationBanner, renderRecoveryBanner };
+  // A stalled job still reads "running": cancel first, then restart (a live pid would race us).
+  async function cancelAndRetryStalled(tr) {
+    if (st.dispatchingAction) return;
+    st.dispatchingAction = true;
+    const jobId = st.job.id;
+    const opts = { trajectoryId: activeTrajectoryId() };
+    try {
+      const canCancel = adapter && typeof adapter.cancelJob === 'function';
+      const cancelRes = canCancel ? await adapter.cancelJob(jobId, opts) : null;
+      // A failed cancel must never fall through to restart: that would run two workers at once.
+      if (cancelRes && cancelRes.ok === false) {
+        showBraidToast(cancelRes.error || cancelRes.message || tr.diffReviewErrToast, 'error');
+        return;
+      }
+      if (adapter && typeof adapter.restartJob === 'function') {
+        const res = await adapter.restartJob({ id: jobId, ...opts });
+        if (res && res.ok) {
+          showBraidToast(tr.directRestartSentToast, 'ok');
+          if (typeof onChanged === 'function') onChanged(res.job_id);
+        } else showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+        return;
+      }
+      emitCmd(`braid restart ${jobId}`);
+    } catch (err) {
+      showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
+    } finally {
+      st.dispatchingAction = false;
+    }
+  }
+
+  function openTab(tab) {
+    st.activeTab = tab;
+    if (tab === 'diff') void ctx.ensureDiff();
+    render();
+  }
+
+  function openHandoff() {
+    st.showHandoffMenu = true;
+    render();
+  }
+
+  /** Inline reconnecting notice, stalled intervention strip and the high-context banner meter. */
+  function renderLiveNotices(tr) {
+    const out = [];
+    const reconnecting = renderReconnectingNotice(st.job, st.detail, tr);
+    if (reconnecting) out.push(reconnecting);
+    const stalled = renderStalledStrip(st.job, st.detail, tr, {
+      onViewLog: () => openTab('trace'),
+      onCancelRetry: () => void cancelAndRetryStalled(tr),
+      onHandoff: openHandoff,
+    });
+    if (stalled) out.push(stalled);
+    const ctxWin = resolveContextWindow(st.job, st.detail);
+    if (ctxWin && ctxWin.suggest_handoff) {
+      const meter = renderContextWatermarkBar(ctxWin, tr, {
+        compact: true,
+        onHandoff: openHandoff,
+      });
+      if (meter) out.push(meter);
+    }
+    return out;
+  }
+
+  return {
+    renderApprovalBanner,
+    renderVerificationBanner,
+    renderRecoveryBanner,
+    renderLiveNotices,
+  };
 }

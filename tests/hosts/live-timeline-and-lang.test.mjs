@@ -247,7 +247,10 @@ test('the process fold keeps one quiet header line and remembers a manual toggle
   assert.match(collectText(settled.children[0]), /^Done in 1m 31s/);
 
   // The head clock ticks in place; the mounted row list is left alone.
-  parts.syncLiveStreamHead(running, timeline, parts.en, true, 121_000, 2);
+  parts.syncLiveStreamHead(running, timeline, parts.en, true, {
+    elapsedMs: 121_000,
+    touchedFiles: 2,
+  });
   assert.match(collectText(running.querySelector('.braid-live-head-status')), /2m 1s/);
   assert.match(collectText(running.querySelector('.braid-live-head-stats')), /2 files/);
 
