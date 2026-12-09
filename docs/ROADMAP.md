@@ -2,14 +2,14 @@
 
 > 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-09，当前最新正式发布 **`v1.2.0`**，tag 指向最终收口提交 `90b22bd`；`main` 已合入尚未发版的 `v1.3` Wave 1 完整交付与前序体验增量：`35a3561` → `ce231be`，全量离线测试 **461 项 / 458 通过 / 0 失败 / 3 项 POSIX-only 跳过**）。
 >
-> 本版路线图已**移除旧规划中边际收益偏低的外围项**（独立美元预算账本、跨项目全局收件箱、自定义脱敏规则、批量接入新 CLI 等统一降级至 Backlog），按依赖顺序拆分为 **4 个可独立发版、可量化验收的主线小版本（`v1.2 → v1.5`）**，由底向上稳步演进：
+> 本版路线图已根据 **实测与源码联合审查（Antigravity + Codex）** 全面收束：**移除过度膨胀的新视图、重型 Flow 平台与黑盒自动路由承诺**（全部退回 Backlog），聚焦「**把已有功能、底层核心逻辑、Windows 委派体验与页面交互细节打磨扎实**」，当前仅规划 `v1.3` 与 `v1.4` 两个务实主线小版本（`v1.5` 暂不立项）：
 
-| 版本       | 核心主题                              | 关键交付与验收标尺                                                                                                                            |
-| :--------- | :------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`v1.2`** | **性能瘦身与极速响应**                | CLI 懒加载、只读 MCP 进程内直调（`< 15ms`）、MCP Schema 瘦身、事件驱动等待、UI 拆模块 + 护栏三件套 + Keyed 增量渲染（零闪烁）                 |
-| **`v1.3`** | **会话管理、精细监控与输出交互**      | 无头 NDJSON 细粒度状态机、上下文水位条、`wait` 早退、预排续问队列、三范围 Diff、工作台发起器、双栏并排对比、轻量终态回调                      |
-| **`v1.4`** | **`braid-flow` 深入演进与预设流矩阵** | 静态扫描 + 实时拓扑 Flow Page、蓝图目录、`allowPartial`/`debate`/`divide`/`qualityGates`/`allowedPaths`、8 套开箱即用预设 Flow 与自然语言建流 |
-| **`v1.5`** | **难度感知智能选模与自动编排**        | 统一驱动能力表、`L1/L2/L3` 难度路由器（保 Prompt Cache + 健康断路器）、`braid auto` 自适应编排、`braid fork` 与动态选模原语                   |
+| 版本       | 核心主题                                       | 关键交付与验收标尺                                                                                                                                             |
+| :--------- | :--------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`v1.2`** | **性能瘦身与极速响应（✅ 已发布）**            | CLI 懒加载、只读 MCP 进程内直调（`< 15ms`）、MCP Schema 瘦身、事件驱动等待、UI 拆模块 + 护栏三件套 + Keyed 增量渲染（零闪烁）                                  |
+| **`v1.3`** | **底层纠偏、Git Bash 默认执行与可信交互收口**  | 细粒度状态机与上下文水位条（W1 已完成）；3 项 P0 正确性修复、Windows 委托默认 Git Bash、贴底滚动 + 运行中草稿续问、真实工具退出码与直达 Diff、运行态 ETag 修复 |
+| **`v1.4`** | **底层契约稳固、多工作区稳态与现有 Flow 深化** | 五驱动手动派发/诊断契约与清晰 `install` 回执、现有 `pr-review`/`bugfix-tdd` 与 `staged`/`synthesize` 失败可恢复性、多工作区限并发刷新与按需高频小增强          |
+| **`v1.5`** | **暂不立项**                                   | 不提前承诺重型新平台功能；待 `v1.3`/`v1.4` 打磨完成且日常真实工作流反复暴露同一缺口后，再从 Backlog 单项立项                                                   |
 
 ---
 
@@ -101,11 +101,11 @@
 
 ---
 
-## 2. `v1.3`：会话管理、精细状态监控与工作台交互升级
+## 2. `v1.3`：底层纠偏、Git Bash 默认执行与可信交互收口
 
-> 把日常最高频的「管理会话、盯实时状态、读流式输出、就地发起/对比/审查」打磨到顺手且克制的完成度。
+> 目标：**“看得准、接得住、继续做”**——先把影响已有功能可信度的 3 条 P0 正确性边界与 Windows 默认 Git Bash 执行链打牢，再把日常最高频的流式阅读、草稿续问、工具卡与刷新稳态磨顺手，严守前端包体与模块化红线（不堆低频重型新视图）。
 >
-> **进度（2026-12-09）**：**Wave 1 已全部落地（✅ 已完成 · `main` 未发版）**——无头 NDJSON 细粒度状态机与 1 秒本地 tick、双停滞阈值 + 上下文水位条 + Claude `[1m]` 透传、顶部 Live Telemetry Strip、5 驱动重连容错与确定性失败分层、`braid wait` 阻塞早退 / `--fail-fast`（MCP `fail_fast`）、模块化 `config-patch.mjs` + 轻量 Webhook/脚本回调 + DSH 幂等 `[braid-report]` 回注。`main` 亦已提前落地 Wave 2 的批量删除 / 卡片一键归档 / 跨工作区两级树与嵌套子仓聚合 / 右侧收敛为仅当前会话，Wave 3 的结构化折叠过程流与正版 Claude 暖羊皮纸排版精修，以及未归档任务 5 天自动清理与 AGY/DSH 主会话删除联动清理。以下清单已按当前代码核对，不再保留已完成的滞后描述。
+> **进度（2026-12-09）**：**Wave 1 已全部落地（✅ 已完成 · `main` 未发版）**——无头 NDJSON 细粒度状态机与 1 秒本地 tick、双停滞阈值 + 上下文水位条 + Claude `[1m]` 透传、顶部 Live Telemetry Strip、5 驱动重连容错与确定性失败分层、`braid wait` 阻塞早退 / `--fail-fast`（MCP `fail_fast`）、模块化 `config-patch.mjs` + 轻量 Webhook/脚本回调 + DSH 幂等 `[braid-report]` 回注。`main` 亦已提前落地批量删除、卡片一键归档、跨工作区两级树与嵌套子仓聚合、右侧收敛为仅当前会话、结构化竖轨折叠过程流、正版 Claude 暖羊皮纸排版、未归档任务 5 天自动清理与 AGY/DSH 主会话删除联动清理。
 
 ### Wave 1 · 细粒度状态监控与可靠回调（✅ 已完成）
 
@@ -120,113 +120,72 @@
   - 配置写入收敛到模块化 `src/config-patch.mjs`（分层合并 + 字段白名单校验）；`src/job-callbacks.mjs` 在进入终态或 `waiting_approval` 时支持可选轻量 Webhook / 本地脚本回调（零常驻进程，低成本对接飞书/钉钉/企微/Slack/自定义脚本），回执落 `callback_receipts` 并在 Inspector 侧栏可见；
   - `src/dsh-report-reinject.mjs` 为 DSH 场景提供可选「完成回注」（将 `< 500 字` 结构化 `[braid-report]` 摘要回插至原父会话），采用 `(job_id, revision, target_session)` 幂等键保证不重复投递，并在 Inspector 侧栏显示 `已回注 / 待回注 / 已丢弃 (原因)`，绝不静默丢报告；设置页 Runtime 页签可直接配置 Webhook URL、本地回调命令与「DSH 完成回注」开关。
 
-### Wave 2 · 会话管理与高效组织（部分落地）
+### Wave 2 · P0 正确性纠偏、Windows Git Bash 默认执行与运行时稳态
 
-- **多维筛选与 Flow 内联聚合**（待做 · 现状：左侧 Workbench 仅四分桶状态导航（进行中 / 待你处理 / 已完成 / 台账归档），右侧仅当前会话 + 搜索过滤）：侧栏新增 **全部 / Flow / 独立任务** 过滤及按 Harness / 模型 / Worktree 筛选；Flow 卡片支持在列表内联展开/收起子任务状态摘要。
-- **置顶（Pin）与自定义备注标题**（待做）：支持重点线程置顶，以及为 `__cli__` 或无标题父会话设置本地自定义标题。
-- **多轮连贯对话流 & 串行预排续问队列**（待做）：
-  - 支持在「单轮聚焦」与「纵向连贯对话流（第 `1 → N` 轮连续阅读）」间切换；Handoff 时支持同步选目标模型与 Effort；
-  - 运行中任务底部支持预排 1–N 条**待发续问（Queued Follow-up）**，当前轮次成功 `done` 后自动衔接 `continue` 发出，若命中 `error / attention / canceled` 则自动暂停队列交由人工处理。
-- **批量清理与 Monorepo Worktree 锚点**（批量删除与卡片操作已完成 · `main` 未发版；Monorepo 锚点待做）：批量归档之外已补齐**批量删除**（左侧 Workbench 行内二次确认、右侧 board 同一套确认逻辑，自动跳过运行中任务），卡片提供一键归档 / 移回工作区图标按钮与删除入口；从 Monorepo 子目录发起 `--worktree` 时保留对应相对子目录工作路径仍未实现。
-- **跨工作区组织与嵌套子仓可见性**（已完成 · `main` 未发版）：左侧 Workbench 聚合全部非空工作区为「工作区 → 挂载会话 → 线程卡片」两级可折叠树（当前工作区置顶、按 `job.id` / `trajectory_id` 去重），父工作区自动聚合严格子目录下的嵌套子 Git 仓轨迹；右侧 inspector 改为动态 `activeTrajectoryId()` 路由，跨工作区的选中、归档、删除与 Diff 均落在正确轨迹。
+- **P0 · 跨工作区清理配置隔离（`src/host-session-sync.mjs`）**：全局扫描（`allWorkspaces: true`）不得只查发起方工作区配置；改为按**每个目标轨迹各自读取 `pruneDeletedHostSessions`**，配置读取异常或来源不明一律保守跳过，彻底杜绝“仓库 A 开启清理时误删仓库 B（含已归档）历史”。
+- **P0 · Diff 假新增修复与预览口径标注（`src/job-manage.mjs` / `src/ui/parts/diff-review.js`）**：`appendUntrackedDiffChunks` 仅允许对**真实未跟踪（untracked）文件**合成 `new file` 补丁，修复“任务曾修改后恢复原状的已跟踪文件被显示成整篇新增”的误导问题；补齐二进制、候选截断与基线失效提示，并在历史轮次无独立快照时显式标明「当前工作区预览」。
+- **P0 · `staged` Flow 并发恢复双父 Worker 防护（`src/flow/staged-runner.mjs` / `src/flow/checkpoint.mjs`）**：改为在状态锁内先认领唯一恢复代次（`execution_seq`）再 `spawn` 父 worker，旧代次禁止覆盖新状态，防止重复点击审批或并发恢复拉起两个父 worker。
+- **P0/P1 · Windows 委托任务默认底层使用 Git Bash（避免落回 PowerShell）**：
+  - 新增轻量探测模块 `src/win-shell.mjs`（仅 `win32` 生效，macOS/Linux 零影响；找不到 Git Bash 时安全回退；支持 `BRAID_GIT_BASH` 指定路径或 `BRAID_WINDOWS_SHELL=default` 关闭）：按 `BRAID_GIT_BASH` → `CLAUDE_CODE_GIT_BASH_PATH` → 现存 bash `SHELL` → `where git` 同级 `bin/bash.exe` & `usr/bin/bash.exe` → 常见安装路径自动探测；
+  - **全委派路径环境注入**：`src/job-worker.mjs`（覆盖 `send`/`continue`/`handoff`/`restart`/`flow`）与 `src/commands/dispatch.mjs`（前台 `ask`）自动注入 `SHELL=<git-bash>`（当未设或指向 PowerShell/cmd 时）、`CLAUDE_CODE_GIT_BASH_PATH`、`BRAID_GIT_BASH` 并将 Git `bin`/`usr/bin` 去重追加至 `PATH` 末尾；
+  - **委派信封显式约束**：`src/envelope.mjs` 在 Windows 且非 `--raw` 首次委派时加入一行极简约定，明确要求通过 Git Bash（POSIX 语法）执行命令、不要使用 PowerShell（除非任务明确依赖 Windows 专有 API）；
+  - **Braid 自身壳命令对齐**：`src/verify-runner.mjs`（`--verify`）与 `src/job-callbacks.mjs`（本地终态回调）在 Windows 下使用探测到的 Git Bash 替代默认 `cmd.exe`（`shell: resolveShellOption()`）。
+  - _明确边界_：`src/process-tree.mjs` 中查询 Win32 `ParentProcessId`/`CreationDate` 的进程表探针不属于委派任务执行，保持原状不破坏子孙进程精准清理；不篡改各 CLI 用户私有配置或向 `codex` 注入未验证 `-c` 未知键。
+- **P1 · Monorepo 子目录锚点、`batch-wait` 快照一致与 Windows 测试稳态**：
+  - `src/commands/dispatch.mjs` 与 `src/flow/staged-runner.mjs` 在 Monorepo 子目录使用 `--worktree` 时保留相对子目录工作路径，并统一 `continue` 与 `handoff` 在记录目录失效时的明确提示；
+  - `src/batch-wait.mjs` 改为从最后一次状态快照生成超时摘要，早退提示区分“先处理审批”与“仅继续等待剩余 pending IDs”；
+  - 生命周期测试（如 `tests/runtime/core.test.mjs` 的 Codex 用例）改用可控就绪/结束信号替代固定时间窗撞运气，消除 Windows 并发下的假超时。
 
-### Wave 3 · 流式输出观感、三范围 Diff 与实用工作台功能（部分落地）
+### Wave 3 · 流式阅读、草稿续问、工具卡与页面细节抛光
 
-- **流式阅读与代码呈现**：
-  - **智能贴底滚动（Sticky Auto-Scroll）**（待做）：在底部平滑跟随，上滑回看自动锁视口并浮出「↓ 回到最新」按钮；
-  - **结构化可折叠工具卡片**（已完成 · `90b22bd`）：两行极简折叠过程头、淡出无边框分隔列表 + `›` 展开、思考首行摘要、语义 `动作 · 摘要` 工具行，连续只读步骤自动聚合；**剩余**：命令卡片展示退出码与 stdout/stderr 展开、文件改动卡片点击直达 Diff 对应文件；
-  - **排版与引用交互**（部分完成）：指令 / 执行轨迹 / 交付物视觉层次、思考块默认折叠（增量刷新不丢展开态）与正版 Claude 暖羊皮纸排版（`07f972c`：`15px/1.78` 衬线正文、无边框行内代码微胶囊、单一 `1.5px` 竖轨折叠块、圆角暖表头表格）已就位；**剩余**：零依赖轻量代码高亮（JS/TS/Python/Shell/JSON/Diff）、行号、长代码块折叠、长回复目录（TOC）与可点击 `file:line` 引用胶囊。
-- **高实用性工作台视图**（全部待做）：
-  - **轻量发起面板（Quick Composer / Flow Launcher）**：侧栏「+」直接选 Harness + 模型/Effort 或 Flow 模板发起任务并进入实时流式监控，无需切回聊天框敲命令；
-  - **三范围 Diff 审阅切换**：Diff Tab 支持 **本轮改动（Turn） / 任务累计（Workspace，含未跟踪文件） / 分支基线（`merge-base..HEAD` 固定提交对比）**，补齐并排 Split Diff 与文件树导航；
-  - **双栏并排对比视图（Side-by-Side Compare）**：选中任意 2 个任务或 `synthesize()` 多个盲评提案在主舞台并排对照（展示耗时、Token、改动文件与结论差异）；
-  - **一键复制精简交接摘要（`< 2 KiB`）**：提取结论、变更文件、验证状态与待决项带回主会话，避免万字原文撑爆主上下文；
-  - **效率交互与真机多皮肤收口**：1-click 快捷追问胶囊、全站快捷键（`Cmd/Ctrl+K`、`J/K`、`1-4`、`Esc`）、桌面通知点击直达任务，以及真实 AGY / DSH 双端 6 皮肤亮暗色对比度验收。
+- **智能贴底滚动与防跳动（Sticky Auto-Scroll）**：区分“原本在底部 → 跟随流式新内容”与“用户上翻回看 → 锁定视口并浮出「↓ 回到最新」按钮”，替代当前单纯恢复绝对 `scrollTop` 的粗糙逻辑。
+- **运行中可写续问草稿 + 终态手动发送**：移除 `inspector-actions.js` 中 `status === 'running'` 时直接隐藏续问框的限制；允许在盯流式输出时随时写下续问并持久化草稿，任务结束后由用户手动一键发送（零自动误派发风险）。
+- **工具卡真实退出码、改动文件直达 Diff 与长块折叠**：
+  - 修复 `src/job-events-stream.mjs` 在 Codex 带 `aggregated_output` 时吞掉独立退出码的问题，工具行如实展示宿主提供的退出码与输出流（合并输出标明合并）；
+  - 点击时间线中的文件改动行直接切至 Diff Tab 并定位对应文件；补齐长代码块/长工具输出折叠。
+- **运行态 ETag 修复与多工作区刷新保选中**：
+  - `src/board-cache.mjs` 从 `ETAG_JOB_KEYS` 移除随 `Date.now()` 变化的 `elapsed_ms`（前端已有 1s 本地 tick），恢复运行中任务的 `304 / not_modified` 命中；
+  - `src/ui/parts/workbench-workspaces.js` 保留各轨迹最后一次成功数据，区分「刷新失败」与「已删除」，彻底消除远端轨迹偶发失败导致当前选中任务跳回首条的问题。
+- **AGY / DSH 真机视觉与交互验收**：在真实 Antigravity 与 DSH 桌面端完成全部 6 套皮肤亮暗色对比度、输入法（IME）组合、弹层焦点与长输出滚动抽验。
+- **可选 P2（不阻塞 `v1.3.0`，受包体余量约束，可滑入 `v1.3.1`）**：Handoff 同步手选目标模型与 Effort（后端已支持）、一键复制 `< 2 KiB` 精简交接摘要（保留验证失败/未验证与待决项）、无标题/`__cli__` 父会话本地自定义备注标题。
 
-### `v1.3` 后续推进切片与验收门禁
+### `v1.3` 推进切片与验收门禁
 
-按「后端契约先行、前端部件拆分防膨胀、每切片独立提交与全量门禁把关」的节奏推进余下两个 Wave：
+1. **Slice 2A（P0 正确性红线 + Windows Git Bash 默认执行）**：跨工作区清理隔离、Diff 假新增修复、Windows Git Bash 探测/环境注入/信封约束/`verify` & `callbacks` 切换（`staged` 并发恢复锁风险较高，可紧随或单独拆成小提交）。
+2. **Slice 2B（运行时连续性与测试稳态）**：Monorepo `--worktree` 子目录锚点、`continue`/`handoff` 缺目录一致、`batch-wait` 快照与早退提示修正、Windows 生命周期测试可控就绪信号。
+3. **Slice 3A（阅读、草稿续问、工具卡与刷新稳态）**：Sticky Auto-Scroll + 回到最新、运行中写草稿+终态手发、真实退出码 + 文件直达 Diff + 长块折叠、运行态 ETag 修复、多工作区刷新失败保选中。
+4. **Slice 3B（真机验收、按需 P2 与 `v1.3.0` 收口）**：AGY/DSH 双端 6 皮肤真机与输入法/焦点验收；包体余量允许时择机带入 P2（Handoff 选模 / `< 2 KiB` 摘要 / 改名），否则滑入 `v1.3.1`；按 `CONTRIBUTING.md §6` 发版 `v1.3.0`。
 
-1. **Wave 2 · Slice 2A（后端与状态模型）**：线程置顶（Pin）与本地自定义会话标题持久化（`state.json` + Sidecar/DSH `control-actions`）、串行预排续问队列（`queued_followups` 落盘 + Worker `done` 自动触发 `continue` + 非 `done` 自动暂停队列）、Monorepo 子目录 `--worktree` 相对工作路径锚点保留。
-2. **Wave 2 · Slice 2B（前端会话组织与连续流）**：多维筛选（全部 / Flow / 独立任务 + Harness / 模型 / Worktree）、Flow 卡片内联展开子任务摘要、置顶/改名交互、单轮聚焦 ↔ 第 `1 → N` 轮纵向连贯对话流切换、Handoff 同步选模型/Effort、运行中底部预排续问输入与队列管理。
-3. **Wave 3 · Slice 3A（阅读、工具卡与轻量高亮）**：智能贴底滚动（Sticky Auto-Scroll +「↓ 回到最新」）、命令卡退出码与 stdout/stderr 展开、文件改动卡点击直达 Diff、零依赖轻量代码高亮（JS/TS/Python/Shell/JSON/Diff）+ 行号 + 长代码块折叠 + 长回复目录（TOC）+ 可点击 `file:line` 引用胶囊。
-4. **Wave 3 · Slice 3B（核心工作台视图）**：轻量发起面板（Quick Composer / Flow Launcher）、三范围 Diff（Turn / Workspace / `merge-base..HEAD` + Split Diff + 文件树导航）、双栏并排对比视图（Side-by-Side Compare）、一键复制 `< 2 KiB` 精简交接摘要。
-5. **Wave 3 · Slice 3C（效率交互与 `v1.3.0` 收口）**：1-click 快捷追问胶囊、全站快捷键（`Cmd/Ctrl+K`、`J/K`、`1-4`、`Esc`）、桌面通知点击直达任务、真实 AGY/DSH 双端 6 皮肤亮暗色对比度验收，随后按 `CONTRIBUTING.md §6` 发版 `v1.3.0`。
-
-**`v1.3` 验收门禁**：`observe` 严格 `<= 8 KiB`、所有 `.mjs <= 600` 有效行、所有新增 UI 部件 `<= 500` 行且 `lineRatchet`/`colorGuard`/`i18nParity`/`lazyInit` 全绿、`npm run sync:ui` 与 `node bin/braid.mjs install` 零漂移、三平台离线 CI 全绿，并完成真实 AGY/DSH 桌面端视觉抽验。
-
----
-
-## 3. `v1.4`：`braid-flow` 深入演进与内置预设 Flow 矩阵
-
-> 将 `braid-flow` 从“开发者手写脚本能力”升级为“可视化拓扑 + 硬质量门禁 + 开箱即用预设库 + 自然语言建流”的完整编排工作流引擎。
-
-### Wave 1 · Flow 实时拓扑、蓝图目录与工程规范闭环
-
-- **静态 Flow 拓扑扫描器（`src/flow/board-graph.mjs`）+ 专属 Flow Page 实时拓扑图**：
-  - 零执行静态词法扫描 `flow.mjs`（按 `(filePath, mtimeMs)` 缓存，轮询绝不执行用户 JS），提取 `agent()` 预设、阶段顺序、`synthesize` 扇出汇聚、`orchestrate` 工人池、`refine` 循环回边，同时原生兼容 `staged` 分段定义；
-  - 将 **静态未达阶段骨架 + `.trace.json`（已完成耗时、瓶颈占比与 `pass/revise/blocked` 裁决）+ 实时子任务状态（运行进度、`refine` 轮次与并发工人）** 三源合一渲染为专属 Flow Page，支持点击任意节点钻取子任务详情与瓶颈高亮。
-- **静态 Flow 蓝图目录（Flow Catalog）**：侧栏直接列出 `.braid/flows/` 与 `~/.braid/flows/` 的所有工作流（含覆盖标记），未运行时即可预览完整静态拓扑与模型矩阵并一键带参发起。
-- **仓库优先落盘与 Blocker 安全评审规范**：升级 `braid-flow` 技能模板——项目级流默认落盘 `<repo>/.braid/flows/<name>/flow.mjs` 并通过路径指针引用 `AGENTS.md` / `REVIEW.md` / `SIMPLIFY.md`；严格区分正确性 `review` 与可选 `simplify`，严禁将耗尽轮次仍未解决的 Review Blocker 静默降级为 `non-blocking`。
-
-### Wave 2 · Flow 引擎核心原语与质量门禁增强
-
-- **并行容错（`allowPartial: true`）与辩论汇聚（`debate`）**：
-  - `synthesize()` 及并行原语支持 `allowPartial: true`：当部分模型超时或 API 异常时不再一刀切取消全部兄弟任务，保留显式失败记录并基于其余有效结果继续汇聚；
-  - `synthesize(..., { debate: true })` 支持盲评后增加一轮交叉质询反驳再裁决。
-- **零重叠切片辅助（`divide`）**：提供 `divideFiles`（按文件无重叠均分给多 Agent）与 `divideDimensions`（按安全/并发/契约/测试真实性等固定维度分工），避免多模型重复挑同一表面问题。
-- **声明式质量门禁（`qualityGates`）与写路径白名单（`allowedPaths`）**：
-  - 升级 `verify-runner.mjs` 与 `refine`/`staged` 支持多条必过命令门禁（typecheck / lint / test / security），按门禁配置 `retry(退避) | abort | skip`，严格执行「每条命令仅认最新一次执行记录 + 绑定最新代码指纹」；
-  - 支持为可写阶段声明 `allowedPaths` 白名单（如 `['src/flow/**', 'tests/flow/**']`），集成/交付前基于 `workspace_delta` 自动拦截越界改动。
-- **渐进式传参、先验 Schema 与断点重跑**：
-  - `staged` 阶段大产出（超过 `8 KiB`）改为 L0 `manifest.json` + 产物文件路径传参，避免撑爆下游上下文；
-  - 结构化结果先校验 Schema 再落终态，校验失败时允许原会话修正重试而非直接判死；
-  - 函数式 Flow 支持可选阶段缓存与 `braid flow rerun <flow-id> --stage <stage> --feedback "..."`（带审查意见打回重跑并跳过已完成阶段）；
-  - 统一 Harness 并发池与限流退避下沉至 `src/flow/runtime.mjs`，供 `synthesize` / `orchestrate` / `staged` 共享；自动识别精简的 `.braid/brief.md`（`<= 4 KiB`）按指针注入共享项目上下文。
-
-### Wave 3 · 8 套开箱即用预设 Flow 矩阵与自然语言建流
-
-- **升级内置预设流库**（免 `init` 可直接运行，支持 `braid flow init <name>` 复制到项目定制，统一支持 `--quality quick|standard|full` 质量深度开关）：
-  1. **`dev`（主力开发）**：`plan(可选审批) → implement → qualityGates → refine(跨家族 review，禁降级 Blocker) → refine(simplify) → deliver`；
-  2. **`review`（多维并行审校）**：`divide(dimensions)` 只读并行审计（正确性/边界、并发/安全、精简度、假绿测试核查）→ 去重分级带 `file:line` 汇总；
-  3. **`debate`（架构选型 / 疑难会诊）**：`blind → debate → synthesize`（开启 `allowPartial`），输出利弊矩阵与推荐决策；
-  4. **`bugfix-tdd`（升级现有模板）**：`diagnose → [审批] → write-failing-test(硬红灯门禁) → fix(硬绿灯门禁) → 跨家族 audit`，根治假绿测试；
-  5. **`refactor-wave`（大规模并行重构）**：冻结接口契约 → 冲突感知目录切分（`allowedPaths` + 按需 worktree）→ 统一集成验证；
-  6. **`quality-loop`（持续收敛修债）**：状态持久化循环 `诊断 → 修复 → qualityGates` 直到全绿才退出，支持中断续跑与上限止损；
-  7. **`research`（深度调研简报）**：多视角并行只读探查 → 输出 `< 4 KiB` 带实证简报（可直存 `.braid/brief.md` 喂给下一步 `dev`）；
-  8. **`hotfix`（极速热修）**：最小定位修改 → 定向单测验证 → 单轮只读防扩散核查。
-- **预演与自然语言建流**：新增 `braid flow <name> --dry-run`（零 Token 输出拓扑、命中模型与门禁清单），以及 `braid flow generate` / `braid flow improve`（用自然语言生成或迭代 `.braid/flows/<name>/flow.mjs`）。
+**`v1.3` 验收门禁**：`observe` 严格 `<= 8 KiB`、所有 `.mjs <= 600` 有效行、所有新增 UI 部件 `<= 500` 行且 `lineRatchet`/`colorGuard`/`i18nParity`/`lazyInit` 全绿、**`dsh/client.js` 严守 `565,760 B` 体积棘轮（当前 `563,225 B`，余 `2,535 B`，新增 UI 优先复用与清理冗余）**、`npm run sync:ui` 与 `node bin/braid.mjs install` 零漂移、三平台离线 CI 全绿，并完成真实 AGY/DSH 桌面端抽验。
 
 ---
 
-## 4. `v1.5`：难度感知智能选模与自适应自动编排系统
+## 3. `v1.4`：底层契约稳固、多工作区稳态与现有 Flow 深化
 
-> 在 `v1.4` 稳固的预设流与门禁之上接上透明、可控、保护 Prompt Cache 的“智能路由大脑”。
+> 不造重型新平台、不提前堆新原语数量，集中把**五驱动手动派发与诊断体验、现有两套 Flow 模板与 4 原语/`staged` 的失败可恢复性、多工作区刷新开销**彻底磨透。
 
-### Wave 1 · 统一驱动能力表与难度感知路由器（`src/router.mjs`）
+### Batch 1 · 五驱动手动派发契约与宿主可诊断性
 
-- **统一驱动能力声明表（Adapter Capabilities）**：将 5 驱动能力差异（`supportsResume` / `supportsFork` / `supportsEffort` / `supportsThinking` / `contextWindow`）收拢为显式元信息，清理零散硬编码特例，并新增显式 **`braid fork`** 派发模式（从任意历史轮次分叉新探索分支）。
-- **三级难度能力矩阵（`L1 Quick / L2 Standard / L3 Deep`）**：
-  - **`L1 · Quick`**（检索/快答/单点小改）：低延迟高性价比模型 + `low` effort（如 `dsh/flash`、`grok/fast`、`agy/hydrogen(low)`、`claude/haiku`）；
-  - **`L2 · Standard`**（常规功能/单模块重构/单测/常规修 Bug）：主力均衡模型 + `medium/high` effort（如 `codex/sol(medium)`、`claude/sonnet(high)`、`agy/neon(medium)`）；
-  - **`L3 · Deep`**（跨模块架构/疑难排障/安全与深度评审）：旗舰强推理模型 + `high/xhigh` effort（如 `agy/neon(xhigh)`、`codex/astra(xhigh)`、`codex/sol(xhigh)`、`claude/opus(high)`）。
-- **双模式低延迟路由 + Prompt Cache 边界保护 + 健康断路器**：
-  - **0ms 启发式初筛 + 模糊边界可选轻量 LLM 分诊**（1–2s 输出结构化 `{ tier, taskKind, harness, model, effort, suggestedFlow, reason }`）；
-  - **卡在阶段边界切模型**：绝不在同一个多轮 `continue` 会话中途盲目换模型击穿 Prompt Cache；
-  - **本机目录约束 + 短期健康度断路器 + `excludeModels`**：严格只在已安装启用的 `model-catalog` 内选型，支持全局拉黑不稳定/过贵模型，短窗口连续超时/429/认证失败时自动降级备选 Harness 并在 UI 模型选择器标态；
-  - **全白盒可调试**：新增 `braid doctor --models` 一键透视各难度与任务类别命中的模型及 Fallback 链；每次自动选模都在卡片与回执展示选模理由并支持一键手动覆盖。
+- **显式驱动能力与配置来源透视**：收拢 5 驱动的原生 resume 限制、合法 Effort、模型上下文窗口与配置分层来源（`legacy / global / trajectory / workspace / explicit`），由现有驱动契约校验，直接服务手动选模、`braid doctor` 与 Handoff，避免重复维护多份事实表。
+- **清晰透明的 `install` 回执**：统一区分「文件已准备 / 宿主注册成功 / 需手动执行命令 / 注册失败」，消除 `install --host all` 对 DSH 默认不注册及 Claude/Grok 手动步骤在台账中含糊标成 `installedAt` 的误解，直接打印对应宿主的下一步可执行命令。
+- **设置页探测状态与失败反馈**：保留现有首绘与懒加载路径，把被静默忽略的设置读取与单模型后台探测异常显式呈现为「缓存可用 / 探测中 / 失败可重试」，诊断操作锚定当前选中 workspace 并消除同步阻塞探测。
 
-### Wave 2 · 自适应自动编排（`braid auto`）与动态选模原语
+### Batch 2 · 现有 Flow（`pr-review` / `bugfix-tdd` + 4 原语/`staged`）失败可恢复深化
 
-- **自适应编排入口（`braid auto` / `/braid-auto` / MCP `braid_auto`）**：
-  - 按分诊难度与意图自动选择最合适流形态，对简单任务零编排税：
-    - **L1 轻量任务**：直派单 Agent，零额外轮次；
-    - **L2 常规任务**：自动走 `hotfix` / `dev --quality quick|standard`；
-    - **L3 复杂/多模块任务**：旗舰模型先做 **Plan / 契约冻结**（可配审批门禁）→ 冲突感知并行 `orchestrate()`（有文件重叠自动 worktree，无重叠共享加速）→ 跨模型家族 `refine(review + simplify)` → `qualityGates` 验收交付；
-    - **方案选型/技术调研/纯审计**：自动路由到 `debate` / `research` / `review`。
-- **动态选模原语与安全自动升档**：
-  - 在 `braid/flow` 中提供 `agent('auto', { role, tier, crossFamilyFrom? })` 与 `route(prompt, opts)`，彻底让 8 套预设流与自定义流摆脱写死过期模型名；
-  - **失败自动升档（Escalation on Failure）**：在 `refine` 首轮或门禁失败时，严格结合 `v1.3` 确定性失败分层（对只读任务或明确可安全修复状态），自动升档至更强模型/Effort 并优先切入 `debug → fix` 闭环，避免在弱模型上死磕。
+- **缺失/损坏产物显式报错与受控 Schema 修正**：区分有效 JSON `null`、文件缺失与 JSON 解析失败（不再让 `staged` 下游带着假 `null` 继续派发）；为 `staged` 补齐受控 Schema 自修能力（与 `agent` 对齐），并在大产物场景按有界摘要 + 文件路径指针传参。
+- **必过验证与审查 Blocker 收口**：保留普通 job 的既有退出契约，在现有 `pr-review` 与 `bugfix-tdd` 模板及技能示例中明确区分「必过验证」「正确性 review」与「可选 simplify」，禁止验证失败或 `refine` 耗尽轮次仍 `revise` 时静默顺滑进入交付步骤；失败 trace 清晰标出阶段、任务、job ID 与可执行恢复动作。
+- **`synthesize()` 有界扇出与显式部分成功**：为只读汇聚提供有界并发上限与可选 `allowPartial: true`（默认保持现有严格失败语义），部分分析员异常时在汇总上下文中明示缺席者与原因，避免一刀切报废其余已完成分析。
+
+### Batch 3 · 多工作区低成本刷新与按需高频小增强
+
+- **多工作区刷新限并发与按轨迹失效**：降低多工作区全量刷新请求放大，结合 SSE 断流恢复与隐藏页切回场景验收请求数、选中项与滚动位置稳定性（持续严守 `dsh/client.js` 体积棘轮）。
+- **按需 P2（仅当真实日常场景反复卡壳时再单项立项）**：分支基线 Diff（`merge-base..HEAD`）、按需展开前一轮全文、线程置顶或单一高频筛选——每项须对应一个现有界面明确完不成的具体动作。
+
+---
+
+## 4. `v1.5`：暂不立项
+
+> 在 `v1.3` 与 `v1.4` 将已有底层逻辑、五端宿主体验、页面交互细节与现有 Flow 稳定性全部磨透之前，**不预设 `v1.5` 版本承诺**。所有重型新平台构想统一沉淀在下方 Backlog，待真实高频使用反复暴露同一缺口后，再单项评估投入产出比立项。
 
 ---
 
@@ -234,21 +193,18 @@
 
 1. **打通 npmjs 自动发包（仍未发布）**：截至 2026-12-08，`@ricardozengg/braid` 在公共 registry 上仍为 404。`.github/workflows/release.yml` 已内置 `npm publish --access public`（预发布版本走 `--tag next`），未配置 `NPM_TOKEN` 时跳过并在 job summary 明示、GitHub Release 照常发布。待配置 `NPM_TOKEN`（或 npm OIDC Trusted Publishing）后跑一次 `workflow_dispatch` 验证 `npm install -g @ricardozengg/braid` 开箱即用。
 2. **升级 GitHub Actions 运行时**：测试矩阵已统一为 Node 22（活跃 LTS），`actions/checkout` 与 `actions/setup-node` 仍为 `v4`，需再升主版本以消除 Node 20 运行时弃用告警。
-3. **设置页多宿主一键同步与诊断懒加载**：在设置页提供一键检测并同步 5 端宿主机插件/技能（可视化触发 `braid install` 预览与执行），同时将 `doctor` 与模型目录探测改为异步懒加载，消除进入设置页卡顿。
-4. **`v1.3.0` 发版收口策略（取代原 `v1.2.1` 建议）**：由于 `main` 已落地 `v1.3` Wave 1（新增 CLI `--fail-fast`、MCP `braid_wait.fail_fast`、`callbacks`/`dshReportReinject` 配置与前端遥测 UI，属 minor 级能力扩展），不再单独回切 `v1.2.1` patch；待 Wave 2 与 Wave 3 收口（或按需先切 `v1.3.0-rc.1` 预发布）后，统一执行 `npm run sync:ui`、`node bin/braid.mjs install`、9 处版本号升级、`npm run lint` / `format:check`、全量离线测试（`node tests/run.mjs --test-concurrency=4`）与真实 AGY/DSH 双端亮暗色视觉抽验，再由 `.github/workflows/release.yml` 跑三平台矩阵发布 `v1.3.0`。
+3. **`v1.3.0` 发版收口策略（取代原 `v1.2.1` 建议）**：由于 `main` 已落地 `v1.3` Wave 1（新增 CLI `--fail-fast`、MCP `braid_wait.fail_fast`、`callbacks`/`dshReportReinject` 配置与前端遥测 UI，属 minor 级能力扩展），不再单独回切 `v1.2.1` patch；待 Wave 2 与 Wave 3 收口（或按需先切 `v1.3.0-rc.1` 预发布）后，统一执行 `npm run sync:ui`、`node bin/braid.mjs install`、9 处版本号升级、`npm run lint` / `format:check`、全量离线测试（`node tests/run.mjs --test-concurrency=4`）与真实 AGY/DSH 双端亮暗色视觉抽验，再由 `.github/workflows/release.yml` 跑三平台矩阵发布 `v1.3.0`。
 
 ---
 
-## 6. 降级移出主线的低优先项（Backlog · 仅强场景时重启）
+## 6. 降级移出主线的低优先与远期探索项（Backlog · 仅强场景时单项重启）
 
-以下旧规划项经重评移出主线，不占用 `v1.2 – v1.5` 研发预算：
+以下旧规划项经复盘移出 `v1.3 – v1.4` 主线，避免过早平台化、破坏包体棘轮或引入不可控复杂度：
 
-- 独立用量账本与派发前美元预算硬暂停（原生 CLI 订阅制/计费口径不一，精准成本覆盖率偏低）；
-- 跨项目全局 Needs You 收件箱（优先把当前工作区会话与状态监控做深）；
-- Worktree 自动合并 / 复杂合并指引（继续交由宿主 IDE 与 Git 原生流程）；
-- 自定义 `.braid/redact.json` 脱敏规则（内置脱敏已满足通用场景）；
-- 横向接入更多原生 CLI（`opencode` / `pi` 等，先将现有 5 端稳定性、速度与编排做透）；
-- 无中心 SSH/Tailscale 跨机委派与 GitHub PR 评论自动联动（远期需求驱动实验）。
+- **工作台重型新视图与装饰性阅读功能**：Quick Composer / Flow Launcher 发起面板、双栏并排 Compare 视图、三范围 Split Diff + 文件树导航、全线程 `1 → N` 长文连续渲染、6 语言零依赖语法高亮 + 全量行号 + 长回复 TOC + 任意 `file:line` 胶囊、持久化 `1–N` 自动续问派发队列、全站大面积快捷键 / 快捷追问胶囊 / 桌面通知深链。
+- **重型 Flow 平台与自然语言建流（原旧 `v1.4`）**：函数式 JS 静态词法拓扑扫描与三源实时 Flow Page、独立 Flow Catalog 目录、8 套预设流矩阵与统一 `quick|standard|full` 开关、`debate` / `divide*` / `allowedPaths`（事后检查≠执行时写隔离）/ 自动注入 `.braid/brief.md` / 函数级阶段缓存与 `rerun`、`braid flow generate` / `improve` 与函数式全拓扑 `dry-run`（仅声明式 `staged` 校验可单独考虑）。
+- **智能自动选模与自适应编排（原旧 `v1.5`）**：`L1/L2/L3` 难度路由器、LLM 分诊、自动 fallback/失败自动升档、`agent('auto')` / `route()` 与 `braid auto` 三端入口、历史轮次 `braid fork`（需单独论证）。
+- **其他低边际收益外围项**：独立用量账本与派发前美元预算硬暂停、跨项目全局 Needs You 收件箱、Worktree 自动合并指引、自定义 `.braid/redact.json` 脱敏规则、横向接入更多原生 CLI（`opencode` / `pi` 等）、无中心 SSH/Tailscale 跨机委派与 GitHub PR 评论自动联动。
 
 ---
 
