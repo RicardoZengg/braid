@@ -194,10 +194,25 @@ export function buildBatchEarlyExitSummary(entries, earlyExit) {
     completed_ids: completedIds,
     pending_ids: pendingIds,
     jobs,
-    hint:
-      `Early exit on ${earlyExit.reason}; ${pendingIds.length} job(s) still running. ` +
-      'Re-run `braid wait` with the same IDs to collect them.',
+    hint: buildEarlyExitHint(earlyExit, pendingIds),
   });
+}
+
+/** Re-running with the trigger IDs would exit again immediately: only the pending IDs can wait. */
+function buildEarlyExitHint(earlyExit, pendingIds) {
+  const trigger = earlyExit.triggerIds.join(', ');
+  const running =
+    `Early exit on ${earlyExit.reason} (${trigger}); ` +
+    `${pendingIds.length} job(s) still running.`;
+  const waitOnly = pendingIds.length
+    ? `\`braid wait ${pendingIds.join(' ')}\` to wait only on remaining running jobs.`
+    : '';
+  if (earlyExit.reason === 'fail_fast') {
+    return waitOnly ? `${running} Inspect failed job(s), or run ${waitOnly}` : running;
+  }
+  return waitOnly
+    ? `${running} Handle the trigger job(s) first, or run ${waitOnly}`
+    : `${running} Handle the trigger job(s) first.`;
 }
 
 function readBatchEntries(ids, rootsById, defaultRoot, missingMessage) {
@@ -267,7 +282,6 @@ export async function waitForBatchJobs(ids, { root, budget, pollMs = 200, failFa
   }
 
   if (entries.some((e) => e.status === 'running')) {
-    const summary = buildBatchRunningSummary(entries);
     entries = readActive();
     earlyExit = findEarlyExitTrigger(entries, failFast);
     if (earlyExit) {
@@ -276,7 +290,7 @@ export async function waitForBatchJobs(ids, { root, budget, pollMs = 200, failFa
       return;
     }
     if (entries.some((e) => e.status === 'running')) {
-      process.stdout.write(JSON.stringify(summary) + '\n');
+      process.stdout.write(JSON.stringify(buildBatchRunningSummary(entries)) + '\n');
       process.exitCode = 2;
       return;
     }

@@ -29,14 +29,15 @@ function saveJob(repo, id, overrides = {}) {
   const resultFile = path.join(dir, `${id}.result.md`);
   fs.writeFileSync(specFile, JSON.stringify({ prompt: `Prompt for ${id}\n${SECRETS.join('\n')}` }));
   fs.writeFileSync(resultFile, `Reply for ${id}\n${SECRETS.join('\n')}`);
+  const nowMs = Date.now();
   const job = {
     id,
     target: 'codex',
     model: 'sol',
     cwd: repo,
     status: 'done',
-    started_at: '2026-12-06T00:00:00Z',
-    finished_at: '2026-12-06T00:01:00Z',
+    started_at: new Date(nowMs - 300_000).toISOString(),
+    finished_at: new Date(nowMs - 240_000).toISOString(),
     spec_file: specFile,
     result_file: resultFile,
     ...overrides,
@@ -64,17 +65,17 @@ test('thread export redacts all turns and shows continue, handoff and restart ed
     });
     saveJob(repo, 'turn-2', {
       continued_from: 'turn-1',
-      started_at: '2026-12-06T00:02:00Z',
+      started_at: new Date(Date.now() - 180_000).toISOString(),
     });
     saveJob(repo, 'turn-3', {
       target: 'agy',
       model: 'neon',
       handed_off_from: 'turn-2',
-      started_at: '2026-12-06T00:03:00Z',
+      started_at: new Date(Date.now() - 120_000).toISOString(),
     });
     saveJob(repo, 'turn-4', {
       restarted_from: 'turn-3',
-      started_at: '2026-12-06T00:04:00Z',
+      started_at: new Date(Date.now() - 60_000).toISOString(),
       verification: { ok: false, command: `check ${SECRETS[2]}` },
     });
     const exported = buildRedactedMarkdownExport(repo, 'turn-4');
@@ -183,7 +184,7 @@ test('export resolves jobs and thread turns from indexed family trajectories', a
     saveJob(primary, 'family-first');
     saveJob(sibling, 'family-next', {
       continued_from: 'family-first',
-      started_at: '2026-12-06T00:02:00Z',
+      started_at: new Date(Date.now() - 240_000).toISOString(),
     });
     const indexFile = repoIndexFilePath(gitCommonDir(primary));
     fs.mkdirSync(path.dirname(indexFile), { recursive: true });

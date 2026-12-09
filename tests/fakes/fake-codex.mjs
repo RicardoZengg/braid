@@ -131,6 +131,9 @@ if (process.env.FAKE_CODEX_SPAWN_WORKER_PID_FILE) {
 }
 
 process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: threadId }) + '\n');
+// Gate for lifecycle tests: the worker is provably running once this file appears.
+const readyFile = process.env.FAKE_CODEX_READY_FILE;
+if (readyFile) fs.writeFileSync(readyFile, 'ready\n');
 process.stdout.write(JSON.stringify({ type: 'turn.started' }) + '\n');
 
 if (process.env.FAKE_CODEX_HANG === '1') {
@@ -180,6 +183,13 @@ if (process.env.FAKE_CODEX_FAIL === '1') {
     }) + '\n'
   );
   process.exit(1);
+}
+
+const releaseFile = process.env.FAKE_CODEX_RELEASE_FILE;
+if (releaseFile) {
+  // Bounded so a test that dies before releasing can never hang the worker forever.
+  const releaseDeadline = Date.now() + 20000;
+  while (!fs.existsSync(releaseFile) && Date.now() < releaseDeadline) await sleep(20);
 }
 
 const text =

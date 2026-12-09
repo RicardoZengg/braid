@@ -41,8 +41,20 @@ function runBraid(args, { cwd, env = {}, input } = {}) {
   };
 }
 
-test('send -> observe -> wait -> continue lifecycle on codex keeps git status clean', () => {
+async function waitForPath(target, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(target)) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`timed out after ${timeoutMs}ms waiting for ${target}`);
+}
+
+test('send -> observe -> wait -> continue lifecycle on codex keeps git status clean', async () => {
   const repo = makeTempGitRepo();
+  const gateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-codex-gate-'));
+  const readyFile = path.join(gateDir, 'ready');
+  const releaseFile = path.join(gateDir, 'release');
   try {
     const sendRes = runBraid(
       [
@@ -54,22 +66,27 @@ test('send -> observe -> wait -> continue lifecycle on codex keeps git status cl
         '--prompt',
         'Inspect --flag literal safely',
       ],
-      { cwd: repo, env: { FAKE_CODEX_DELAY_MS: '400' } }
+      {
+        cwd: repo,
+        env: { FAKE_CODEX_READY_FILE: readyFile, FAKE_CODEX_RELEASE_FILE: releaseFile },
+      }
     );
     assert.equal(sendRes.code, 0, sendRes.stderr);
     const { job_id: jobId } = JSON.parse(sendRes.stdout);
     assert.match(jobId, /^codex-/);
 
-    // Wait with short timeout returns exit 2 while still running
+    // The fake worker holds its result until we release it, so a short wait must see `running`.
+    await waitForPath(readyFile, 15_000);
     const shortWait = runBraid(['wait', jobId, '--timeout', '50ms'], { cwd: repo });
-    if (shortWait.code === 2) {
-      const snap = JSON.parse(shortWait.stdout);
-      assert.equal(snap.status, 'running');
-      assert.ok(Buffer.byteLength(shortWait.stdout, 'utf8') <= 8192);
-    }
+    assert.equal(shortWait.code, 2, shortWait.stderr);
+    const snap = JSON.parse(shortWait.stdout);
+    assert.equal(snap.status, 'running');
+    assert.ok(Buffer.byteLength(shortWait.stdout, 'utf8') <= 8192);
+
+    fs.writeFileSync(releaseFile, 'release\n');
 
     // Full wait collects output with exit 0
-    const doneWait = runBraid(['wait', jobId, '--timeout', '10s'], { cwd: repo });
+    const doneWait = runBraid(['wait', jobId, '--timeout', '20s'], { cwd: repo });
     assert.equal(doneWait.code, 0, doneWait.stderr);
     assert.match(doneWait.stdout, /codex_model=gpt-6\.2-sol/);
     assert.match(doneWait.stdout, /Access mode: READ-ONLY/);
@@ -95,7 +112,7 @@ test('send -> observe -> wait -> continue lifecycle on codex keeps git status cl
     const { job_id: job2, conversation_id: convId } = JSON.parse(cont.stdout);
     assert.equal(convId, 'codex-thread-999');
 
-    const wait2 = runBraid(['wait', job2, '--timeout', '10s'], { cwd: repo });
+    const wait2 = runBraid(['wait', job2, '--timeout', '20s'], { cwd: repo });
     assert.equal(wait2.code, 0, wait2.stderr);
     assert.match(wait2.stdout, /resumed=true thread=codex-thread-999/);
     assert.match(wait2.stdout, /interactive_resume: codex resume codex-thread-999/);
@@ -107,6 +124,7 @@ test('send -> observe -> wait -> continue lifecycle on codex keeps git status cl
   } finally {
     rmTree(repo);
     rmTree(`${repo}-braid-cfg`);
+    rmTree(gateDir);
   }
 });
 

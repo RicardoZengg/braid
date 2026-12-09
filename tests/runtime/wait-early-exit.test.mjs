@@ -75,6 +75,55 @@ test('early-exit summaries stay bounded and report the trigger set', () => {
   assert.equal(boundBatchRunningSummary(summary).status, 'attention');
 });
 
+test('early-exit hints name the trigger but only re-wait the pending IDs', () => {
+  const entries = [
+    entry('done-1', 'done'),
+    entry('attn-1', 'attention'),
+    entry('run-1', 'running'),
+    entry('run-2', 'running'),
+  ];
+  const attention = buildBatchEarlyExitSummary(entries, {
+    reason: 'attention',
+    exitCode: 5,
+    triggerIds: ['attn-1'],
+  });
+  assert.match(attention.hint, /Early exit on attention \(attn-1\); 2 job\(s\) still running\./u);
+  assert.match(attention.hint, /Handle the trigger job\(s\) first, or run /u);
+  assert.match(
+    attention.hint,
+    /`braid wait run-1 run-2` to wait only on remaining running jobs\./u
+  );
+  assert.doesNotMatch(attention.hint, /braid wait[^`]*attn-1/u);
+
+  const approval = buildBatchEarlyExitSummary(entries, {
+    reason: 'waiting_approval',
+    exitCode: 5,
+    triggerIds: ['appr-1'],
+  });
+  assert.match(approval.hint, /Early exit on waiting_approval \(appr-1\)/u);
+  assert.doesNotMatch(approval.hint, /braid wait[^`]*appr-1/u);
+
+  const failFast = buildBatchEarlyExitSummary(
+    [entry('fail-1', 'error'), entry('run-1', 'running')],
+    { reason: 'fail_fast', exitCode: 3, triggerIds: ['fail-1'] }
+  );
+  assert.equal(failFast.status, 'error');
+  assert.match(
+    failFast.hint,
+    /Early exit on fail_fast \(fail-1\); 1 job\(s\) still running\. Inspect failed job\(s\), or run `braid wait run-1` to wait only on remaining running jobs\./u
+  );
+  assert.doesNotMatch(failFast.hint, /braid wait[^`]*fail-1/u);
+
+  // Nothing left running: no misleading re-wait command, just a closing period.
+  const settled = buildBatchEarlyExitSummary([entry('attn-1', 'attention')], {
+    reason: 'attention',
+    exitCode: 5,
+    triggerIds: ['attn-1'],
+  });
+  assert.match(settled.hint, /Handle the trigger job\(s\) first\.$/u);
+  assert.doesNotMatch(settled.hint, /braid wait/u);
+});
+
 function seedJob(repo, fields) {
   const jobsDir = path.join(workspaceStateDir(repo), 'jobs');
   fs.mkdirSync(jobsDir, { recursive: true });
@@ -153,6 +202,9 @@ test('batch wait returns exit 5 as soon as one job needs attention', async () =>
       const summary = JSON.parse(res.stdout);
       assert.equal(summary.early_exit_reason, 'attention');
       assert.deepEqual(summary.trigger_job_ids, ['agy-attention-1']);
+      assert.ok(summary.pending_ids.includes(hangId));
+      assert.match(summary.hint, new RegExp(`braid wait ${hangId}`, 'u'));
+      assert.doesNotMatch(summary.hint, /braid wait[^`]*agy-attention-1/u);
     } finally {
       cancelJob(repo, home, hangId);
     }
@@ -191,6 +243,9 @@ test('--fail-fast returns exit 3 on the first error while a sibling runs', async
       const timedOut = JSON.parse(slow.stdout);
       assert.equal(timedOut.status, 'running');
       assert.equal(timedOut.early_exit, undefined);
+      // The timeout summary must describe the freshest snapshot, not the pre-timeout read.
+      assert.deepEqual(timedOut.pending_ids, [hangId]);
+      assert.deepEqual(timedOut.completed_ids, [failId]);
     } finally {
       cancelJob(repo, home, hangId);
     }

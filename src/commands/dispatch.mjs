@@ -25,7 +25,11 @@ import {
   resolveJob,
 } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
-import { createManagedWorktree, cleanupManagedWorktree } from '../worktree.mjs';
+import {
+  createManagedWorktree,
+  cleanupManagedWorktree,
+  resolveWorktreeAnchoredCwd,
+} from '../worktree.mjs';
 import { processTable, stopExecution } from '../process-tree.mjs';
 import { consumeCachedUpdateNotice, triggerBackgroundUpdateCheck } from '../update-check.mjs';
 import { waitForSingleJob } from './lifecycle.mjs';
@@ -57,6 +61,22 @@ function maybeEmitUpdateNotice(config) {
   if (notice) process.stderr.write(`${notice}\n`);
 }
 
+/** `--worktree` from a monorepo package must run in the same package inside the worktree. */
+function anchorWorktreeCwd(invokeCwd, root, opts) {
+  const worktreeMeta = createManagedWorktree(root, {
+    name: typeof opts.worktree === 'string' ? opts.worktree : null,
+    mirrorEnv: Boolean(opts.mirrorEnv),
+  });
+  const anchor = resolveWorktreeAnchoredCwd(invokeCwd, root, worktreeMeta.path);
+  if (anchor.missing_in_head) {
+    process.stderr.write(
+      `[braid] worktree "${worktreeMeta.name}" does not contain "${anchor.rel_subdir}" ` +
+        'at HEAD; using worktree root.\n'
+    );
+  }
+  return { worktreeMeta, cwd: anchor.cwd };
+}
+
 export async function cmdSend(opts) {
   if (!opts.to) die('`send` requires `--to <agy|codex|claude|dsh|grok>`');
   validatePermissionsFlags(opts);
@@ -70,14 +90,13 @@ export async function cmdSend(opts) {
     unrestricted: Boolean(opts.unrestricted),
   });
   maybeEmitUpdateNotice(config);
-  let targetCwd = process.cwd();
+  const invokeCwd = process.cwd();
+  let targetCwd = invokeCwd;
   let worktreeMeta = null;
   if (opts.worktree) {
-    worktreeMeta = createManagedWorktree(root, {
-      name: typeof opts.worktree === 'string' ? opts.worktree : null,
-      mirrorEnv: Boolean(opts.mirrorEnv),
-    });
-    targetCwd = worktreeMeta.path;
+    const anchored = anchorWorktreeCwd(invokeCwd, root, opts);
+    worktreeMeta = anchored.worktreeMeta;
+    targetCwd = anchored.cwd;
   }
   let record;
   try {

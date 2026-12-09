@@ -20,8 +20,8 @@ function addJob(repo, job) {
     state.jobs.push({
       target: 'codex',
       status: 'done',
-      started_at: '2026-12-09T00:00:00.000Z',
-      finished_at: '2026-12-09T00:01:00.000Z',
+      started_at: new Date(Date.now() - 60_000).toISOString(),
+      finished_at: new Date().toISOString(),
       ...job,
     });
   }, repo);

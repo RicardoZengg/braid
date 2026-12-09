@@ -604,8 +604,8 @@ function seedBoardJob(repo, fields) {
     state.jobs.push({
       target: 'claude',
       cwd: repo,
-      started_at: '2026-12-09T00:00:00.000Z',
-      finished_at: '2026-12-09T00:05:00.000Z',
+      started_at: new Date(Date.now() - 300_000).toISOString(),
+      finished_at: new Date().toISOString(),
       spec_file: path.join(jobsDir, `${fields.id}.spec.json`),
       log_file: path.join(jobsDir, `${fields.id}.log`),
       result_file: resultFile,

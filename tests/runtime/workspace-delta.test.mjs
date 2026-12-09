@@ -66,8 +66,8 @@ test('readJobWorkspaceDiff resolves 1-column and CJK delta paths', async () => {
       target: 'codex',
       status: 'done',
       cwd: repo,
-      started_at: '2026-12-06T00:00:00.000Z',
-      finished_at: '2026-12-06T00:01:00.000Z',
+      started_at: new Date(Date.now() - 60_000).toISOString(),
+      finished_at: new Date().toISOString(),
       workspace_delta: ['M README.md', 'M 中文.md'],
     };
     updateState((state) => state.jobs.push(job), repo);

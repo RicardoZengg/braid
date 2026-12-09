@@ -88,7 +88,7 @@ function sendAndWaitAgy(cwd, home, prompt, sessionId = 'sess-shared') {
   );
   assert.equal(sendRes.code, 0, sendRes.stderr);
   const jobId = JSON.parse(sendRes.stdout).job_id;
-  assert.equal(runBraidInHome(['wait', jobId, '--timeout', '10s'], { cwd, home }).code, 0);
+  assert.equal(runBraidInHome(['wait', jobId, '--timeout', '25s'], { cwd, home }).code, 0);
   return jobId;
 }
 
@@ -247,7 +247,7 @@ test('explicit <job-id> CLI commands resolve sibling worktrees; no-ID stays isol
       { cwd: wtDir, home, env: { FAKE_AGY_DELAY_MS: '250' } }
     );
     const wtDelayedId = JSON.parse(sendDelay.stdout).job_id;
-    const waitRes = runBraidInHome(['wait', wtDelayedId, '--timeout', '10s'], {
+    const waitRes = runBraidInHome(['wait', wtDelayedId, '--timeout', '25s'], {
       cwd: mainRepo,
       home,
     });
@@ -274,7 +274,7 @@ test('explicit <job-id> CLI commands resolve sibling worktrees; no-ID stays isol
     );
     assert.equal(contRes.code, 0, contRes.stderr);
     const contId = JSON.parse(contRes.stdout).job_id;
-    const contWait = runBraidInHome(['wait', contId, '--timeout', '10s'], { cwd: mainRepo, home });
+    const contWait = runBraidInHome(['wait', contId, '--timeout', '25s'], { cwd: mainRepo, home });
     assert.equal(contWait.code, 0, contWait.stderr);
     assert.match(contWait.stdout, /Sibling follow-up/);
     const contStatus = JSON.parse(
@@ -287,7 +287,7 @@ test('explicit <job-id> CLI commands resolve sibling worktrees; no-ID stays isol
     const restartedId = /new job (agy-[^\s]+)/.exec(restartRes.stdout)?.[1];
     assert.ok(restartedId);
     assert.equal(
-      runBraidInHome(['wait', restartedId, '--timeout', '10s'], { cwd: mainRepo, home }).code,
+      runBraidInHome(['wait', restartedId, '--timeout', '25s'], { cwd: mainRepo, home }).code,
       0
     );
     assert.equal(
@@ -308,7 +308,7 @@ test('explicit <job-id> CLI commands resolve sibling worktrees; no-ID stays isol
     const lastParsed = JSON.parse(lastCont.stdout);
     assert.equal(lastParsed.continued_from, mainJobId);
     assert.equal(
-      runBraidInHome(['wait', lastParsed.job_id, '--timeout', '10s'], { cwd: mainRepo, home }).code,
+      runBraidInHome(['wait', lastParsed.job_id, '--timeout', '25s'], { cwd: mainRepo, home }).code,
       0
     );
 

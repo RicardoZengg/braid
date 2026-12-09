@@ -7,7 +7,11 @@ import { redactSensitiveText } from '../guardrails.mjs';
 import { extractWorkspaceDeltaPaths, lookupJob } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { signalGroup } from '../process-tree.mjs';
-import { cleanupManagedWorktree, createManagedWorktree } from '../worktree.mjs';
+import {
+  cleanupManagedWorktree,
+  createManagedWorktree,
+  resolveWorktreeAnchoredCwd,
+} from '../worktree.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import { formatVerificationFooter } from '../verify-runner.mjs';
 import { jobWatchPaths, watchWait } from '../watch-wait.mjs';
@@ -183,7 +187,7 @@ function dispatchSingleStagedTask({ flowJobId, def, item, spec, outputs, root, c
       name: wtName,
       mirrorEnv: Boolean(item.task.mirrorEnv),
     });
-    taskCwd = worktreeMeta.path;
+    taskCwd = resolveWorktreeAnchoredCwd(spec.cwd, root, worktreeMeta.path).cwd;
   }
   let rec;
   try {

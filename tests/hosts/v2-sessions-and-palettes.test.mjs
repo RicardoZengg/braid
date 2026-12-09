@@ -528,7 +528,7 @@ test('listWorkspaceBoard forwards currentHost so hostless live sessions resolve 
           status: 'done',
           caller_host: null,
           caller_session_id: 'conv-live-1',
-          started_at: '2026-12-05T12:00:00Z',
+          started_at: new Date(Date.now() - 60_000).toISOString(),
         });
       }, repo);
       const board = listWorkspaceBoard(repo, {

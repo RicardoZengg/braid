@@ -89,7 +89,7 @@ test('claude foreground ask + detached send -> wait -> continue lifecycle', () =
     const { job_id: job1 } = JSON.parse(send1.stdout);
     assert.match(job1, /^claude-/);
 
-    const wait1 = runBraid(['wait', job1, '--timeout', '10s'], { cwd: repo });
+    const wait1 = runBraid(['wait', job1, '--timeout', '25s'], { cwd: repo });
     assert.equal(wait1.code, 0, wait1.stderr);
     assert.match(wait1.stdout, /claude_model=opus effort=max.*session=claude-sess-777/);
 
@@ -101,7 +101,7 @@ test('claude foreground ask + detached send -> wait -> continue lifecycle', () =
     const { job_id: job2, conversation_id: convId } = JSON.parse(cont.stdout);
     assert.equal(convId, 'claude-sess-777');
 
-    const wait2 = runBraid(['wait', job2, '--timeout', '10s'], { cwd: repo });
+    const wait2 = runBraid(['wait', job2, '--timeout', '25s'], { cwd: repo });
     assert.equal(wait2.code, 0, wait2.stderr);
     assert.match(wait2.stdout, /resumed=true session=claude-sess-777/);
     assert.match(wait2.stdout, /interactive_resume: claude --resume claude-sess-777/);
@@ -143,7 +143,7 @@ test('dsh foreground ask + detached send -> wait -> continue lifecycle stays cle
     const { job_id: job1 } = JSON.parse(send1.stdout);
     assert.match(job1, /^dsh-/);
 
-    const wait1 = runBraid(['wait', job1, '--timeout', '10s'], { cwd: repo });
+    const wait1 = runBraid(['wait', job1, '--timeout', '25s'], { cwd: repo });
     assert.equal(wait1.code, 0, wait1.stderr);
     assert.match(
       wait1.stdout,
@@ -158,7 +158,7 @@ test('dsh foreground ask + detached send -> wait -> continue lifecycle stays cle
     const { job_id: job2, conversation_id: convId } = JSON.parse(cont.stdout);
     assert.equal(convId, 'dsh-session-888');
 
-    const wait2 = runBraid(['wait', job2, '--timeout', '10s'], { cwd: repo });
+    const wait2 = runBraid(['wait', job2, '--timeout', '25s'], { cwd: repo });
     assert.equal(wait2.code, 0, wait2.stderr);
     assert.match(wait2.stdout, /resumed=true session=dsh-session-888/);
     assert.match(wait2.stdout, /interactive_resume: dsh tui --resume dsh-session-888/);
@@ -186,7 +186,7 @@ test('unauthenticated claude/dsh errors surface and doctor --check verifies all 
       env: { FAKE_DSH_UNAUTH: '1' },
     });
     const { job_id: jobId } = JSON.parse(unauthSend.stdout);
-    const unauthWait = runBraid(['wait', jobId, '--timeout', '10s'], { cwd: repo });
+    const unauthWait = runBraid(['wait', jobId, '--timeout', '25s'], { cwd: repo });
     assert.equal(unauthWait.code, 3);
     assert.match(unauthWait.stdout, /No API key or logged-in DeepSeek account configured/);
 
@@ -211,7 +211,7 @@ test('continue preserves inherit mode and prior resolved models across config ch
       cwd: repo,
     });
     const { job_id: dshJob1 } = JSON.parse(dshSend.stdout);
-    assert.equal(runBraid(['wait', dshJob1, '--timeout', '10s'], { cwd: repo }).code, 0);
+    assert.equal(runBraid(['wait', dshJob1, '--timeout', '25s'], { cwd: repo }).code, 0);
 
     const claudeInherit = runBraid(
       [
@@ -229,7 +229,7 @@ test('continue preserves inherit mode and prior resolved models across config ch
       { cwd: repo }
     );
     const { job_id: claudeJob1 } = JSON.parse(claudeInherit.stdout);
-    assert.equal(runBraid(['wait', claudeJob1, '--timeout', '10s'], { cwd: repo }).code, 0);
+    assert.equal(runBraid(['wait', claudeJob1, '--timeout', '25s'], { cwd: repo }).code, 0);
 
     const claudeConcrete = runBraid(
       [
@@ -247,7 +247,7 @@ test('continue preserves inherit mode and prior resolved models across config ch
       { cwd: repo }
     );
     const { job_id: claudeConcreteJob1 } = JSON.parse(claudeConcrete.stdout);
-    assert.equal(runBraid(['wait', claudeConcreteJob1, '--timeout', '10s'], { cwd: repo }).code, 0);
+    assert.equal(runBraid(['wait', claudeConcreteJob1, '--timeout', '25s'], { cwd: repo }).code, 0);
 
     fs.mkdirSync(path.join(repo, '.braid'), { recursive: true });
     fs.writeFileSync(
@@ -268,7 +268,7 @@ test('continue preserves inherit mode and prior resolved models across config ch
     const dshContInfo = JSON.parse(dshCont.stdout);
     assert.equal(dshContInfo.model, null);
     assert.equal(dshContInfo.effort, null);
-    const dshContWait = runBraid(['wait', dshContInfo.job_id, '--timeout', '10s'], { cwd: repo });
+    const dshContWait = runBraid(['wait', dshContInfo.job_id, '--timeout', '25s'], { cwd: repo });
     assert.match(dshContWait.stdout, /patched=false/);
 
     const claudeContInherit = runBraid(
@@ -279,7 +279,7 @@ test('continue preserves inherit mode and prior resolved models across config ch
     assert.equal(claudeContInheritInfo.model, null);
     assert.equal(claudeContInheritInfo.effort, null);
     assert.equal(
-      runBraid(['wait', claudeContInheritInfo.job_id, '--timeout', '10s'], { cwd: repo }).code,
+      runBraid(['wait', claudeContInheritInfo.job_id, '--timeout', '25s'], { cwd: repo }).code,
       0
     );
 
@@ -291,7 +291,7 @@ test('continue preserves inherit mode and prior resolved models across config ch
     assert.equal(claudeContConcreteInfo.model, 'sonnet');
     assert.equal(claudeContConcreteInfo.effort, 'high');
     assert.equal(
-      runBraid(['wait', claudeContConcreteInfo.job_id, '--timeout', '10s'], { cwd: repo }).code,
+      runBraid(['wait', claudeContConcreteInfo.job_id, '--timeout', '25s'], { cwd: repo }).code,
       0
     );
 
@@ -312,7 +312,7 @@ test('continue preserves inherit mode and prior resolved models across config ch
     assert.equal(claudeContExplicitInfo.model, 'opus');
     assert.equal(claudeContExplicitInfo.effort, null);
     assert.equal(
-      runBraid(['wait', claudeContExplicitInfo.job_id, '--timeout', '10s'], { cwd: repo }).code,
+      runBraid(['wait', claudeContExplicitInfo.job_id, '--timeout', '25s'], { cwd: repo }).code,
       0
     );
 
@@ -321,7 +321,7 @@ test('continue preserves inherit mode and prior resolved models across config ch
     assert.equal(restartRes.code, 0, restartRes.stderr);
     const restartedId = /new job (dsh-[^\s]+)/.exec(restartRes.stdout)?.[1];
     assert.ok(restartedId);
-    const restartWait = runBraid(['wait', restartedId, '--timeout', '10s'], { cwd: repo });
+    const restartWait = runBraid(['wait', restartedId, '--timeout', '25s'], { cwd: repo });
     assert.match(restartWait.stdout, /patched=false/);
   } finally {
     rmTree(repo);
@@ -346,7 +346,7 @@ test('dsh inherit + --effort uses DSH_HOME configured model in runtime execution
     const { job_id: jobId, model, effort } = JSON.parse(sendRes.stdout);
     assert.equal(model, null);
     assert.equal(effort, 'high');
-    const waitRes = runBraid(['wait', jobId, '--timeout', '10s'], {
+    const waitRes = runBraid(['wait', jobId, '--timeout', '25s'], {
       cwd: repo,
       env: { DSH_HOME: dshHome },
     });

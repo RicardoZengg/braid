@@ -130,7 +130,9 @@ function resolveHandoffInputs({ workspace, jobId, to, trajectoryDir = null }) {
     return { err: failHandoff(409, `Job "${prev.id}" is still running.`) };
   }
   const root = found.root || prev.cwd || null;
-  const targetCwd = prev.cwd && fs.existsSync(prev.cwd) ? prev.cwd : root;
+  // A recorded cwd that vanished must fail loudly: silently using `root` runs the handoff in the
+  // wrong package of a monorepo (and with the wrong config), unlike `continue`.
+  const targetCwd = prev.cwd || root;
   if (!targetCwd) {
     return { err: failHandoff(400, `Job "${prev.id}" has no recorded working directory.`) };
   }

@@ -28,7 +28,7 @@ function saveFlowJob(repo, id, overrides = {}) {
     target: 'flow',
     status: 'running',
     cwd: repo,
-    started_at: '2026-12-06T00:00:00.000Z',
+    started_at: new Date(Date.now() - 60_000).toISOString(),
     spec_file: specFile,
     result_file: path.join(dir, `${id}.result.md`),
     progress_file: path.join(dir, `${id}.progress.json`),

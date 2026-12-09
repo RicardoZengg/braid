@@ -176,6 +176,33 @@ export function listManagedWorktrees(workspaceRoot) {
   return { ok: true, repo_root: root, bucket_dir: bucketDir, worktrees: items };
 }
 
+/**
+ * Monorepo: `--worktree` must keep the caller's package subdirectory instead of the repo root.
+ * A subdirectory that is not in HEAD yet cannot exist in the worktree, so fall back to its root.
+ * A missing `sourceCwd` means the repo root itself (flow specs may omit their cwd).
+ */
+export function resolveWorktreeAnchoredCwd(sourceCwd, repoRootDir, worktreePath) {
+  const canonical = (p) => {
+    try {
+      return realpathNative(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const rel = path.relative(canonical(repoRootDir), canonical(sourceCwd || repoRootDir));
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return { cwd: worktreePath, rel_subdir: null, anchored: false, missing_in_head: false };
+  }
+  const anchored = path.join(worktreePath, rel);
+  let isDir = false;
+  try {
+    isDir = fs.statSync(anchored).isDirectory();
+  } catch {}
+  return isDir
+    ? { cwd: anchored, rel_subdir: rel, anchored: true, missing_in_head: false }
+    : { cwd: worktreePath, rel_subdir: rel, anchored: false, missing_in_head: true };
+}
+
 function isInsideBucket(bucketDir, candidatePath) {
   const rel = path.relative(path.resolve(bucketDir), path.resolve(candidatePath));
   return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);

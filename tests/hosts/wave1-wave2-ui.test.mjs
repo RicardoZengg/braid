@@ -322,6 +322,8 @@ function seedApprovalAndHandoffRepo(repo) {
   const childResult = path.join(jobsDir, 'codex-plan.result.md');
   fs.writeFileSync(srcResult, 'Found root cause with token ghp_123456789012345678901234567890\n');
   fs.writeFileSync(childResult, 'Plan complete: patch src/foo.mjs and run tests.\n');
+  const nowMs = Date.now();
+  const at = (offsetMs) => new Date(nowMs - offsetMs).toISOString();
   updateState((state) => {
     state.jobs.push(
       {
@@ -329,8 +331,8 @@ function seedApprovalAndHandoffRepo(repo) {
         target: 'agy',
         status: 'done',
         model: 'hydrogen',
-        started_at: '2026-12-06T01:00:00Z',
-        finished_at: '2026-12-06T01:01:00Z',
+        started_at: at(240_000),
+        finished_at: at(180_000),
         result_file: srcResult,
       },
       {
@@ -339,8 +341,8 @@ function seedApprovalAndHandoffRepo(repo) {
         status: 'done',
         model: 'sol',
         handed_off_from: 'agy-1',
-        started_at: '2026-12-06T01:02:00Z',
-        finished_at: '2026-12-06T01:03:00Z',
+        started_at: at(170_000),
+        finished_at: at(110_000),
         result_file: srcResult,
       },
       {
@@ -353,8 +355,8 @@ function seedApprovalAndHandoffRepo(repo) {
         flow_role: 'architect',
         workspace_delta: ['M  src/foo.mjs'],
         verification: { ok: true, exit_code: 0, command: 'npm test', duration_ms: 420 },
-        started_at: '2026-12-06T02:00:00Z',
-        finished_at: '2026-12-06T02:01:00Z',
+        started_at: at(100_000),
+        finished_at: at(40_000),
         result_file: childResult,
       },
       {
@@ -363,7 +365,7 @@ function seedApprovalAndHandoffRepo(repo) {
         status: 'attention',
         reason: 'waiting_approval',
         model: 'bugfix-tdd',
-        started_at: '2026-12-06T02:00:00Z',
+        started_at: at(100_000),
         workflow: {
           phase: 'waiting_approval',
           waiting_stage: 'fix',

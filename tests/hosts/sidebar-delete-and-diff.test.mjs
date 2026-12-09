@@ -270,8 +270,8 @@ test('sidecar Phase 3/3.5 guards bad ports, flow_trace, and worktree isolation',
         target: 'flow',
         status: 'done',
         model: 'review',
-        started_at: '2026-12-04T10:00:00.000Z',
-        finished_at: '2026-12-04T10:00:12.000Z',
+        started_at: new Date(Date.now() - 12_000).toISOString(),
+        finished_at: new Date().toISOString(),
         result_file: flowResFile,
         cwd: repo,
       });
@@ -287,8 +287,8 @@ test('sidecar Phase 3/3.5 guards bad ports, flow_trace, and worktree isolation',
         id: 'wt-iso-job-1',
         target: 'codex',
         status: 'done',
-        started_at: '2026-12-04T11:00:00.000Z',
-        finished_at: '2026-12-04T11:00:02.000Z',
+        started_at: new Date(Date.now() - 2_000).toISOString(),
+        finished_at: new Date().toISOString(),
         cwd: wtDir,
       });
     }, wtDir);
@@ -327,8 +327,8 @@ test('trajectory deletion guards unsafe paths and works via Sidecar', async () =
         id: 'ghost-job-1',
         target: 'codex',
         status: 'done',
-        started_at: '2026-12-04T09:00:00.000Z',
-        finished_at: '2026-12-04T09:00:05.000Z',
+        started_at: new Date(Date.now() - 5_000).toISOString(),
+        finished_at: new Date().toISOString(),
         cwd: ghostDir,
       });
       st.sessions['ghost-job-1'] = 'sess-ghost';
