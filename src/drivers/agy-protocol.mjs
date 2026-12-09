@@ -121,7 +121,7 @@ function sanitizeAgyErrorRecord(value, warn) {
   return Object.keys(err).length ? err : null;
 }
 
-export function createAgyErrorCollector() {
+export function createAgyErrorCollector({ onError = null } = {}) {
   const decoder = new StringDecoder('utf8');
   let pending = '';
   let dropping = false;
@@ -143,6 +143,8 @@ export function createAgyErrorCollector() {
     const err = sanitizeAgyErrorRecord(parsed, warn);
     if (!err) return;
     errors.push(err);
+    // Live hook: a retryable error must mark the session reconnecting before the stream ends.
+    if (onError) onError(err);
     if (errors.length > MAX_ERRORS) {
       errors.shift();
       warn('Older AGY_ERROR records omitted; see original stderr.');

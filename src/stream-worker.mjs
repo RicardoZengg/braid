@@ -260,6 +260,13 @@ function createStreamLifecycle({ job, driver, session, procTracker, state }) {
   return { publish, cleanup, stop, abort: () => stop('canceled'), safely };
 }
 
+function noteChildActivity(state, session) {
+  state.lastActivityAt = Date.now();
+  // A real chunk proves the stream is alive again: re-arm the stall notice and any stall flag.
+  state.stallWarned = false;
+  session.clearStalled?.();
+}
+
 function wireChildOutputPipes({ child, rawFd, session, procTracker, state, publish, safely }) {
   const parser = createParser(
     (event) => {
@@ -277,7 +284,7 @@ function wireChildOutputPipes({ child, rawFd, session, procTracker, state, publi
   );
   child.stdout.on('data', (chunk) =>
     safely(() => {
-      state.lastActivityAt = Date.now();
+      noteChildActivity(state, session);
       fs.writeSync(rawFd, chunk);
       state.stdoutTail = excerpt(state.stdoutTail + chunk.toString('utf8'), 8192, true).text;
       parser.write(chunk);
@@ -285,7 +292,7 @@ function wireChildOutputPipes({ child, rawFd, session, procTracker, state, publi
   );
   child.stderr.on('data', (chunk) =>
     safely(() => {
-      state.lastActivityAt = Date.now();
+      noteChildActivity(state, session);
       process.stderr.write(chunk);
       session.writeStderr(chunk);
       state.stderr = excerpt(state.stderr + chunk.toString('utf8'), 8192, true).text;
@@ -325,6 +332,28 @@ function observeChildLifecycle(child, state) {
   return { exited, closed };
 }
 
+/**
+ * A tool that legitimately runs for minutes (a build, a test suite) must not inherit the short
+ * thinking stall window: the active threshold follows the live state, not just the wall clock.
+ */
+export function activeStallThreshold(snapshot, stallMs, toolStallMs) {
+  const isTool =
+    snapshot?.live_state === 'tool_running' ||
+    (snapshot?.live_state === 'stalled' && Boolean(snapshot?.active_tool));
+  return isTool ? toolStallMs : stallMs;
+}
+
+function checkStall({ state, session, stallMs, toolStallMs, publish }) {
+  if (state.stallWarned) return;
+  const threshold = activeStallThreshold(session.snapshot(), stallMs, toolStallMs);
+  if (!(threshold > 0) || Date.now() - state.lastActivityAt < threshold) return;
+  state.stallWarned = true;
+  // `setStalled` intentionally keeps `last_event_at` untouched so Heartbeat Age stays truthful.
+  session.setStalled?.();
+  session.warn(`No output received for ${Math.round(threshold / 1000)}s (advisory stall notice).`);
+  publish();
+}
+
 function startChildTracking(opts, ctx, rawFd, budget) {
   const { binary, args, stdinText = null, cwd, env = process.env, update, signal } = opts;
   const { state, session, procTracker, abort, stop } = ctx;
@@ -338,16 +367,11 @@ function startChildTracking(opts, ctx, rawFd, budget) {
   const parser = wireChildOutputPipes({ child: state.child, rawFd, ...ctx });
   procTracker.track();
   const stallMs = Number(process.env.BRAID_STALL_WARN_MS) || 180_000;
+  const toolStallMs = Number(process.env.BRAID_TOOL_STALL_WARN_MS) || 600_000;
   state.trackingTimer = setInterval(
     () => {
       procTracker.track();
-      if (!state.stallWarned && stallMs > 0 && Date.now() - state.lastActivityAt >= stallMs) {
-        state.stallWarned = true;
-        session.warn(
-          `No output received for ${Math.round(stallMs / 1000)}s (advisory stall notice).`
-        );
-        ctx.safely(ctx.publish);
-      }
+      ctx.safely(() => checkStall({ state, session, stallMs, toolStallMs, publish: ctx.publish }));
     },
     process.platform === 'win32' ? 5000 : 1000
   );

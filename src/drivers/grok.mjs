@@ -1,5 +1,6 @@
 import { createActivityTracker, excerpt } from '../observation.mjs';
 import { BUILTIN_CONFIG, loadEffectiveConfig } from '../targets.mjs';
+import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
 
 const VALID_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const FILE_MUTATION_TOOL_RE =
@@ -139,7 +140,7 @@ function parseGrokJsonStdout(stdout) {
   return null;
 }
 
-function formatGrokNative(endEvent, exitCode, streamError) {
+function formatGrokNative(endEvent, exitCode, streamError, recoveredError = null) {
   return {
     target: 'grok',
     exit_code: exitCode,
@@ -147,6 +148,7 @@ function formatGrokNative(endEvent, exitCode, streamError) {
       ? { stop_reason: excerpt(endEvent.stopReason, 128).text }
       : {}),
     ...(streamError ? { stream_error: excerpt(streamError, 512).text } : {}),
+    ...(recoveredError ? { recovered_stream_error: excerpt(recoveredError, 512).text } : {}),
   };
 }
 
@@ -251,6 +253,7 @@ function applyGrokTextEvent(event, state) {
 function applyGrokEndEvent(event, state) {
   state.endEvent = event;
   state.usage = event.usage || state.usage;
+  if (event.usage) state.tracker.setUsage(event.usage);
   const terminalError = extractGrokTerminalError(event, { requireStopReason: true });
   state.streamError ||= terminalError;
   if (state.streamError) return;
@@ -266,22 +269,49 @@ function applyGrokEndEvent(event, state) {
 function dispatchGrokStreamEvent(event, state) {
   const type = event?.type;
   if (type === 'text') applyGrokTextEvent(event, state);
-  else if (type === 'usage') state.usage = event.usage || state.usage;
-  else if (type === 'tool_call') projectGrokToolCall(event, state);
+  else if (type === 'thinking') state.tracker.setLiveState('thinking');
+  else if (type === 'usage') {
+    state.usage = event.usage || state.usage;
+    if (event.usage) state.tracker.setUsage(event.usage);
+  } else if (type === 'tool_call') projectGrokToolCall(event, state);
   else if (type === 'tool_call_update') projectGrokToolUpdate(event, state);
   else if (type === 'end') {
     applyGrokEndEvent(event, state);
     return true;
   } else if (type === 'error') {
-    state.streamError ||= extractGrokErrorMessage(event, 'Grok stream error.');
+    const message = extractGrokErrorMessage(event, 'Grok stream error.');
+    if (isTransientReconnectEvent(event)) {
+      applyGrokReconnect(event, state, message);
+      return false;
+    }
+    state.streamError ||= message;
     return true;
+  } else if (isTransientReconnectEvent(event)) {
+    applyGrokReconnect(event, state, extractGrokErrorMessage(event, 'Grok stream retry.'));
   }
   return false;
 }
 
+function applyGrokReconnect(event, state, message) {
+  state.transientErrorMessage = message;
+  state.reconnectAttempt = extractReconnectAttempt(event, state.reconnectAttempt);
+  state.tracker.setReconnecting(state.reconnectAttempt, message);
+}
+
+function grokRecoveredError(state, exitCode) {
+  if (state.streamError || !state.transientErrorMessage || !state.turnCompleted) return null;
+  if (exitCode !== 0) return null;
+  return state.endEvent?.stopReason === 'end_turn' ? state.transientErrorMessage : null;
+}
+
 function finalizeGrokStream(state, exitCode, meta = {}) {
-  const native = formatGrokNative(state.endEvent, exitCode, state.streamError);
+  const recovered = grokRecoveredError(state, exitCode);
+  const native = formatGrokNative(state.endEvent, exitCode, state.streamError, recovered);
   if (state.streamError) return { payload: null, streamFailure: state.streamError, native };
+  // An unrecovered retry notice is still a real failure: report it instead of "no result".
+  if (state.transientErrorMessage && !state.turnCompleted) {
+    return { payload: null, streamFailure: state.transientErrorMessage, native };
+  }
   const nonZero = exitCode !== null && exitCode !== undefined && exitCode !== 0;
   const stderrDetail = state.stderr.trim();
   if (!state.turnCompleted) {
@@ -417,6 +447,8 @@ export const grokDriver = {
       turnCompleted: false,
       usage: null,
       streamError: null,
+      transientErrorMessage: null,
+      reconnectAttempt: 0,
       stderr: '',
     };
 
@@ -436,6 +468,8 @@ export const grokDriver = {
     return {
       warn: tracker.warn,
       snapshot: tracker.snapshot,
+      setStalled: tracker.setStalled,
+      clearStalled: tracker.clearStalled,
       writeStderr(chunk) {
         const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
         state.stderr = excerpt(state.stderr + text, 4096, true).text;

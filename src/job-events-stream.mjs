@@ -1,9 +1,12 @@
 import fs from 'node:fs';
+import { extractReconnectAttempt, isTransientReconnectEvent } from './drivers/reconnect-utils.mjs';
 
 const THINKING_CAP = 1200;
 const TEXT_CAP = 2000;
 const PREVIEW_CAP = 320;
 const STREAM_TEXT_CAP = 2000;
+const ACTIVE_TOOL_NAME_CAP = 80;
+const ACTIVE_TOOL_SUMMARY_CAP = 120;
 const DEFAULT_MAX_ITEMS = 250;
 
 const DSH_TEXT_TYPES = new Set(['text', 'message', 'assistant_message', 'assistant/message']);
@@ -43,6 +46,10 @@ function emptyTimeline() {
     streaming_text: '',
     byte_offset: 0,
     truncated: false,
+    live_state: 'initializing',
+    active_tool: null,
+    reconnect_attempt: 0,
+    last_event_ts: null,
   };
 }
 
@@ -79,21 +86,62 @@ function createState() {
     totalToolCalls: 0,
     totalThinking: 0,
     streamingText: '',
+    liveState: 'initializing',
+    activeTool: null,
+    activeToolId: null,
+    reconnectAttempt: 0,
+    lastEventTs: null,
   };
+}
+
+function noteTs(state, ts) {
+  if (ts !== null && ts !== undefined) state.lastEventTs = ts;
+}
+
+// States that prove the stream is healthy again: they clear a pending reconnect counter.
+const RESUMED_LIVE_STATES = new Set(['thinking', 'tool_running', 'responding', 'done']);
+
+// Leaving `tool_running` for any other state retires the active tool so it never looks stuck.
+function leaveToolState(state, nextState) {
+  state.liveState = nextState;
+  state.activeTool = null;
+  state.activeToolId = null;
+  if (RESUMED_LIVE_STATES.has(nextState)) state.reconnectAttempt = 0;
+}
+
+function syncToolLiveState(state, item) {
+  if (item.status === 'running') {
+    leaveToolState(state, 'tool_running');
+    state.activeToolId = item.id;
+    state.activeTool = {
+      name: capText(item.tool || 'tool', ACTIVE_TOOL_NAME_CAP),
+      summary: capText(item.input_preview || '', ACTIVE_TOOL_SUMMARY_CAP),
+    };
+    return;
+  }
+  if (state.activeToolId !== null && state.activeToolId === item.id) {
+    leaveToolState(state, 'thinking');
+  }
 }
 
 function pushThinking(state, text, ts) {
   state.items.push({ kind: 'thinking', text: capText(text, THINKING_CAP), ts });
   state.totalThinking += 1;
+  noteTs(state, ts);
+  leaveToolState(state, 'thinking');
 }
 
 function pushText(state, text, ts) {
   state.items.push({ kind: 'text', text: capText(text, TEXT_CAP), ts });
   state.streamingText = capText(text, STREAM_TEXT_CAP, true);
+  noteTs(state, ts);
+  leaveToolState(state, 'responding');
 }
 
 function pushError(state, text, ts) {
   state.items.push({ kind: 'error', text: capText(text, TEXT_CAP), ts });
+  noteTs(state, ts);
+  leaveToolState(state, 'error');
 }
 
 function upsertTool(state, id, fields) {
@@ -114,6 +162,7 @@ function upsertTool(state, id, fields) {
   for (const [key, value] of Object.entries(fields)) {
     if (value !== undefined && value !== null && value !== '') item[key] = value;
   }
+  syncToolLiveState(state, item);
   return item;
 }
 
@@ -161,6 +210,7 @@ function normalizeDshEvent(event, state) {
   } else if (DSH_TERMINAL_TYPES.has(type)) {
     const final = dshTextPayload(event);
     if (final) state.streamingText = capText(final, STREAM_TEXT_CAP, true);
+    leaveToolState(state, event.is_error || event.error ? 'error' : 'done');
   } else if (type === 'error') {
     pushError(
       state,
@@ -370,13 +420,53 @@ function normalizeAgyStepUpdate(event, state) {
   else if (!appendTextDelta(state, chunk)) pushText(state, chunk, ts);
 }
 
-function normalizeEvent(event, state) {
+function dispatchEvent(event, state) {
+  markTerminalLiveState(event, state);
   if (event?.event === 'step_update') return normalizeAgyStepUpdate(event, state);
   const type = event?.type;
   if (type === 'assistant' || type === 'user') return normalizeClaudeEvent(event, state);
   if (CODEX_ITEM_TYPES.has(type)) return normalizeCodexEvent(event, state);
   if (DSH_KNOWN_TYPES.has(type)) return normalizeDshEvent(event, state);
   return normalizeGenericEvent(event, state);
+}
+
+/** Every driver has its own terminal spelling; all of them mean the same `done`. */
+function markTerminalLiveState(event, state) {
+  if (event?.event === 'result') {
+    const result = event.result;
+    if (result && typeof result === 'object' && result.status !== 'ERROR' && !result.error) {
+      leaveToolState(state, 'done');
+    }
+    return;
+  }
+  const type = event?.type;
+  if (type === 'turn.completed') {
+    leaveToolState(state, 'done');
+    return;
+  }
+  if (type === 'result') {
+    if (!event.is_error && !event.error) leaveToolState(state, 'done');
+    return;
+  }
+  if (type === 'end' && event.stopReason === 'end_turn' && !event.error) {
+    leaveToolState(state, 'done');
+  }
+}
+
+function applyReconnectState(event, state) {
+  if (!isTransientReconnectEvent(event)) return false;
+  state.liveState = 'reconnecting';
+  state.activeTool = null;
+  state.activeToolId = null;
+  state.reconnectAttempt = extractReconnectAttempt(event, state.reconnectAttempt);
+  return true;
+}
+
+function normalizeEvent(event, state) {
+  noteTs(state, eventTs(event));
+  // A retry notice is metadata: it must never surface as a fake red `error` timeline item.
+  if (applyReconnectState(event, state)) return;
+  dispatchEvent(event, state);
 }
 
 function readSlice(eventsFile, start) {
@@ -492,5 +582,9 @@ export function readJobEventTimeline(
     streaming_text: state.streamingText,
     byte_offset: nextOffset,
     truncated: wasTruncated || truncated,
+    live_state: state.liveState,
+    active_tool: state.activeTool ? { ...state.activeTool } : null,
+    reconnect_attempt: state.reconnectAttempt,
+    last_event_ts: state.lastEventTs,
   };
 }

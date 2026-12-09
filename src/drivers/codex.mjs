@@ -1,5 +1,6 @@
 import { createActivityTracker, createParser, excerpt } from '../observation.mjs';
 import { BUILTIN_CONFIG, loadEffectiveConfig } from '../targets.mjs';
+import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
 
 const VALID_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
 
@@ -117,6 +118,9 @@ const ITEM_PROJECTORS = {
       status,
       input: item.prompt,
     });
+  },
+  reasoning(_item, _key, _status, ctx) {
+    ctx.tracker.setLiveState('thinking');
   },
   error(item, _key, _status, ctx) {
     if (!item.message) return;
@@ -294,6 +298,7 @@ export const codexDriver = {
     let usage = null;
     let turnFailedMessage = null;
     let transientErrorMessage = null;
+    let reconnectAttempt = 0;
     const itemErrors = [];
     const projCtx = {
       tracker,
@@ -319,9 +324,12 @@ export const codexDriver = {
     return {
       warn: tracker.warn,
       snapshot: tracker.snapshot,
+      setStalled: tracker.setStalled,
+      clearStalled: tracker.clearStalled,
       writeStderr() {},
       acceptEvent(event) {
         tracker.touch();
+        if (event?.usage) tracker.setUsage(event.usage);
         const type = event?.type;
         if (type === 'thread.started' && typeof event.thread_id === 'string' && event.thread_id) {
           if (event.thread_id !== threadId) {
@@ -342,6 +350,15 @@ export const codexDriver = {
         if (type === 'error') {
           transientErrorMessage = event.message || 'Codex stream error.';
           tracker.warn(excerpt(transientErrorMessage, 256).text);
+          if (isTransientReconnectEvent(event)) {
+            reconnectAttempt = extractReconnectAttempt(event, reconnectAttempt);
+            tracker.setReconnecting(reconnectAttempt, transientErrorMessage);
+          }
+          return false;
+        }
+        if (isTransientReconnectEvent(event)) {
+          reconnectAttempt = extractReconnectAttempt(event, reconnectAttempt);
+          tracker.setReconnecting(reconnectAttempt, event.message || 'Codex stream retry.');
           return false;
         }
         dispatchItemEvent(type, event?.item);

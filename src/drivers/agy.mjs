@@ -1,9 +1,10 @@
-import { createActivityTracker } from '../observation.mjs';
+import { createActivityTracker, excerpt } from '../observation.mjs';
 import {
   createAgyErrorCollector,
   formatAgyNativeResult,
   resolveAgyModel,
 } from './agy-protocol.mjs';
+import { extractReconnectAttempt } from './reconnect-utils.mjs';
 
 export { createAgyErrorCollector, isAgyEffortFamily, resolveAgyModel } from './agy-protocol.mjs';
 
@@ -56,6 +57,8 @@ function projectAgyStepUpdate(step, conversationId, tracker) {
   const state = mapStepState(step.state);
   if (step.step_type === 'tool') {
     projectAgyToolStep(step, key, state, tracker);
+  } else if (step.step_type === 'thinking') {
+    tracker.setLiveState('thinking');
   } else if (step.step_type === 'agent_response') {
     tracker.updateText({
       key,
@@ -140,13 +143,24 @@ export const agyDriver = {
 
   createStreamSession({ onConversation = () => {} } = {}) {
     const tracker = createActivityTracker();
-    const errorCollector = createAgyErrorCollector();
     let conversationId = null;
     let resultPayload = null;
+    let reconnectAttempt = 0;
+    let retryableMessage = null;
+    const errorCollector = createAgyErrorCollector({
+      onError(err) {
+        if (err.retryable !== true) return;
+        retryableMessage = `agy reported a retryable ${err.status || 'stream'} error`;
+        reconnectAttempt = extractReconnectAttempt(err, reconnectAttempt);
+        tracker.setReconnecting(reconnectAttempt, retryableMessage);
+      },
+    });
 
     return {
       warn: tracker.warn,
       snapshot: tracker.snapshot,
+      setStalled: tracker.setStalled,
+      clearStalled: tracker.clearStalled,
       writeStderr(chunk) {
         errorCollector.write(chunk);
       },
@@ -161,6 +175,7 @@ export const agyDriver = {
         if (event.event === 'init') return false;
         if (event.event === 'result' && event.result && typeof event.result === 'object') {
           resultPayload = event.result;
+          tracker.setUsage(resultPayload.stats || resultPayload.usage);
           return true;
         }
         if (event.event !== 'step_update') {
@@ -179,6 +194,9 @@ export const agyDriver = {
             streamFailure: resultPayload.error || `agy returned status ${resultPayload.status}`,
             native,
           };
+        }
+        if (retryableMessage && resultPayload) {
+          native.recovered_stream_error = excerpt(retryableMessage, 512).text;
         }
         const payload = resultPayload
           ? {

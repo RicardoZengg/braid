@@ -5,11 +5,16 @@ import {
   buildIncrementalJobDetail,
   computeBoardEtag,
   guardStaleBusy,
+  normalizeWhitespacePreview,
+  pickLiveStateFields,
   readJsonCached,
+  resolveBoardLiveState,
   sanitizeProgressDetail,
+  splitPromptEnvelope,
   summarizeBoardProgress,
 } from './board-cache.mjs';
 import { enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
+import { computeContextWatermark } from './context-window.mjs';
 import {
   cancelFlowDescendants,
   cancelJobTree,
@@ -93,63 +98,6 @@ function readHeadBounded(filePath, byteLimit, { stripFooter = false } = {}) {
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
-}
-
-function splitPromptEnvelope(rawPrompt) {
-  const raw = String(rawPrompt || '').trim();
-  if (!raw) return { clean: '', raw: '', envelope: '', hasEnvelope: false };
-  const taskMatch = /\r?\n\r?\n\[Task\]\r?\n/u.exec(raw);
-  if (taskMatch && raw.startsWith('[braid delegation context]')) {
-    return {
-      clean: raw.slice(taskMatch.index + taskMatch[0].length).trim(),
-      raw,
-      envelope: raw.slice(0, taskMatch.index).trim(),
-      hasEnvelope: true,
-    };
-  }
-  const followMatch = /^(\[braid follow-up \|[^\]]*\])\s*/u.exec(raw);
-  if (followMatch) {
-    return {
-      clean: raw.slice(followMatch[0].length).trim(),
-      raw,
-      envelope: followMatch[1].trim(),
-      hasEnvelope: true,
-    };
-  }
-  const mdMatch = /^## Task\r?\n/mu.exec(raw);
-  if (mdMatch && mdMatch.index > 0 && mdMatch.index < 600) {
-    const preamble = raw.slice(0, mdMatch.index).trim();
-    if (preamble) {
-      return {
-        clean: raw.slice(mdMatch.index + mdMatch[0].length).trim(),
-        raw,
-        envelope: preamble,
-        hasEnvelope: true,
-      };
-    }
-  }
-  return { clean: raw, raw, envelope: '', hasEnvelope: false };
-}
-
-function extractCleanTaskPrompt(rawPrompt) {
-  return splitPromptEnvelope(rawPrompt).clean;
-}
-
-function normalizeWhitespacePreview(rawPrompt, byteLimit) {
-  const cleaned = extractCleanTaskPrompt(rawPrompt);
-  const lines = cleaned
-    .split(/\r?\n/u)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  for (const line of lines) {
-    if (/^#+\s*(?:context|background|task|goal|summary|背景|任务|目标)\s*$/iu.test(line)) {
-      continue;
-    }
-    const plain = line.replace(/^#+\s*/u, '').trim();
-    if (plain.length > 1) return excerpt(plain, byteLimit).text;
-  }
-  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
-  return collapsed ? excerpt(collapsed, byteLimit).text : '';
 }
 
 function computeElapsedMs(startedAt, finishedAt, status) {
@@ -250,6 +198,7 @@ function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
   const specMeta = readCachedSpecMeta(job.spec_file);
   const progress = readJsonCached(job.progress_file);
   const { finishedAt, reason, branch, usage, workspaceDelta } = enrichTerminalFields(job, status);
+  const effectiveUsage = usage || progress?.usage || null;
   return {
     id: job.id,
     target: job.target,
@@ -259,7 +208,6 @@ function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
     readonly: Boolean(job.readonly),
     permissions: job.permissions || 'unrestricted',
     branch,
-    usage,
     total_cost_usd:
       typeof job.native?.total_cost_usd === 'number' ? job.native.total_cost_usd : null,
     worktree_path: job.worktree_path || null,
@@ -272,9 +220,19 @@ function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
     ...extractFlowSummary(job, familyEntry),
     prompt_preview: specMeta?.prompt_preview || '',
     ...summarizeBoardProgress(progress),
+    // Both must follow the progress spread: a settled job unlinks progress.json, and its
+    // terminal usage/live state would otherwise be clobbered by `null` / `'initializing'`.
+    usage: effectiveUsage,
+    live_state: resolveBoardLiveState(job, status, progress),
     ...extractJobLineageFields(job),
     reason,
     has_result: fileExistsRetry(job.result_file),
+    context_window: computeContextWatermark({
+      target: job.target,
+      model: job.model,
+      usage: effectiveUsage,
+    }),
+    failure_certainty: job.failure_certainty || null,
   };
 }
 
@@ -460,6 +418,7 @@ function readIncrementalDetail({ workspace, rawJob, item, sinceOffset, timelineO
     item,
     // Compact progress only: the 40-entry activity log belongs to the full snapshot.
     progress: {
+      ...pickLiveStateFields(item),
       phase: item.phase,
       last_event_at: item.last_event_at,
       total_tool_calls: item.total_tool_calls,

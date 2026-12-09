@@ -4,7 +4,12 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { JOB_EXIT_CODES, setWorkerMode } from './cli-args.mjs';
 import { resolveBraidBinPath } from './installer-templates.mjs';
-import { diagnosticPacket, isTimeoutReason, readObservation } from './job-diagnostics.mjs';
+import {
+  diagnosticPacket,
+  classifyFailureCertainty,
+  isTimeoutReason,
+  readObservation,
+} from './job-diagnostics.mjs';
 import { finishJob, loadState, pidAlive, repoRoot, updateJob } from './job-store.mjs';
 import { isProcessIdentityAlive, processIdentity } from './process-tree.mjs';
 
@@ -145,12 +150,16 @@ export function recordWorkerFailure(jobId, error, root) {
       const detail = completed.reason === 'canceled' ? 'Execution canceled.' : error.message;
       return `${heading}:\n${detail}\n\n${JSON.stringify(report, null, 2)}\n`;
     },
-    (current) => ({
-      ...(!keepExplicitError && current.cancel_requested_at
-        ? { status: 'canceled', reason: 'canceled' }
-        : { status, reason }),
-      ...(error.native ? { native: error.native } : {}),
-    }),
+    (current) => {
+      const canceled = !keepExplicitError && current.cancel_requested_at;
+      const effectiveReason = canceled ? 'canceled' : reason;
+      return {
+        ...(canceled ? { status: 'canceled', reason: 'canceled' } : { status, reason }),
+        // Classify against the record being patched, not a possibly stale pre-read copy.
+        failure_certainty: classifyFailureCertainty(current, effectiveReason),
+        ...(error.native ? { native: error.native } : {}),
+      };
+    },
     root
   );
   process.exitCode = JOB_EXIT_CODES[job.status] ?? 1;

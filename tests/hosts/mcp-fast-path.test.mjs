@@ -12,7 +12,8 @@ import { apply as applyDshPlugin } from '../../dsh/index.mjs';
 import { BRAID_BIN } from '../helpers/paths.mjs';
 import { withTempWorkspace } from '../helpers/sidebar.mjs';
 
-const BUDGET_BYTES = 7500;
+// v1.3 added `braid_wait.fail_fast`; the ceiling still has to hold every registered tool.
+const BUDGET_BYTES = 7800;
 const FAST_PATH_MS = 15;
 const STARTED_AT = '2026-12-06T00:00:00.000Z';
 const FINISHED_AT = '2026-12-06T00:01:00.000Z';
@@ -248,7 +249,7 @@ test('braid_status slims single-job records unless verbose: true', async () => {
   });
 });
 
-test('MCP tool schema stays inside the v1.2 byte budget', () => {
+test('MCP tool schema stays inside the v1.3 byte budget', () => {
   const bytes = Buffer.byteLength(JSON.stringify(TOOLS));
   assert.ok(bytes <= BUDGET_BYTES, `TOOLS schema ${bytes} bytes must stay <= ${BUDGET_BYTES}`);
   for (const tool of TOOLS) {

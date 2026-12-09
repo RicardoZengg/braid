@@ -69,6 +69,58 @@ function attachSignalCancel(jobId, getRoot) {
   };
 }
 
+// A signal-triggered cancel only escalates to the worker once, and only while it is still running.
+function terminateSignaledWorker(sig, job, status) {
+  if (!sig?.state.triggered || sig.state.signaledWorker || status !== 'running') return;
+  if (!job.worker_started_at) return;
+  terminateVerifiedWorker(job);
+  sig.state.signaledWorker = true;
+}
+
+const APPROVAL_SETTLE_GRACE_MS = 5000;
+
+/**
+ * A staged flow flips `workflow.phase` to `waiting_approval` while its worker is still writing the
+ * pause report. Poll briefly for that report so `wait` returns the attention deliverable (exit 5)
+ * instead of a mid-turn snapshot (exit 2) — and never blocks for the full timeout.
+ */
+async function awaitApprovalSettlement(refresh, graceMs = APPROVAL_SETTLE_GRACE_MS) {
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    if (refresh() !== 'running') return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+async function awaitJobSettlement({ targetId, findTarget, sig, deadline, pollMs, job, status }) {
+  const pausedForApproval = () => job?.workflow?.phase === 'waiting_approval';
+  while (status === 'running') {
+    const limit = sig?.state.deadline ?? deadline;
+    if (limit - Date.now() <= 0) break;
+    await watchWait({
+      paths: jobWatchPaths(job),
+      deadline: limit,
+      signal: sig?.signal,
+      fallbackMs: pollMs,
+      check: () => {
+        job = findTarget(targetId);
+        if (!job) die('job record disappeared from state.json');
+        status = liveJobStatus(job);
+        return status !== 'running' || pausedForApproval();
+      },
+    });
+    terminateSignaledWorker(sig, job, status);
+    if (status !== 'running' || !pausedForApproval()) continue;
+    await awaitApprovalSettlement(() => {
+      job = findTarget(targetId);
+      status = liveJobStatus(job);
+      return status;
+    });
+    break;
+  }
+  return { job, status };
+}
+
 export async function waitForSingleJob(
   initialId,
   { root = repoRoot(), budget, cancelOnSignal = false } = {}
@@ -79,45 +131,29 @@ export async function waitForSingleJob(
     if (found) jobRoot = found.root;
     return found?.job || null;
   };
-  let job = findTarget(initialId);
-  if (!job) {
+  const initial = findTarget(initialId);
+  if (!initial) {
     die(
       initialId
         ? `no job "${initialId}" in this repository`
         : 'no braid jobs recorded in this repository'
     );
   }
-  const targetId = job.id;
+  const targetId = initial.id;
 
   const sig = cancelOnSignal ? attachSignalCancel(targetId, () => jobRoot) : null;
   try {
-    const pollMs = 200;
-    const start = Date.now();
     const effectiveBudget =
       Number.isFinite(budget) && budget >= 0 ? budget : durationToMs(DEFAULT_WAIT_TIMEOUT);
-    let status = liveJobStatus(job);
-    while (status === 'running') {
-      const limit = sig?.state.deadline ?? start + effectiveBudget;
-      if (limit - Date.now() <= 0) break;
-      await watchWait({
-        paths: jobWatchPaths(job),
-        deadline: limit,
-        signal: sig?.signal,
-        fallbackMs: pollMs,
-        check: () => {
-          job = findTarget(targetId);
-          if (!job) die('job record disappeared from state.json');
-          status = liveJobStatus(job);
-          return status !== 'running';
-        },
-      });
-      if (sig?.state.triggered && !sig.state.signaledWorker && status === 'running') {
-        if (job.worker_started_at) {
-          terminateVerifiedWorker(job);
-          sig.state.signaledWorker = true;
-        }
-      }
-    }
+    const { job } = await awaitJobSettlement({
+      targetId,
+      findTarget,
+      sig,
+      deadline: Date.now() + effectiveBudget,
+      pollMs: 200,
+      job: initial,
+      status: liveJobStatus(initial),
+    });
     return renderJobResponse(job, { root: jobRoot });
   } finally {
     sig?.detach();
@@ -132,9 +168,11 @@ export async function cmdWait(opts) {
     die(`invalid --timeout "${timeout}" (examples: 100s, 20m)`);
 
   const jobRoot = repoRoot();
+  const failFast = Boolean(opts.failFast);
   if (ids.length > 1) {
-    return waitForBatchJobs(ids, { root: jobRoot, budget });
+    return waitForBatchJobs(ids, { root: jobRoot, budget, failFast });
   }
+  // A single job already hands back on its first terminal state; failFast only widens batch waits.
   return waitForSingleJob(ids[0] || null, { root: jobRoot, budget });
 }
 

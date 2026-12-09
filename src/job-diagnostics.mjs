@@ -1,5 +1,6 @@
 import fs from 'node:fs';
-import { boundSnapshot } from './observation.mjs';
+import { boundSnapshot, heartbeatAgeSeconds } from './observation.mjs';
+import { computeContextWatermark } from './context-window.mjs';
 import { getDriver } from './drivers/index.mjs';
 import {
   DEFAULT_SEND_TIMEOUT,
@@ -18,6 +19,19 @@ export const CRASH_SANDBOX_HINT =
 
 export function isTimeoutReason(reason) {
   return reason === 'response_timeout' || reason === 'hard_timeout';
+}
+
+/**
+ * How sure we are that a failed job left the workspace untouched.
+ * `definite` = provably no edits (never spawned, or a read-only job); `unknown` = it may have.
+ */
+export function classifyFailureCertainty(job, reason) {
+  if (reason === 'launch_error') return 'definite';
+  if (job?.readonly) return 'definite';
+  const targetStarted = Boolean(job?.target_pid) || Boolean(job?.execution_started_at);
+  const touchedFiles = Array.isArray(job?.workspace_delta) && job.workspace_delta.length > 0;
+  if (!targetStarted && !touchedFiles) return 'definite';
+  return 'unknown';
 }
 
 export function readTail(file, limit = 8192) {
@@ -126,12 +140,13 @@ export function diagnosticPacket(job) {
   try {
     logBytes = fs.statSync(job.log_file).size;
   } catch {}
+  const status = liveJobStatus(job);
   return {
     job_id: job.id,
     target: job.target,
     readonly: Boolean(job.readonly),
     cwd: job.cwd || process.cwd(),
-    status: liveJobStatus(job),
+    status,
     started_at: job.started_at,
     worker_started_at: job.worker_started_at || null,
     finished_at: job.finished_at || null,
@@ -145,6 +160,9 @@ export function diagnosticPacket(job) {
     conversation_id: job.conversation_id || null,
     model: job.model || null,
     effort: job.effort || null,
+    ...(status !== 'done' && status !== 'running'
+      ? { failure_certainty: classifyFailureCertainty(job, job.reason) }
+      : {}),
     ...(job.native ? { native: job.native } : {}),
     recovery: buildRecoveryHint(job),
   };
@@ -152,6 +170,7 @@ export function diagnosticPacket(job) {
 
 export function readObservation(job) {
   let snapshot = {
+    live_state: 'initializing',
     recent_activities: [],
     latest_text: null,
     last_event_at: null,
@@ -169,6 +188,13 @@ export function readObservation(job) {
     started_at: job.started_at,
     observed_at: new Date().toISOString(),
     elapsed_seconds: Math.max(0, Math.round((Date.now() - Date.parse(job.started_at)) / 1000)),
+    heartbeat_age_seconds: heartbeatAgeSeconds(snapshot.last_event_at),
+    touched_files_count: Array.isArray(snapshot.touched_files) ? snapshot.touched_files.length : 0,
+    context_window: computeContextWatermark({
+      target: job.target,
+      model: job.model,
+      usage: snapshot.usage,
+    }),
     details: {
       raw_output: job.events_file || null,
       diagnostics: job.log_file,
@@ -202,6 +228,7 @@ function attachNonDoneObservationFields(snapshot, job, final, status) {
     conversation_id: job.conversation_id || null,
     model: job.model || null,
     effort: job.effort || null,
+    failure_certainty: classifyFailureCertainty({ ...job, ...final }, reason),
     log_state: packet.log_state,
     log_bytes: packet.log_bytes,
     details: {

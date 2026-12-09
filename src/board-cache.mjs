@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { readJobEventTimeline } from './job-events-stream.mjs';
 import { liveJobStatus, pidAlive } from './job-store.mjs';
-import { excerpt } from './observation.mjs';
+import { excerpt, heartbeatAgeSeconds } from './observation.mjs';
 import { readTextRetry } from './state-lock.mjs';
 
 const JSON_CACHE_LIMIT = 500;
@@ -45,9 +45,98 @@ function extractProgressText(progress) {
   return '';
 }
 
+/** Split a stored prompt into the task body and the delegating harness envelope around it. */
+export function splitPromptEnvelope(rawPrompt) {
+  const raw = String(rawPrompt || '').trim();
+  if (!raw) return { clean: '', raw: '', envelope: '', hasEnvelope: false };
+  const taskMatch = /\r?\n\r?\n\[Task\]\r?\n/u.exec(raw);
+  if (taskMatch && raw.startsWith('[braid delegation context]')) {
+    return {
+      clean: raw.slice(taskMatch.index + taskMatch[0].length).trim(),
+      raw,
+      envelope: raw.slice(0, taskMatch.index).trim(),
+      hasEnvelope: true,
+    };
+  }
+  const followMatch = /^(\[braid follow-up \|[^\]]*\])\s*/u.exec(raw);
+  if (followMatch) {
+    return {
+      clean: raw.slice(followMatch[0].length).trim(),
+      raw,
+      envelope: followMatch[1].trim(),
+      hasEnvelope: true,
+    };
+  }
+  const mdMatch = /^## Task\r?\n/mu.exec(raw);
+  if (mdMatch && mdMatch.index > 0 && mdMatch.index < 600) {
+    const preamble = raw.slice(0, mdMatch.index).trim();
+    if (preamble) {
+      return {
+        clean: raw.slice(mdMatch.index + mdMatch[0].length).trim(),
+        raw,
+        envelope: preamble,
+        hasEnvelope: true,
+      };
+    }
+  }
+  return { clean: raw, raw, envelope: '', hasEnvelope: false };
+}
+
+function extractCleanTaskPrompt(rawPrompt) {
+  return splitPromptEnvelope(rawPrompt).clean;
+}
+
+/** First readable line of the task body, bounded to `byteLimit`, for board card previews. */
+export function normalizeWhitespacePreview(rawPrompt, byteLimit) {
+  const cleaned = extractCleanTaskPrompt(rawPrompt);
+  const lines = cleaned
+    .split(/\r?\n/u)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    if (/^#+\s*(?:context|background|task|goal|summary|背景|任务|目标)\s*$/iu.test(line)) {
+      continue;
+    }
+    const plain = line.replace(/^#+\s*/u, '').trim();
+    if (plain.length > 1) return excerpt(plain, byteLimit).text;
+  }
+  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
+  return collapsed ? excerpt(collapsed, byteLimit).text : '';
+}
+
 function readProgressToolCallTotal(progress) {
   const n = Number(progress?.total_tool_calls);
   return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * The fine-grained live fields every board surface shares (item, incremental progress, detail).
+ * One shape, so a new state field never has to be threaded through three separate mappers.
+ */
+export function pickLiveStateFields(source) {
+  return {
+    live_state: source?.live_state ?? 'initializing',
+    turn_seq: Number.isFinite(source?.turn_seq) ? source.turn_seq : 0,
+    active_tool: source?.active_tool ?? null,
+    reconnect_attempt: Number.isFinite(source?.reconnect_attempt) ? source.reconnect_attempt : 0,
+    usage: source?.usage ?? null,
+    context_window: source?.context_window ?? null,
+    failure_certainty: source?.failure_certainty ?? null,
+    heartbeat_age_seconds:
+      source?.heartbeat_age_seconds ?? heartbeatAgeSeconds(source?.last_event_at),
+  };
+}
+
+/**
+ * A settled job unlinks `progress.json`, so `progress.live_state` cannot be trusted as the final
+ * word: the job status (and a staged pause) always wins once the worker stopped running.
+ */
+export function resolveBoardLiveState(job, status, progress) {
+  if (job?.workflow?.phase === 'waiting_approval') return 'waiting_approval';
+  if (status === 'done') return 'done';
+  if (status === 'error' || status === 'crashed') return 'error';
+  if (status === 'running') return progress?.live_state || 'initializing';
+  return progress?.live_state || status;
 }
 
 export function summarizeBoardProgress(progress) {
@@ -56,6 +145,7 @@ export function summarizeBoardProgress(progress) {
     : [];
   const rawLatest = extractProgressText(progress);
   return {
+    ...pickLiveStateFields(progress),
     phase: progress?.phase || null,
     touched_files: touchedFiles,
     recent_activities: Array.isArray(progress?.recent_activities)
@@ -72,6 +162,7 @@ export function sanitizeProgressDetail(progress) {
   const latest = extractProgressText(progress);
   const allActs = Array.isArray(progress.recent_activities) ? progress.recent_activities : [];
   return {
+    ...pickLiveStateFields(progress),
     phase: progress.phase || null,
     last_event_at: progress.last_event_at || null,
     touched_files: Array.isArray(progress.touched_files)
@@ -92,6 +183,9 @@ const ETAG_JOB_KEYS = [
   'finished_at',
   'elapsed_ms',
   'phase',
+  'live_state',
+  'turn_seq',
+  'failure_certainty',
   'last_event_at',
   'thread_size',
   'flow_child_count',
@@ -132,7 +226,11 @@ export function guardStaleBusy(
   if (!item || !job || item.status !== 'running') return item;
   const lastMs = Date.parse(item.last_event_at || job.started_at || '');
   const silenceMs = Number.isFinite(lastMs) ? Math.max(0, now - lastMs) : null;
-  if (!pidAlive(job.pid)) {
+  if (silenceMs !== null) item.heartbeat_age_seconds = Math.round(silenceMs / 1000);
+  // A worker that already flagged itself stalled is the most reliable staleness signal there is.
+  if (item.live_state === 'stalled') {
+    item.stale_busy = true;
+  } else if (!pidAlive(job.pid)) {
     item.status = liveJobStatus(job);
     item.stale_busy = true;
   } else if (silenceMs !== null && silenceMs > thresholdMs) {

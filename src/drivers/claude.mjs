@@ -1,8 +1,11 @@
 import { createActivityTracker, excerpt } from '../observation.mjs';
 import { BUILTIN_CONFIG, loadEffectiveConfig } from '../targets.mjs';
+import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
 
 const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const FILE_MUTATION_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit']);
+// `sonnet[1m]` selects Anthropic's 1M-token context window; it must reach `--model` verbatim.
+const CONTEXT_SUFFIX_RE = /^(.+?)(\[\d+[mk]\])$/iu;
 
 function normalizeClaudeEffort(effort, fallback) {
   if (!effort) return fallback;
@@ -26,6 +29,12 @@ function pickClaudeBaseDefaults(defaults, kind) {
   };
 }
 
+function splitContextSuffix(rawModel) {
+  const match = CONTEXT_SUFFIX_RE.exec(rawModel);
+  if (!match) return { base: rawModel, suffix: '' };
+  return { base: match[1], suffix: match[2] };
+}
+
 export function resolveClaudeModelAndEffort({ kind = 'send', model, effort, config } = {}) {
   const effective = config || loadEffectiveConfig().config;
   const defaults = { ...BUILTIN_CONFIG.defaults.claude, ...(effective?.defaults?.claude || {}) };
@@ -33,12 +42,10 @@ export function resolveClaudeModelAndEffort({ kind = 'send', model, effort, conf
 
   const { defaultModel, defaultEffort } = pickClaudeBaseDefaults(defaults, kind);
   const rawModel = model || defaultModel;
+  const { base, suffix } = splitContextSuffix(String(rawModel));
+  // The mapping applies to the bare name; the context suffix rides along untouched.
   const resolvedModel =
-    rawModel === 'inherit'
-      ? null
-      : Object.hasOwn(mappings, rawModel)
-        ? mappings[rawModel]
-        : rawModel;
+    base === 'inherit' ? null : (Object.hasOwn(mappings, base) ? mappings[base] : base) + suffix;
   const resolvedEffort = normalizeClaudeEffort(
     effort,
     defaultEffort === 'inherit' ? null : defaultEffort
@@ -118,7 +125,9 @@ function projectAssistantBlocks(blocks, ctx) {
   if (!Array.isArray(blocks)) return;
   for (const block of blocks) {
     if (!block || typeof block !== 'object') continue;
-    if (block.type === 'text' && typeof block.text === 'string') {
+    if (block.type === 'thinking') {
+      ctx.tracker.setLiveState('thinking');
+    } else if (block.type === 'text' && typeof block.text === 'string') {
       ctx.setLastText(block.text);
       ctx.tracker.updateText({
         key: `${ctx.getSessionId() || 'claude'}:text`,
@@ -155,7 +164,7 @@ function projectUserToolResults(blocks, ctx) {
   }
 }
 
-function formatClaudeNative(resultEvent, exitCode, streamError) {
+function formatClaudeNative(resultEvent, exitCode, streamError, recoveredError = null) {
   return {
     target: 'claude',
     exit_code: exitCode,
@@ -166,19 +175,36 @@ function formatClaudeNative(resultEvent, exitCode, streamError) {
       ? { total_cost_usd: resultEvent.total_cost_usd }
       : {}),
     ...(streamError ? { stream_error: excerpt(streamError, 512).text } : {}),
+    ...(recoveredError ? { recovered_stream_error: excerpt(recoveredError, 512).text } : {}),
   };
+}
+
+function claudeRecoveredError({ resultEvent, exitCode, streamError, transientErrorMessage }) {
+  if (streamError || !transientErrorMessage || exitCode !== 0 || !resultEvent) return null;
+  return isClaudeErrorResult(resultEvent) ? null : transientErrorMessage;
 }
 
 function finalizeClaudeStream({
   resultEvent,
   exitCode,
   streamError,
+  transientErrorMessage,
   lastAssistantText,
   sessionId,
   meta = {},
 }) {
-  const native = formatClaudeNative(resultEvent, exitCode, streamError);
+  // A retryable mid-stream error only recovers when a clean result actually completes the turn.
+  const recovered = claudeRecoveredError({
+    resultEvent,
+    exitCode,
+    streamError,
+    transientErrorMessage,
+  });
+  const native = formatClaudeNative(resultEvent, exitCode, streamError, recovered);
   if (streamError) return { payload: null, streamFailure: streamError, native };
+  if (transientErrorMessage && !resultEvent && exitCode !== 0) {
+    return { payload: null, streamFailure: transientErrorMessage, native };
+  }
   const responseText =
     typeof resultEvent?.result === 'string' ? resultEvent.result : lastAssistantText;
   // Mid-turn narration from a crashed run is not a reply: drop it unless the turn completed.
@@ -279,6 +305,8 @@ export const claudeDriver = {
     let lastAssistantText = null;
     let resultEvent = null;
     let streamError = null;
+    let transientErrorMessage = null;
+    let reconnectAttempt = 0;
 
     const captureSession = (candidate) => {
       if (
@@ -304,9 +332,13 @@ export const claudeDriver = {
     return {
       warn: tracker.warn,
       snapshot: tracker.snapshot,
+      setStalled: tracker.setStalled,
+      clearStalled: tracker.clearStalled,
       writeStderr() {},
       acceptEvent(event) {
         tracker.touch();
+        const liveUsage = event?.message?.usage || event?.usage;
+        if (liveUsage) tracker.setUsage(liveUsage);
         captureSession(event?.session_id);
         const type = event?.type;
         if (type === 'assistant') {
@@ -331,8 +363,16 @@ export const claudeDriver = {
           }
           return true;
         }
-        if (type === 'error') {
-          streamError = extractClaudeErrorMessage(event, 'Claude stream error.');
+        if (type === 'error' || isTransientReconnectEvent(event)) {
+          const message = extractClaudeErrorMessage(event, 'Claude stream error.');
+          if (isTransientReconnectEvent(event)) {
+            // Retryable: the harness is reconnecting, not failing. Only a missing result fails.
+            transientErrorMessage = message;
+            reconnectAttempt = extractReconnectAttempt(event, reconnectAttempt);
+            tracker.setReconnecting(reconnectAttempt, message);
+            return false;
+          }
+          streamError = message;
         }
         return false;
       },
@@ -341,6 +381,7 @@ export const claudeDriver = {
           resultEvent,
           exitCode,
           streamError,
+          transientErrorMessage,
           lastAssistantText,
           sessionId,
           meta,

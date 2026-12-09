@@ -1,5 +1,6 @@
 import { createActivityTracker, createParser, excerpt } from '../observation.mjs';
 import { resolveDshModelAndEffort, writeDshModelPatchFile } from './dsh-protocol.mjs';
+import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
 
 export { resolveDshModelAndEffort, writeDshModelPatchFile } from './dsh-protocol.mjs';
 
@@ -67,6 +68,7 @@ function cleanDshStderr(stderr) {
 function finalizeDshStreamState({
   exitCode,
   streamError,
+  transientErrorMessage,
   finalResponse,
   accumulatedText,
   turnCompleted,
@@ -74,12 +76,18 @@ function finalizeDshStreamState({
   usage,
   meta = {},
 }) {
+  // A retryable stream error only recovers when the turn actually completed cleanly.
+  const recovered = Boolean(
+    !streamError && transientErrorMessage && turnCompleted && exitCode === 0
+  );
+  const fatalStreamError = streamError || (recovered ? null : transientErrorMessage) || null;
   const native = {
     target: 'dsh',
     exit_code: exitCode,
-    ...(streamError ? { stream_error: excerpt(streamError, 512).text } : {}),
+    ...(fatalStreamError ? { stream_error: excerpt(fatalStreamError, 512).text } : {}),
+    ...(recovered ? { recovered_stream_error: excerpt(transientErrorMessage, 512).text } : {}),
   };
-  if (streamError) return { payload: null, streamFailure: streamError, native };
+  if (fatalStreamError) return { payload: null, streamFailure: fatalStreamError, native };
   // Mid-turn narration from a crashed run is not a reply: drop it unless the turn completed.
   if (!turnCompleted && (exitCode !== 0 || Boolean(meta.killedSignal))) {
     return { payload: null, completed: false, streamFailure: null, native };
@@ -230,6 +238,8 @@ export const dshDriver = {
       turnCompleted: false,
       usage: null,
       streamError: null,
+      transientErrorMessage: null,
+      reconnectAttempt: 0,
       thinkingPhaseSet: false,
     };
 
@@ -263,16 +273,26 @@ export const dshDriver = {
     return {
       warn: tracker.warn,
       snapshot: tracker.snapshot,
+      setStalled: tracker.setStalled,
+      clearStalled: tracker.clearStalled,
       writeStderr() {},
       acceptEvent(event) {
         tracker.touch();
+        if (event?.usage) tracker.setUsage(event.usage);
         captureSession(event);
         const type = event?.type;
         if (type === 'error') {
-          state.streamError = pickDshErrorText(
+          const message = pickDshErrorText(
             [event.message, event.error, event.error?.message],
             'DeepSeek Harness stream error.'
           );
+          if (isTransientReconnectEvent(event)) {
+            state.transientErrorMessage = message;
+            state.reconnectAttempt = extractReconnectAttempt(event, state.reconnectAttempt);
+            tracker.setReconnecting(state.reconnectAttempt, message);
+            return false;
+          }
+          state.streamError = message;
           return true;
         }
         if (type === 'thinking') {
@@ -287,6 +307,13 @@ export const dshDriver = {
         if (TERMINAL_DSH_TYPES.has(type)) {
           applyDshTerminalEvent(event, state);
           return true;
+        }
+        if (isTransientReconnectEvent(event)) {
+          // `status`/`system` retry notices arrive before `final`: reconnecting, not failing.
+          state.transientErrorMessage = event.message || 'DeepSeek Harness stream retry.';
+          state.reconnectAttempt = extractReconnectAttempt(event, state.reconnectAttempt);
+          tracker.setReconnecting(state.reconnectAttempt, state.transientErrorMessage);
+          return false;
         }
         if (TEXT_DSH_TYPES.has(type)) {
           applyTextEvent(event);

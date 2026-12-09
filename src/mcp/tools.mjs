@@ -86,6 +86,10 @@ export const TOOLS = [
           type: 'string',
           description: 'Max block time (default "20m").',
         },
+        fail_fast: {
+          type: 'boolean',
+          description: 'Return immediately on first error or blocking state.',
+        },
       },
       required: ['cwd'],
     },
@@ -299,6 +303,7 @@ const TOOL_HANDLERS = {
     const parsed = parseWaitIds(args);
     if (parsed.error) return { isError: true, content: [{ type: 'text', text: parsed.error }] };
     const cliArgs = ['wait', ...parsed.ids, '--timeout', String(args.timeout || '20m')];
+    if (args.fail_fast === true) cliArgs.push('--fail-fast');
     const res = await runCliAsync(braidBin, cliArgs, { cwd, env });
     const status = EXIT_STATUS_LABELS[res.exitCode] || 'error';
     const header = `[braid_wait exit_code=${res.exitCode} status=${status}]`;

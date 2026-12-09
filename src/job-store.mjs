@@ -502,6 +502,7 @@ export function finishJob(jobId, bodyOrBuilder, fieldsOrBuilder, root) {
   atomicJSON(current.result_file + '.status.json', {
     status: preview.status,
     reason: preview.reason || null,
+    ...(preview.failure_certainty ? { failure_certainty: preview.failure_certainty } : {}),
     finished_at: finishedAt,
     warnings: Boolean(preview.warnings),
     ...(preview.native ? { native: preview.native } : {}),

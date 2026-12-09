@@ -124,7 +124,7 @@ export function boundBatchRunningSummary(summary) {
   if (bytes(out) + 1 <= BATCH_SUMMARY_MAX_BYTES) return out;
 
   return {
-    status: 'running',
+    status: out.status,
     completed_ids: [],
     pending_ids: [],
     completed_count: out.completed_count,
@@ -151,6 +151,52 @@ export function buildBatchRunningSummary(entries) {
     hint:
       `Still waiting on ${pendingIds.length}/${entries.length} job(s). ` +
       'Re-run `braid wait` with the same IDs (or `braid observe <id>` for details).',
+  });
+}
+
+/**
+ * A batch is blocked as soon as one member needs a human (`attention` / staged approval), and
+ * `--fail-fast` widens that to any hard failure. Otherwise the caller waits for allSettled.
+ */
+export function findEarlyExitTrigger(entries, failFast = false) {
+  if (!entries.some((e) => e.status === 'running')) return null;
+  const waiting = entries.filter((e) => e.job?.workflow?.phase === 'waiting_approval');
+  const attention = entries.filter((e) => e.status === 'attention');
+  if (waiting.length || attention.length) {
+    const triggerIds = [...new Set([...waiting, ...attention].map((e) => e.job.id))];
+    return {
+      reason: waiting.length ? 'waiting_approval' : 'attention',
+      exitCode: 5,
+      triggerIds,
+    };
+  }
+  if (failFast !== true) return null;
+  const failed = entries.filter((e) => e.status === 'error' || e.status === 'crashed');
+  if (!failed.length) return null;
+  return { reason: 'fail_fast', exitCode: 3, triggerIds: failed.map((e) => e.job.id) };
+}
+
+export function buildBatchEarlyExitSummary(entries, earlyExit) {
+  const completedIds = [];
+  const pendingIds = [];
+  const jobs = [];
+  for (const { job, status } of entries) {
+    if (status === 'running') pendingIds.push(job.id);
+    else completedIds.push(job.id);
+    jobs.push(summarizeBatchJob(job, status));
+  }
+  return boundBatchRunningSummary({
+    status: earlyExit.reason === 'fail_fast' ? 'error' : 'attention',
+    observed_at: new Date().toISOString(),
+    early_exit: true,
+    early_exit_reason: earlyExit.reason,
+    trigger_job_ids: earlyExit.triggerIds,
+    completed_ids: completedIds,
+    pending_ids: pendingIds,
+    jobs,
+    hint:
+      `Early exit on ${earlyExit.reason}; ${pendingIds.length} job(s) still running. ` +
+      'Re-run `braid wait` with the same IDs to collect them.',
   });
 }
 
@@ -187,7 +233,7 @@ function writeSettledBatchDeliverables(entries) {
   process.exitCode = computeBatchExitCode(entries.map((e) => e.status));
 }
 
-export async function waitForBatchJobs(ids, { root, budget, pollMs = 200 }) {
+export async function waitForBatchJobs(ids, { root, budget, pollMs = 200, failFast = false }) {
   const rootsById = new Map();
   const readInitial = () =>
     readBatchEntries(ids, rootsById, root, (id) => `no job "${id}" in this repository`);
@@ -202,6 +248,7 @@ export async function waitForBatchJobs(ids, { root, budget, pollMs = 200 }) {
   let entries = readInitial();
   const paths = entries.flatMap((entry) => jobWatchPaths(entry.job));
   const deadline = Date.now() + budget;
+  let earlyExit;
   while (entries.some((e) => e.status === 'running') && Date.now() < deadline) {
     await watchWait({
       paths,
@@ -209,14 +256,25 @@ export async function waitForBatchJobs(ids, { root, budget, pollMs = 200 }) {
       fallbackMs: pollMs,
       check: () => {
         entries = readActive();
-        return !entries.some((e) => e.status === 'running');
+        return (
+          !entries.some((e) => e.status === 'running') ||
+          Boolean(findEarlyExitTrigger(entries, failFast))
+        );
       },
     });
+    earlyExit = findEarlyExitTrigger(entries, failFast);
+    if (earlyExit) break;
   }
 
   if (entries.some((e) => e.status === 'running')) {
     const summary = buildBatchRunningSummary(entries);
     entries = readActive();
+    earlyExit = findEarlyExitTrigger(entries, failFast);
+    if (earlyExit) {
+      process.stdout.write(JSON.stringify(buildBatchEarlyExitSummary(entries, earlyExit)) + '\n');
+      process.exitCode = earlyExit.exitCode;
+      return;
+    }
     if (entries.some((e) => e.status === 'running')) {
       process.stdout.write(JSON.stringify(summary) + '\n');
       process.exitCode = 2;

@@ -1,8 +1,32 @@
 import { StringDecoder } from 'node:string_decoder';
+import { normalizeUsageTokens } from './context-window.mjs';
 
 const SNAPSHOT_MAX_BYTES = 8192;
+const ACTIVE_TOOL_SUMMARY_BYTES = 120;
+
+/** Fine-grained headless state; `phase` stays as the coarse, backward-compatible companion. */
+export const LIVE_STATES = new Set([
+  'initializing',
+  'thinking',
+  'tool_running',
+  'reconnecting',
+  'stalled',
+  'waiting_approval',
+  'responding',
+  'done',
+  'error',
+]);
+
+// States that prove the stream is healthy again: they clear a pending reconnect counter.
+const RESUME_STATES = new Set(['thinking', 'tool_running', 'responding', 'done']);
 
 export const bytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+
+/** Seconds since `lastEventAt`, or `null` when the timestamp is missing or unparseable. */
+export function heartbeatAgeSeconds(lastEventAt, now = Date.now()) {
+  const lastMs = Date.parse(lastEventAt || '');
+  return Number.isFinite(lastMs) ? Math.max(0, Math.round((now - lastMs) / 1000)) : null;
+}
 
 export function excerpt(value, limit, tail = false) {
   const text = typeof value === 'string' ? value : JSON.stringify(value ?? '');
@@ -66,6 +90,18 @@ export function boundSnapshot(snapshot) {
   }
   if (bytes(out) + 1 > SNAPSHOT_MAX_BYTES) {
     out.latest_text = null;
+    out.truncated = true;
+  }
+  // `active_tool` is the last optional weight: shrink it before the whole snapshot degrades.
+  if (bytes(out) + 1 > SNAPSHOT_MAX_BYTES && out.active_tool) {
+    out.active_tool = {
+      name: excerpt(out.active_tool.name || '', 80).text,
+      summary: excerpt(out.active_tool.summary || '', 64).text,
+    };
+    out.truncated = true;
+  }
+  if (bytes(out) + 1 > SNAPSHOT_MAX_BYTES) {
+    out.active_tool = null;
     out.truncated = true;
   }
   if (bytes(out) + 1 > SNAPSHOT_MAX_BYTES) {
@@ -157,77 +193,168 @@ function buildUpdatedLatestText(current, { key, stepIndex, text, delta, status, 
   return current;
 }
 
+function buildActiveTool(item) {
+  return {
+    name: excerpt(item.tool || 'tool', 80).text,
+    summary: excerpt(item.input_preview || '', ACTIVE_TOOL_SUMMARY_BYTES).text,
+  };
+}
+
+function resumeNormalState(data, nextState) {
+  data.live_state = nextState;
+  if (RESUME_STATES.has(nextState)) data.reconnect_attempt = 0;
+}
+
+function syncToolState(data, toolState, item) {
+  if (item.status === 'running') {
+    toolState.activeKey = item.key;
+    data.active_tool = buildActiveTool(item);
+    resumeNormalState(data, 'tool_running');
+    return;
+  }
+  // Key identity, not the (possibly clipped) display name, decides who owns `active_tool`.
+  if (toolState.activeKey !== null && toolState.activeKey === item.key) {
+    toolState.activeKey = null;
+    data.active_tool = null;
+    resumeNormalState(data, 'thinking');
+    return;
+  }
+  // Any tool finishing proves the stream is alive again, even a non-active one.
+  if (data.live_state === 'reconnecting') resumeNormalState(data, 'thinking');
+}
+
+function warnOnce(data, message) {
+  if (!message || data.warnings.includes(message) || data.warnings.length >= 5) return;
+  data.warnings.push(message);
+}
+
+function recordTouchedFileIn(data, filePath) {
+  if (!filePath || typeof filePath !== 'string') return;
+  const bounded = excerpt(filePath, 200).text;
+  if (!data.touched_files.includes(bounded) && data.touched_files.length < 25) {
+    data.touched_files.push(bounded);
+  }
+}
+
+function applyActivity(data, seenToolKeys, toolState, params, now) {
+  const { key, stepIndex = null, tool, status, input, output, touchedFiles = [] } = params;
+  for (const filePath of touchedFiles) recordTouchedFileIn(data, filePath);
+  if (!seenToolKeys.has(key)) {
+    seenToolKeys.add(key);
+    data.total_tool_calls += 1;
+  }
+  let item = data.recent_activities.find((a) => a.key === key);
+  if (!item) {
+    if (isStaleActivityStep(data.recent_activities, stepIndex)) return;
+    item = { key, ...(stepIndex !== null ? { step_index: stepIndex } : {}), started_at: now };
+    data.recent_activities.push(item);
+    if (data.recent_activities.length > 5) data.recent_activities.shift();
+  }
+  populateActivityItem(item, { tool, status, input, output, now });
+  data.phase = inferPhaseFromTool(item.tool, item.input_preview);
+  syncToolState(data, toolState, item);
+  data.turn_seq += 1;
+  if (item.status === 'error') warnOnce(data, 'Tool reported an explicit error; see raw output.');
+}
+
+function applyText(data, toolState, params, now) {
+  const { key, stepIndex = null, text, delta = false, status = 'running' } = params;
+  const prevStep = data.latest_text?.step_index;
+  if (stepIndex !== null && prevStep !== undefined && stepIndex < prevStep) return;
+  data.latest_text = buildUpdatedLatestText(data.latest_text, {
+    key,
+    stepIndex,
+    text,
+    delta,
+    status,
+    now,
+  });
+  data.active_tool = null;
+  toolState.activeKey = null;
+  resumeNormalState(data, status === 'done' ? 'done' : 'responding');
+  data.turn_seq += 1;
+}
+
 /** Shared bounded activity/text tracker used by target drivers (`agy`, `codex`, etc.). */
 export function createActivityTracker() {
   const data = {
     phase: 'starting',
+    live_state: 'initializing',
+    turn_seq: 0,
+    active_tool: null,
+    reconnect_attempt: 0,
+    total_tool_calls: 0,
+    usage: null,
     last_event_at: null,
     recent_activities: [],
     touched_files: [],
     latest_text: null,
     warnings: [],
   };
+  const seenToolKeys = new Set();
+  const toolState = { activeKey: null };
 
   const touch = () => {
     data.last_event_at = new Date().toISOString();
     return data.last_event_at;
   };
 
-  const warn = (message) => {
-    if (!data.warnings.includes(message) && data.warnings.length < 5) data.warnings.push(message);
+  const warn = (message) => warnOnce(data, message);
+
+  const setLiveState = (nextState, extra = {}) => {
+    if (!LIVE_STATES.has(nextState)) return;
+    resumeNormalState(data, nextState);
+    data.turn_seq += 1;
+    // A `stalled` snapshot must keep `last_event_at` truthful or Heartbeat Age would lie.
+    if (nextState !== 'stalled') touch();
+    if (extra.active_tool !== undefined) data.active_tool = extra.active_tool;
+    if (extra.warning) warn(extra.warning);
   };
 
-  const recordTouchedFile = (filePath) => {
-    if (!filePath || typeof filePath !== 'string') return;
-    const bounded = excerpt(filePath, 200).text;
-    if (!data.touched_files.includes(bounded) && data.touched_files.length < 25) {
-      data.touched_files.push(bounded);
-    }
+  const setReconnecting = (attempt, detail) => {
+    const next =
+      Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : data.reconnect_attempt + 1;
+    data.live_state = 'reconnecting';
+    data.reconnect_attempt = next;
+    data.turn_seq += 1;
+    touch();
+    if (detail) warn(excerpt(String(detail), 200).text);
   };
 
-  const upsertActivity = ({
-    key,
-    stepIndex = null,
-    tool,
-    status,
-    input,
-    output,
-    touchedFiles = [],
-  }) => {
-    const now = touch();
-    for (const f of touchedFiles) recordTouchedFile(f);
-    let item = data.recent_activities.find((a) => a.key === key);
-    if (!item) {
-      if (isStaleActivityStep(data.recent_activities, stepIndex)) return;
-      item = { key, ...(stepIndex !== null ? { step_index: stepIndex } : {}), started_at: now };
-      data.recent_activities.push(item);
-      if (data.recent_activities.length > 5) data.recent_activities.shift();
-    }
-    populateActivityItem(item, { tool, status, input, output, now });
-    data.phase = inferPhaseFromTool(item.tool, item.input_preview);
-    if (item.status === 'error') warn('Tool reported an explicit error; see raw output.');
+  const setUsage = (rawUsage) => {
+    const normalized = normalizeUsageTokens(rawUsage);
+    if (normalized) data.usage = normalized;
+    return data.usage;
   };
 
-  const updateText = ({ key, stepIndex = null, text, delta = false, status = 'running' }) => {
+  const setStalled = () => setLiveState('stalled');
+
+  const clearStalled = () => {
+    if (data.live_state !== 'stalled') return;
+    setLiveState(data.active_tool ? 'tool_running' : 'thinking');
+  };
+
+  const recordTouchedFile = (filePath) => recordTouchedFileIn(data, filePath);
+
+  const upsertActivity = (params) => applyActivity(data, seenToolKeys, toolState, params, touch());
+
+  const updateText = (params) => {
     const now = touch();
     data.phase = 'responding';
-    const prevStep = data.latest_text?.step_index;
-    if (stepIndex !== null && prevStep !== undefined && stepIndex < prevStep) return;
-    data.latest_text = buildUpdatedLatestText(data.latest_text, {
-      key,
-      stepIndex,
-      text,
-      delta,
-      status,
-      now,
-    });
+    applyText(data, toolState, params, now);
   };
 
   const setPhase = (phase) => {
-    if (typeof phase === 'string' && phase) {
-      data.phase = phase;
-      touch();
+    if (typeof phase !== 'string' || !phase) return;
+    const changed = data.phase !== phase;
+    data.phase = phase;
+    touch();
+    if (phase === 'thinking') {
+      data.active_tool = null;
+      toolState.activeKey = null;
+      resumeNormalState(data, 'thinking');
     }
+    if (changed || phase === 'thinking') data.turn_seq += 1;
   };
 
   const snapshot = () => {
@@ -237,7 +364,20 @@ export function createActivityTracker() {
     return out;
   };
 
-  return { touch, warn, setPhase, recordTouchedFile, upsertActivity, updateText, snapshot };
+  return {
+    touch,
+    warn,
+    setPhase,
+    recordTouchedFile,
+    upsertActivity,
+    updateText,
+    snapshot,
+    setLiveState,
+    setReconnecting,
+    setUsage,
+    setStalled,
+    clearStalled,
+  };
 }
 
 /** Stream NDJSON line parser with bounded record memory. */

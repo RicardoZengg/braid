@@ -114,6 +114,7 @@ const BOOL_FLAGS = new Set([
   '--fix',
   '--offline',
   '--refresh',
+  '--fail-fast',
   '--help',
   '-h',
   '--version',
@@ -132,6 +133,7 @@ const BOOL_FLAG_ALIASES = {
   '--mirror-env': 'mirrorEnv',
   '--full-access': 'unrestricted',
   '--unrestricted': 'unrestricted',
+  '--fail-fast': 'failFast',
 };
 
 const VALUE_FLAG_ALIASES = {
@@ -307,7 +309,7 @@ export function printHelp() {
     '    [--restricted|--unrestricted] [--timeout <dur>] [--model <id>] [--effort <lvl>]',
     '    [--caller-host <host>] [--caller-session <id>] [--caller-title <title>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
-    '  braid wait [<job-id>...] [--timeout <dur>]',
+    '  braid wait [<job-id>...] [--timeout <dur>] [--fail-fast]',
     '  braid observe [<job-id>]',
     '  braid result [<job-id>] [--markdown] [--redact]',
     '  braid cancel <job-id>',
