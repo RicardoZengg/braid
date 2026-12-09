@@ -210,7 +210,7 @@ function renderAgyLaunchAndWaitSections(targetId, cmd, doc, useInlineWait) {
     `- **${launchTitle}:**\n` +
     `  \`\`\`bash\n` +
     `  ${cmd} send --to ${targetId}${waitFlag} [--readonly] [--restricted] [--raw] \\\n` +
-    `    [--model <id>] [--effort <low|medium|high|xhigh>] [--timeout 60m] --prompt "<task>"\n` +
+    `    [--model <id>] [--effort <low|medium|high|xhigh>] [--timeout none] --prompt "<task>"\n` +
     `  \`\`\`\n` +
     `  - **Permissions**: Runs \`unrestricted\` by default so cross-directory reads, builds, ` +
     `and tool caches never stall on OS sandbox prompts. Pass \`--restricted\` (or set ` +
@@ -223,6 +223,8 @@ function renderAgyLaunchAndWaitSections(targetId, cmd, doc, useInlineWait) {
     `deltas are appended to the result).\n` +
     `  - Add \`--raw\` only when passing a pre-framed machine protocol prompt with zero ` +
     `envelope wrapping.\n` +
+    `  - \`--timeout\` defaults to \`none\` (no wall-clock hard kill); pass a finite limit such ` +
+    `as \`60m\` only when the task must stop after a fixed window.\n` +
     `  - For multi-paragraph prompts, write to a scratch file and pass \`--prompt-file <path>\` ` +
     `(or pipe via \`--stdin\`).\n` +
     `  - ${formatModelsContractNote(targetId, doc)}\n` +
@@ -376,7 +378,7 @@ function renderCodexMcpDetails(targetId, doc) {
     `   - \`restricted\` *(optional)*: \`true\` to opt into strict OS sandboxing (defaults to ` +
     `\`unrestricted\`)\n` +
     `   - \`model\` *(optional)* / \`effort\` *(optional)* / \`raw\` *(optional)* / ` +
-    `\`timeout\` *(optional, e.g. \`"60m"\`)*\n` +
+    `\`timeout\` *(optional, default \`"none"\` = no wall clock; e.g. \`"60m"\`)*\n` +
     `   - ${formatModelsContractNote(targetId, doc)}\n` +
     `   - ${DELEGATION_TEST_SCOPE_NOTE}\n\n` +
     `2. **Collect (\`braid_wait\`):**\n` +

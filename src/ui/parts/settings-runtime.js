@@ -267,7 +267,7 @@ function renderSettingsRuntimeTab(ctx, tr) {
     formCard.appendChild(row);
   };
 
-  const initSend = timeouts.send || '60m';
+  const initSend = timeouts.send || 'none';
   const initAsk = timeouts.ask || '2m';
   const initRet = Math.max(1, Math.min(500, parseInt(cfg.maxRetainedJobs, 10) || 50));
   const parsedDays = parseInt(cfg.maxRetainedDays, 10);
@@ -316,7 +316,7 @@ function renderSettingsRuntimeTab(ctx, tr) {
   makeRow(tr.setPruneDeletedHost, pruneWrap, tr.setPruneDeletedHostHint);
 
   const commitRuntimeFields = () => {
-    const nextSend = sendTo.value.trim() || '60m';
+    const nextSend = sendTo.value.trim() || 'none';
     const nextAsk = askTo.value.trim() || '2m';
     const nextRet = Math.max(1, Math.min(500, parseInt(retInp.value, 10) || 50));
     retInp.value = String(nextRet);

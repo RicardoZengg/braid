@@ -18,7 +18,7 @@ Always prefer the bundled `braid` MCP tools over raw shell command calls—they 
    - `prompt`: your task instructions
    - `readonly`: `true` for read-only inspection/review, `false` (default) when file edits are allowed
    - `restricted` *(optional)*: `true` to opt into strict OS sandboxing (defaults to `unrestricted`)
-   - `model` *(optional)* / `effort` *(optional)* / `raw` *(optional)* / `timeout` *(optional, e.g. `"60m"`)*
+   - `model` *(optional)* / `effort` *(optional)* / `raw` *(optional)* / `timeout` *(optional, default `"none"` = no wall clock; e.g. `"60m"`)*
    - **Models & effort (verbatim shortcut contract)**: pass user model shortcuts **verbatim** to `model` / `--model` (`neon`, `carbon`, `hydrogen`, `opus`, `sonnet`), pass explicit full model IDs or `<provider>/<model>` verbatim when specified, or omit `model` / `--model` when unspecified so `braid` uses effective target defaults (`~/.braid/config.json` and `<workspace>/.braid/config.json` defaults). **Never guess or expand version numbers (such as `gpt-6.0-*`) or append effort suffixes (such as `-medium`) on the host side**—always pass reasoning effort separately via `effort` / `--effort` (supported `--effort`: `low`, `medium`, `high`, `xhigh` (`xhigh` on `neon`, `hydrogen`)) and let `braid` resolve shortcuts deterministically at runtime.
    - **Scoped verification & timeout hygiene**: In `--prompt` / `prompt`, instruct the sub-agent to run only targeted checks/tests for changed files and **avoid repeatedly running the full test suite** (or stashing/re-running baselines) inside the delegated turn—leave the final full test gate to the host session, and split broad multi-module tasks into smaller waves to avoid hitting timeouts.
 

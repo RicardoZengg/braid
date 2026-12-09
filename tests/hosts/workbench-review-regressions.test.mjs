@@ -463,6 +463,46 @@ test('Inspector unifies attention card with calm tone and folded diagnostics', a
   });
 });
 
+test('Recovery card falls back to plain buttons when no timeout is suggested', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const recovery = {
+      suggested_timeout: null,
+      at_timeout_ceiling: false,
+      continue: 'braid continue --id agy-native-1 --prompt "Resume"',
+      restart: 'braid restart agy-native-1',
+      note:
+        'The target reported its own timeout, not a Braid wall-clock deadline; inspect the ' +
+        'driver output, the log and the network before adding time.',
+    };
+    const job = {
+      id: 'agy-native-1',
+      target: 'agy',
+      status: 'attention',
+      reason: 'response_timeout',
+      conversation_id: 'sess-native-1',
+      started_at: '2026-12-06T12:00:00Z',
+      prompt_preview: 'Long audit',
+    };
+    const adapter = makeAdapter([job], {
+      fetchDetail: async () => Object.assign(makeDetail(job), { diagnostics: { recovery } }),
+    });
+    const ctrl = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('.braid-wb-card').click();
+    await flushMicrotasks();
+
+    const banner = container.querySelector('.braid-rec-banner.is-attention');
+    assert.ok(banner, 'a native timeout must still render the attention card');
+    const bannerText = collectText(banner);
+    assert.doesNotMatch(bannerText, /\(\s*\)/u, 'no empty parentheses when nothing is suggested');
+    assert.doesNotMatch(bannerText, /NaN|undefined|--timeout null/u);
+    const labels = [...banner.querySelectorAll('.braid-ins-btn')].map(collectText);
+    assert.ok(labels.length >= 2, `continue and retry must render, got: ${labels.join(' | ')}`);
+    for (const label of labels) assert.doesNotMatch(label, /[()]/u);
+    ctrl.destroy();
+  });
+});
+
 test('Inspector renders is-error card and narrow sidebar tags attention callout', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const errPayload = {

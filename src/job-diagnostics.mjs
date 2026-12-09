@@ -3,10 +3,11 @@ import { boundSnapshot, heartbeatAgeSeconds } from './observation.mjs';
 import { computeContextWatermark } from './context-window.mjs';
 import { getDriver } from './drivers/index.mjs';
 import {
-  DEFAULT_SEND_TIMEOUT,
   durationToMs,
+  isUnlimitedTimeout,
   JOB_EXIT_CODES,
   MAX_BACKGROUND_MS,
+  MAX_BACKGROUND_TIMEOUT,
 } from './cli-args.mjs';
 import { findJob, liveJobStatus, repoRoot, resolveJob } from './job-store.mjs';
 import { redactSensitiveText } from './guardrails.mjs';
@@ -49,8 +50,22 @@ export function readTail(file, limit = 8192) {
   }
 }
 
+const NATIVE_TIMEOUT_NOTE =
+  'The target reported its own timeout, not a Braid wall-clock deadline; inspect the driver ' +
+  'output, the log and the network before adding time.';
+
+function timeoutSuffix(suggested) {
+  return suggested ? ` --timeout ${suggested}` : '';
+}
+
+/** Only a finite Braid wall clock can be doubled; `none` and native timeouts have no ceiling. */
 function computeSuggestedTimeout(job) {
-  const previous = durationToMs(job.timeout) || durationToMs(DEFAULT_SEND_TIMEOUT);
+  if (job.reason === 'response_timeout' || isUnlimitedTimeout(job.timeout)) {
+    return { suggested: null, atCeiling: false };
+  }
+  const parsed = durationToMs(job.timeout);
+  const previous = Number.isFinite(parsed) ? parsed : job.target === 'flow' ? MAX_BACKGROUND_MS : 0;
+  if (previous <= 0) return { suggested: null, atCeiling: false };
   const next = Math.min(previous * 2, MAX_BACKGROUND_MS);
   const suggested = next % 60000 === 0 ? `${next / 60000}m` : `${Math.round(next / 1000)}s`;
   return { suggested, atCeiling: next <= previous };
@@ -72,10 +87,15 @@ function buildFlowRecoveryHint(job) {
       at_timeout_ceiling: atCeiling,
       continue: null,
       restart: null,
-      rerun: `braid flow ${flowTarget} --timeout ${suggested} --prompt "..."`,
-      note:
-        `Flow timed out; inspect workspace changes and \`braid flow trace ${job.id}\` ` +
-        `before rerunning with a larger timeout (suggested: ${suggested}).`,
+      rerun: `braid flow ${flowTarget}${timeoutSuffix(suggested)} --prompt "..."`,
+      note: !suggested
+        ? `Flow stopped on a native timeout; inspect \`braid flow trace ${job.id}\` and the log ` +
+          'before rerunning.'
+        : atCeiling
+          ? `Flow hit the ${MAX_BACKGROUND_TIMEOUT} ceiling; inspect \`braid flow trace ` +
+            `${job.id}\` and split the flow instead of extending it.`
+          : `Flow timed out; inspect workspace changes and \`braid flow trace ${job.id}\` ` +
+            `before rerunning with a larger timeout (suggested: ${suggested}).`,
     };
   }
   if (job.reason === 'blocked') {
@@ -95,25 +115,36 @@ function buildFlowRecoveryHint(job) {
   };
 }
 
+function timeoutRecoveryNote({ hasConv, suggested, atCeiling }) {
+  if (!suggested) return NATIVE_TIMEOUT_NOTE;
+  const base = hasConv
+    ? `Ask the user whether to continue with a larger timeout (suggested: ${suggested}) ` +
+      'or inspect the workspace first.'
+    : 'No conversation ID is available yet. ' +
+      'Inspect workspace changes and ask the user before restarting.';
+  if (!atCeiling) return base;
+  return (
+    `${base} Already at the ${MAX_BACKGROUND_TIMEOUT} ceiling: split the task, ` +
+    'or pass `--timeout none` to drop the wall clock.'
+  );
+}
+
 export function timeoutRecovery(job) {
   if (job.target === 'flow') return buildFlowRecoveryHint(job);
   const { suggested, atCeiling } = computeSuggestedTimeout(job);
   const hasConv = Boolean(job.conversation_id);
+  const suffix = timeoutSuffix(suggested);
   return {
     inspect: 'git status --short; git diff; git diff --cached',
     requires_user_confirmation: true,
     suggested_timeout: suggested,
     at_timeout_ceiling: atCeiling,
     continue: hasConv
-      ? `braid continue --id ${job.id} --timeout ${suggested} ` +
+      ? `braid continue --id ${job.id}${suffix} ` +
         '--prompt "Continue after inspecting partial workspace changes"'
       : null,
-    restart: `braid restart ${job.id} --timeout ${suggested}`,
-    note: hasConv
-      ? `Ask the user whether to continue with a larger timeout (suggested: ${suggested}) ` +
-        'or inspect the workspace first.'
-      : 'No conversation ID is available yet. ' +
-        'Inspect workspace changes and ask the user before restarting.',
+    restart: `braid restart ${job.id}${suffix}`,
+    note: timeoutRecoveryNote({ hasConv, suggested, atCeiling }),
   };
 }
 

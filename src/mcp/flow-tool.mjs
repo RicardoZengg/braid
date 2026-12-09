@@ -43,7 +43,7 @@ export const FLOW_MCP_TOOL = {
       },
       timeout: {
         type: 'string',
-        description: 'Hard limit (default "120m").',
+        description: 'Overall finite limit (default "120m").',
       },
       restricted: {
         type: 'boolean',

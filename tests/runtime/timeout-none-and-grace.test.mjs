@@ -18,6 +18,7 @@ import { applyConfigPatch } from '../../src/config-patch.mjs';
 import { BUILTIN_CONFIG } from '../../src/config-defaults.mjs';
 import { agyDriver } from '../../src/drivers/agy.mjs';
 import { dshDriver } from '../../src/drivers/dsh.mjs';
+import { timeoutRecovery } from '../../src/job-diagnostics.mjs';
 import { loadState } from '../../src/job-store.mjs';
 import { runStreaming } from '../../src/stream-worker.mjs';
 import { FAKE_FILES } from '../helpers/paths.mjs';
@@ -168,6 +169,92 @@ test('ask, flow and wait reject --timeout none while send accepts it', async () 
     assert.equal(waitRes.code, 1, waitRes.stdout);
     assert.match(waitRes.stderr, /--timeout "none"/u);
   });
+});
+
+test('timeoutRecovery doubles a finite wall clock and stops at the ceiling', () => {
+  const finite = timeoutRecovery({
+    id: 'job-finite',
+    target: 'codex',
+    reason: 'hard_timeout',
+    timeout: '20m',
+    conversation_id: 'conv-finite',
+  });
+  assert.equal(finite.suggested_timeout, '40m');
+  assert.equal(finite.at_timeout_ceiling, false);
+  assert.match(finite.continue, /--timeout 40m/u);
+  assert.match(finite.restart, /--timeout 40m/u);
+  assert.doesNotMatch(finite.note, /--timeout none/u);
+
+  const ceiling = timeoutRecovery({
+    id: 'job-ceiling',
+    target: 'codex',
+    reason: 'hard_timeout',
+    timeout: '120m',
+    conversation_id: 'conv-ceiling',
+  });
+  assert.equal(ceiling.suggested_timeout, '120m');
+  assert.equal(ceiling.at_timeout_ceiling, true);
+  assert.match(ceiling.note, /--timeout none/u);
+});
+
+test('timeoutRecovery never doubles an unlimited worker or a native response timeout', () => {
+  const unlimited = timeoutRecovery({
+    id: 'job-none',
+    target: 'agy',
+    reason: 'hard_timeout',
+    timeout: 'none',
+    conversation_id: 'conv-none',
+  });
+  assert.equal(unlimited.suggested_timeout, null);
+  assert.equal(unlimited.at_timeout_ceiling, false);
+  assert.doesNotMatch(unlimited.continue, /--timeout/u);
+  assert.doesNotMatch(unlimited.restart, /--timeout/u);
+  assert.match(unlimited.note, /driver/u);
+
+  const native = timeoutRecovery({
+    id: 'job-native',
+    target: 'agy',
+    reason: 'response_timeout',
+    timeout: 'none',
+  });
+  assert.equal(native.suggested_timeout, null);
+  assert.equal(native.at_timeout_ceiling, false);
+  assert.equal(native.continue, null);
+  assert.doesNotMatch(native.restart, /NaN|null/u);
+  assert.match(native.note, /native|driver/u);
+});
+
+test('timeoutRecovery keeps a finite flow budget and falls back to the ceiling', () => {
+  const flow = timeoutRecovery({
+    id: 'flow-finite',
+    target: 'flow',
+    reason: 'hard_timeout',
+    timeout: '30m',
+    flow_specifier: 'review',
+  });
+  assert.equal(flow.suggested_timeout, '60m');
+  assert.equal(flow.continue, null);
+  assert.match(flow.rerun, /braid flow review --timeout 60m/u);
+
+  const fallback = timeoutRecovery({
+    id: 'flow-no-timeout',
+    target: 'flow',
+    reason: 'hard_timeout',
+    flow_specifier: 'review',
+  });
+  assert.equal(fallback.suggested_timeout, '120m');
+  assert.equal(fallback.at_timeout_ceiling, true);
+  assert.doesNotMatch(fallback.rerun, /NaN|null/u);
+});
+
+test('agy treats a native terminal error as a completed turn and keeps the error', () => {
+  const session = agyDriver.createStreamSession();
+  assert.equal(session.isTurnCompleted(), false);
+  session.acceptEvent({ event: 'result', result: { status: 'ERROR', error: 'native boom' } });
+  assert.equal(session.isTurnCompleted(), true);
+  const finalized = session.finalize(0);
+  assert.equal(finalized.payload, null);
+  assert.match(finalized.streamFailure, /native boom/u);
 });
 
 test(

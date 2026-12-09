@@ -165,8 +165,8 @@ export const agyDriver = {
       setStalled: tracker.setStalled,
       clearStalled: tracker.clearStalled,
       isTurnCompleted() {
-        if (!resultPayload) return false;
-        return !(resultPayload.status === 'ERROR' || resultPayload.error);
+        // A native terminal error still ends the turn: `finalize` keeps it as streamFailure.
+        return Boolean(resultPayload);
       },
       writeStderr(chunk) {
         errorCollector.write(chunk);
