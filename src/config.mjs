@@ -7,25 +7,22 @@ import {
   CONFIGURABLE_AGENT_IDS,
   TARGET_MODEL_SHORTCUTS,
 } from './config-defaults.mjs';
+import {
+  applyConfigPatch,
+  CONFIG_AGENT_TARGETS,
+  CONFIG_SET_DEFAULT_KEYS,
+  CONFIG_SET_TARGETS,
+  isPermissionMode,
+  isValidRetainedDays,
+  isValidRetainedJobs,
+  parseCallbackSetting,
+  setSparseGroupKey,
+  TIMEOUT_KEYS,
+  UI_PREF_KEYS,
+} from './config-patch.mjs';
 import { replaceFile, withStateLock } from './state-lock.mjs';
 
 export { BUILTIN_CONFIG, CONFIGURABLE_AGENT_IDS, TARGET_MODEL_SHORTCUTS };
-
-const TIMEOUT_KEYS = new Set(['send', 'ask']);
-const UI_PREF_KEYS = new Set([
-  'lang',
-  'palette',
-  'theme',
-  'defaultScope',
-  'groupThreads',
-  'quickBarDefaultOpen',
-  'notifyOnFinish',
-  'soundOnFinish',
-  'hideCostWarnings',
-  'responseLanguage',
-]);
-const RESPONSE_LANGUAGES = new Set(['auto', 'zh', 'en', 'off']);
-const DURATION_RE = /^\d+(?:\.\d+)?\s*(?:ms|s|m|h)?$/iu;
 
 export function braidHomeDir() {
   return (
@@ -87,19 +84,6 @@ export function workspaceConfigCandidates(workspaceRoot) {
     path.join(workspaceRoot, '.braid', 'config.json'),
     path.join(workspaceRoot, 'braid.config.json'),
   ];
-}
-
-function isPermissionMode(value) {
-  return value === 'restricted' || value === 'unrestricted';
-}
-
-function isValidRetainedJobs(value) {
-  return Number.isInteger(value) && value >= 1 && value <= 500;
-}
-
-// 0 is legal and means "never auto-purge by age".
-function isValidRetainedDays(value) {
-  return Number.isInteger(value) && value >= 0 && value <= 365;
 }
 
 export function isAgentEnabled(config, targetId) {
@@ -169,6 +153,24 @@ function mergeFlatGroup(targetObj, incomingObj, prefix, allowedKeys, ctx) {
   }
 }
 
+function mergeCallbacksLayer(out, layer, common) {
+  const incoming = layer.callbacks;
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return;
+  const merged = { ...out.callbacks };
+  for (const [key, value] of Object.entries(incoming)) {
+    const parsed = parseCallbackSetting(key, value);
+    if (!parsed.ok) continue;
+    merged[key] = parsed.value;
+    common.overrides[`callbacks.${key}`] = {
+      value: parsed.value,
+      source: common.filePath,
+      scope: common.scope,
+    };
+    common.keys.push(`callbacks.${key}`);
+  }
+  out.callbacks = merged;
+}
+
 function mergeConfigLayer(base, layer, { filePath, scope, overrides }) {
   if (!layer || typeof layer !== 'object') return { merged: base, keys: [] };
   const out = structuredClone(base);
@@ -204,6 +206,12 @@ function mergeConfigLayer(base, layer, { filePath, scope, overrides }) {
     overrides.pruneDeletedHostSessions = { value, source: filePath, scope };
     keys.push('pruneDeletedHostSessions');
   }
+  if (typeof layer.dshReportReinject === 'boolean') {
+    const value = layer.dshReportReinject;
+    out.dshReportReinject = value;
+    overrides.dshReportReinject = { value, source: filePath, scope };
+    keys.push('dshReportReinject');
+  }
   const common = { filePath, scope, overrides, keys };
   for (const key of ['agents', 'defaults', 'mappings']) {
     mergeGroupWithProvenance({
@@ -215,6 +223,7 @@ function mergeConfigLayer(base, layer, { filePath, scope, overrides }) {
   }
   mergeFlatGroup(out.timeouts, layer.timeouts, 'timeouts', TIMEOUT_KEYS, common);
   mergeFlatGroup(out.ui, layer.ui, 'ui', UI_PREF_KEYS, common);
+  mergeCallbacksLayer(out, layer, common);
   return { merged: out, keys };
 }
 
@@ -302,17 +311,6 @@ export function writeConfigTemplate(targetFile) {
   return targetFile;
 }
 
-const CONFIG_SET_TARGETS = new Set(['agy', 'codex', 'claude', 'dsh', 'grok']);
-const CONFIG_AGENT_TARGETS = new Set(CONFIGURABLE_AGENT_IDS);
-const CONFIG_SET_DEFAULT_KEYS = new Set([
-  'model',
-  'askModel',
-  'effort',
-  'askEffort',
-  'provider',
-  'permissions',
-]);
-
 function readGlobalConfigObject(file) {
   if (!fs.existsSync(file)) return {};
   const text = fs.readFileSync(file, 'utf8').trim();
@@ -384,17 +382,6 @@ function parseConfigAssignment(assignment) {
   return { group, target, key, value };
 }
 
-function setSparseGroupKey(rootObj, group, target, key, value) {
-  const groupObj = { ...(rootObj[group] || {}) };
-  const targetObj = { ...(groupObj[target] || {}) };
-  if (value === null) delete targetObj[key];
-  else targetObj[key] = value;
-  if (Object.keys(targetObj).length) groupObj[target] = targetObj;
-  else delete groupObj[target];
-  if (Object.keys(groupObj).length) rootObj[group] = groupObj;
-  else delete rootObj[group];
-}
-
 // Sparse, atomic write of one `<group>.<target>.<key>=<value>` assignment into the
 // global config. Unknown keys and sibling targets are preserved; `null` deletes.
 export function setGlobalConfigValue(assignment) {
@@ -409,122 +396,6 @@ export function setGlobalConfigValue(assignment) {
   return { path: file, group, target, key, value };
 }
 
-function applyTopLevelScalars(next, patch) {
-  if (Object.hasOwn(patch, 'permissions')) {
-    if (patch.permissions === null) delete next.permissions;
-    else if (isPermissionMode(patch.permissions)) next.permissions = patch.permissions;
-    else throw new Error('invalid permissions (expected "restricted" or "unrestricted")');
-  }
-  if (Object.hasOwn(patch, 'defaultReadonly')) {
-    if (patch.defaultReadonly === null) delete next.defaultReadonly;
-    else if (typeof patch.defaultReadonly === 'boolean') {
-      next.defaultReadonly = patch.defaultReadonly;
-    } else throw new Error('invalid defaultReadonly (expected boolean)');
-  }
-  if (Object.hasOwn(patch, 'updateCheck')) {
-    if (patch.updateCheck === null) delete next.updateCheck;
-    else if (typeof patch.updateCheck === 'boolean') next.updateCheck = patch.updateCheck;
-    else throw new Error('invalid updateCheck (expected boolean)');
-  }
-  if (Object.hasOwn(patch, 'maxRetainedJobs')) {
-    const n = patch.maxRetainedJobs;
-    if (n === null) delete next.maxRetainedJobs;
-    else if (isValidRetainedJobs(n)) next.maxRetainedJobs = n;
-    else throw new Error('invalid maxRetainedJobs (expected integer 1..500)');
-  }
-  if (Object.hasOwn(patch, 'maxRetainedDays')) {
-    const n = patch.maxRetainedDays;
-    if (n === null) delete next.maxRetainedDays;
-    else if (isValidRetainedDays(n)) next.maxRetainedDays = n;
-    else throw new Error('invalid maxRetainedDays (expected integer 0..365)');
-  }
-  if (Object.hasOwn(patch, 'pruneDeletedHostSessions')) {
-    const v = patch.pruneDeletedHostSessions;
-    if (v === null) delete next.pruneDeletedHostSessions;
-    else if (typeof v === 'boolean') next.pruneDeletedHostSessions = v;
-    else throw new Error('invalid pruneDeletedHostSessions (expected boolean)');
-  }
-}
-
-function applyFlatGroupPatch(next, group, incoming, allowedKeys, validator) {
-  if (!Object.hasOwn(incoming, group)) return;
-  const src = incoming[group];
-  if (src === null) {
-    delete next[group];
-    return;
-  }
-  if (!src || typeof src !== 'object' || Array.isArray(src)) {
-    throw new Error(`invalid ${group} patch (expected object)`);
-  }
-  const groupObj = { ...(next[group] || {}) };
-  for (const [k, v] of Object.entries(src)) {
-    if (!allowedKeys.has(k)) throw new Error(`invalid ${group} key "${k}"`);
-    if (v === null) delete groupObj[k];
-    else {
-      validator(k, v);
-      groupObj[k] = v;
-    }
-  }
-  if (Object.keys(groupObj).length) next[group] = groupObj;
-  else delete next[group];
-}
-
-function applyAgentsPatch(next, patch) {
-  if (!Object.hasOwn(patch, 'agents')) return;
-  if (patch.agents === null) {
-    delete next.agents;
-    return;
-  }
-  if (!patch.agents || typeof patch.agents !== 'object' || Array.isArray(patch.agents)) {
-    throw new Error('invalid agents patch (expected object)');
-  }
-  for (const [id, entry] of Object.entries(patch.agents)) {
-    if (!CONFIG_AGENT_TARGETS.has(id)) throw new Error(`unknown agent "${id}"`);
-    if (entry === null) {
-      setSparseGroupKey(next, 'agents', id, 'enabled', null);
-      continue;
-    }
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      throw new Error(`invalid agents.${id} entry`);
-    }
-    if (Object.hasOwn(entry, 'enabled')) {
-      if (entry.enabled !== null && typeof entry.enabled !== 'boolean') {
-        throw new Error(`invalid agents.${id}.enabled (expected boolean)`);
-      }
-      setSparseGroupKey(next, 'agents', id, 'enabled', entry.enabled);
-    }
-  }
-}
-
-function applyTargetGroupPatch(next, patch, group, allowedKeys) {
-  if (!Object.hasOwn(patch, group)) return;
-  const src = patch[group];
-  if (src === null) {
-    delete next[group];
-    return;
-  }
-  if (!src || typeof src !== 'object' || Array.isArray(src)) {
-    throw new Error(`invalid ${group} patch (expected object)`);
-  }
-  for (const [target, vals] of Object.entries(src)) {
-    if (!CONFIG_SET_TARGETS.has(target)) throw new Error(`unknown target "${target}"`);
-    if (vals === null) {
-      const g = { ...(next[group] || {}) };
-      delete g[target];
-      if (Object.keys(g).length) next[group] = g;
-      else delete next[group];
-      continue;
-    }
-    if (!vals || typeof vals !== 'object' || Array.isArray(vals)) {
-      throw new Error(`invalid ${group}.${target} patch`);
-    }
-    for (const [k, v] of Object.entries(vals)) {
-      if (allowedKeys && !allowedKeys.has(k)) throw new Error(`invalid ${group} key "${k}"`);
-      setSparseGroupKey(next, group, target, k, v);
-    }
-  }
-}
-
 export function patchGlobalConfig(patch) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
     throw new Error('config patch must be a JSON object');
@@ -533,27 +404,7 @@ export function patchGlobalConfig(patch) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let saved = null;
   withStateLock(`${file}.lock`, () => {
-    const next = { ...readGlobalConfigObject(file) };
-    applyTopLevelScalars(next, patch);
-    applyAgentsPatch(next, patch);
-    applyFlatGroupPatch(next, 'timeouts', patch, TIMEOUT_KEYS, (k, v) => {
-      if (typeof v !== 'string' || !DURATION_RE.test(v.trim())) {
-        throw new Error(`invalid timeouts.${k} "${v}"`);
-      }
-    });
-    applyFlatGroupPatch(next, 'ui', patch, UI_PREF_KEYS, (k, v) => {
-      if (k === 'responseLanguage') {
-        if (!RESPONSE_LANGUAGES.has(v)) {
-          throw new Error(`invalid ui.responseLanguage "${v}" (expected auto|zh|en|off)`);
-        }
-        return;
-      }
-      if (typeof v !== 'string' && typeof v !== 'boolean') {
-        throw new Error(`invalid ui.${k} value`);
-      }
-    });
-    applyTargetGroupPatch(next, patch, 'defaults', CONFIG_SET_DEFAULT_KEYS);
-    applyTargetGroupPatch(next, patch, 'mappings', null);
+    const next = applyConfigPatch({ ...readGlobalConfigObject(file) }, patch);
     writeGlobalConfigAtomic(file, next);
     saved = next;
   });

@@ -3,7 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { JOB_EXIT_CODES, setWorkerMode } from './cli-args.mjs';
+import { loadEffectiveConfig } from './config.mjs';
+import { queueDshReportReinject } from './dsh-report-reinject.mjs';
 import { resolveBraidBinPath } from './installer-templates.mjs';
+import { dispatchJobCallbacks } from './job-callbacks.mjs';
 import {
   diagnosticPacket,
   classifyFailureCertainty,
@@ -163,6 +166,31 @@ export function recordWorkerFailure(jobId, error, root) {
     root
   );
   process.exitCode = JOB_EXIT_CODES[job.status] ?? 1;
+  return job;
+}
+
+/**
+ * Everything that must happen after a job reaches its terminal state: queue the idempotent DSH
+ * report reinjection, then deliver the configured lightweight callbacks. Never throws.
+ */
+export async function runPostFinishHooks(
+  job,
+  { root = null, explicitConfigPath = null, resultText = '' } = {}
+) {
+  if (!job?.id) return { report: null, callbacks: [] };
+  let config = null;
+  try {
+    config = loadEffectiveConfig({ workspaceRoot: root || undefined, explicitConfigPath }).config;
+  } catch {}
+  let report = null;
+  try {
+    report = queueDshReportReinject(job, { config, root, resultText });
+  } catch {}
+  let callbacks = [];
+  try {
+    callbacks = await dispatchJobCallbacks(job, { config, root, resultText });
+  } catch {}
+  return { report, callbacks };
 }
 
 export async function waitForJobRecord(jobId, root, timeoutMs = 10000) {
@@ -257,7 +285,12 @@ export async function runWorkerLifecycle(
     await run({ job, spec, root, signal: cancelGuard.controller.signal });
   } catch (error) {
     if (onError) await onError({ error, job, spec, root });
-    recordWorkerFailure(jobId, error, root);
+    const failedJob = recordWorkerFailure(jobId, error, root);
+    await runPostFinishHooks(failedJob, {
+      root,
+      explicitConfigPath: spec?.explicit_config_path || null,
+      resultText: error?.message || '',
+    });
   } finally {
     if (onFinally) await onFinally({ job, spec, root });
     cancelGuard.dispose();

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildIncrementalJobDetail,
+  compactReportReinject,
   computeBoardEtag,
   guardStaleBusy,
   normalizeWhitespacePreview,
@@ -12,6 +13,7 @@ import {
   sanitizeProgressDetail,
   splitPromptEnvelope,
   summarizeBoardProgress,
+  summarizeCallbackReceipts,
 } from './board-cache.mjs';
 import { enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
 import { computeContextWatermark } from './context-window.mjs';
@@ -233,6 +235,8 @@ function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
       usage: effectiveUsage,
     }),
     failure_certainty: job.failure_certainty || null,
+    report_reinject: compactReportReinject(job.report_reinject),
+    callback_receipts: summarizeCallbackReceipts(job.callback_receipts),
   };
 }
 
@@ -429,6 +433,13 @@ function readIncrementalDetail({ workspace, rawJob, item, sinceOffset, timelineO
   });
 }
 
+function extractReinjectFields(job) {
+  return {
+    report_reinject: job.report_reinject || null,
+    callback_receipts: Array.isArray(job.callback_receipts) ? job.callback_receipts : [],
+  };
+}
+
 export function readBoardJobDetail(
   workspaceInput,
   jobId,
@@ -511,6 +522,7 @@ export function readBoardJobDetail(
     flow_trace: readFlowTraceSummary(rawJob),
     ...(handedOffFromMeta ? { handed_off_from_meta: handedOffFromMeta } : {}),
     ...(rawJob.workflow ? { workflow: rawJob.workflow } : {}),
+    ...extractReinjectFields(rawJob),
     ...(approvalEvidence ? { workflow_approval_evidence: approvalEvidence } : {}),
     ...verifyExtra,
     diagnostics: diagnosticPacket(enrichedRaw),

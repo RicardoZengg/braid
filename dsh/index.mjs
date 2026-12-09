@@ -15,6 +15,7 @@ import {
   resolveTrajectoryWorkspaceById,
 } from '../src/job-manage.mjs';
 import { createDshDeletedProbe, reconcileDeletedHostSessions } from '../src/host-session-sync.mjs';
+import { reconcileDshReportReinject } from '../src/dsh-report-reinject.mjs';
 import { createSidecarSseHub } from '../src/sidecar/sse.mjs';
 
 const DSH_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -194,7 +195,10 @@ async function runCtlAction(
   connCtx = null
 ) {
   const action = String(payload?.action || 'list').trim();
-  if (connCtx) await syncDeletedSessions(connCtx, cwd, action);
+  if (connCtx) {
+    await syncDeletedSessions(connCtx, cwd, action);
+    await reinjectFinishedReports(connCtx, cwd, action, trajectoryDir);
+  }
   return executeControlAction({
     action,
     workspace: cwd,
@@ -204,6 +208,15 @@ async function runCtlAction(
     liveTitles,
     currentHost: 'dsh',
   });
+}
+
+// A finished DSH delegation must land back in its own conversation exactly once, and a broken
+// host API must never fail the board read that triggered the sweep.
+async function reinjectFinishedReports(connCtx, cwd, action, trajectoryDir) {
+  if (action !== 'list' && action !== 'detail') return;
+  try {
+    await reconcileDshReportReinject({ connCtx, workspace: cwd, trajectoryDir });
+  } catch {}
 }
 
 // A deleted DSH conversation takes its delegated history (archived turns included) with it, but

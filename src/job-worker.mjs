@@ -35,6 +35,7 @@ import {
   buildJobArtifactPaths,
   releaseWorkerCwd,
   resolveJobAttribution,
+  runPostFinishHooks,
   runWorkerLifecycle,
   spawnDetachedWorkerProcess,
 } from './worker-shared.mjs';
@@ -242,7 +243,7 @@ function buildCompletionPatch({
   };
 }
 
-function finalizeCompletedWorkerJob({
+async function finalizeCompletedWorkerJob({
   jobId,
   spec,
   driver,
@@ -288,6 +289,11 @@ function finalizeCompletedWorkerJob({
       fs.unlinkSync(job.progress_file);
     } catch {}
   }
+  await runPostFinishHooks(job, {
+    root,
+    explicitConfigPath: spec.explicit_config_path || null,
+    resultText: deliverable,
+  });
 }
 
 function rememberWorkerSession(jobId, driverId, convId, root) {
@@ -377,7 +383,7 @@ export async function cmdWorker(jobId) {
           native: runResult.native,
         });
       }
-      finalizeCompletedWorkerJob({
+      await finalizeCompletedWorkerJob({
         jobId,
         spec,
         driver,

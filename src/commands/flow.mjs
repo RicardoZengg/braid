@@ -40,6 +40,7 @@ import {
   buildJobArtifactPaths,
   DEFAULT_CANCEL_GRACE_MS,
   resolveJobAttribution,
+  runPostFinishHooks,
   runWorkerLifecycle,
   spawnDetachedWorkerProcess,
 } from '../worker-shared.mjs';
@@ -285,7 +286,12 @@ export async function cmdFlowWorker(flowJobId) {
         : isBlocked
           ? { status: 'attention', reason: 'blocked', warnings: true }
           : { status: 'done', warnings: false };
-      finishJob(flowJobId, body, finishMeta, root);
+      const finishedFlow = finishJob(flowJobId, body, finishMeta, root);
+      await runPostFinishHooks(finishedFlow, {
+        root,
+        explicitConfigPath: spec.explicit_config_path || null,
+        resultText: body,
+      });
       if (!isBlocked && !isWaitingApproval && job.progress_file) {
         try {
           fs.unlinkSync(job.progress_file);

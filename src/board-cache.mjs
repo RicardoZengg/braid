@@ -157,6 +157,28 @@ export function summarizeBoardProgress(progress) {
   };
 }
 
+/** Compact `report_reinject` receipt for board rows: the report text stays on the detail read. */
+export function compactReportReinject(receipt) {
+  if (!receipt || typeof receipt !== 'object') return null;
+  return {
+    key: receipt.key || null,
+    target_session: receipt.target_session || null,
+    status: receipt.status || null,
+    reason: receipt.reason || null,
+    updated_at: receipt.updated_at || null,
+    delivered_at: receipt.delivered_at || null,
+  };
+}
+
+/** Board-row digest of `callback_receipts`: how many terminals were tried and how they went. */
+export function summarizeCallbackReceipts(receipts) {
+  if (!Array.isArray(receipts) || receipts.length === 0) return null;
+  const delivered = receipts.filter((item) => item?.status === 'delivered').length;
+  const failed = receipts.length - delivered;
+  const status = failed === 0 ? 'delivered' : delivered === 0 ? 'failed' : 'partial';
+  return { count: receipts.length, delivered, failed, status };
+}
+
 export function sanitizeProgressDetail(progress) {
   if (!progress || typeof progress !== 'object') return null;
   const latest = extractProgressText(progress);
@@ -191,6 +213,9 @@ const ETAG_JOB_KEYS = [
   'flow_child_count',
   'archived_at',
   'workspace_delta_count',
+  // Callback/reinjection receipts settle after the job does, so their status is board-visible.
+  'report_reinject',
+  'callback_receipts',
 ];
 
 export function computeBoardEtag(board) {

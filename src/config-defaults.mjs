@@ -39,6 +39,13 @@ export const BUILTIN_CONFIG = {
     soundOnFinish: 'off',
     hideCostWarnings: false,
   },
+  callbacks: {
+    webhookUrl: null,
+    command: null,
+    events: ['done', 'error', 'attention', 'waiting_approval'],
+    timeoutMs: 5000,
+  },
+  dshReportReinject: false,
   defaults: {
     agy: {
       model: 'gemini-4-hydrogen-medium',
