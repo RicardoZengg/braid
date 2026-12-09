@@ -8,10 +8,21 @@ const SNIPPET_MAX = 160;
 const TOOL_MAX = 60;
 const DEFAULT_WINDOW = 12;
 const PING_PONG_TAIL = 6;
+const MAX_SEEN_KEYS = 512;
 
 /** One comparable form for tool names, inputs and outputs: separators, whitespace, length. */
 export function normalizeSnippet(text) {
-  return String(text ?? '')
+  // MCP arguments and results arrive as objects: `String()` would collapse every distinct one
+  // into `[object Object]` and fake a repeated_result loop.
+  let raw = text;
+  if (raw !== null && typeof raw === 'object') {
+    try {
+      raw = JSON.stringify(raw);
+    } catch {
+      raw = String(raw);
+    }
+  }
+  return String(raw ?? '')
     .replace(/\\/gu, '/')
     .replace(/\s+/gu, ' ')
     .trim()
@@ -90,6 +101,8 @@ export function createStuckDetector({ windowSize = DEFAULT_WINDOW } = {}) {
     if (dedupe) {
       if (seenKeys.has(dedupe)) return stuck;
       seenKeys.add(dedupe);
+      // De-dupe is a memory guard, not the detector: drop the oldest key, never grow forever.
+      if (seenKeys.size > MAX_SEEN_KEYS) seenKeys.delete(seenKeys.values().next().value);
     }
     const entry = toEntry(params);
     window.push(entry);

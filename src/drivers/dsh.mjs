@@ -65,6 +65,22 @@ function cleanDshStderr(stderr) {
     .join('\n');
 }
 
+/**
+ * A retryable stream error only recovers when the turn actually completed cleanly — or when Braid's
+ * own teardown (grace / hard timeout) killed an already-finished turn.
+ */
+function dshRecoveredStreamError({
+  exitCode,
+  streamError,
+  transientErrorMessage,
+  turnCompleted,
+  meta = {},
+}) {
+  if (streamError || !transientErrorMessage || !turnCompleted) return false;
+  if (meta.reason === 'hard_timeout' || meta.reason === 'post_completion_grace') return true;
+  return exitCode === 0;
+}
+
 function finalizeDshStreamState({
   exitCode,
   streamError,
@@ -76,10 +92,13 @@ function finalizeDshStreamState({
   usage,
   meta = {},
 }) {
-  // A retryable stream error only recovers when the turn actually completed cleanly.
-  const recovered = Boolean(
-    !streamError && transientErrorMessage && turnCompleted && exitCode === 0
-  );
+  const recovered = dshRecoveredStreamError({
+    exitCode,
+    streamError,
+    transientErrorMessage,
+    turnCompleted,
+    meta,
+  });
   const fatalStreamError = streamError || (recovered ? null : transientErrorMessage) || null;
   const native = {
     target: 'dsh',

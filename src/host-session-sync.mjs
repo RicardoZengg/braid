@@ -128,6 +128,8 @@ function configLayersIntact(workspaceRoot) {
 function isPruneAllowedForTarget(target) {
   const workspaceRoot = target?.workspace_root;
   if (!workspaceRoot) return false;
+  // An offline workspace (unmounted disk) hides its opt-out config too: read it as "keep".
+  if (target.workspace_exists === false || !fs.existsSync(workspaceRoot)) return false;
   if (!configLayersIntact(workspaceRoot)) return false;
   try {
     const { config } = loadEffectiveConfig({ workspaceRoot });
@@ -146,6 +148,7 @@ function listScanTargets({ workspace, trajectoryDir, allWorkspaces }) {
   if (allWorkspaces) {
     return listAllTrajectories().map((item) => ({
       workspace_root: item.workspace_root || null,
+      workspace_exists: item.workspace_exists,
       trajectory_dir: item.trajectory_dir,
     }));
   }

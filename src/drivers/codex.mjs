@@ -149,8 +149,11 @@ function finalizeCodexStream({
   usage,
   meta = {},
 }) {
+  // A teardown kill (`taskkill` exit 1 / signal null) after the turn delivered its answer is
+  // not a failed turn: only then may a transient retry notice recover without a clean exit 0.
+  const teardownOnly = meta.reason === 'hard_timeout' || meta.reason === 'post_completion_grace';
   const recoveredTransient = Boolean(
-    !turnFailedMessage && transientErrorMessage && turnCompleted && exitCode === 0
+    !turnFailedMessage && transientErrorMessage && turnCompleted && (exitCode === 0 || teardownOnly)
   );
   const fatalStreamError = turnFailedMessage || (recoveredTransient ? null : transientErrorMessage);
   const native = {

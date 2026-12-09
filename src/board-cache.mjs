@@ -211,6 +211,8 @@ const ETAG_JOB_KEYS = [
   'live_state',
   'turn_seq',
   'failure_certainty',
+  // A silent run crossing the stale threshold flips this flag, so a 304 must not hide the hint.
+  'stale_busy',
   'last_event_at',
   // An advisory loop notice appearing or clearing is board-visible, so it must move the etag.
   'stuck_notice',

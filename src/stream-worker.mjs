@@ -354,6 +354,7 @@ function createStreamState() {
     stderr: '',
     stdoutTail: '',
     lastPublish: 0,
+    startedAt: 0,
     lastActivityAt: Date.now(),
     stallWarned: false,
     child: null,
@@ -401,8 +402,10 @@ export function stallAnchorMs(state, snapshot) {
   const stateName = snapshot?.live_state;
   if (stateName !== 'thinking' && stateName !== 'reconnecting') return state.lastActivityAt;
   const progressMs = Date.parse(snapshot?.last_progress_at || '');
-  if (!Number.isFinite(progressMs)) return state.lastActivityAt;
-  return stateName === 'reconnecting' ? progressMs : Math.min(progressMs, state.lastActivityAt);
+  // Before the first effective progress a reconnect storm only refreshes activity, so the fixed
+  // execution start is the anchor that lets such a storm still trip the stall notice.
+  const anchor = Number.isFinite(progressMs) ? progressMs : state.startedAt || state.lastActivityAt;
+  return stateName === 'reconnecting' ? anchor : Math.min(anchor, state.lastActivityAt);
 }
 
 function checkStall({ state, session, stallMs, toolStallMs, publish }) {
@@ -443,6 +446,7 @@ function startChildTracking(opts, ctx, rawFd, budget) {
     process.platform === 'win32' ? 5000 : 1000
   );
   const startedAt = Date.now();
+  state.startedAt = startedAt;
   // `none` (or any non-finite budget) means no wall clock: no deadline record, no timer.
   const wallMs = Number.isFinite(budget) && budget > 0 ? budget : null;
   const hardDeadline = wallMs === null ? null : startedAt + wallMs;

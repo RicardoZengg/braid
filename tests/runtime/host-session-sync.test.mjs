@@ -344,6 +344,37 @@ test('allWorkspaces: a corrupt config or an unknown workspace is never swept', a
   });
 });
 
+test('an offline workspace directory is never swept, even by a global scan', async () => {
+  await withSyncEnv(async ({ parent }) => {
+    // The workspace opted out, then went offline: its `.braid/config.json` is unreachable, so the
+    // missing directory must read as "keep" instead of falling back to the default "prune".
+    const offline = path.join(parent, 'offline-ws');
+    fs.mkdirSync(path.join(offline, '.braid'), { recursive: true });
+    fs.writeFileSync(
+      path.join(offline, '.braid', 'config.json'),
+      `${JSON.stringify({ pruneDeletedHostSessions: false })}\n`
+    );
+    writeJobs(offline, [makeJob('agy-offline-dead', 'conv-gone')]);
+    rmTree(offline);
+
+    const probed = [];
+    const res = await reconcileDeletedHostSessions({
+      host: 'agy',
+      workspace: parent,
+      allWorkspaces: true,
+      probeDeleted: async (id) => {
+        probed.push(id);
+        return true;
+      },
+      minIntervalMs: 0,
+    });
+
+    assert.deepEqual(probed, [], 'an unreachable workspace is never probed');
+    assert.deepEqual(res.deleted, []);
+    assert.deepEqual(jobIds(offline), ['agy-offline-dead'], 'its trajectory is kept intact');
+  });
+});
+
 test('dsh probe: empty stat or ENOENT on a trustworthy store counts as deleted', async () => {
   const ctxFor = (persistence, liveIds = ['other-session']) =>
     (() => {

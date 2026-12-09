@@ -111,6 +111,56 @@ test('the ring window is bounded, so a small window cannot claim a long run', ()
   assert.equal(normalizeSnippet('x'.repeat(500)).length, 160);
 });
 
+test('object-shaped MCP args and results compare by content, not by [object Object]', () => {
+  const readObject = (detector, key, output) =>
+    detector.recordToolCompletion({
+      key,
+      tool: 'mcp__fs__read',
+      status: 'done',
+      inputPreview: { path: 'src/a.mjs', offset: 1 },
+      outputPreview: output,
+    });
+
+  // Four genuinely different reads used to stringify into the same `[object Object]` and fire.
+  const distinct = createStuckDetector();
+  for (let i = 0; i < 4; i += 1) readObject(distinct, `d${i}`, { content: `file ${i}` });
+  assert.equal(distinct.snapshot(), null, 'distinct object results are progress');
+
+  const identical = createStuckDetector();
+  for (let i = 0; i < 4; i += 1) readObject(identical, `i${i}`, { content: 'same' });
+  assert.equal(identical.snapshot().pattern, 'repeated_result');
+
+  assert.equal(normalizeSnippet({ a: 1 }), '{"a":1}');
+  const circular = { a: 1 };
+  circular.self = circular;
+  assert.equal(
+    normalizeSnippet(circular),
+    '[object Object]',
+    'a cycle degrades instead of throwing'
+  );
+});
+
+test('the seen-key memory is bounded, so a long job cannot grow it without limit', () => {
+  const detector = createStuckDetector();
+  for (let i = 0; i < 600; i += 1) read(detector, `f${i}`, `distinct output ${i}`);
+  for (const key of ['e1', 'e2', 'e3']) fail(detector, key);
+  assert.equal(detector.snapshot().pattern, 'repeated_error');
+
+  // The oldest key was evicted, so replaying it enters the window again and clears the notice.
+  read(detector, 'f0', 'distinct output 0');
+  assert.equal(detector.snapshot(), null, 'the oldest completion key is forgotten');
+
+  const recent = createStuckDetector();
+  for (let i = 0; i < 600; i += 1) read(recent, `r${i}`, `distinct output ${i}`);
+  for (const key of ['e1', 'e2', 'e3']) fail(recent, key);
+  read(recent, 'r599', 'distinct output 599');
+  assert.equal(
+    recent.snapshot().pattern,
+    'repeated_error',
+    'the newest keys are still de-duplicated, so the notice survives the replay'
+  );
+});
+
 test('the tracker splits transport liveness from effective progress', () => {
   const tracker = createActivityTracker();
   assert.equal(tracker.snapshot().last_progress_at, null);
@@ -192,6 +242,24 @@ test('the stall clock follows effective progress, not transport liveness', () =>
     stallAnchorMs(state, { live_state: 'thinking', last_progress_at: null }),
     state.lastActivityAt,
     'a driver that never reports progress falls back to activity'
+  );
+});
+
+test('a reconnect storm before real progress still anchors on the execution start', () => {
+  // Reconnects refresh `lastActivityAt` only, so without a fixed start a storm that never made
+  // progress would postpone the stall notice forever.
+  const startedAt = Date.parse('2026-12-09T00:00:00Z');
+  const state = { startedAt, lastActivityAt: Date.parse('2026-12-09T00:04:00Z') };
+  assert.equal(
+    stallAnchorMs(state, { live_state: 'reconnecting', last_progress_at: null }),
+    startedAt,
+    'a reconnect-only job is measured from its start, not from its last heartbeat'
+  );
+  assert.equal(stallAnchorMs(state, { live_state: 'thinking', last_progress_at: null }), startedAt);
+  assert.equal(
+    stallAnchorMs(state, { live_state: 'reconnecting', last_progress_at: '2026-12-09T00:02:00Z' }),
+    Date.parse('2026-12-09T00:02:00Z'),
+    'a real progress anchor wins again as soon as one exists'
   );
 });
 

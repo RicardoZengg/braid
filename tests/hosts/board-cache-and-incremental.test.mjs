@@ -428,6 +428,18 @@ test('(filePath, mtimeMs, size) JSON cache hits unchanged files and drops update
   }
 });
 
+test('a run crossing the stale threshold moves the etag so a 304 cannot hide the hint', () => {
+  const busyJob = (staleBusy) => ({
+    id: 'run-1',
+    target: 'agy',
+    status: 'running',
+    started_at: '2026-01-01T00:00:00.000Z',
+    stale_busy: staleBusy,
+  });
+  const board = (staleBusy) => ({ workspace: '/repo', jobs: [busyJob(staleBusy)] });
+  assert.notEqual(computeBoardEtag(board(false)), computeBoardEtag(board(true)));
+});
+
 test('board queries flag stale busy jobs and downgrade dead workers without writing', async () => {
   await withTempWorkspace(async ({ repo }) => {
     const staleAt = new Date(Date.now() - STALE_BUSY_THRESHOLD_MS - 60_000).toISOString();

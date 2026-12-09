@@ -179,8 +179,15 @@ function formatClaudeNative(resultEvent, exitCode, streamError, recoveredError =
   };
 }
 
-function claudeRecoveredError({ resultEvent, exitCode, streamError, transientErrorMessage }) {
-  if (streamError || !transientErrorMessage || exitCode !== 0 || !resultEvent) return null;
+function claudeRecoveredError({
+  resultEvent,
+  exitCode,
+  streamError,
+  transientErrorMessage,
+  teardownOnly = false,
+}) {
+  if (streamError || !transientErrorMessage || !resultEvent) return null;
+  if (exitCode !== 0 && !teardownOnly) return null;
   return isClaudeErrorResult(resultEvent) ? null : transientErrorMessage;
 }
 
@@ -193,12 +200,15 @@ function finalizeClaudeStream({
   sessionId,
   meta = {},
 }) {
-  // A retryable mid-stream error only recovers when a clean result actually completes the turn.
+  // A retryable mid-stream error only recovers when a clean result actually completes the turn —
+  // or when Braid's own teardown killed a turn that already delivered that result.
+  const teardownOnly = meta.reason === 'hard_timeout' || meta.reason === 'post_completion_grace';
   const recovered = claudeRecoveredError({
     resultEvent,
     exitCode,
     streamError,
     transientErrorMessage,
+    teardownOnly,
   });
   const native = formatClaudeNative(resultEvent, exitCode, streamError, recovered);
   if (streamError) return { payload: null, streamFailure: streamError, native };

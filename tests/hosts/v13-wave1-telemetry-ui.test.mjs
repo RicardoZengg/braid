@@ -462,3 +462,32 @@ test('a loop notice reuses the stalled strip and clears in place', async () => {
     wb.destroy();
   });
 });
+
+// A settled job keeps its last progress snapshot, so a loop notice can linger there: it must never
+// render the stuck strip (or its cancel/retry buttons) once done, failed or canceled.
+test('a settled job never renders the stuck strip from a lingering notice', async () => {
+  const notice = { pattern: 'repeated_error', count: 3, tool: 'bash', detected_at: NOW };
+  for (const status of ['done', 'error', 'canceled']) {
+    await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+      const { adapter } = makeAdapter(
+        [boardJob({ status, finished_at: NOW, stuck_notice: notice })],
+        {
+          progress: {
+            activities: [],
+            touched_files: [],
+            live_state: status,
+            stuck_notice: notice,
+          },
+        }
+      );
+      const wb = BraidBoard.mountWorkbench(container, adapter);
+      await flushMicrotasks();
+      assert.equal(
+        container.querySelector('[data-live-notice="stuck"]'),
+        null,
+        `${status}: a settled job keeps no loop strip`
+      );
+      wb.destroy();
+    });
+  }
+});

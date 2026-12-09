@@ -197,12 +197,15 @@ function isStalledJob(job, detail) {
 }
 
 /** Silence or a detected loop + three direct interventions: raw log, cancel & retry, hand off. */
-function renderStalledStrip(job, detail, tr, handlers) {
-  const stalled = isStalledJob(job, detail);
-  const stuck = stalled ? null : job?.stuck_notice || detail?.progress?.stuck_notice;
+function renderStalledStrip(job, d, tr, hs) {
+  // A settled job can keep a stale notice in progress; it must never show the loop strip or its
+  // cancel/retry buttons.
+  if (!job || !isLiveRunning(job.status)) return null;
+  const stalled = isStalledJob(job, d);
+  const stuck = stalled ? null : job.stuck_notice || d?.progress?.stuck_notice;
   if (!stalled && !stuck) return null;
-  const h = handlers || {};
-  const view = liveClockState(job, detail, tr);
+  const h = hs || {};
+  const v = liveClockState(job, d, tr);
   const box = el('div', 'braid-live-notice is-stalled');
   box.setAttribute('data-live-notice', stalled ? 'stalled' : 'stuck');
   const copy = el('div', 'braid-live-notice-copy');
@@ -212,18 +215,18 @@ function renderStalledStrip(job, detail, tr, handlers) {
       'span',
       'braid-live-notice-text',
       stalled
-        ? tr.liveStalledNotice(view.heartbeatAgeSec || 0)
+        ? tr.liveStalledNotice(v.heartbeatAgeSec || 0)
         : tr.liveStuckNotice(stuck.tool, stuck.count)
     )
   );
   box.appendChild(copy);
-  const actions = el('div', 'braid-live-notice-actions');
+  const acts = el('div', 'braid-live-notice-actions');
   const addAction = (action, label, tone, fn) => {
     const btn = el('button', `braid-ins-btn${tone ? ` ${tone}` : ''}`, label);
     btn.type = 'button';
     btn.setAttribute('data-action', action);
     btn.addEventListener('click', () => fn());
-    actions.appendChild(btn);
+    acts.appendChild(btn);
   };
   addAction('stalled-view-log', tr.liveStalledViewLog, '', () => {
     if (typeof h.onViewLog === 'function') h.onViewLog();
@@ -234,7 +237,7 @@ function renderStalledStrip(job, detail, tr, handlers) {
   addAction('stalled-handoff', tr.liveStalledHandoff, '', () => {
     if (typeof h.onHandoff === 'function') h.onHandoff();
   });
-  box.appendChild(actions);
+  box.appendChild(acts);
   return box;
 }
 
