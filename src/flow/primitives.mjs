@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_SEND_TIMEOUT, durationToMs, parseValidSendTimeout } from '../cli-args.mjs';
+import {
+  DEFAULT_SEND_WAIT_TIMEOUT,
+  durationToMs,
+  isUnlimitedTimeout,
+  parseValidSendTimeout,
+} from '../cli-args.mjs';
 import { getDriver } from '../drivers/index.mjs';
 import { cliCommandPrefix, resolveBraidBinPath } from '../installer-templates.mjs';
 import { workspaceStateDir } from '../job-store.mjs';
@@ -248,14 +253,17 @@ function resolveOrchestrateWaitTimeout(workerMap) {
   let best = null;
   let bestMs = 0;
   for (const w of Object.values(workerMap)) {
-    const effective = w.timeout || DEFAULT_SEND_TIMEOUT;
+    // A `none` worker must never produce a `wait --timeout none` hint: use the finite window.
+    const effective = isUnlimitedTimeout(w.timeout)
+      ? DEFAULT_SEND_WAIT_TIMEOUT
+      : w.timeout || DEFAULT_SEND_WAIT_TIMEOUT;
     const ms = durationToMs(effective);
     if (Number.isFinite(ms) && ms > bestMs) {
       bestMs = ms;
       best = effective;
     }
   }
-  return best || DEFAULT_SEND_TIMEOUT;
+  return best || DEFAULT_SEND_WAIT_TIMEOUT;
 }
 
 function buildOrchestrateLeadPrompt(prompt, workerMap, isolation) {

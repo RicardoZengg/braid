@@ -140,6 +140,7 @@ if (process.env.FAKE_DSH_UNAUTH === '1') {
 const prompt = st.taskArg === '-' ? fs.readFileSync(0, 'utf8') : st.taskArg || '';
 const sessionId = st.sessionId || 'dsh-session-888';
 const delayMs = Number(process.env.FAKE_DSH_DELAY_MS || 0);
+const hangAfterFinal = process.env.FAKE_DSH_HANG_AFTER_FINAL === '1';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 if (process.env.FAKE_DSH_TOUCH_FILE) {
@@ -188,7 +189,8 @@ if (process.env.FAKE_DSH_FINAL_ERROR === '1') {
       },
     }) + '\n'
   );
-  process.exit(0);
+  if (hangAfterFinal) setInterval(() => {}, 10_000);
+  else process.exit(0);
 }
 
 const summary =
@@ -206,3 +208,6 @@ process.stdout.write(
     usage: { input_tokens: 60, output_tokens: 28 },
   }) + '\n'
 );
+
+// Simulates a harness that delivers its final event but never exits on teardown.
+if (hangAfterFinal) setInterval(() => {}, 10_000);

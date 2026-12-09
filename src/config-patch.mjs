@@ -1,3 +1,4 @@
+import { parseFiniteTimeout, parseValidSendTimeout } from './cli-args.mjs';
 import { CONFIGURABLE_AGENT_IDS } from './config-defaults.mjs';
 
 export const CONFIG_SET_TARGETS = new Set(['agy', 'codex', 'claude', 'dsh', 'grok']);
@@ -27,7 +28,6 @@ export const CALLBACK_EVENT_NAMES = ['done', 'error', 'canceled', 'attention', '
 
 const RESPONSE_LANGUAGES = new Set(['auto', 'zh', 'en', 'off']);
 const CALLBACK_EVENT_SET = new Set(CALLBACK_EVENT_NAMES);
-const DURATION_RE = /^\d+(?:\.\d+)?\s*(?:ms|s|m|h)?$/iu;
 const CALLBACK_MIN_TIMEOUT_MS = 500;
 const CALLBACK_MAX_TIMEOUT_MS = 30_000;
 
@@ -154,8 +154,8 @@ export function applyFlatGroupPatch(next, group, incoming, allowedKeys, validato
     if (!allowedKeys.has(k)) throw new Error(`invalid ${group} key "${k}"`);
     if (v === null) delete groupObj[k];
     else {
-      validator(k, v);
-      groupObj[k] = v;
+      const normalized = validator(k, v);
+      groupObj[k] = normalized === undefined ? v : normalized;
     }
   }
   if (Object.keys(groupObj).length) next[group] = groupObj;
@@ -242,9 +242,14 @@ export function applyCallbacksPatch(next, patch) {
   else delete next.callbacks;
 }
 
+// `send` may be `none` (no wall clock); `ask` stays finite. Returns the normalized value.
 function validateTimeout(k, v) {
-  if (typeof v !== 'string' || !DURATION_RE.test(v.trim())) {
-    throw new Error(`invalid timeouts.${k} "${v}"`);
+  try {
+    return k === 'send'
+      ? parseValidSendTimeout(v)
+      : parseFiniteTimeout(v, undefined, { label: 'timeout' });
+  } catch (err) {
+    throw new Error(`invalid timeouts.${k} "${v}": ${err.message}`, { cause: err });
   }
 }
 

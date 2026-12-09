@@ -1,5 +1,11 @@
 import { collectUniqueWaitIds, waitForBatchJobs } from '../batch-wait.mjs';
-import { DEFAULT_WAIT_TIMEOUT, die, durationToMs, JOB_EXIT_CODES } from '../cli-args.mjs';
+import {
+  DEFAULT_WAIT_TIMEOUT,
+  die,
+  durationToMs,
+  isUnlimitedTimeout,
+  JOB_EXIT_CODES,
+} from '../cli-args.mjs';
 import { buildRedactedMarkdownExport } from '../export-markdown.mjs';
 import { renderJobResponse } from '../job-diagnostics.mjs';
 import { fileExistsRetry } from '../state-lock.mjs';
@@ -163,6 +169,10 @@ export async function waitForSingleJob(
 export async function cmdWait(opts) {
   const ids = collectUniqueWaitIds(opts);
   const timeout = opts.timeout || DEFAULT_WAIT_TIMEOUT;
+  // `wait` is a bounded collection window: `none` belongs to `send --timeout`, not here.
+  if (isUnlimitedTimeout(timeout)) {
+    die(`invalid --timeout "${timeout}" (expected a finite duration, e.g. 100s or 20m)`);
+  }
   const budget = durationToMs(timeout);
   if (!Number.isFinite(budget) || budget < 0)
     die(`invalid --timeout "${timeout}" (examples: 100s, 20m)`);

@@ -206,7 +206,7 @@ test('timeout validation, effective wait hint, UTF-8 decoding, and SIMPLIFY.md',
   assert.match(renderAgyFlowSkill(), /Follow SIMPLIFY\.md\./);
   assert.match(renderCodexFlowSkill(), /Follow SIMPLIFY\.md\./);
 
-  // Verify orchestrate wait hint uses effective timeout across workers (5m + default 60m -> 60m)
+  // Verify orchestrate wait hint uses a finite timeout across workers (5m + default `none` -> 20m)
   const repo = makeTempGitRepo('braid-orch-wait-');
   const tmpScript = path.join(repo, 'utf8-chunks.mjs');
   try {
@@ -252,7 +252,8 @@ test('timeout validation, effective wait hint, UTF-8 decoding, and SIMPLIFY.md',
       env: { AGY_BIN: fakeLead },
     });
     assert.equal(res.code, 0, res.stderr);
-    assert.match(res.stdout, /wait <job-id-1> \[<job-id-2> \.\.\.\] --timeout 60m/);
+    assert.match(res.stdout, /wait <job-id-1> \[<job-id-2> \.\.\.\] --timeout 20m/);
+    assert.doesNotMatch(res.stdout, /--timeout none/u);
   } finally {
     fs.rmSync(repo, RM_OPTS);
     fs.rmSync(`${repo}-braid-cfg`, RM_OPTS);

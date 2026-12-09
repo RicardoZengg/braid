@@ -326,7 +326,7 @@ function finalizeGrokStream(state, exitCode, meta = {}) {
     };
   }
   // A completed turn whose teardown hung is delivered: Windows `taskkill /F` then reports exit 1.
-  const teardownOnly = meta.reason === 'hard_timeout';
+  const teardownOnly = meta.reason === 'hard_timeout' || meta.reason === 'post_completion_grace';
   if (nonZero && !teardownOnly) {
     const msg = stderrDetail
       ? `Grok Build exited with code ${exitCode} after end event: ` +
@@ -470,6 +470,10 @@ export const grokDriver = {
       snapshot: tracker.snapshot,
       setStalled: tracker.setStalled,
       clearStalled: tracker.clearStalled,
+      isTurnCompleted() {
+        // The turn is over (an `end` event, error or not): teardown may now be bounded.
+        return Boolean(state.endEvent) || Boolean(state.streamError);
+      },
       writeStderr(chunk) {
         const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
         state.stderr = excerpt(state.stderr + text, 4096, true).text;

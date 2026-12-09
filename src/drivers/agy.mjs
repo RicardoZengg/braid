@@ -1,4 +1,5 @@
 import { createActivityTracker, excerpt } from '../observation.mjs';
+import { isUnlimitedTimeout } from '../cli-args.mjs';
 import {
   createAgyErrorCollector,
   formatAgyNativeResult,
@@ -98,13 +99,15 @@ export const agyDriver = {
     conversationId = null,
   }) {
     const format = kind === 'ask' ? 'json' : 'stream-json';
+    // `agy` already defaults `--print-timeout` to `0s` (wait for the turn): never pass `none`.
+    const timeoutFlags =
+      timeout && !isUnlimitedTimeout(timeout) ? ['--print-timeout', timeout] : [];
     const args = [
       '--model',
       model,
       '--output-format',
       format,
-      '--print-timeout',
-      timeout,
+      ...timeoutFlags,
       '--add-dir',
       workspace,
     ];
@@ -161,6 +164,10 @@ export const agyDriver = {
       snapshot: tracker.snapshot,
       setStalled: tracker.setStalled,
       clearStalled: tracker.clearStalled,
+      isTurnCompleted() {
+        if (!resultPayload) return false;
+        return !(resultPayload.status === 'ERROR' || resultPayload.error);
+      },
       writeStderr(chunk) {
         errorCollector.write(chunk);
       },

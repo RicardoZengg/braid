@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import {
   DEFAULT_SEND_TIMEOUT,
   die,
-  durationToMs,
   parseValidSendTimeout,
   pickExplicitPermission,
   readTaskPrompt,
+  resolveWaitBudgetMs,
   validatePermissionsFlags,
 } from './cli-args.mjs';
 import { loadEffectiveConfig } from './config.mjs';
@@ -256,7 +256,7 @@ export async function cmdHandoff(opts) {
   });
   if (!res.ok) die(res.body.error || 'Handoff failed');
   if (opts.wait) {
-    const budget = durationToMs(res.timeout) + WAIT_TEARDOWN_GRACE_MS;
+    const budget = resolveWaitBudgetMs(res.timeout, WAIT_TEARDOWN_GRACE_MS);
     return waitForSingleJob(res.record.id, {
       root: res.root,
       budget,

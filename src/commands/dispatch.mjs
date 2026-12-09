@@ -12,8 +12,10 @@ import {
   DEFAULT_ASK_TIMEOUT,
   die,
   durationToMs,
+  parseFiniteTimeout,
   pickExplicitPermission,
   readTaskPrompt,
+  resolveWaitBudgetMs,
   validatePermissionsFlags,
   validateSendTimeout,
 } from '../cli-args.mjs';
@@ -51,8 +53,17 @@ async function waitForLaunchedJob(record, { root, timeout, detail }) {
   process.stderr.write(`[braid] job ${record.id} started (${detail})\n`);
   // Keep the command alive past the worker's hard timeout so hard_timeout -> attention (exit 5)
   // finishes recording before the command exits (prevents Windows Job Object premature reaping).
-  const budget = durationToMs(timeout) + WAIT_TEARDOWN_GRACE_MS;
+  // A `none` worker is never killed by this budget: it is one collection window only.
+  const budget = resolveWaitBudgetMs(timeout, WAIT_TEARDOWN_GRACE_MS);
   return waitForSingleJob(record.id, { root, budget, cancelOnSignal: true });
+}
+
+function validateFiniteTimeout(raw, fallback, label) {
+  try {
+    return parseFiniteTimeout(raw, fallback, { label });
+  } catch (err) {
+    die(err.message);
+  }
 }
 
 function maybeEmitUpdateNotice(config) {
@@ -367,9 +378,12 @@ export async function cmdAsk(opts) {
     die(`target CLI "${driver.id}" is not installed or not found on PATH.\n${hint}`);
   }
   const prompt = readTaskPrompt(opts);
-  const timeout = opts.timeout || config.timeouts?.ask || DEFAULT_ASK_TIMEOUT;
+  const timeout = validateFiniteTimeout(
+    opts.timeout || config.timeouts?.ask || DEFAULT_ASK_TIMEOUT,
+    DEFAULT_ASK_TIMEOUT,
+    '--timeout'
+  );
   const timeoutMs = durationToMs(timeout);
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) die(`invalid --timeout "${timeout}"`);
 
   const permissions = resolveEffectivePermissions(config, driver.id, {
     restricted: Boolean(opts.restricted),

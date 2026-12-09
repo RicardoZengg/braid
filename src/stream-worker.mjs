@@ -28,6 +28,15 @@ export function atomicJSON(file, value) {
   replaceFile(tmp, file);
 }
 
+// A harness that already delivered its final protocol event may linger on teardown: a short
+// grace after that event cleans the process tree instead of waiting forever.
+const DEFAULT_POST_COMPLETION_GRACE_MS = 15_000;
+
+function resolvePostCompletionGraceMs(opts) {
+  const raw = opts.postCompletionGraceMs ?? Number(process.env.BRAID_POST_COMPLETION_GRACE_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_POST_COMPLETION_GRACE_MS;
+}
+
 function createDescendantTracker(getChildPid) {
   let root = null;
   const tracked = new Map();
@@ -100,6 +109,21 @@ function applyStopReason({ reason, finalized, session, stderr }) {
     finalized.completed !== false &&
     typeof finalized.payload?.response === 'string' &&
     Boolean(finalized.payload.response.trim());
+  if (reason === 'post_completion_grace') {
+    // A native terminal error still owns the outcome.
+    if (finalized.streamFailure) return stderr;
+    if (!hasCompletedResponse) {
+      throw Object.assign(
+        new Error('Target process lingered without delivering a complete response.'),
+        { reason: 'missing_result', native: finalized.native }
+      );
+    }
+    const warning =
+      'Target process lingered after delivering its final response; cleaned up process tree.';
+    session.warn(warning);
+    process.stderr.write(`braid warning: ${warning}\n`);
+    return `${stderr}\n${warning}`.trim();
+  }
   if (reason === 'hard_timeout' && hasCompletedResponse) {
     const warning =
       'Worker hard execution limit reached after a response was received; ' +
@@ -246,6 +270,7 @@ function createStreamLifecycle({ job, driver, session, procTracker, state }) {
     if (why === 'canceled') state.reason = why;
     if (state.stopping) return;
     state.reason = why;
+    clearTimeout(state.postCompletionTimer);
     clearInterval(state.trackingTimer);
     state.stopping = cleanup(procTracker.track());
   };
@@ -267,7 +292,28 @@ function noteChildActivity(state, session) {
   session.clearStalled?.();
 }
 
-function wireChildOutputPipes({ child, rawFd, session, procTracker, state, publish, safely }) {
+function armPostCompletionGrace(ctx) {
+  const { state, session, stop } = ctx;
+  if (state.postCompletionTimer || state.stopping) return;
+  // `isTurnCompleted()` means the turn's terminal event arrived (a native terminal error also
+  // ends the turn): the grace only bounds teardown and never turns a failure into `done`.
+  if (!session.isTurnCompleted?.()) return;
+  state.postCompletionTimer = setTimeout(
+    () => stop('post_completion_grace'),
+    state.postCompletionGraceMs
+  );
+}
+
+function wireChildOutputPipes({
+  child,
+  rawFd,
+  session,
+  procTracker,
+  state,
+  publish,
+  safely,
+  stop,
+}) {
   const parser = createParser(
     (event) => {
       if (session.acceptEvent(event) && state.child?.exitCode === null) procTracker.track();
@@ -278,6 +324,7 @@ function wireChildOutputPipes({ child, rawFd, session, procTracker, state, publi
           safely(publish);
         }, 100);
       }
+      armPostCompletionGrace({ state, session, stop });
     },
     session.warn,
     64 * 1024 * 1024
@@ -311,6 +358,8 @@ function createStreamState() {
     stallWarned: false,
     child: null,
     deadline: null,
+    postCompletionTimer: null,
+    postCompletionGraceMs: DEFAULT_POST_COMPLETION_GRACE_MS,
     publishTimer: null,
     trackingTimer: null,
     stopping: null,
@@ -371,20 +420,27 @@ function startChildTracking(opts, ctx, rawFd, budget) {
   state.trackingTimer = setInterval(
     () => {
       procTracker.track();
-      ctx.safely(() => checkStall({ state, session, stallMs, toolStallMs, publish: ctx.publish }));
+      ctx.safely(() => {
+        checkStall({ state, session, stallMs, toolStallMs, publish: ctx.publish });
+        armPostCompletionGrace(ctx);
+      });
     },
     process.platform === 'win32' ? 5000 : 1000
   );
   const startedAt = Date.now();
-  const hardDeadline = startedAt + Math.max(0, budget);
+  // `none` (or any non-finite budget) means no wall clock: no deadline record, no timer.
+  const wallMs = Number.isFinite(budget) && budget > 0 ? budget : null;
+  const hardDeadline = wallMs === null ? null : startedAt + wallMs;
   update({
     target_pid: state.child.pid,
     execution_started_at: new Date(startedAt).toISOString(),
-    hard_deadline_at: new Date(hardDeadline).toISOString(),
+    hard_deadline_at: hardDeadline === null ? null : new Date(hardDeadline).toISOString(),
   });
   signal.addEventListener('abort', abort, { once: true });
   if (signal.aborted) abort();
-  state.deadline = setTimeout(() => stop('hard_timeout'), Math.max(0, hardDeadline - Date.now()));
+  if (hardDeadline !== null) {
+    state.deadline = setTimeout(() => stop('hard_timeout'), Math.max(0, hardDeadline - Date.now()));
+  }
   return { ...lifecycle, parser };
 }
 
@@ -394,6 +450,7 @@ async function finishChildExecution(opts, ctx, { exited, closed, parser }) {
   const outcome = await exited;
   state.exitCode = outcome.exit;
   clearTimeout(state.deadline);
+  clearTimeout(state.postCompletionTimer);
   clearInterval(state.trackingTimer);
   if (!state.stopping) state.stopping = cleanup(procTracker.track());
   await state.stopping;
@@ -423,6 +480,7 @@ export async function runStreaming(opts) {
   const rawFd = fs.openSync(job.events_file, 'a');
   const session = driver.createStreamSession({ onConversation: conversation });
   const state = createStreamState();
+  state.postCompletionGraceMs = resolvePostCompletionGraceMs(opts);
   const procTracker = createDescendantTracker(() => state.child?.pid);
   const life = createStreamLifecycle({ job, driver, session, procTracker, state });
   const ctx = { state, session, procTracker, ...life };
@@ -442,6 +500,7 @@ export async function runStreaming(opts) {
   } finally {
     clearInterval(state.trackingTimer);
     clearTimeout(state.deadline);
+    clearTimeout(state.postCompletionTimer);
     clearTimeout(state.publishTimer);
     signal.removeEventListener('abort', life.abort);
     fs.closeSync(rawFd);

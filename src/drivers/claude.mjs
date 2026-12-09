@@ -334,6 +334,10 @@ export const claudeDriver = {
       snapshot: tracker.snapshot,
       setStalled: tracker.setStalled,
       clearStalled: tracker.clearStalled,
+      isTurnCompleted() {
+        // The turn is over (a `result` event, error or not): teardown may now be bounded.
+        return Boolean(resultEvent) || Boolean(streamError);
+      },
       writeStderr() {},
       acceptEvent(event) {
         tracker.touch();

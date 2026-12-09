@@ -4,8 +4,10 @@ import {
   DEFAULT_FLOW_TIMEOUT,
   die,
   durationToMs,
+  parseFiniteTimeout,
   pickExplicitPermission,
   readTaskPrompt,
+  resolveWaitBudgetMs,
   setWorkerMode,
   validatePermissionsFlags,
   validateSendTimeout,
@@ -484,7 +486,7 @@ async function cmdFlowApproveOrResume(opts, first) {
   if (opts.wait) {
     const foundJob = lookupJob(flowId, cwdRoot)?.job;
     const waitTimeout = opts.timeout || foundJob?.timeout || DEFAULT_FLOW_TIMEOUT;
-    const budget = durationToMs(waitTimeout) + WAIT_TEARDOWN_GRACE_MS;
+    const budget = resolveWaitBudgetMs(waitTimeout, WAIT_TEARDOWN_GRACE_MS);
     return waitForSingleJob(flowId, { root: cwdRoot, budget, cancelOnSignal: true });
   }
   process.stdout.write(`Workflow ${flowId} resumed (${res.approved_stage || 'running'}).\n`);
@@ -511,6 +513,14 @@ function reportFlowStarted(created, resolved, timeout, opts) {
     `Flow ${created.id} started (flow=${resolved.name}, timeout=${timeout}).\n` +
       `Collect with: braid wait ${created.id}\n`
   );
+}
+
+function validateFlowTimeout(raw) {
+  try {
+    return parseFiniteTimeout(raw, DEFAULT_FLOW_TIMEOUT, { label: '--timeout' });
+  } catch (err) {
+    die(err.message);
+  }
 }
 
 function validateFlowLaunchOptions(opts, first) {
@@ -545,9 +555,9 @@ export async function cmdFlow(opts) {
     die(err.message);
   }
   const task = readTaskPrompt(opts);
-  const timeout = validateSendTimeout(
-    opts.timeout !== undefined ? opts.timeout : DEFAULT_FLOW_TIMEOUT,
-    DEFAULT_FLOW_TIMEOUT
+  // The outer flow budget stays finite: sharing the send validator must not open `none` here.
+  const timeout = validateFlowTimeout(
+    opts.timeout !== undefined ? opts.timeout : DEFAULT_FLOW_TIMEOUT
   );
   const permissions = pickExplicitPermission(opts, null);
   const explicitConfigPath = opts.config ? path.resolve(cwd, opts.config) : null;
@@ -589,7 +599,7 @@ export async function cmdFlow(opts) {
     process.stderr.write(
       `[braid] flow ${created.id} started (flow=${resolved.name}, timeout=${timeout})\n`
     );
-    const budget = durationToMs(timeout) + WAIT_TEARDOWN_GRACE_MS;
+    const budget = resolveWaitBudgetMs(timeout, WAIT_TEARDOWN_GRACE_MS);
     return waitForSingleJob(created.id, { root, budget, cancelOnSignal: true });
   }
   reportFlowStarted(created, resolved, timeout, opts);

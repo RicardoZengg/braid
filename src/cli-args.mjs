@@ -20,9 +20,12 @@ export const MAX_BACKGROUND_TIMEOUT = '120m';
 export const DEFAULT_FLOW_TIMEOUT = MAX_BACKGROUND_TIMEOUT;
 export const MAX_RETAINED_JOBS = 50;
 export const DEFAULT_MAX_RETAINED_DAYS = 5;
-export const DEFAULT_SEND_TIMEOUT = '60m';
+export const UNLIMITED_TIMEOUT = 'none';
+export const DEFAULT_SEND_TIMEOUT = UNLIMITED_TIMEOUT;
 export const DEFAULT_ASK_TIMEOUT = '2m';
 export const DEFAULT_WAIT_TIMEOUT = '100s';
+// A `none` worker is never killed by `--wait`: the wait window is a one-shot collection budget.
+export const DEFAULT_SEND_WAIT_TIMEOUT = '20m';
 
 export const JOB_EXIT_CODES = {
   done: 0,
@@ -62,6 +65,42 @@ export function durationToMs(raw) {
 }
 
 export const MAX_BACKGROUND_MS = durationToMs(MAX_BACKGROUND_TIMEOUT);
+
+export function isUnlimitedTimeout(raw) {
+  return typeof raw === 'string' && raw.trim().toLowerCase() === UNLIMITED_TIMEOUT;
+}
+
+/** `'none'` means "no wall clock": the worker runs until its harness turn settles. */
+export function resolveSendBudgetMs(rawTimeout) {
+  if (isUnlimitedTimeout(rawTimeout)) return null;
+  return durationToMs(rawTimeout);
+}
+
+/** A wait budget never kills the worker: `none` waits one fixed window instead of forever. */
+export function resolveWaitBudgetMs(workerTimeout, graceMs = 30_000) {
+  if (isUnlimitedTimeout(workerTimeout)) return durationToMs(DEFAULT_SEND_WAIT_TIMEOUT);
+  return durationToMs(workerTimeout) + graceMs;
+}
+
+/** Finite positive duration only (`ask`, outer `flow` budget, config patch): `none` is rejected. */
+export function parseFiniteTimeout(
+  rawTimeout,
+  fallback,
+  { maxMs = MAX_BACKGROUND_MS, label = 'timeout' } = {}
+) {
+  const timeout = rawTimeout === undefined || rawTimeout === null ? fallback : rawTimeout;
+  if (isUnlimitedTimeout(timeout)) {
+    throw new Error(`${label} "${timeout}" is not allowed here (expected a finite duration)`);
+  }
+  const ms = durationToMs(timeout);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    throw new Error(`invalid ${label} "${timeout}" (examples: 100s, 2m, 120m)`);
+  }
+  if (ms > maxMs) {
+    throw new Error(`${label} "${timeout}" exceeds maximum ${MAX_BACKGROUND_TIMEOUT} ceiling`);
+  }
+  return typeof timeout === 'number' ? `${timeout}ms` : String(timeout).trim();
+}
 
 const VALUE_FLAGS = new Set([
   '--to',
@@ -263,9 +302,10 @@ export function readTaskPrompt(opts) {
 
 export function parseValidSendTimeout(rawTimeout, fallback = DEFAULT_SEND_TIMEOUT) {
   const timeout = rawTimeout === undefined || rawTimeout === null ? fallback : rawTimeout;
+  if (isUnlimitedTimeout(timeout)) return UNLIMITED_TIMEOUT;
   const ms = durationToMs(timeout);
   if (!Number.isFinite(ms) || ms <= 0) {
-    throw new Error(`invalid timeout "${timeout}" (examples: 10m, 60m, 300s)`);
+    throw new Error(`invalid timeout "${timeout}" (examples: none, 10m, 60m, 300s)`);
   }
   if (ms > MAX_BACKGROUND_MS) {
     throw new Error(`timeout "${timeout}" exceeds maximum ${MAX_BACKGROUND_TIMEOUT} ceiling`);

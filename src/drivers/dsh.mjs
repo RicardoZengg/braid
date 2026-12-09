@@ -275,6 +275,10 @@ export const dshDriver = {
       snapshot: tracker.snapshot,
       setStalled: tracker.setStalled,
       clearStalled: tracker.clearStalled,
+      isTurnCompleted() {
+        // The turn is over (clean `final` or a terminal error): teardown may now be bounded.
+        return state.turnCompleted || Boolean(state.streamError);
+      },
       writeStderr() {},
       acceptEvent(event) {
         tracker.touch();

@@ -24,7 +24,7 @@ export const BUILTIN_CONFIG = {
     flow: { enabled: true },
   },
   timeouts: {
-    send: '60m',
+    send: 'none',
     ask: '2m',
   },
   ui: {

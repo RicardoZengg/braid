@@ -201,12 +201,20 @@ test('ask handles launch failure, combined maxBuffer, truncated stdin, long time
     );
 
     const longTimeoutRes = runBraid(
-      ['ask', '--to', 'codex', '--timeout', '600h', '--prompt', 'long timeout ok'],
+      ['ask', '--to', 'codex', '--timeout', '120m', '--prompt', 'long timeout ok'],
       { cwd: repo, env: baseEnv }
     );
     assert.equal(longTimeoutRes.code, 0, longTimeoutRes.stderr);
     assert.match(longTimeoutRes.stdout, /long timeout ok/);
     assert.doesNotMatch(longTimeoutRes.stderr, /timed out|TimeoutOverflowWarning/);
+
+    // `ask` stays finite: the background `none` default must not leak into the foreground path.
+    const noneTimeoutRes = runBraid(
+      ['ask', '--to', 'codex', '--timeout', 'none', '--prompt', 'unlimited ask'],
+      { cwd: repo, env: baseEnv }
+    );
+    assert.equal(noneTimeoutRes.code, 1, noneTimeoutRes.stdout);
+    assert.match(noneTimeoutRes.stderr, /--timeout "none"/u);
   }));
 
 test(

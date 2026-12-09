@@ -21,7 +21,7 @@ import {
   resolveJobModelAndEffort,
   resolveTargetBinary,
 } from './targets.mjs';
-import { die, durationToMs } from './cli-args.mjs';
+import { die, resolveSendBudgetMs } from './cli-args.mjs';
 import { buildDelegationShellEnv, resolveWindowsGitBash } from './win-shell.mjs';
 import {
   finishJob,
@@ -374,7 +374,7 @@ export async function cmdWorker(jobId) {
         cwd: inv.cwd || spec.cwd,
         env: buildWorkerTargetEnv(spec),
         job,
-        budget: durationToMs(spec.timeout),
+        budget: resolveSendBudgetMs(spec.timeout),
         signal,
         update: (fields) => updateJob(jobId, fields, root),
         conversation: rememberSession,

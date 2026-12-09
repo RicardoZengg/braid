@@ -326,6 +326,10 @@ export const codexDriver = {
       snapshot: tracker.snapshot,
       setStalled: tracker.setStalled,
       clearStalled: tracker.clearStalled,
+      isTurnCompleted() {
+        // The turn is over (clean `turn.completed` or a terminal `turn.failed`).
+        return turnCompleted || Boolean(turnFailedMessage);
+      },
       writeStderr() {},
       acceptEvent(event) {
         tracker.touch();
