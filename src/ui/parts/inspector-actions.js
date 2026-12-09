@@ -95,16 +95,19 @@ function createInspectorActions(ctx) {
     if (
       !st.job ||
       st.job.target === 'flow' ||
-      st.job.status === 'running' ||
-      !st.job.conversation_id ||
       !adapter ||
       typeof adapter.continueJob !== 'function'
     ) {
       return null;
     }
+    const jobRunning = isLiveRunning(st.job.status);
+    // A running job still takes a draft: only the send button waits for it to settle.
+    const canSend = !jobRunning && Boolean(st.job.conversation_id);
+    if (!canSend && !jobRunning) return null;
     const wrap = el('div', 'braid-followup-wrap');
     const curStamp = jobContentStamp(st.job);
     const followupStale = Boolean(
+      !jobRunning &&
       String(st.followupDraft || '').trim() &&
       st.followupDraftStamp &&
       curStamp &&
@@ -130,11 +133,11 @@ function createInspectorActions(ctx) {
     const bar = el('div', 'braid-followup-bar');
     const ta = el('textarea', 'braid-followup-input');
     ta.rows = 1;
-    ta.placeholder = tr.quickFollowupPlaceholder;
+    ta.placeholder = jobRunning ? tr.quickFollowupDraftOnly : tr.quickFollowupPlaceholder;
     ta.value = st.followupDraft || '';
     const sendFollowup = async () => {
       const prompt = String(st.followupDraft || '').trim();
-      if (!prompt || st.dispatchingAction) return;
+      if (!canSend || !prompt || st.dispatchingAction) return;
       const targetJobId = st.job.id;
       st.dispatchingAction = true;
       render();
@@ -164,11 +167,10 @@ function createInspectorActions(ctx) {
     };
     ta.addEventListener('input', (ev) => {
       st.followupDraft = (ev && ev.target && ev.target.value) || '';
-      if (st.followupDraft.trim() && !st.followupDraftStamp) {
-        st.followupDraftStamp = curStamp;
-      } else if (!st.followupDraft.trim()) {
-        st.followupDraftStamp = '';
-      }
+      const typed = Boolean(st.followupDraft.trim());
+      // A draft written mid-run belongs to no settled snapshot, so it never reads as stale.
+      if (jobRunning || !typed) st.followupDraftStamp = '';
+      else if (!st.followupDraftStamp) st.followupDraftStamp = curStamp;
       if (st.job && st.job.id) {
         saveJobDraft(st.job.id, {
           followupDraft: st.followupDraft,
@@ -177,6 +179,7 @@ function createInspectorActions(ctx) {
       }
     });
     ta.addEventListener('keydown', (ev) => {
+      if (!canSend) return;
       if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
         ev.preventDefault?.();
         void sendFollowup();
@@ -184,7 +187,7 @@ function createInspectorActions(ctx) {
     });
     const btn = el('button', 'braid-ins-btn is-primary', tr.quickFollowupSendBtn);
     btn.type = 'button';
-    btn.disabled = Boolean(st.dispatchingAction);
+    btn.disabled = !canSend || Boolean(st.dispatchingAction);
     btn.setAttribute('data-action', 'quick-followup');
     btn.addEventListener('click', () => void sendFollowup());
     bar.appendChild(ta);

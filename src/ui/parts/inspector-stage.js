@@ -23,9 +23,7 @@ function createInspectorStage(ctx) {
     return stage;
   }
 
-  function isRunningJob() {
-    return st.job ? st.job.status === 'running' || st.job.status === 'queued' : false;
-  }
+  const isRunningJob = () => isLiveRunning(st.job && st.job.status);
 
   function liveState() {
     const clock = liveClockState(st.job, st.detail, t(), Date.now());
@@ -94,6 +92,7 @@ function createInspectorStage(ctx) {
       st.rawDiagOpen ? 1 : 0,
       st.approving ? 1 : 0,
       st.dispatchingAction ? 1 : 0,
+      st.asideOpen ? 1 : 0,
       resolvedFailure() ? 1 : 0,
     ].join('\u0003');
   }
@@ -239,6 +238,8 @@ function createInspectorStage(ctx) {
   function patchLiveTimeline(tr) {
     const body = stage.liveBody;
     if (!body) return;
+    // Follow the live tail only while the reader has not scrolled the fold away from it.
+    const stick = isScrollNearBottom(body);
     syncLiveStreamHead(
       stage.reply,
       st.detail && st.detail.timeline,
@@ -261,6 +262,7 @@ function createInspectorStage(ctx) {
         adoptLiveEntryContent(node, renderLiveTimelineEntry(entry, tr, state));
       },
     });
+    if (stick) scrollNodeToBottom(body, false);
   }
 
   function patchStage() {
@@ -300,7 +302,17 @@ function createInspectorStage(ctx) {
       stage.aside = swapNode(stage.aside, ctx.renderMetaAside(tr));
       stage.sigs.aside = asig;
     }
+    if (isRunningJob() && st.stickScroll) scrollNodeToBottom(st.mainScrollEl, false);
   }
 
-  return { mark, sigs, needsRebuild, patchStage, buildBannerNodes, findLiveBody, resolvedFailure };
+  return {
+    mark,
+    sigs,
+    needsRebuild,
+    patchStage,
+    buildBannerNodes,
+    findLiveBody,
+    resolvedFailure,
+    isRunningJob,
+  };
 }

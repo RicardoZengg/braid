@@ -63,7 +63,10 @@ function formatTimeTag(isoStr, t) {
 function shortModelLabel(model, effort) {
   const base = String(model || '').trim();
   if (!base) return effort ? `default · ${effort}` : 'default';
+  // `magpie/workbuddy-ai/deepseek-v4.1-flash`: the namespace would eat the whole crumb and clip
+  // the model name plus its effort, so only the leaf after the last `/` is shown.
   const compact = base
+    .slice(base.lastIndexOf('/') + 1)
     .replace(/^gemini-/, '')
     .replace(/^deepseek-/, '')
     .replace(/^claude-/, '')

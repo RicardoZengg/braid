@@ -261,14 +261,19 @@ function codexToolInput(item) {
 
 function codexToolOutput(item) {
   const out = item.aggregated_output ?? item.error ?? item.result;
-  if (out !== undefined && out !== null) return out;
-  return item.exit_code != null ? `exit ${item.exit_code}` : undefined;
+  const hasOutput = out !== undefined && out !== null && out !== '';
+  const exit = item.exit_code ?? null;
+  // A non-zero exit is evidence: appending it keeps the code from vanishing behind the output.
+  if (exit !== null && exit !== 0) return hasOutput ? `${out}\n[exit ${exit}]` : `exit ${exit}`;
+  if (hasOutput) return out;
+  return exit !== null ? `exit ${exit}` : undefined;
 }
 
 function codexToolStatus(type, item) {
   if (CODEX_ERROR_STATUSES.has(item.status)) return 'error';
-  if (type === 'item.completed' || item.status === 'completed') return 'done';
-  return 'running';
+  const completed = type === 'item.completed' || item.status === 'completed';
+  if (!completed) return 'running';
+  return typeof item.exit_code === 'number' && item.exit_code !== 0 ? 'error' : 'done';
 }
 
 function normalizeCodexEvent(event, state) {

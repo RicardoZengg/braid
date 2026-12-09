@@ -70,7 +70,15 @@
   font-size: 12px;
   color: var(--braid-secondary);
   white-space: nowrap;
-  flex: none;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* A namespaced model id must shrink inside the crumb, never push the tab bar off the topbar. */
+.braid-ins-crumb-agent-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .braid-ins-top-right {
@@ -83,24 +91,29 @@
   flex-wrap: wrap;
 }
 
-/* Claude-style soft pill tabs (对话 / 轨迹) */
+/* Segmented control: the active tab takes the raised surface so all three stay legible in every
+   theme, warm parchment light and the dark palettes included. */
 .braid-ins-tabs {
   display: flex;
   align-items: center;
-  gap: 4px;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--braid-surface-subtle);
+  border: 1px solid var(--braid-border);
+  gap: 2px;
   min-width: 0;
-  flex-wrap: wrap;
 }
 
 .braid-ins-tab {
-  border: none;
-  border-radius: 8px;
-  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 4px 10px;
   font-size: 13px;
   font-weight: 500;
   background: transparent;
   color: var(--braid-secondary);
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .braid-ins-tab:hover {
@@ -109,8 +122,9 @@
 }
 
 .braid-ins-tab.is-active {
-  background: var(--braid-surface-subtle);
+  background: var(--braid-surface);
   color: var(--braid-ink);
+  border-color: var(--braid-border);
   font-weight: 600;
 }
 

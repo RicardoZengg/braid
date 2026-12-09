@@ -5,7 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { readJsonCached, STALE_BUSY_THRESHOLD_MS } from '../../src/board-cache.mjs';
+import {
+  computeBoardEtag,
+  readJsonCached,
+  STALE_BUSY_THRESHOLD_MS,
+} from '../../src/board-cache.mjs';
 import { workspaceTrajectoryDir } from '../../src/config.mjs';
 import { executeControlAction } from '../../src/control-actions.mjs';
 import { updateState } from '../../src/job-store.mjs';
@@ -310,6 +314,66 @@ test('control-actions list short-circuits on a matching board etag', async () =>
     });
     assert.equal(changed.body.not_modified, undefined);
     assert.notEqual(changed.body.etag, first.body.etag);
+  });
+});
+
+test('a running job whose only change is elapsed_ms keeps its etag', async () => {
+  // `elapsed_ms` grows on every poll and the client already ticks it locally, so it must stay out
+  // of the etag or a running board could never revalidate.
+  const runningJob = (elapsedMs) => ({
+    id: 'run-1',
+    target: 'agy',
+    status: 'running',
+    started_at: '2026-01-01T00:00:00.000Z',
+    elapsed_ms: elapsedMs,
+    live_state: 'tool_running',
+  });
+  const board = (elapsedMs) => ({ workspace: '/repo', jobs: [runningJob(elapsedMs)] });
+  assert.equal(computeBoardEtag(board(1_000)), computeBoardEtag(board(987_654)));
+  assert.notEqual(
+    computeBoardEtag(board(1_000)),
+    computeBoardEtag({
+      workspace: '/repo',
+      jobs: [{ ...runningJob(1_000), live_state: 'thinking' }],
+    }),
+    'a real live-state change still moves the etag'
+  );
+
+  await withTempWorkspace(async ({ repo }) => {
+    writeJobFixture(repo, {
+      id: 'agy-run-etag',
+      status: 'running',
+      pid: process.pid,
+      startedAt: '2026-01-01T00:00:00.000Z',
+    });
+    const first = await executeControlAction({
+      action: 'list',
+      workspace: repo,
+      currentHost: 'agy',
+    });
+    assert.equal(first.status, 200);
+    assert.equal(first.body.jobs[0].status, 'running');
+    const elapsedAtRead = first.body.jobs[0].elapsed_ms;
+
+    // Let the wall clock advance so the next read really reports a different elapsed_ms.
+    await new Promise((resolve) => setTimeout(resolve, 12));
+    const second = await executeControlAction({
+      action: 'list',
+      workspace: repo,
+      currentHost: 'agy',
+      payload: { etag: first.body.etag },
+    });
+    assert.equal(second.body.not_modified, true, 'a running job still revalidates to 304');
+    assert.equal(second.body.etag, first.body.etag);
+
+    // The field itself stays on the serialized job: only the etag input list dropped it.
+    const plain = await executeControlAction({
+      action: 'list',
+      workspace: repo,
+      currentHost: 'agy',
+    });
+    assert.equal(typeof plain.body.jobs[0].elapsed_ms, 'number');
+    assert.ok(plain.body.jobs[0].elapsed_ms > elapsedAtRead);
   });
 });
 

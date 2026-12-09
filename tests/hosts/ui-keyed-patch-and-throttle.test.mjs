@@ -439,7 +439,11 @@ test('slimmed bundles stay drift-free, mount cleanly and keep the size ratchet',
   // The archived column plus the per-card archive shortcut add ~2 KB.
   // v1.3 Wave 1 adds the live telemetry strip, the fine-grained live state + 1s clock, the context
   // watermark meter, the reconnecting/stalled/certainty notices and the callback settings: ~28 KB.
-  const RATCHET = 565760;
+  // v1.3 Wave 3 Slice 3A adds the segmented tab control, the touched-file porcelain badges, sticky
+  // auto-scroll, drafting while a job runs and long code-block folding: ~7.8 KB. The review pass
+  // folded the scroll chip and the touched rows back into the house button/row styles and trimmed
+  // the new helpers' local names, so the artifact lands at 570,904 B.
+  const RATCHET = 571100;
   assert.ok(size <= RATCHET, `dsh/client.js grew past its ratchet: ${size} > ${RATCHET}`);
   // Wave 1 is a deliberate feature delta, so the slimming claim moves to 15% below the pre-v1.2
   // baseline; the ratchet above is what still catches accidental growth.

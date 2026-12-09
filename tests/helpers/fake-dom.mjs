@@ -127,6 +127,7 @@ export function createFakeNode(tag) {
     rects: [{ width: 320, height: 600 }],
     style: {},
     dataset: {},
+    attributes: {},
     children: [],
     parentNode: null,
     firstChild: null,
@@ -151,10 +152,15 @@ export function createFakeNode(tag) {
       return node.rects;
     },
     setAttribute(name, val) {
-      if (typeof name === 'string' && name.startsWith('data-')) {
+      if (typeof name !== 'string') return;
+      node.attributes[name] = String(val);
+      if (name.startsWith('data-')) {
         const key = name.slice(5).replace(/-([a-z])/gu, (_, c) => c.toUpperCase());
         node.dataset[key] = String(val);
       }
+    },
+    getAttribute(name) {
+      return name in node.attributes ? node.attributes[name] : null;
     },
     select() {},
     addEventListener(type, fn) {

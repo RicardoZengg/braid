@@ -84,6 +84,7 @@ function createInspectorController(container, opts) {
     liveProcOpen: null,
     renderDeferred: false,
     mainScrollEl: null,
+    stickScroll: true,
   };
 
   const root = el('div', 'braid-ins');
@@ -138,14 +139,7 @@ function createInspectorController(container, opts) {
 
   function mergeIncrementalDetail(res, jobId) {
     const base = st.detail;
-    const delta = res.timeline || {};
-    const prev = base.timeline && Array.isArray(base.timeline.items) ? base.timeline.items : [];
-    const added = Array.isArray(delta.items) ? delta.items : [];
-    const merged = prev.concat(added);
-    // Bound the live list; server snapshots cap at 250 rows, a long run keeps appending deltas.
-    const items =
-      merged.length > LIVE_TIMELINE_MAX_ITEMS ? merged.slice(-LIVE_TIMELINE_MAX_ITEMS) : merged;
-    const timeline = Object.assign({}, base.timeline, delta, { items });
+    const timeline = mergeIncrementalTimeline(base.timeline, res.timeline, LIVE_TIMELINE_MAX_ITEMS);
     st.detail = Object.assign({}, base, { timeline });
     if (res.progress) st.detail.progress = res.progress;
     if (res.job) st.job = Object.assign({}, st.job, res.job);
@@ -404,6 +398,7 @@ function createInspectorController(container, opts) {
       if (prevId !== nextId) {
         clearDelTimer();
         st.mainScrollEl = null;
+        st.stickScroll = true;
         if (!initialTab) st.activeTab = 'conversation';
         st.detail = null;
         st.detailJobId = null;

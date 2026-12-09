@@ -12,28 +12,41 @@ function createWorkbenchWorkspaces(ctx) {
     );
   }
 
+  // A transient `trajectory:jobs` failure must not make a whole workspace vanish and bounce the
+  // selected job back to the first card, so the last good board per trajectory is kept.
+  const lastGoodBoards = new Map();
+  let lastGoodList = [];
+
   // `trajectory:jobs` returns only the jobs of that one trajectory, so nested repos never repeat
   // the jobs the primary board already aggregated for them.
   async function fetchTrajectoryBoards() {
     if (!supportsWorkspaces()) return [];
+    let res = null;
     try {
-      const res = await adapter.listTrajectories();
-      const list = res && res.ok && Array.isArray(res.trajectories) ? res.trajectories : [];
-      const wanted = list.filter((traj) => traj && traj.id && (traj.total || 0) > 0);
-      const boards = await Promise.all(
-        wanted.map(async (traj) => {
-          try {
-            const board = await adapter.fetchTrajectoryJobs(traj.id);
-            return board && board.ok ? { traj, board } : null;
-          } catch {
-            return null;
-          }
-        })
-      );
-      return boards.filter(Boolean);
+      res = await adapter.listTrajectories();
     } catch {
-      return [];
+      /* a transient list failure keeps the previous workspace list below */
     }
+    // A transient list failure keeps the previous workspace list instead of returning [].
+    if (!res || !res.ok || !Array.isArray(res.trajectories)) return lastGoodList;
+    const wanted = res.trajectories.filter((traj) => traj && traj.id && (traj.total || 0) > 0);
+    // A trajectory that really vanished (or emptied) drops out here, so deletions still land.
+    const liveIds = new Set(wanted.map((traj) => traj.id));
+    for (const id of lastGoodBoards.keys()) if (!liveIds.has(id)) lastGoodBoards.delete(id);
+    const boards = await Promise.all(
+      wanted.map(async (traj) => {
+        let board = null;
+        try {
+          board = await adapter.fetchTrajectoryJobs(traj.id);
+        } catch {
+          /* transient: fall back to the last good snapshot below */
+        }
+        if (board && board.ok) lastGoodBoards.set(traj.id, { traj, board });
+        return lastGoodBoards.get(traj.id) || null;
+      })
+    );
+    lastGoodList = boards.filter(Boolean);
+    return lastGoodList;
   }
 
   function latestStamp(jobs) {

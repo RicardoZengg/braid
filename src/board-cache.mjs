@@ -198,12 +198,13 @@ export function sanitizeProgressDetail(progress) {
 }
 
 // Everything a board poll can actually change: `updated_at` stays out or no etag would ever match.
+// `elapsed_ms` stays out too — it grows every millisecond of a run and the client already ticks it
+// locally, so including it would make a running board never answer 304.
 const ETAG_JOB_KEYS = [
   'id',
   'status',
   'started_at',
   'finished_at',
-  'elapsed_ms',
   'phase',
   'live_state',
   'turn_seq',

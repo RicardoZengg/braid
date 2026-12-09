@@ -56,6 +56,24 @@ function createInspectorRender(ctx) {
     ].join('~');
   }
 
+  // Sticky auto-scroll: only a live run follows its tail while the reader stays near the bottom.
+  // A settled job opens at the top so a long reply reads from the beginning.
+  function mountScrollLatest(main, host, tr) {
+    const btn = el('button', 'braid-scroll-latest braid-mini-btn', tr.scrollLatestBtn);
+    btn.type = 'button';
+    btn.hidden = st.stickScroll;
+    btn.addEventListener('click', () => {
+      st.stickScroll = true;
+      btn.hidden = true;
+      scrollNodeToBottom(main, true);
+    });
+    main.addEventListener('scroll', () => {
+      st.stickScroll = isScrollNearBottom(main);
+      btn.hidden = st.stickScroll;
+    });
+    host.appendChild(btn);
+  }
+
   function renderDiffTab(tr) {
     return renderInteractiveDiffTab({
       st,
@@ -100,6 +118,8 @@ function createInspectorRender(ctx) {
       return;
     }
 
+    const running = stageApi.isRunningJob();
+
     // Single-line Claude Top Bar
     const topbar = el('header', 'braid-ins-topbar');
     const topLeft = el('div', 'braid-ins-top-left');
@@ -118,9 +138,12 @@ function createInspectorRender(ctx) {
     topLeft.appendChild(el('span', 'braid-ins-crumb-sep', '›'));
     const agentCrumb = el('span', 'braid-ins-crumb-agent');
     agentCrumb.appendChild(brandIcon(st.job.target, 14));
-    agentCrumb.appendChild(
-      el('span', '', `${st.job.target} · ${shortModelLabel(st.job.model, st.job.effort)}`)
-    );
+    const agentLabel = `${st.job.target} · ${shortModelLabel(st.job.model, st.job.effort)}`;
+    agentCrumb.appendChild(el('span', 'braid-ins-crumb-agent-label', agentLabel));
+    // The crumb truncates: hovering still has to reveal the full model id and its effort.
+    agentCrumb.title = `${st.job.target} · ${st.job.model || 'default'}${
+      st.job.effort ? ` · ${st.job.effort}` : ''
+    }`;
     topLeft.appendChild(agentCrumb);
     if (st.job.readonly) topLeft.appendChild(el('span', 'braid-pill-tag', tr.readOnly));
     if (st.job.handed_off_from) {
@@ -331,13 +354,15 @@ function createInspectorRender(ctx) {
     }
     main.appendChild(stream);
     grid.appendChild(main);
+    if (running) mountScrollLatest(main, grid, tr);
     mounted.aside = ctx.renderMetaAside(tr);
     grid.appendChild(mounted.aside);
     root.appendChild(grid);
     mounted.sigs.aside = stageApi.sigs().aside;
     mounted.tabStamp = st.activeTab === 'conversation' ? '' : tabStampNow();
     stageApi.mark(mounted);
-    if (prevScroll > 0) main.scrollTop = prevScroll;
+    if (running && st.stickScroll) scrollNodeToBottom(main, false);
+    else if (prevScroll > 0) main.scrollTop = prevScroll;
   }
 
   // Same job, same tab: repaint only what actually changed.

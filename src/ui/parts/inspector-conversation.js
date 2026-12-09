@@ -246,7 +246,10 @@ function createInspectorConversation(ctx) {
     } else {
       const mdWrap = el('div', 'braid-ins-md');
       mdWrap.appendChild(
-        renderFormattedMarkdown(replyText, { copyLabel: tr.copyText, copiedLabel: tr.copiedInline })
+        renderFormattedMarkdown(replyText, {
+          copyLabel: tr.copyText,
+          copiedLabel: tr.copiedInline,
+        })
       );
       box.appendChild(mdWrap);
     }

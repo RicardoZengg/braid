@@ -72,6 +72,51 @@ function appendAsideStatusRow(table, key, label, attr, status, tone) {
   table.appendChild(row);
 }
 
+/** The raw `unrestricted` flag never reaches the aside: the permission mode reads in the UI. */
+function permissionModeLabel(job, tr) {
+  const raw = String((job && job.permissions) || '').trim();
+  const mode = raw.toLowerCase();
+  if ((job && job.readonly) || /^read-?only$/u.test(mode)) return tr.readOnly;
+  // Unrestricted is tested first: `unrestricted` contains the substring `restricted`.
+  if (!mode || /unrestricted|full/u.test(mode)) return tr.permUnrestricted;
+  if (/restricted|sandbox|workspace-write|default/u.test(mode)) return tr.permRestricted;
+  return raw;
+}
+
+/** `M src/a.mjs` / `?? src/b.mjs` / `R old -> new`: split the porcelain code from the clean path. */
+function parseTouchedFile(raw, wsRoot) {
+  const text = String(raw || '').trim();
+  const match = /^([A-Z?]{1,2})\s+(.+)$/u.exec(text);
+  if (!match) return { code: '', path: relativeToRoot(text, wsRoot) };
+  const arrow = match[2].lastIndexOf(' -> ');
+  const path = (arrow === -1 ? match[2] : match[2].slice(arrow + 4)).trim();
+  return { code: match[1], path: relativeToRoot(path, wsRoot) };
+}
+
+// A worker often reports workspace-absolute paths; the aside shows the path it can filter a diff by.
+function relativeToRoot(path, wsRoot) {
+  const flat = path.replace(/\\/gu, '/');
+  const root = String(wsRoot || '')
+    .replace(/\\/gu, '/')
+    .replace(/\/+$/u, '');
+  // An empty root would turn the boundary check into `startsWith('/')` and eat a POSIX root slash.
+  if (!root) return flat;
+  // The trailing slash keeps the match on a directory boundary: `braid-2` is not inside `braid`.
+  return flat.toLowerCase().startsWith(`${root.toLowerCase()}/`)
+    ? flat.slice(root.length + 1)
+    : flat;
+}
+
+// Porcelain order matters: `AM` is a modification, `??` an addition, `R` a rename.
+function touchedFileBadge(code, tr) {
+  if (!code) return null;
+  if (/[RC]/u.test(code)) return { text: tr.insFileRen, tone: 'is-ren' };
+  if (/D/u.test(code)) return { text: tr.insFileDel, tone: 'is-del' };
+  if (/\?/u.test(code)) return { text: tr.insFileAdd, tone: 'is-add' };
+  if (/M/u.test(code)) return { text: tr.insFileMod, tone: 'is-mod' };
+  return /A/u.test(code) ? { text: tr.insFileAdd, tone: 'is-add' } : null;
+}
+
 function createInspectorAside(ctx) {
   const {
     st,
@@ -108,11 +153,8 @@ function createInspectorAside(ctx) {
 
     const parentName = getParentTitle(st.job);
     if (parentName) addKv(tr.insParentSession, parentName, false);
-    addKv(
-      tr.insMetaRepo,
-      formatWorkspaceLabel(st.job.workspace_root || (st.detail && st.detail.workspace)),
-      true
-    );
+    const wsRoot = st.job.workspace_root || (st.detail && st.detail.workspace) || '';
+    addKv(tr.insMetaRepo, formatWorkspaceLabel(wsRoot), true);
     addKv(tr.insMetaBranch, st.job.branch, true);
     if (st.job.worktree_path) {
       addKv(
@@ -121,8 +163,12 @@ function createInspectorAside(ctx) {
         true
       );
     }
-    addKv(tr.insMetaModel, shortModelLabel(st.job.model, st.job.effort), true);
-    addKv(tr.insMetaMode, st.job.readonly ? tr.readOnly : st.job.permissions || 'unrestricted');
+    const modelNode = addKv(tr.insMetaModel, shortModelLabel(st.job.model, st.job.effort), true);
+    // The label is shortened for width; hover still reveals the full namespaced model id.
+    if (modelNode) {
+      modelNode.title = `${st.job.model || 'default'}${st.job.effort ? ` · ${st.job.effort}` : ''}`;
+    }
+    addKv(tr.insMetaMode, permissionModeLabel(st.job, tr));
     const turns =
       st.detail && Array.isArray(st.detail.thread_job_ids) ? st.detail.thread_job_ids.length : 1;
     if (turns > 1) addKv(tr.insMetaTurns, tr.threadBadge(turns));
@@ -227,7 +273,7 @@ function createInspectorAside(ctx) {
     aside.appendChild(card);
 
     const steps = ctx.resolveToolCallCount();
-    const usage = extractUsageSummary(st.job);
+    const usage = extractUsageSummary((st.detail && st.detail.job) || st.job);
     const ctxWin = resolveContextWindow(st.job, st.detail);
     if (usage || steps > 0 || ctxWin) {
       const uCard = el('div', 'braid-ins-meta-card');
@@ -245,10 +291,10 @@ function createInspectorAside(ctx) {
       if (usage && usage.cached !== null) addU(tr.insUsageCache, formatNumberCompact(usage.cached));
       uCard.appendChild(uList);
       const meter = renderContextWatermarkBar(ctxWin, tr, {
-        onHandoff: () => {
+        onHandoff: handoffAction(st.job, () => {
           st.showHandoffMenu = true;
           render();
-        },
+        }),
       });
       if (meter) uCard.appendChild(meter);
       aside.appendChild(uCard);
@@ -266,11 +312,28 @@ function createInspectorAside(ctx) {
         el('div', 'braid-ins-aside-title', `${tr.insFilesTitle} (${touched.length})`)
       );
       const fList = el('div', 'braid-ins-touched-list');
-      for (const fp of touched.slice(0, 12)) {
-        fList.appendChild(el('div', 'braid-ins-touched-item braid-mono', String(fp)));
+      const jump = Boolean(adapter?.fetchDiff);
+      for (const raw of touched.slice(0, 12)) {
+        const file = parseTouchedFile(raw, wsRoot);
+        const row = el(jump ? 'button' : 'div', 'braid-ins-touched-item');
+        const badge = touchedFileBadge(file.code, tr);
+        if (badge) row.appendChild(el('span', `braid-ins-file-badge ${badge.tone}`, badge.text));
+        row.appendChild(el('span', 'braid-ins-touched-path braid-mono', file.path));
+        row.title = file.path;
+        if (jump) {
+          row.type = 'button';
+          // Jump straight to this file's hunks instead of making the reader retype the path.
+          row.addEventListener('click', () => {
+            st.diffFilterQuery = file.path;
+            st.activeTab = 'diff';
+            void ensureDiff();
+            render();
+          });
+        }
+        fList.appendChild(row);
       }
       fCard.appendChild(fList);
-      if (adapter && adapter.fetchDiff) {
+      if (jump) {
         const diffBtn = el('button', 'braid-ins-link-btn', tr.insViewDiffBtn);
         diffBtn.type = 'button';
         diffBtn.addEventListener('click', () => {

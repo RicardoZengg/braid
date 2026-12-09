@@ -160,3 +160,77 @@ function jobContentStamp(job) {
     job.turn_count || 0,
   ].join('|');
 }
+
+// A `sinceOffset` delta carries only the newest events, so a tool_result whose tool_use landed in an
+// earlier chunk must merge into that row instead of appending a second bare `✓ tool` line.
+function findTrailingToolRow(items, id) {
+  if (!id) return -1;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const row = items[i];
+    if (row && row.kind === 'tool' && row.id === id) return i;
+  }
+  return -1;
+}
+
+// Server snapshots count cumulatively, a delta counts only its own block: the sum may never shrink.
+function monotonicCount(base, block, added) {
+  return Math.max((Number(base) || 0) + added, Number(block) || 0);
+}
+
+/** Merges an incremental timeline block into the snapshot already on screen. */
+function mergeIncrementalTimeline(prev, delta, cap) {
+  const base = prev || {};
+  const patch = delta || {};
+  const added = Array.isArray(patch.items) ? patch.items : [];
+  const items = Array.isArray(base.items) ? base.items.slice() : [];
+  let tools = 0;
+  let thinking = 0;
+  for (const item of added) {
+    if (!item) continue;
+    const idx = item.kind === 'tool' ? findTrailingToolRow(items, item.id) : -1;
+    if (idx !== -1) {
+      // Copy first: the caller still holds the row objects inside `prev.items`.
+      const row = (items[idx] = { ...items[idx] });
+      // Keep the specific tool name and the input preview the earlier chunk already resolved.
+      if (item.tool && item.tool !== 'tool') row.tool = item.tool;
+      if (!row.input_preview && item.input_preview) row.input_preview = item.input_preview;
+      if (item.status) row.status = item.status;
+      if (item.output_preview) row.output_preview = item.output_preview;
+      if (item.ts) row.ts = item.ts;
+      continue;
+    }
+    items.push(item);
+    if (item.kind === 'tool') tools += 1;
+    else if (item.kind === 'thinking') thinking += 1;
+  }
+  const timeline = { ...base, ...patch, items: items.length > cap ? items.slice(-cap) : items };
+  timeline.total_tool_calls = monotonicCount(base.total_tool_calls, patch.total_tool_calls, tools);
+  timeline.total_thinking = monotonicCount(base.total_thinking, patch.total_thinking, thinking);
+  // An empty block must not blank the live fields the mounted process head is reading.
+  if (!added.length && !patch.last_event_ts) {
+    for (const key of ['live_state', 'active_tool', 'last_event_ts', 'streaming_text']) {
+      if (key in base) timeline[key] = base[key];
+    }
+  }
+  return timeline;
+}
+
+const SCROLL_STICKY_PX = 48;
+
+/** A container without layout metrics (a detached host) reads as stuck: `NaN > n` is false. */
+function isScrollNearBottom(node) {
+  return !node || !(node.scrollHeight - node.scrollTop - node.clientHeight > SCROLL_STICKY_PX);
+}
+
+function scrollNodeToBottom(node, smooth) {
+  // No layout metrics (a detached host) means there is no tail to scroll to.
+  if (!node || !Number.isFinite(node.scrollHeight)) return;
+  if (node.scrollTo)
+    node.scrollTo({ top: node.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  else node.scrollTop = node.scrollHeight;
+}
+
+/** A live run and a flow job have nowhere to hand off yet: omit the action, never a dead button. */
+function handoffAction(job, fn) {
+  return job && !isLiveRunning(job.status) && job.target !== 'flow' ? fn : undefined;
+}

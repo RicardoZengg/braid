@@ -1,4 +1,6 @@
 // Part 1: readJobEventTimeline unit tests. UI rendering tests are appended below by the UI work.
+// Codex command exit-code coverage lives in tests/hosts/codex-exit-code.test.mjs: this file is at
+// its 600 effective line cap.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

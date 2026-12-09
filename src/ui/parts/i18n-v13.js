@@ -21,8 +21,8 @@ Object.assign(I18N.zh, {
   recCertaintyUnknown: '中断前可能已有部分改动，建议先检查 Diff 再决定继续或重跑',
   recViewDiff: '查看 Diff',
   ctxWatermarkTitle: '上下文占用',
-  ctxWatermarkHandoffHint: '上下文偏高，建议 Handoff 交接',
-  ctxWatermarkHandoffBtn: 'Handoff 交接',
+  ctxWatermarkHandoffHint: '上下文偏高，建议转交其他代理 (Handoff)',
+  ctxWatermarkHandoffBtn: '转交其他代理',
   reinjectTitle: '报告回注',
   reinjectDelivered: '已回注',
   reinjectPending: '待回注',
@@ -39,6 +39,21 @@ Object.assign(I18N.zh, {
   setCallbackCommandHint: '任务结束时执行的本地命令。',
   setDshReportReinjectLabel: 'DSH 完成回注',
   setDshReportReinjectHint: '把任务报告回注到发起会话。',
+});
+
+/* v1.3 Wave 3 · Slice 3A copy: permission modes, touched-file badges, sticky scroll, drafting
+   while a job runs and long code-block folding. */
+Object.assign(I18N.zh, {
+  permRestricted: '受限沙箱',
+  permUnrestricted: '无限制（可写）',
+  insFileAdd: '增',
+  insFileMod: '改',
+  insFileDel: '删',
+  insFileRen: '移',
+  scrollLatestBtn: '↓ 回到最新',
+  quickFollowupDraftOnly: '任务运行中，可先起草追问（完成后手动发送）',
+  codeShowAll: (n) => `展开全部代码 (${n} 行)`,
+  codeCollapse: '收起代码',
 });
 
 Object.assign(I18N.en, {
@@ -83,4 +98,17 @@ Object.assign(I18N.en, {
   setCallbackCommandHint: 'Local command run when a task settles.',
   setDshReportReinjectLabel: 'DSH report reinject',
   setDshReportReinjectHint: 'Reinject the task report into the originating session.',
+});
+
+Object.assign(I18N.en, {
+  permRestricted: 'Restricted',
+  permUnrestricted: 'Unrestricted',
+  insFileAdd: 'A',
+  insFileMod: 'M',
+  insFileDel: 'D',
+  insFileRen: 'R',
+  scrollLatestBtn: '↓ Back to latest',
+  quickFollowupDraftOnly: 'Task running — draft your follow-up now (send once settled)',
+  codeShowAll: (n) => `Show all ${n} lines`,
+  codeCollapse: 'Collapse code',
 });

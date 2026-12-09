@@ -233,7 +233,29 @@ function buildCodeBlockNode(codeText, lang, opts) {
   const pre = el('pre', 'braid-md-pre');
   pre.appendChild(el('code', '', codeText));
   wrap.append(bar, pre);
+  appendCodeFoldToggle(wrap, pre, String(codeText || '').split('\n').length);
   return wrap;
+}
+
+const CODE_FOLD_LINES = 24;
+
+/** A block past 24 lines folds to a fixed-height preview; copying still takes the full text. */
+function appendCodeFoldToggle(wrap, pre, lines) {
+  if (lines <= CODE_FOLD_LINES) return;
+  const tr = I18N[readSavedLang()] || I18N.en;
+  const toggle = el('button', 'braid-md-code-more');
+  toggle.type = 'button';
+  const paint = (folded) => {
+    pre.classList[folded ? 'add' : 'remove']('is-folded');
+    toggle.textContent = folded ? tr.codeShowAll(lines) : tr.codeCollapse;
+    toggle.setAttribute('aria-expanded', String(!folded));
+  };
+  paint(true);
+  toggle.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    paint(!pre.classList.contains('is-folded'));
+  });
+  wrap.appendChild(toggle);
 }
 
 function buildTableNode(headerCells, aligns, bodyRows) {

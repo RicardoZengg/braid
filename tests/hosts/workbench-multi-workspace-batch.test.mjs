@@ -140,6 +140,66 @@ test('a card from another workspace reads and archives through its own trajector
   });
 });
 
+test('a transient trajectory board failure keeps its workspace alive', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter } = createFixture();
+    const realFetchBoard = adapter.fetchTrajectoryJobs;
+    const realList = adapter.listTrajectories;
+    let failBoard = false;
+    let failList = false;
+    adapter.fetchTrajectoryJobs = async (trajectoryId) => {
+      if (failBoard && trajectoryId === 'traj-backend') return { ok: false, error: 'ECONNRESET' };
+      return realFetchBoard(trajectoryId);
+    };
+    adapter.listTrajectories = async () => {
+      if (failList) return { ok: false, error: 'timeout' };
+      return realList();
+    };
+
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    assert.ok(container.querySelector('[data-workspace-group="traj-backend"]'));
+
+    // One transient per-trajectory failure keeps the last good board (and its cards) mounted.
+    failBoard = true;
+    wb.refresh();
+    await flushMicrotasks();
+    const kept = container.querySelector('[data-workspace-group="traj-backend"]');
+    assert.ok(kept, 'a transient trajectory:jobs failure must not blank the workspace');
+    assert.equal(kept.querySelectorAll('.braid-wb-card').length, 1);
+
+    // A transient list failure keeps the whole workspace list instead of returning [].
+    failList = true;
+    wb.refresh();
+    await flushMicrotasks();
+    assert.ok(container.querySelector('[data-workspace-group="traj-backend"]'));
+    assert.ok(container.querySelector('[data-workspace-group="traj-cloud"]'));
+    failList = false;
+    failBoard = false;
+
+    // A real deletion still lands: the trajectory is gone from a successful list.
+    adapter.listTrajectories = async () => ({
+      ok: true,
+      trajectories: [{ id: 'traj-cloud', workspace_root: CLOUD, is_active: true, total: 1 }],
+    });
+    wb.refresh();
+    await flushMicrotasks();
+    assert.equal(container.querySelector('[data-workspace-group="traj-backend"]'), null);
+
+    // Coming back with no cached snapshot: a deleted workspace never resurrects from the cache.
+    adapter.listTrajectories = realList;
+    failBoard = true;
+    wb.refresh();
+    await flushMicrotasks();
+    assert.equal(
+      container.querySelector('[data-workspace-group="traj-backend"]'),
+      null,
+      'the deleted trajectory left no stale snapshot behind'
+    );
+    wb.destroy();
+  });
+});
+
 test('the batch bar paints labels up front and deletes per trajectory', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const { adapter, state } = createFixture();

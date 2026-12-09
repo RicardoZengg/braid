@@ -222,7 +222,8 @@ test('context windows resolve per harness family and honor explicit [1m]/[500k] 
     ['codex', 'gpt-5.1-codex', 272_000],
     ['codex', 'o3', 272_000],
     ['codex', 'mystery', 200_000],
-    ['dsh', 'deepseek-v4-pro', 131_072],
+    ['dsh', 'deepseek-v4-pro', 1_048_576],
+    ['dsh', 'magpie/workbuddy-ai/deepseek-v4.1-flash', 1_048_576],
     ['dsh', 'glm-4.6', 128_000],
     ['grok', 'grok-4.7', 256_000],
     ['unknown', 'x', null],
@@ -278,10 +279,14 @@ test('context watermark reads the normalized live usage snapshot, not raw provid
   const liveDsh = at('dsh', 'deepseek-v4-flash', { input_tokens: 344, cached_tokens: 141_824 });
   assert.deepEqual(liveDsh, {
     used_tokens: 142_168,
-    limit_tokens: 131_072,
-    percent: 100,
-    suggest_handoff: true,
+    limit_tokens: 1_048_576,
+    percent: 13.6,
+    suggest_handoff: false,
   });
+  // Slice 3A: a namespaced V4.1 snapshot reads as 9.6% of its 1M window, not 100% of 131k.
+  const v41Usage = { input_tokens: 288, cached_tokens: 100_384 };
+  const liveV41 = at('dsh', 'magpie/workbuddy-ai/deepseek-v4.1-flash', v41Usage);
+  assert.deepEqual([liveV41.used_tokens, liveV41.percent], [100_672, 9.6]);
   // OpenAI folds cached input into `input_tokens`; `cached > input` proves it cannot have.
   const folded = { input_tokens: 100_000, cached_tokens: 50_000 };
   assert.equal(at('codex', 'gpt-5.1-codex', folded).used_tokens, 100_000);

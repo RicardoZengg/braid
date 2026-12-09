@@ -57,6 +57,7 @@ function extractUsageSummary(job) {
     u.output_tokens ?? u.outputTokens ?? u.completion_tokens ?? u.completionTokens ?? null;
   const cached =
     u.cached_input_tokens ??
+    u.cached_tokens ??
     u.cache_read_input_tokens ??
     u.cachedTokens ??
     u.cacheReadTokens ??
@@ -479,10 +480,10 @@ function createInspectorBanners(ctx) {
     });
     if (stalled) out.push(stalled);
     const ctxWin = resolveContextWindow(st.job, st.detail);
-    if (ctxWin && ctxWin.suggest_handoff) {
+    if (ctxWin && ctxWin.suggest_handoff && !st.asideOpen) {
       const meter = renderContextWatermarkBar(ctxWin, tr, {
         compact: true,
-        onHandoff: openHandoff,
+        onHandoff: handoffAction(st.job, openHandoff),
       });
       if (meter) out.push(meter);
     }

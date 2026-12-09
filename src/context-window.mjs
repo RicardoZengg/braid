@@ -24,9 +24,9 @@ const AGY_GEMINI_LIMIT = 1_000_000;
 const CODEX_LIMIT = 272_000;
 const CODEX_LARGE_LIMIT = 400_000;
 const CODEX_FALLBACK_LIMIT = 200_000;
-// DSH documents 128k; the deepseek-v4/flash line actually exposes 131_072 tokens.
+// DSH documents 128k; the DeepSeek V4/V4.1 line actually exposes a 1M (1_048_576) window.
 const DSH_LIMIT = 128_000;
-const DSH_V4_LIMIT = 131_072;
+const DSH_V4_LIMIT = 1_048_576;
 const GROK_LIMIT = 256_000;
 
 function firstFinite(source, keys) {

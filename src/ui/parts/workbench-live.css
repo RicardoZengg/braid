@@ -425,3 +425,12 @@
     border-left: none;
   }
 }
+
+/* Sticky auto-scroll: a `.braid-mini-btn` pill floating over the tail of the conversation. */
+.braid-scroll-latest {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+}
