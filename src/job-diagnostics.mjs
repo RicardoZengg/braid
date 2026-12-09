@@ -220,6 +220,10 @@ export function readObservation(job) {
     observed_at: new Date().toISOString(),
     elapsed_seconds: Math.max(0, Math.round((Date.now() - Date.parse(job.started_at)) / 1000)),
     heartbeat_age_seconds: heartbeatAgeSeconds(snapshot.last_event_at),
+    // Transport liveness (`last_event_at`) vs. effective progress (`last_progress_at`), plus the
+    // bounded advisory loop notice. All three stay inside the `<= 8 KiB` contract.
+    last_progress_at: snapshot.last_progress_at || null,
+    stuck_notice: snapshot.stuck_notice || null,
     touched_files_count: Array.isArray(snapshot.touched_files) ? snapshot.touched_files.length : 0,
     context_window: computeContextWatermark({
       target: job.target,

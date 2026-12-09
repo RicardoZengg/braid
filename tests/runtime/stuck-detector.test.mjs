@@ -1,0 +1,226 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { boundSnapshot, bytes, createActivityTracker } from '../../src/observation.mjs';
+import { stallAnchorMs } from '../../src/stream-worker.mjs';
+import { createStuckDetector, normalizeSnippet } from '../../src/stuck-detector.mjs';
+
+// v1.3 Wave 3 Slice 3C: the advisory loop detector. Every case asserts the notice appears *and*
+// clears itself, because a detector that only ever latches would nag every healthy long job.
+const fail = (detector, key, outputPreview = 'TypeError: boom') =>
+  detector.recordToolCompletion({
+    key,
+    tool: 'bash',
+    status: 'error',
+    inputPreview: 'npm test',
+    outputPreview,
+  });
+
+const read = (detector, key, outputPreview = 'identical output') =>
+  detector.recordToolCompletion({
+    key,
+    tool: 'read_file',
+    status: 'done',
+    inputPreview: 'src/a.mjs',
+    outputPreview,
+  });
+
+test('repeated_error fires on the third identical failure and clears on any real change', () => {
+  const detector = createStuckDetector();
+  fail(detector, 'e1');
+  fail(detector, 'e2');
+  assert.equal(detector.snapshot(), null, 'two identical errors are still plausible retries');
+  fail(detector, 'e3');
+  const notice = detector.snapshot();
+  assert.equal(notice.pattern, 'repeated_error');
+  assert.equal(notice.count, 3);
+  assert.equal(notice.tool, 'bash');
+  assert.ok(Date.parse(notice.detected_at) > 0, 'the notice carries a timestamp');
+  assert.equal(detector.snapshot().count, 3, 'snapshot is a copy, not live state');
+
+  fail(detector, 'e4');
+  assert.equal(detector.snapshot().count, 4, 'the same pattern only updates its count');
+
+  fail(detector, 'e5', 'TypeError: a different failure');
+  assert.equal(detector.snapshot(), null, 'a changed error is progress: the notice clears');
+});
+
+test('repeated_result needs four identical non-empty outputs and never guesses', () => {
+  const detector = createStuckDetector();
+  read(detector, 'r1');
+  read(detector, 'r2');
+  read(detector, 'r3');
+  assert.equal(detector.snapshot(), null, 'three identical results are not yet a loop');
+  read(detector, 'r4');
+  assert.equal(detector.snapshot().pattern, 'repeated_result');
+
+  read(detector, 'r5', 'different output');
+  assert.equal(detector.snapshot(), null, 'a changed result always clears the notice');
+
+  // A driver that cannot surface tool output must degrade to silence, never to a false positive.
+  const blind = createStuckDetector();
+  for (let i = 0; i < 6; i += 1) read(blind, `b${i}`, '');
+  assert.equal(blind.snapshot(), null, 'empty output is not evidence of a loop');
+});
+
+test('ping_pong needs a strict ABABAB tail and breaks the moment the pattern does', () => {
+  const detector = createStuckDetector();
+  const step = (key, inputPreview) =>
+    detector.recordToolCompletion({
+      key,
+      tool: 'bash',
+      status: 'done',
+      inputPreview,
+      outputPreview: `result of ${inputPreview}`,
+    });
+  for (const [i, side] of ['A', 'B', 'A', 'B', 'A'].entries()) step(`p${i}`, side);
+  assert.equal(detector.snapshot(), null, 'five steps are not yet six');
+  step('p5', 'B');
+  assert.equal(detector.snapshot().pattern, 'ping_pong');
+  assert.equal(detector.snapshot().count, 6);
+
+  step('p6', 'C');
+  assert.equal(detector.snapshot(), null, 'a third distinct action is real progress');
+
+  // A repeated *error* inside the same alternation must still be reported as the error loop.
+  const errors = createStuckDetector();
+  errors.recordToolCompletion({ key: 'x1', tool: 'bash', status: 'error', inputPreview: 'A' });
+  errors.recordToolCompletion({ key: 'x2', tool: 'bash', status: 'error', inputPreview: 'A' });
+  errors.recordToolCompletion({ key: 'x3', tool: 'bash', status: 'error', inputPreview: 'A' });
+  assert.equal(errors.snapshot().pattern, 'repeated_error');
+});
+
+test('a replayed completion key never enters the window twice', () => {
+  const detector = createStuckDetector();
+  for (const key of ['a', 'b', 'c']) fail(detector, key);
+  assert.equal(detector.snapshot().count, 3);
+  for (const key of ['a', 'b', 'c']) fail(detector, key);
+  assert.equal(detector.snapshot().count, 3, 'incremental/terminal replays are de-duplicated');
+
+  detector.recordToolCompletion({ key: 'd', tool: 'bash', status: 'running', inputPreview: 'x' });
+  assert.equal(detector.snapshot().count, 3, 'a still-running tool is not a completed call');
+
+  detector.clear();
+  assert.equal(detector.snapshot(), null, 'clear() drops the notice for effective progress');
+});
+
+test('the ring window is bounded, so a small window cannot claim a long run', () => {
+  const small = createStuckDetector({ windowSize: 2 });
+  for (let i = 0; i < 6; i += 1) fail(small, `w${i}`);
+  assert.equal(small.snapshot(), null, 'a 2-entry window can never hold a 3-error run');
+  assert.equal(normalizeSnippet('  a\\b  \n  c '), 'a/b c');
+  assert.equal(normalizeSnippet('x'.repeat(500)).length, 160);
+});
+
+test('the tracker splits transport liveness from effective progress', () => {
+  const tracker = createActivityTracker();
+  assert.equal(tracker.snapshot().last_progress_at, null);
+  assert.equal(tracker.snapshot().stuck_notice, null);
+
+  tracker.upsertActivity({ key: 't1', tool: 'bash', status: 'running', input: 'npm test' });
+  const worked = tracker.snapshot();
+  assert.ok(worked.last_progress_at, 'a real tool event is effective progress');
+
+  tracker.setReconnecting(2, 'Reconnecting... 2/5 (EOF 502)');
+  const reconnecting = tracker.snapshot();
+  assert.equal(
+    reconnecting.last_progress_at,
+    worked.last_progress_at,
+    'a reconnect refreshes the transport clock only, never the progress anchor'
+  );
+  assert.ok(
+    Date.parse(reconnecting.last_event_at) >= Date.parse(worked.last_event_at),
+    'the transport heartbeat still moves'
+  );
+});
+
+test('the tracker exposes the loop notice and clears it on new files or replies', () => {
+  const tracker = createActivityTracker();
+  for (let i = 0; i < 3; i += 1) {
+    tracker.upsertActivity({
+      key: `loop-${i}`,
+      tool: 'bash',
+      status: 'error',
+      input: 'npm test',
+      output: 'TypeError: boom',
+    });
+  }
+  let snap = tracker.snapshot();
+  assert.equal(snap.stuck_notice.pattern, 'repeated_error');
+  assert.equal(snap.stuck_notice.count, 3);
+  assert.ok(
+    snap.warnings.some((w) => w.startsWith('Possible loop detected (repeated_error, 3x on bash)')),
+    'the loop is reported once as an advisory warning'
+  );
+  assert.notEqual(snap.live_state, 'stalled', 'the job keeps running: nothing is force-stalled');
+
+  tracker.recordTouchedFile('src/a.mjs');
+  assert.equal(tracker.snapshot().stuck_notice, null, 'a touched file clears the notice');
+
+  for (let i = 3; i < 6; i += 1) {
+    tracker.upsertActivity({
+      key: `loop-${i}`,
+      tool: 'bash',
+      status: 'error',
+      input: 'npm test',
+      output: 'TypeError: boom',
+    });
+  }
+  assert.ok(tracker.snapshot().stuck_notice, 'the loop is detected again');
+  tracker.updateText({ key: 'text-1', text: 'Reporting a different outcome.' });
+  assert.equal(tracker.snapshot().stuck_notice, null, 'a new reply clears the notice');
+});
+
+test('the stall clock follows effective progress, not transport liveness', () => {
+  const state = { lastActivityAt: Date.parse('2026-12-09T00:20:00Z') };
+  const progress = '2026-12-09T00:05:00Z';
+  // Reconnects refresh only `last_event_at`, so the older progress anchor is the truthful clock.
+  assert.equal(
+    stallAnchorMs(state, { live_state: 'reconnecting', last_progress_at: progress }),
+    Date.parse(progress)
+  );
+  assert.equal(
+    stallAnchorMs(state, { live_state: 'thinking', last_progress_at: '2026-12-09T00:25:00Z' }),
+    state.lastActivityAt,
+    'the earlier of progress and activity wins while thinking'
+  );
+  // A 10 minute build is not a stall: a running tool keeps the plain activity clock.
+  assert.equal(
+    stallAnchorMs(state, { live_state: 'tool_running', last_progress_at: progress }),
+    state.lastActivityAt
+  );
+  assert.equal(
+    stallAnchorMs(state, { live_state: 'thinking', last_progress_at: null }),
+    state.lastActivityAt,
+    'a driver that never reports progress falls back to activity'
+  );
+});
+
+test('boundSnapshot keeps the notice and the progress anchor inside 8 KiB', () => {
+  const tracker = createActivityTracker();
+  for (let i = 0; i < 3; i += 1) {
+    tracker.upsertActivity({
+      key: `big-${i}`,
+      tool: 'bash',
+      status: 'error',
+      input: 'q'.repeat(4000),
+      output: 'r'.repeat(4000),
+    });
+  }
+  tracker.updateText({ key: 'text-1', text: 'z'.repeat(20000) });
+  // Re-detect after the reply cleared it, so the bound snapshot carries both fields at once.
+  for (let i = 3; i < 6; i += 1) {
+    tracker.upsertActivity({
+      key: `big-${i}`,
+      tool: 'bash',
+      status: 'error',
+      input: 'q'.repeat(4000),
+      output: 'r'.repeat(4000),
+    });
+  }
+  const bounded = boundSnapshot({ ...tracker.snapshot(), job_id: 'loop-1' });
+  const size = bytes(bounded);
+  assert.ok(size + 1 <= 8192, `bounded snapshot must stay <= 8192, got ${size}`);
+  assert.ok(bounded.last_progress_at);
+  assert.equal(bounded.stuck_notice.pattern, 'repeated_error');
+  assert.ok(bytes(bounded.stuck_notice) < 512, 'the notice itself stays tiny');
+});

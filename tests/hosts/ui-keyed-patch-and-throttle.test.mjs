@@ -443,7 +443,9 @@ test('slimmed bundles stay drift-free, mount cleanly and keep the size ratchet',
   // auto-scroll, drafting while a job runs and long code-block folding: ~7.8 KB. The review pass
   // folded the scroll chip and the touched rows back into the house button/row styles and trimmed
   // the new helpers' local names, so the artifact lands at 570,904 B.
-  const RATCHET = 571100;
+  // Slice 3C reuses the existing stalled strip for the loop notice (one i18n pair, no new CSS) and
+  // pays for it by trimming telemetry-strip locals: the artifact lands at 571,143 B.
+  const RATCHET = 571150;
   assert.ok(size <= RATCHET, `dsh/client.js grew past its ratchet: ${size} > ${RATCHET}`);
   // Wave 1 is a deliberate feature delta, so the slimming claim moves to 15% below the pre-v1.2
   // baseline; the ratchet above is what still catches accidental growth.

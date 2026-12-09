@@ -1,5 +1,6 @@
 import { StringDecoder } from 'node:string_decoder';
 import { normalizeUsageTokens } from './context-window.mjs';
+import { createStuckDetector } from './stuck-detector.mjs';
 
 const SNAPSHOT_MAX_BYTES = 8192;
 const ACTIVE_TOOL_SUMMARY_BYTES = 120;
@@ -228,6 +229,26 @@ function warnOnce(data, message) {
   data.warnings.push(message);
 }
 
+/** Loop detection is advisory only: one warning per new pattern, never a status change. */
+function feedStuckDetector(data, stuckDetector, { key, tool, status, input, output }) {
+  if (status !== 'done' && status !== 'error') return;
+  const notice = stuckDetector.recordToolCompletion({
+    key,
+    tool,
+    status,
+    inputPreview: input,
+    outputPreview: output,
+  });
+  const fresh = Boolean(notice) && notice.pattern !== data.stuck_notice?.pattern;
+  data.stuck_notice = notice;
+  if (!fresh) return;
+  warnOnce(
+    data,
+    `Possible loop detected (${notice.pattern}, ${notice.count}x on ${notice.tool}); ` +
+      'inspect timeline or cancel if stuck.'
+  );
+}
+
 function recordTouchedFileIn(data, filePath) {
   if (!filePath || typeof filePath !== 'string') return;
   const bounded = excerpt(filePath, 200).text;
@@ -286,6 +307,8 @@ export function createActivityTracker() {
     total_tool_calls: 0,
     usage: null,
     last_event_at: null,
+    last_progress_at: null,
+    stuck_notice: null,
     recent_activities: [],
     touched_files: [],
     latest_text: null,
@@ -293,10 +316,22 @@ export function createActivityTracker() {
   };
   const seenToolKeys = new Set();
   const toolState = { activeKey: null };
+  const stuckDetector = createStuckDetector();
 
   const touch = () => {
     data.last_event_at = new Date().toISOString();
     return data.last_event_at;
+  };
+
+  // Effective progress, not transport liveness: a reconnect storm must never look like work.
+  const touchProgress = () => {
+    data.last_progress_at = touch();
+    return data.last_progress_at;
+  };
+
+  const clearStuck = () => {
+    data.stuck_notice = null;
+    stuckDetector.clear();
   };
 
   const warn = (message) => warnOnce(data, message);
@@ -317,6 +352,7 @@ export function createActivityTracker() {
     data.live_state = 'reconnecting';
     data.reconnect_attempt = next;
     data.turn_seq += 1;
+    // A reconnect proves the transport, never effective progress: `last_progress_at` stays put.
     touch();
     if (detail) warn(excerpt(String(detail), 200).text);
   };
@@ -334,14 +370,22 @@ export function createActivityTracker() {
     setLiveState(data.active_tool ? 'tool_running' : 'thinking');
   };
 
-  const recordTouchedFile = (filePath) => recordTouchedFileIn(data, filePath);
+  const recordTouchedFile = (filePath) => {
+    touchProgress();
+    recordTouchedFileIn(data, filePath);
+    clearStuck();
+  };
 
-  const upsertActivity = (params) => applyActivity(data, seenToolKeys, toolState, params, touch());
+  const upsertActivity = (params) => {
+    applyActivity(data, seenToolKeys, toolState, params, touchProgress());
+    feedStuckDetector(data, stuckDetector, params);
+  };
 
   const updateText = (params) => {
-    const now = touch();
+    const now = touchProgress();
     data.phase = 'responding';
     applyText(data, toolState, params, now);
+    clearStuck();
   };
 
   const setPhase = (phase) => {

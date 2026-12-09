@@ -392,12 +392,27 @@ export function activeStallThreshold(snapshot, stallMs, toolStallMs) {
   return isTool ? toolStallMs : stallMs;
 }
 
+/**
+ * Silence is measured from the last *effective* progress, not from the last byte received:
+ * a reconnect storm refreshes `last_event_at` only, so it must never mask a silent loop.
+ * A running tool keeps the plain activity clock — a 10 minute build is not a stall.
+ */
+export function stallAnchorMs(state, snapshot) {
+  const stateName = snapshot?.live_state;
+  if (stateName !== 'thinking' && stateName !== 'reconnecting') return state.lastActivityAt;
+  const progressMs = Date.parse(snapshot?.last_progress_at || '');
+  if (!Number.isFinite(progressMs)) return state.lastActivityAt;
+  return stateName === 'reconnecting' ? progressMs : Math.min(progressMs, state.lastActivityAt);
+}
+
 function checkStall({ state, session, stallMs, toolStallMs, publish }) {
   if (state.stallWarned) return;
-  const threshold = activeStallThreshold(session.snapshot(), stallMs, toolStallMs);
-  if (!(threshold > 0) || Date.now() - state.lastActivityAt < threshold) return;
+  const snapshot = session.snapshot();
+  const threshold = activeStallThreshold(snapshot, stallMs, toolStallMs);
+  if (!(threshold > 0) || Date.now() - stallAnchorMs(state, snapshot) < threshold) return;
   state.stallWarned = true;
   // `setStalled` intentionally keeps `last_event_at` untouched so Heartbeat Age stays truthful.
+  // The notice is advisory: the job keeps running, so nothing here stops or fails it.
   session.setStalled?.();
   session.warn(`No output received for ${Math.round(threshold / 1000)}s (advisory stall notice).`);
   publish();

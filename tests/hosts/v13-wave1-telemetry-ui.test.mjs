@@ -416,3 +416,49 @@ test('the aside reports reinject/callback receipts and patches callbacks', async
     settingsWb.destroy();
   });
 });
+
+// Slice 3C: a detected loop is advisory. It reuses the stalled strip (zero new CSS) and clears
+// itself as soon as effective progress arrives; nothing is canceled or force-failed.
+test('a loop notice reuses the stalled strip and clears in place', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, timeouts }) => {
+    const notice = { pattern: 'repeated_error', count: 3, tool: 'bash', detected_at: NOW };
+    const { adapter, calls } = makeAdapter([boardJob({ stuck_notice: notice })], {
+      progress: {
+        activities: [],
+        touched_files: [],
+        live_state: 'thinking',
+        stuck_notice: notice,
+      },
+    });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+
+    const strip = container.querySelector('[data-live-notice="stuck"]');
+    assert.ok(strip, 'a detected loop renders the house intervention strip');
+    assert.ok(strip.classList.contains('is-stalled'), 'zero new CSS: the stalled tone is reused');
+    assert.equal(container.querySelector('[data-live-notice="stalled"]'), null);
+    assert.match(collectText(strip), /bash/);
+    assert.match(collectText(strip), /3/);
+    assert.ok(strip.querySelector('[data-action="stalled-view-log"]'));
+    assert.ok(strip.querySelector('[data-action="stalled-cancel-retry"]'));
+
+    // Real progress clears the notice: the next detail poll drops the strip in place.
+    adapter.fetchDetail = async (id) => ({
+      ok: true,
+      job_id: id,
+      job: boardJob({ stuck_notice: null }),
+      prompt: 'Stream a long task',
+      result_text: 'Answer.',
+      timeline: { items: [{ kind: 'thinking', text: 'moving on' }], byte_offset: 20 },
+      progress: { activities: [], touched_files: [], live_state: 'thinking' },
+    });
+    const poll = [...timeouts.entries()].find(([, item]) => !item.interval && item.ms === 1500);
+    assert.ok(poll, 'the live detail poll is armed');
+    poll[1].cb();
+    await flushMicrotasks();
+    assert.equal(container.querySelector('[data-live-notice="stuck"]'), null);
+    assert.equal(calls.cancel, 0, 'an advisory notice never cancels a running job');
+    assert.equal(calls.restart, 0);
+    wb.destroy();
+  });
+});

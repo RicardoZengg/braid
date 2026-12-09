@@ -377,6 +377,34 @@ test('a running job whose only change is elapsed_ms keeps its etag', async () =>
   });
 });
 
+test('an advisory loop notice reaches the board row, the detail and the etag', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const files = writeJobFixture(repo, {
+      id: 'agy-stuck-001',
+      status: 'running',
+      pid: process.pid,
+      startedAt: new Date(Date.now() - 60_000).toISOString(),
+    });
+    const before = listWorkspaceBoard(repo);
+    assert.equal(before.jobs[0].stuck_notice, null, 'a calm job carries an explicit null');
+
+    const notice = {
+      pattern: 'repeated_error',
+      count: 3,
+      tool: 'bash',
+      detected_at: new Date().toISOString(),
+    };
+    const progress = JSON.parse(fs.readFileSync(files.progress, 'utf8'));
+    fs.writeFileSync(files.progress, JSON.stringify({ ...progress, stuck_notice: notice }));
+
+    const after = listWorkspaceBoard(repo);
+    assert.deepEqual(after.jobs[0].stuck_notice, notice);
+    assert.notEqual(after.etag, before.etag, 'a new loop notice must move the board etag');
+    const detail = readBoardJobDetail(repo, 'agy-stuck-001');
+    assert.deepEqual(detail.progress.stuck_notice, notice, 'the detail keeps the notice');
+  });
+});
+
 test('(filePath, mtimeMs, size) JSON cache hits unchanged files and drops updated ones', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-board-cache-'));
   try {

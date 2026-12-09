@@ -14,6 +14,7 @@ Object.assign(I18N.zh, {
   liveReconnectingNotice: (attempt) =>
     `重连恢复中（第 ${attempt} 次尝试）— 非真失败，流恢复后自动继续`,
   liveStalledNotice: (sec) => `已 ${sec}s 没有新事件，任务可能停滞。`,
+  liveStuckNotice: (tool, n) => `疑似陷入重复循环（${tool} 连续 ${n} 次相同结果），建议查看或停止`,
   liveStalledViewLog: '查看原始日志',
   liveStalledCancelRetry: '取消并重试',
   liveStalledHandoff: '换模型接力',
@@ -71,6 +72,7 @@ Object.assign(I18N.en, {
   liveReconnectingNotice: (attempt) =>
     `Reconnecting (attempt ${attempt}) — not a real failure; the stream resumes on its own.`,
   liveStalledNotice: (sec) => `No new events for ${sec}s — the task may be stalled.`,
+  liveStuckNotice: (tool, n) => `Possible loop (${tool} repeated ${n}×) — inspect or cancel`,
   liveStalledViewLog: 'View raw log',
   liveStalledCancelRetry: 'Cancel & retry',
   liveStalledHandoff: 'Hand off to another model',

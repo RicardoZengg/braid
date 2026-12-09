@@ -142,8 +142,8 @@ function renderContextWatermarkBar(ctxWin, tr, opts) {
   if (!ctxWin || !Number(ctxWin.limit_tokens)) return null;
   const o = opts || {};
   const raw = Number(ctxWin.percent);
-  const percent = Number.isFinite(raw) ? Math.max(0, raw) : 0;
-  const high = Boolean(ctxWin.suggest_handoff) || percent >= 80;
+  const pct = Number.isFinite(raw) ? Math.max(0, raw) : 0;
+  const high = Boolean(ctxWin.suggest_handoff) || pct >= 80;
   const box = el(
     'div',
     `braid-ctx-meter${high ? ' is-high' : ''}${o.compact ? ' is-compact' : ''}`
@@ -155,13 +155,13 @@ function renderContextWatermarkBar(ctxWin, tr, opts) {
     el(
       'span',
       'braid-ctx-meter-label braid-mono',
-      `${Math.round(percent)}% · ${formatNumberCompact(ctxWin.used_tokens)}/${formatNumberCompact(ctxWin.limit_tokens)}`
+      `${Math.round(pct)}% · ${formatNumberCompact(ctxWin.used_tokens)}/${formatNumberCompact(ctxWin.limit_tokens)}`
     )
   );
   box.appendChild(head);
   const track = el('div', 'braid-ctx-meter-track');
   const fill = el('div', 'braid-ctx-meter-fill');
-  fill.style.width = `${Math.min(100, percent)}%`;
+  fill.style.width = `${Math.min(100, pct)}%`;
   track.appendChild(fill);
   box.appendChild(track);
   if (ctxWin.suggest_handoff) {
@@ -196,17 +196,25 @@ function isStalledJob(job, detail) {
   return liveStateSource(job, detail) === 'stalled' || job.stale_busy === true;
 }
 
-/** Silence + three direct interventions: raw log, cancel & retry, hand off to another model. */
+/** Silence or a detected loop + three direct interventions: raw log, cancel & retry, hand off. */
 function renderStalledStrip(job, detail, tr, handlers) {
-  if (!isStalledJob(job, detail)) return null;
+  const stalled = isStalledJob(job, detail);
+  const stuck = stalled ? null : job?.stuck_notice || detail?.progress?.stuck_notice;
+  if (!stalled && !stuck) return null;
   const h = handlers || {};
-  const view = liveClockState(job, detail, tr, Date.now());
+  const view = liveClockState(job, detail, tr);
   const box = el('div', 'braid-live-notice is-stalled');
-  box.setAttribute('data-live-notice', 'stalled');
+  box.setAttribute('data-live-notice', stalled ? 'stalled' : 'stuck');
   const copy = el('div', 'braid-live-notice-copy');
   copy.appendChild(el('strong', 'braid-live-notice-title', tr.liveStateStalled));
   copy.appendChild(
-    el('span', 'braid-live-notice-text', tr.liveStalledNotice(view.heartbeatAgeSec || 0))
+    el(
+      'span',
+      'braid-live-notice-text',
+      stalled
+        ? tr.liveStalledNotice(view.heartbeatAgeSec || 0)
+        : tr.liveStuckNotice(stuck.tool, stuck.count)
+    )
   );
   box.appendChild(copy);
   const actions = el('div', 'braid-live-notice-actions');
@@ -264,41 +272,41 @@ function isNeedsYouJob(job) {
  * One compact single-line strip above the list. Idle is silent: `hidden` and no children, so a
  * quiet workspace keeps zero visual clutter.
  */
-function syncTelemetryStrip(hostEl, jobs, tr, opts) {
-  if (!hostEl) return null;
-  hostEl.setAttribute('data-telemetry-strip', 'true');
+function syncTelemetryStrip(host, jobs, tr, opts) {
+  if (!host) return null;
+  host.setAttribute('data-telemetry-strip', 'true');
   const list = Array.isArray(jobs) ? jobs : [];
   const o = opts || {};
-  const runningJobs = list.filter((job) => !job.archived_at && isLiveRunning(job.status));
-  const needsYouCount = list.filter(isNeedsYouJob).length;
-  if (runningJobs.length === 0 && needsYouCount === 0) {
-    hostEl.hidden = true;
-    if (hostEl.children && hostEl.children.length > 0) hostEl.textContent = '';
+  const busy = list.filter((job) => !job.archived_at && isLiveRunning(job.status));
+  const need = list.filter(isNeedsYouJob).length;
+  if (busy.length === 0 && need === 0) {
+    host.hidden = true;
+    if (host.children && host.children.length > 0) host.textContent = '';
     return null;
   }
-  hostEl.hidden = false;
-  const perHarness = new Map();
-  for (const job of runningJobs) {
+  host.hidden = false;
+  const per = new Map();
+  for (const job of busy) {
     const target = job.target || 'agy';
-    perHarness.set(target, (perHarness.get(target) || 0) + 1);
+    per.set(target, (per.get(target) || 0) + 1);
   }
   const sig = [
-    tr.telemetryActive(runningJobs.length),
-    tr.telemetryNeedsYou(needsYouCount),
-    Array.from(perHarness, ([target, count]) => `${target}:${count}`).join(','),
+    tr.telemetryActive(busy.length),
+    tr.telemetryNeedsYou(need),
+    Array.from(per, ([target, count]) => `${target}:${count}`).join(','),
     typeof o.onClickNeedsYou === 'function' ? 1 : 0,
   ].join('|');
-  if (hostEl.dataset.telemetrySig === sig && hostEl.children.length > 0) return hostEl;
-  hostEl.dataset.telemetrySig = sig;
-  hostEl.textContent = '';
+  if (host.dataset.telemetrySig === sig && host.children.length > 0) return host;
+  host.dataset.telemetrySig = sig;
+  host.textContent = '';
 
   const row = el('div', 'braid-telemetry-row');
-  if (runningJobs.length > 0) {
+  if (busy.length > 0) {
     const live = el('span', 'braid-telemetry-live');
     live.appendChild(el('span', 'braid-telemetry-dot'));
-    live.appendChild(el('span', 'braid-telemetry-count', tr.telemetryActive(runningJobs.length)));
+    live.appendChild(el('span', 'braid-telemetry-count', tr.telemetryActive(busy.length)));
     row.appendChild(live);
-    for (const [target, count] of perHarness) {
+    for (const [target, count] of per) {
       const pill = el('span', 'braid-telemetry-harness braid-mono');
       pill.setAttribute('data-telemetry-harness', target);
       pill.appendChild(brandIcon(target, 12));
@@ -306,12 +314,12 @@ function syncTelemetryStrip(hostEl, jobs, tr, opts) {
       row.appendChild(pill);
     }
   }
-  if (needsYouCount > 0) {
+  if (need > 0) {
     const clickable = typeof o.onClickNeedsYou === 'function';
     const attention = el(
       clickable ? 'button' : 'span',
       'braid-telemetry-attention',
-      tr.telemetryNeedsYou(needsYouCount)
+      tr.telemetryNeedsYou(need)
     );
     attention.setAttribute('data-telemetry-needs-you', 'true');
     if (clickable) {
@@ -320,6 +328,6 @@ function syncTelemetryStrip(hostEl, jobs, tr, opts) {
     }
     row.appendChild(attention);
   }
-  hostEl.appendChild(row);
-  return hostEl;
+  host.appendChild(row);
+  return host;
 }

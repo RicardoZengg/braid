@@ -122,6 +122,8 @@ export function pickLiveStateFields(source) {
     usage: source?.usage ?? null,
     context_window: source?.context_window ?? null,
     failure_certainty: source?.failure_certainty ?? null,
+    // Advisory loop notice: board rows, the incremental detail and the UI all read the same shape.
+    stuck_notice: source?.stuck_notice ?? null,
     heartbeat_age_seconds:
       source?.heartbeat_age_seconds ?? heartbeatAgeSeconds(source?.last_event_at),
   };
@@ -210,6 +212,8 @@ const ETAG_JOB_KEYS = [
   'turn_seq',
   'failure_certainty',
   'last_event_at',
+  // An advisory loop notice appearing or clearing is board-visible, so it must move the etag.
+  'stuck_notice',
   'thread_size',
   'flow_child_count',
   'archived_at',

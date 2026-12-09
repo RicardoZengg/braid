@@ -82,6 +82,7 @@ function createInspectorStage(ctx) {
       st.job.status,
       liveStateSource(st.job, d),
       st.job.stale_busy ? 1 : 0,
+      st.job.stuck_notice?.count || '',
       ctxWin ? ctxWin.percent : '',
       d.verification ? JSON.stringify(d.verification) : '',
       d.workflow ? JSON.stringify(d.workflow) : '',
