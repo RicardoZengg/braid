@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import {
   liveJobStatus,
   loadState,
@@ -82,10 +83,12 @@ export function ensureWorkflowCheckpoint(flowId, def, specFile, root) {
   }, root);
 }
 
-export function saveWorkflowCheckpoint(flowId, workflow, root) {
+// `expectedSeq` is the generation this writer owns; a newer resume bumps it, so writes are stale.
+export function saveWorkflowCheckpoint(flowId, workflow, root, { expectedSeq = null } = {}) {
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
     if (!job) return null;
+    if (expectedSeq !== null && job.workflow?.execution_seq !== expectedSeq) return { stale: true };
     job.workflow = workflow;
     return job.workflow;
   }, root);
@@ -226,6 +229,137 @@ export function approveStagedWorkflow(flowId, stageKey, { approvedVia = 'cli', r
       root: targetRoot,
     };
   }, targetRoot);
+}
+
+const RESUME_CLAIM_TTL_MS = 15_000;
+
+function resumeClaimFresh(wf, nowMs, ttlMs) {
+  if (!wf?.resume_claim_token) return false;
+  const claimedAt = Date.parse(wf.resume_claimed_at || '');
+  return Number.isFinite(claimedAt) && nowMs - claimedAt < ttlMs;
+}
+
+// Same validation and wording as approveStagedWorkflow, but run inside the caller's state lock.
+function advanceStageApproval(wf, stageKey, approvedVia) {
+  const key = stageKey || wf.waiting_stage;
+  const stage = (wf.stages || []).find((s) => s.key === key);
+  if (!stage) return { ok: false, error: `Stage "${key || ''}" not found in workflow.` };
+  if (stage.approved_at) return { ok: true, stage_key: stage.key, already_approved: true };
+  if (wf.phase !== 'waiting_approval' || wf.waiting_stage !== stage.key) {
+    return {
+      ok: false,
+      error: `Stage "${stage.key}" is not waiting for approval (workflow phase: ${wf.phase}).`,
+    };
+  }
+  stage.approved_at = new Date().toISOString();
+  stage.approved_via = approvedVia;
+  stage.phase = 'pending';
+  wf.phase = 'running';
+  wf.waiting_stage = null;
+  return { ok: true, stage_key: stage.key, already_approved: false };
+}
+
+/**
+ * Claim the single right to spawn the flow's parent worker, under one state lock.
+ * Approval, the running re-check and the generation bump all happen atomically, so duplicate
+ * approval clicks or two concurrent resumes can never spawn two parent workers.
+ */
+export function claimStagedFlowResume(
+  flowId,
+  root,
+  { approveStageKey = null, approvedVia = 'ui', claimTtlMs = RESUME_CLAIM_TTL_MS } = {}
+) {
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    if (!job) return { ok: false, error: `Flow job "${flowId}" not found.` };
+    const wf = job.workflow;
+    if (!wf) return { ok: false, error: `Job "${flowId}" is not a resumable staged workflow.` };
+    if (wf.phase === 'done') return { ok: false, error: `Flow job "${flowId}" already finished.` };
+    let approvedStage = null;
+    let alreadyApproved = false;
+    if (approveStageKey !== null || wf.phase === 'waiting_approval') {
+      const approval = advanceStageApproval(wf, approveStageKey, approvedVia);
+      if (!approval.ok) return approval;
+      approvedStage = approval.stage_key;
+      alreadyApproved = approval.already_approved;
+    }
+    const busy =
+      liveJobStatus(job) === 'running' ||
+      (job.status === 'running' && resumeClaimFresh(wf, Date.now(), claimTtlMs));
+    if (busy) {
+      return {
+        ok: true,
+        claimed: false,
+        already_running: true,
+        flow_id: flowId,
+        status: 'running',
+        approved_stage: approvedStage,
+        ...(alreadyApproved ? { already_approved: true } : {}),
+      };
+    }
+    const claimToken = randomUUID();
+    wf.execution_seq = (Number(wf.execution_seq) || 1) + 1;
+    wf.phase = 'running';
+    wf.resume_claim_token = claimToken;
+    wf.resume_claimed_at = new Date().toISOString();
+    job.status = 'running';
+    job.pid = null;
+    job.finished_at = null;
+    job.reason = null;
+    // Drop the previous run's cancel request and identity so a quick cancel-after-resume
+    // passes the new worker's PID/identity check.
+    job.cancel_requested_at = null;
+    job.worker_identity = null;
+    job.worker_started_at = null;
+    return {
+      ok: true,
+      claimed: true,
+      claim_token: claimToken,
+      execution_seq: wf.execution_seq,
+      job,
+      approved_stage: approvedStage,
+    };
+  }, root);
+}
+
+/** Record the spawned PID only while the claim is still the newest generation. */
+export function attachStagedFlowResumePid(flowId, root, { claimToken, executionSeq, pid }) {
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    const wf = job?.workflow;
+    if (!wf || wf.resume_claim_token !== claimToken || wf.execution_seq !== executionSeq) {
+      return { ok: false, stale: true };
+    }
+    job.pid = pid;
+    delete wf.resume_claim_token;
+    delete wf.resume_claimed_at;
+    return { ok: true, pid };
+  }, root);
+}
+
+/** Roll a claim back after a failed spawn so a retry can claim again; stale claims untouched. */
+export function releaseStagedFlowResumeClaim(
+  flowId,
+  root,
+  { claimToken, executionSeq, error = null }
+) {
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    const wf = job?.workflow;
+    if (!wf || wf.resume_claim_token !== claimToken || wf.execution_seq !== executionSeq) {
+      return { ok: false, stale: true };
+    }
+    const reason = String(error || 'resume failed');
+    delete wf.resume_claim_token;
+    delete wf.resume_claimed_at;
+    wf.phase = 'failed';
+    wf.error = reason;
+    job.status = 'error';
+    job.pid = null;
+    job.finished_at = new Date().toISOString();
+    job.reason = reason;
+    return { ok: true, released: true };
+  }, root);
 }
 
 export function collectChildObservations(flowId, root) {

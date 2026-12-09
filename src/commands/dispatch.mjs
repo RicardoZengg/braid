@@ -29,6 +29,7 @@ import { createManagedWorktree, cleanupManagedWorktree } from '../worktree.mjs';
 import { processTable, stopExecution } from '../process-tree.mjs';
 import { consumeCachedUpdateNotice, triggerBackgroundUpdateCheck } from '../update-check.mjs';
 import { waitForSingleJob } from './lifecycle.mjs';
+import { buildDelegationShellEnv } from '../win-shell.mjs';
 
 const WAIT_TEARDOWN_GRACE_MS = 30_000;
 const ASK_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
@@ -186,7 +187,10 @@ async function stopForegroundTree(child, killSignal, initialRows = null) {
   }
 }
 
-function runForegroundChild(spawnCmd, { cwd, stdinText, driverId, timeout, timeoutMs }) {
+function runForegroundChild(
+  spawnCmd,
+  { cwd, stdinText, driverId, timeout, timeoutMs, env = null }
+) {
   return new Promise((resolve) => {
     const hasStdin = stdinText !== null && stdinText !== undefined;
     let child;
@@ -196,6 +200,7 @@ function runForegroundChild(spawnCmd, { cwd, stdinText, driverId, timeout, timeo
         stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         windowsHide: true,
         windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
+        ...(env ? { env } : {}),
       });
     } catch (err) {
       resolve({ failure: { message: `failed to launch ${driverId}: ${err.message}`, code: 1 } });
@@ -305,6 +310,7 @@ async function executeForegroundAsk(driver, binary, inv, workspace, timeout, tim
     driverId: driver.id,
     timeout,
     timeoutMs,
+    env: buildDelegationShellEnv(process.env),
   });
   if (res.failure) die(res.failure.message, res.failure.code);
   let parsed;

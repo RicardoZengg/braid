@@ -4,26 +4,24 @@ import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
 import { loadEffectiveConfig } from '../config.mjs';
 import { stripDeliverableFooter } from '../envelope.mjs';
 import { redactSensitiveText } from '../guardrails.mjs';
-import {
-  extractWorkspaceDeltaPaths,
-  liveJobStatus,
-  lookupJob,
-  updateState,
-} from '../job-store.mjs';
+import { extractWorkspaceDeltaPaths, lookupJob } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
+import { signalGroup } from '../process-tree.mjs';
 import { cleanupManagedWorktree, createManagedWorktree } from '../worktree.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import { formatVerificationFooter } from '../verify-runner.mjs';
 import { jobWatchPaths, watchWait } from '../watch-wait.mjs';
 import { spawnDetachedWorkerProcess } from '../worker-shared.mjs';
 import {
-  approveStagedWorkflow,
+  attachStagedFlowResumePid,
+  claimStagedFlowResume,
   claimStagedTaskIntent,
   collectChildObservations,
   ensureWorkflowCheckpoint,
   markStagedTaskRunning,
   readVerifiedStageResult,
   reconcileStagedWorkflow,
+  releaseStagedFlowResumeClaim,
   saveWorkflowCheckpoint,
   writeVerifiedStageResult,
 } from './checkpoint.mjs';
@@ -318,6 +316,8 @@ export async function runStagedWorkflow({
   const def = validateStagedWorkflowDefinition(spec.workflow_definition || rawWorkflow);
   let wf = ensureWorkflowCheckpoint(flowJobId, def, job.spec_file, root);
   wf = reconcileStagedWorkflow(flowJobId, root) || wf;
+  // The generation this worker owns; a resume that bumps it means this run is superseded.
+  const expectedSeq = Number(wf.execution_seq) || 1;
   let savedWf = JSON.stringify(wf);
 
   while (true) {
@@ -330,7 +330,10 @@ export async function runStagedWorkflow({
     wf = reduced.next;
     // 等待期间工作流不变时不要再整文件写 state.json。
     if (JSON.stringify(wf) !== savedWf) {
-      saveWorkflowCheckpoint(flowJobId, wf, root);
+      if (saveWorkflowCheckpoint(flowJobId, wf, root, { expectedSeq })?.stale) {
+        // A newer generation owns the record now: leave it untouched and exit without a trace.
+        return { kind: 'staged_superseded' };
+      }
       savedWf = JSON.stringify(wf);
     }
 
@@ -364,68 +367,65 @@ function collectCurrentWorkflow(flowId, root) {
 export function resumeStagedFlowWorker(
   flowId,
   workspaceRoot,
-  { approveStageKey = null, approvedVia = 'ui' } = {}
+  { approveStageKey = null, approvedVia = 'ui', spawnWorker = spawnDetachedWorkerProcess } = {}
 ) {
   const found = lookupJob(flowId, workspaceRoot);
   if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };
   const targetRoot = found.root;
-  if (!found.job.workflow) {
-    return { ok: false, error: `Job "${flowId}" is not a resumable staged workflow.` };
+  // Claim before spawning: a second resume sees the claim and never starts a parent worker.
+  const claim = claimStagedFlowResume(flowId, targetRoot, { approveStageKey, approvedVia });
+  if (!claim.ok) return claim;
+  if (claim.claimed !== true) {
+    return {
+      ok: true,
+      flow_id: flowId,
+      status: 'running',
+      already_running: true,
+      approved_stage: claim.approved_stage,
+      ...(claim.already_approved ? { already_approved: true } : {}),
+    };
   }
-  if (found.job.workflow.phase === 'done') {
-    return { ok: false, error: `Flow job "${flowId}" already finished.` };
-  }
-  let approvedStage = null;
-  if (approveStageKey !== null || found.job.workflow.phase === 'waiting_approval') {
-    const app = approveStagedWorkflow(flowId, approveStageKey, { approvedVia, root: targetRoot });
-    if (!app.ok) return app;
-    approvedStage = app.stage_key;
-    if (app.already_approved && liveJobStatus(found.job) === 'running') {
-      return { ok: true, flow_id: flowId, status: 'running', already_approved: true };
-    }
-  }
-  if (liveJobStatus(found.job) === 'running') {
-    return { ok: true, flow_id: flowId, status: 'running', approved_stage: approvedStage };
-  }
-  if (found.job.result_file) {
+  const job = claim.job;
+  if (job.result_file) {
     try {
-      fs.unlinkSync(`${found.job.result_file}.status.json`);
+      fs.unlinkSync(`${job.result_file}.status.json`);
     } catch {}
   }
   // A stale cancel marker would make the new worker abort on its first poll.
-  if (found.job.spec_file) {
+  if (job.spec_file) {
     try {
-      fs.unlinkSync(`${found.job.spec_file}.cancel`);
+      fs.unlinkSync(`${job.spec_file}.cancel`);
     } catch {}
   }
-  const child = spawnDetachedWorkerProcess(
-    flowId,
-    found.job.cwd || targetRoot,
-    found.job.log_file,
-    '_flow_worker'
-  );
-  updateState((state) => {
-    const j = (state.jobs || []).find((x) => x.id === flowId);
-    if (!j) return;
-    j.status = 'running';
-    j.pid = child.pid;
-    j.finished_at = null;
-    j.reason = null;
-    // Drop the previous run's cancel request and identity so a quick cancel-after-resume
-    // passes the new worker's PID/identity check.
-    j.cancel_requested_at = null;
-    j.worker_identity = null;
-    j.worker_started_at = null;
-    if (j.workflow && j.workflow.phase !== 'done') {
-      j.workflow.phase = 'running';
-      j.workflow.execution_seq = (Number(j.workflow.execution_seq) || 1) + 1;
-    }
-  }, targetRoot);
-  return {
-    ok: true,
-    flow_id: flowId,
-    status: 'running',
+  let child;
+  try {
+    child = spawnWorker(flowId, job.cwd || targetRoot, job.log_file, '_flow_worker');
+  } catch (err) {
+    const error = err?.message || 'failed to spawn flow worker';
+    releaseStagedFlowResumeClaim(flowId, targetRoot, {
+      claimToken: claim.claim_token,
+      executionSeq: claim.execution_seq,
+      error,
+    });
+    return { ok: false, error };
+  }
+  const attached = attachStagedFlowResumePid(flowId, targetRoot, {
+    claimToken: claim.claim_token,
+    executionSeq: claim.execution_seq,
     pid: child.pid,
-    approved_stage: approvedStage,
-  };
+  });
+  // A newer generation took over during the spawn: drop the extra child, never adopt its PID.
+  if (!attached.stale) {
+    return {
+      ok: true,
+      flow_id: flowId,
+      status: 'running',
+      pid: child.pid,
+      approved_stage: claim.approved_stage,
+    };
+  }
+  try {
+    signalGroup(child.pid, 'SIGTERM');
+  } catch {}
+  return { ok: true, flow_id: flowId, status: 'running', already_running: true };
 }

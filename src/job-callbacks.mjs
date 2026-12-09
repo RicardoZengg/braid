@@ -3,6 +3,11 @@ import { spawn } from 'node:child_process';
 import { isHttpUrl } from './config-patch.mjs';
 import { redactSensitiveText } from './guardrails.mjs';
 import { updateJob } from './job-store.mjs';
+import {
+  buildDelegationShellEnv,
+  resolveShellOption,
+  resolveWindowsGitBash,
+} from './win-shell.mjs';
 
 const DEFAULT_CALLBACK_EVENTS = ['done', 'error', 'attention', 'waiting_approval'];
 const DEFAULT_TIMEOUT_MS = 5000;
@@ -135,17 +140,21 @@ function deliverCommand({ command, payload, job, event, timeoutMs, spawnImpl }) 
     let child;
     try {
       child = spawnImpl(command, {
-        shell: true,
+        shell: resolveShellOption(),
         cwd: os.tmpdir(),
         windowsHide: true,
         stdio: ['pipe', 'ignore', 'pipe'],
-        env: {
-          ...process.env,
-          BRAID_CALLBACK_EVENT: payload.event,
-          BRAID_JOB_ID: job.id,
-          BRAID_JOB_STATUS: job.status,
-          BRAID_JOB_TARGET: job.target,
-        },
+        // The callback env copies process.env, so reuse the cached probe instead of a re-scan.
+        env: buildDelegationShellEnv(
+          {
+            ...process.env,
+            BRAID_CALLBACK_EVENT: payload.event,
+            BRAID_JOB_ID: job.id,
+            BRAID_JOB_STATUS: job.status,
+            BRAID_JOB_TARGET: job.target,
+          },
+          { bashPath: resolveWindowsGitBash() }
+        ),
       });
     } catch (err) {
       resolve(commandFailure({ at, event, error: err?.message || 'spawn_failed' }));

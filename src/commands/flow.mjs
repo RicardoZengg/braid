@@ -260,6 +260,12 @@ export async function cmdFlowWorker(flowJobId) {
         trace,
         rosterFiles,
       });
+      // A superseded parent must not settle descendants, write a trace or finish the job:
+      // the newest generation owns the record now, so this run exits without any side effect.
+      if (output?.kind === 'staged_superseded') {
+        cleanupFlowRosterFiles(rosterFiles, jobsDir, flowJobId);
+        return;
+      }
       cleanupFlowRosterFiles(rosterFiles, jobsDir, flowJobId);
       const settled = await settleFlowDescendants(flowJobId, root, DEFAULT_CANCEL_GRACE_MS);
       if (!settled.ok) {

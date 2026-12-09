@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { captureGitBaseline } from './flow/git-delta.mjs';
 import { excerpt } from './observation.mjs';
+import { buildDelegationShellEnv, resolveShellOption } from './win-shell.mjs';
 
 const DEFAULT_VERIFY_TIMEOUT_MS = 120_000;
 const MAX_VERIFY_OUTPUT_BYTES = 4096;
@@ -42,7 +43,8 @@ export function runWorkspaceVerification({
   try {
     res = spawnSync(cmd, {
       cwd,
-      shell: true,
+      shell: resolveShellOption(),
+      env: buildDelegationShellEnv(process.env),
       encoding: 'utf8',
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,

@@ -22,6 +22,7 @@ import {
   resolveTargetBinary,
 } from './targets.mjs';
 import { die, durationToMs } from './cli-args.mjs';
+import { buildDelegationShellEnv, resolveWindowsGitBash } from './win-shell.mjs';
 import {
   finishJob,
   makeJobId,
@@ -309,11 +310,12 @@ function rememberWorkerSession(jobId, driverId, convId, root) {
 }
 
 function buildWorkerTargetEnv(spec) {
+  const baseEnv = buildDelegationShellEnv(process.env);
   const flowEnv = spec.flow_id
     ? { BRAID_FLOW_ID: spec.flow_id, BRAID_PARENT_JOB_ID: spec.id }
     : null;
-  if (!flowEnv && !spec.env) return process.env;
-  return { ...process.env, ...flowEnv, ...spec.env };
+  if (!flowEnv && !spec.env) return baseEnv;
+  return { ...baseEnv, ...flowEnv, ...spec.env };
 }
 
 export async function cmdWorker(jobId) {
@@ -339,6 +341,7 @@ export async function cmdWorker(jobId) {
         isContinuation: Boolean(spec.conversation_id),
         raw: spec.raw,
         responseLanguage: resolveEnvelopeResponseLanguage(effectiveConfig),
+        windowsGitBash: resolveWindowsGitBash(),
       });
       if (envelopeHeader && job.spec_file) {
         try {

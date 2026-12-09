@@ -1,4 +1,10 @@
-import { loadEffectiveConfig } from './config.mjs';
+import fs from 'node:fs';
+import {
+  globalConfigFilePath,
+  loadEffectiveConfig,
+  trajectoryConfigFilePath,
+  workspaceConfigCandidates,
+} from './config.mjs';
 import { isSafeSessionId, normalizeHostId } from './host-sessions.mjs';
 import { deleteWorkspaceJobs, listAllTrajectories } from './job-manage.mjs';
 import { liveJobStatus, loadTrajectoryJobs } from './job-store.mjs';
@@ -95,10 +101,37 @@ export function createDshDeletedProbe(connCtx) {
   };
 }
 
-function pruneDisabled(workspace) {
+// `loadEffectiveConfig` silently skips a corrupt layer, so a broken file has to be caught here:
+// an unreadable opt-out must never be read as "pruning is allowed".
+function configLayerIntact(file) {
+  if (!file || !fs.existsSync(file)) return true;
   try {
-    const { config } = loadEffectiveConfig({ workspaceRoot: workspace || undefined });
-    return config?.pruneDeletedHostSessions === false;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return Boolean(parsed) && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+// Every layer `loadEffectiveConfig` reads: global, trajectory and the first workspace file.
+function configLayersIntact(workspaceRoot) {
+  const workspaceLayer = workspaceConfigCandidates(workspaceRoot).find((file) =>
+    fs.existsSync(file)
+  );
+  return [globalConfigFilePath(), trajectoryConfigFilePath(workspaceRoot), workspaceLayer].every(
+    configLayerIntact
+  );
+}
+
+// A global sweep (`allWorkspaces`) must honour each target's own opt-out, and every uncertainty
+// (unknown origin, unreadable config) means "keep": the sweep only deletes where it is invited.
+function isPruneAllowedForTarget(target) {
+  const workspaceRoot = target?.workspace_root;
+  if (!workspaceRoot) return false;
+  if (!configLayersIntact(workspaceRoot)) return false;
+  try {
+    const { config } = loadEffectiveConfig({ workspaceRoot });
+    return config?.pruneDeletedHostSessions !== false;
   } catch {
     return false;
   }
@@ -206,8 +239,9 @@ async function deleteSessionJobs(groups, deletedSessions) {
 }
 
 async function runReconcile(host, options, nowMs) {
-  if (pruneDisabled(options.workspace)) return { ok: true, skipped: true, deleted: [] };
-  const groups = collectSessionGroups(listScanTargets(options), host);
+  const targets = listScanTargets(options).filter((target) => isPruneAllowedForTarget(target));
+  if (targets.length === 0) return { ok: true, skipped: true, deleted: [] };
+  const groups = collectSessionGroups(targets, host);
   if (groups.size === 0) return { ok: true, deleted: [], sessions: [] };
   const sessions = await resolveDeletedSessions(groups, host, options, nowMs);
   if (sessions.size === 0) return { ok: true, deleted: [], sessions: [] };

@@ -9,20 +9,15 @@ import {
 } from './config.mjs';
 import { detectDshConfigDrift } from './dsh-config-drift.mjs';
 import { checkAllInstalledContracts } from './contract-check.mjs';
-import { gitBranch, sh } from './envelope.mjs';
-import { gitHeadSha, readGitDiff } from './flow/git-delta.mjs';
+import { loadJobMap, readJobWorkspaceDiff, resolveTargetWorkspace } from './job-diff.mjs';
 import {
   liveJobStatus,
   loadTrajectoryJobs,
-  normalizeWorkspaceDeltaPath,
   repoRoot,
-  stripWorkspaceDeltaPrefix,
   unlinkJobArtifacts,
   updateState,
   updateTrajectoryState,
 } from './job-store.mjs';
-import { excerpt } from './observation.mjs';
-import { resolveFamilyTrajectories } from './repo-family.mjs';
 import { deriveProjectKey } from './session-tree.mjs';
 import {
   cancelBoardJob,
@@ -41,9 +36,7 @@ import {
 } from './trajectory-manage.mjs';
 
 export { deleteTrajectoryById, inspectTrajectoryDeletion };
-
-const MAX_DIFF_VIEW_BYTES = 64 * 1024;
-const MAX_UNTRACKED_PREVIEW_BYTES = 16 * 1024;
+export { readJobWorkspaceDiff };
 
 function normalizeIds(rawIds) {
   const list = Array.isArray(rawIds) ? rawIds : rawIds ? [rawIds] : [];
@@ -57,54 +50,6 @@ function normalizeIds(rawIds) {
     }
   }
   return out;
-}
-
-function loadFamilyJobMap(workspace) {
-  const byId = new Map();
-  const allJobs = [];
-  for (const entry of resolveFamilyTrajectories(workspace)) {
-    for (const job of loadTrajectoryJobs(entry.trajectory_dir)) {
-      if (!job?.id || byId.has(job.id)) continue;
-      byId.set(job.id, { job, entry });
-      allJobs.push(job);
-    }
-  }
-  return { byId, allJobs };
-}
-
-// Single-trajectory map for legacy dirs whose workspace hash no longer resolves.
-function loadTrajectoryJobMap(trajectoryDir, workspaceRoot) {
-  const byId = new Map();
-  const allJobs = [];
-  for (const job of loadTrajectoryJobs(trajectoryDir)) {
-    if (!job?.id || byId.has(job.id)) continue;
-    byId.set(job.id, {
-      job,
-      entry: {
-        workspace_root: workspaceRoot || job.cwd || trajectoryDir,
-        trajectory_dir: trajectoryDir,
-        is_primary: true,
-        worktree_name: null,
-      },
-    });
-    allJobs.push(job);
-  }
-  return { byId, allJobs };
-}
-
-function resolveTargetWorkspace(workspaceInput, trajectoryDir) {
-  if (!trajectoryDir) return resolveBoardWorkspace(workspaceInput);
-  const cwd =
-    workspaceInput ||
-    loadTrajectoryJobs(trajectoryDir).find((job) => job?.cwd)?.cwd ||
-    trajectoryDir;
-  return resolveBoardWorkspace(cwd);
-}
-
-function loadJobMap(workspace, trajectoryDir) {
-  return trajectoryDir
-    ? loadTrajectoryJobMap(trajectoryDir, workspace)
-    : loadFamilyJobMap(workspace);
 }
 
 function expandDeleteTargets(requestedIds, byId, allJobs, { includeThread, includeFlowChildren }) {
@@ -395,160 +340,6 @@ export function resolveTrajectoryWorkspaceById(trajectoryId, { includeJobCwd = f
   const root = readTrajectoryWorkspaceMeta(trajDir).workspace_root;
   if (root || !includeJobCwd) return root;
   return loadTrajectoryJobs(trajDir).find((job) => job?.cwd)?.cwd || null;
-}
-
-function readJsonQuiet(filePath) {
-  if (!filePath) return null;
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function normalizeJobFilePath(raw, root) {
-  let s = stripWorkspaceDeltaPrefix(raw);
-  if (!s) return '';
-  if (path.isAbsolute(s) && root) {
-    const rel = path.relative(root, s);
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) s = rel;
-    else return '';
-  }
-  return normalizeWorkspaceDeltaPath(s);
-}
-
-function collectJobCandidateFiles(job, root) {
-  const finalMeta = job.result_file ? readJsonQuiet(`${job.result_file}.status.json`) : null;
-  const progress = readJsonQuiet(job.progress_file);
-  const rawList = [
-    ...(Array.isArray(job.workspace_delta) ? job.workspace_delta : []),
-    ...(Array.isArray(finalMeta?.workspace_delta) ? finalMeta.workspace_delta : []),
-    ...(Array.isArray(progress?.touched_files) ? progress.touched_files : []),
-  ];
-  const seen = new Set();
-  const files = [];
-  for (const item of rawList) {
-    const clean = normalizeJobFilePath(item, root);
-    if (!clean || seen.has(clean)) continue;
-    seen.add(clean);
-    files.push(clean);
-    if (files.length >= 50) break;
-  }
-  return files;
-}
-
-function buildUntrackedDiffChunk(root, relFile, budget) {
-  if (budget < 128) return '';
-  const abs = path.resolve(root, relFile);
-  const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
-  if (!abs.startsWith(rootPrefix)) return '';
-  try {
-    const st = fs.lstatSync(abs);
-    if (!st.isFile() || st.size > MAX_UNTRACKED_PREVIEW_BYTES) return '';
-    const buf = fs.readFileSync(abs);
-    if (buf.includes(0)) return '';
-    const lines = buf.toString('utf8').split(/\r?\n/u);
-    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-    const header =
-      `diff --git a/${relFile} b/${relFile}\n` +
-      `new file\n--- /dev/null\n+++ b/${relFile}\n@@ -0,0 +1,${lines.length} @@\n`;
-    const body = lines.map((l) => `+${l}`).join('\n');
-    return excerpt(`${header}${body}`, budget).text;
-  } catch {
-    return '';
-  }
-}
-
-function parseUnifiedDiffStats(diffText) {
-  const perFile = new Map();
-  let cur = null;
-  let totalAdded = 0;
-  let totalRemoved = 0;
-  for (const line of String(diffText || '').split(/\r?\n/u)) {
-    const hdr = /^diff --git a\/(.+?) b\/(.+)$/u.exec(line);
-    if (hdr) {
-      cur = hdr[2];
-      if (!perFile.has(cur)) perFile.set(cur, { path: cur, added: 0, removed: 0 });
-      continue;
-    }
-    if (!cur) continue;
-    if (line.startsWith('+') && !line.startsWith('+++')) {
-      perFile.get(cur).added += 1;
-      totalAdded += 1;
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
-      perFile.get(cur).removed += 1;
-      totalRemoved += 1;
-    }
-  }
-  return {
-    fileStats: [...perFile.values()],
-    totals: { files: perFile.size, added: totalAdded, removed: totalRemoved },
-  };
-}
-
-function appendUntrackedDiffChunks(diff, root, files, covered) {
-  let out = diff;
-  for (const f of files) {
-    if (covered.has(f)) continue;
-    const remain = MAX_DIFF_VIEW_BYTES - Buffer.byteLength(out, 'utf8');
-    if (remain < 256) return { diff: out, truncated: true };
-    const chunk = buildUntrackedDiffChunk(root, f, remain);
-    if (chunk) out = out ? `${out}\n${chunk}` : chunk;
-  }
-  return { diff: out, truncated: false };
-}
-
-export function readJobWorkspaceDiff(workspaceInput, jobId, { trajectoryDir = null } = {}) {
-  const workspace = resolveTargetWorkspace(workspaceInput, trajectoryDir);
-  const id = typeof jobId === 'string' ? jobId.trim() : '';
-  if (!id) return { ok: false, workspace, job_id: null, error: 'Job ID is required.' };
-  const { byId } = loadJobMap(workspace, trajectoryDir);
-  const found = byId.get(id);
-  if (!found) {
-    return {
-      ok: false,
-      workspace,
-      job_id: id,
-      error: `No job "${id}" recorded in this workspace.`,
-    };
-  }
-  const job = found.job;
-  const cwd = job.cwd || workspace;
-  const root = repoRoot(cwd);
-  const files = collectJobCandidateFiles(job, root);
-  const liveHead = gitHeadSha(root);
-  let baseHead = liveHead;
-  if (job.base_head && liveHead) {
-    const chk = sh('git', ['--no-optional-locks', 'cat-file', '-e', `${job.base_head}^{commit}`], {
-      cwd: root,
-    });
-    if (chk.code === 0) baseHead = job.base_head;
-  }
-  const branch = job.branch || gitBranch(cwd) || null;
-  let diff =
-    baseHead && files.length > 0 ? readGitDiff(root, baseHead, files, MAX_DIFF_VIEW_BYTES) : '';
-  const initialStats = parseUnifiedDiffStats(diff);
-  const covered = new Set(initialStats.fileStats.map((f) => f.path));
-  let truncated = diff.includes('... [diff truncated]');
-  if (baseHead && !truncated) {
-    const appended = appendUntrackedDiffChunks(diff, root, files, covered);
-    diff = appended.diff;
-    truncated = appended.truncated;
-  }
-  const parsed = parseUnifiedDiffStats(diff);
-  return {
-    ok: true,
-    workspace,
-    job_id: job.id,
-    is_git: Boolean(baseHead),
-    branch,
-    base_head: baseHead,
-    files,
-    file_stats: parsed.fileStats,
-    totals: parsed.totals,
-    diff,
-    truncated,
-  };
 }
 
 export function runEnvironmentDoctor() {

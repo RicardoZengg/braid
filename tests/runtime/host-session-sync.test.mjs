@@ -255,6 +255,95 @@ test('pruneDeletedHostSessions: false skips the sweep entirely', async () => {
   });
 });
 
+test('a corrupt global config is never read as "pruning is allowed"', async () => {
+  await withSyncEnv(async ({ parent, home }) => {
+    writeJobs(parent, [makeJob('agy-global-dead', 'conv-gone')]);
+    // `loadEffectiveConfig` skips an unparsable global layer and falls back to the default `true`.
+    fs.writeFileSync(path.join(home, 'config.json'), '{ "pruneDeletedHostSessions": ');
+    let probed = 0;
+    const res = await reconcileDeletedHostSessions({
+      host: 'agy',
+      workspace: parent,
+      probeDeleted: async () => {
+        probed += 1;
+        return true;
+      },
+    });
+    assert.equal(res.skipped, true);
+    assert.deepEqual(res.deleted, []);
+    assert.equal(probed, 0);
+    assert.deepEqual(jobIds(parent), ['agy-global-dead']);
+  });
+});
+
+test('allWorkspaces: a repo that opted out keeps its live and archived sessions', async () => {
+  await withSyncEnv(async ({ parent, child }) => {
+    // Two independent repos sharing one deleted conversation: only the opted-in one may be swept.
+    writeJobs(parent, [makeJob('agy-a-dead', 'conv-gone'), makeJob('agy-a-alive', 'conv-alive')]);
+    writeJobs(child, [
+      makeJob('agy-b-dead', 'conv-gone'),
+      makeJob('agy-b-arch', 'conv-gone', { archived_at: nowIso() }),
+      makeJob('agy-b-alive', 'conv-alive'),
+    ]);
+    fs.mkdirSync(path.join(child, '.braid'), { recursive: true });
+    fs.writeFileSync(
+      path.join(child, '.braid', 'config.json'),
+      `${JSON.stringify({ pruneDeletedHostSessions: false })}\n`
+    );
+
+    const res = await reconcileDeletedHostSessions({
+      host: 'agy',
+      workspace: parent,
+      allWorkspaces: true,
+      probeDeleted: async (id) => id === 'conv-gone',
+      minIntervalMs: 0,
+    });
+
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.deleted, ['agy-a-dead']);
+    assert.deepEqual(jobIds(parent), ['agy-a-alive']);
+    assert.deepEqual(jobIds(child), ['agy-b-dead', 'agy-b-arch', 'agy-b-alive']);
+  });
+});
+
+test('allWorkspaces: a corrupt config or an unknown workspace is never swept', async () => {
+  await withSyncEnv(async ({ parent, child, home }) => {
+    writeJobs(parent, [makeJob('agy-a-dead', 'conv-a-gone')]);
+    writeJobs(child, [
+      makeJob('agy-b-live', 'conv-b-gone'),
+      makeJob('agy-b-arch', 'conv-b-gone', { archived_at: nowIso() }),
+    ]);
+    fs.mkdirSync(path.join(child, '.braid'), { recursive: true });
+    fs.writeFileSync(path.join(child, '.braid', 'config.json'), '{ "pruneDeletedHostSessions": ');
+    // A trajectory whose workspace_root cannot be resolved: unknown origin means "keep".
+    const orphanDir = path.join(home, 'trajectories', 'legacy-orphan');
+    fs.mkdirSync(orphanDir, { recursive: true });
+    const orphanState = { jobs: [makeJob('agy-orphan', 'conv-orphan-gone')], sessions: {} };
+    fs.writeFileSync(path.join(orphanDir, 'state.json'), JSON.stringify(orphanState, null, 2));
+
+    const probed = [];
+    const res = await reconcileDeletedHostSessions({
+      host: 'agy',
+      workspace: parent,
+      allWorkspaces: true,
+      probeDeleted: async (id) => {
+        probed.push(id);
+        return true;
+      },
+      minIntervalMs: 0,
+    });
+
+    assert.deepEqual(probed, ['conv-a-gone'], 'only the opted-in workspace is probed');
+    assert.deepEqual(res.deleted, ['agy-a-dead']);
+    assert.deepEqual(jobIds(child), ['agy-b-live', 'agy-b-arch']);
+    const orphan = JSON.parse(fs.readFileSync(path.join(orphanDir, 'state.json'), 'utf8'));
+    assert.deepEqual(
+      orphan.jobs.map((job) => job.id),
+      ['agy-orphan']
+    );
+  });
+});
+
 test('dsh probe: empty stat or ENOENT on a trustworthy store counts as deleted', async () => {
   const ctxFor = (persistence, liveIds = ['other-session']) =>
     (() => {

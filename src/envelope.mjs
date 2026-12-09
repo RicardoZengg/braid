@@ -147,6 +147,7 @@ export function buildPromptEnvelope({
   isContinuation = false,
   raw = false,
   responseLanguage = null,
+  windowsGitBash = null,
 }) {
   if (raw) return { header: '', separator: '' };
   const language = responseLanguage === 'zh' || responseLanguage === 'en' ? responseLanguage : null;
@@ -178,6 +179,12 @@ export function buildPromptEnvelope({
       'or `Status: BLOCKED` followed by a concise, concrete report.',
   ];
   if (language) lines.push(RESPONSE_LANGUAGE_NOTES[language]);
+  if (windowsGitBash) {
+    lines.push(
+      `- Shell (Windows): Default to Git Bash (\`${windowsGitBash}\`, POSIX syntax) for shell ` +
+        'commands; do not use PowerShell unless Windows-only APIs are explicitly required.'
+    );
+  }
   const dirtyBlock = !readonly ? formatDirtyContext(preExistingPorcelain) : '';
   if (dirtyBlock) lines.push(`- ${dirtyBlock}`);
   return { header: lines.join('\n'), separator: '\n\n[Task]\n' };
