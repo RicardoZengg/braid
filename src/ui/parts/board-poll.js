@@ -87,7 +87,7 @@ function createBoardPoll(ctx) {
     }
     state.inFlight = true;
     try {
-      const board = await adapter.fetchBoard({ scope: state.scope });
+      const board = await adapter.fetchBoard({});
       if (state.destroyed) return;
       state.lastRefreshAt = Date.now();
       const prevStatuses = new Map(state.jobs.map((j) => [j.id, j.status]));

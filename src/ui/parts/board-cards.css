@@ -1,4 +1,4 @@
-/* Section Bar + Segmented Scope Control */
+/* Section Bar + Session Counter */
 .braid-section {
   flex: none;
   display: flex;
@@ -45,62 +45,27 @@
   flex: none;
 }
 
-.braid-segmented {
+/* Quiet badge: this sidebar only ever shows the current conversation's live delegations. */
+.braid-session-badge {
   height: 28px;
-  padding: 2px;
+  padding: 0 9px;
   border-radius: 8px;
   border: 1px solid var(--braid-border);
   background: var(--braid-surface-subtle);
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.braid-seg-btn {
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: none;
-  background: transparent;
   color: var(--braid-secondary);
   font-size: 11.5px;
   font-weight: 500;
-  line-height: 22px;
-  font-variant-numeric: tabular-nums;
+  line-height: 26px;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition:
-    background 0.16s cubic-bezier(0.22, 1, 0.36, 1),
-    color 0.14s ease,
-    box-shadow 0.16s ease,
-    transform 0.1s ease;
-}
-
-.braid-seg-btn:hover {
-  color: var(--braid-ink);
-}
-
-.braid-seg-btn:active {
-  transform: scale(0.97);
-}
-
-.braid-seg-btn[data-active='true'] {
-  background: var(--braid-surface-elevated);
-  color: var(--braid-ink);
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--braid-shadow-base) 12%, transparent);
+  gap: 5px;
 }
 
 .braid-seg-count {
   font-size: 10.5px;
   color: var(--braid-muted);
   font-variant-numeric: tabular-nums;
-}
-
-.braid-seg-btn[data-active='true'] .braid-seg-count {
-  color: var(--braid-secondary);
 }
 
 .braid-icon-btn {

@@ -12,8 +12,6 @@ function mount(container, adapter) {
     uiPrefs: { groupThreads: true, notifyOnFinish: false, soundOnFinish: 'off' },
     searchQuery: '',
     expandedThreadRoots: new Set(),
-    scope: 'workspace',
-    userPinnedScope: false,
     workspace: initial.workspaceLabel || '',
     callerSessionId: initial.sessionId || null,
     jobs: [],
@@ -187,21 +185,10 @@ function mount(container, adapter) {
   sectionTitle.append(sectionGlyph, sectionTitleText);
 
   const sectionControls = el('div', 'braid-section-controls');
-  const segmented = el('div', 'braid-segmented');
-  segmented.setAttribute('role', 'tablist');
-
-  const workspaceBtn = el('button', 'braid-seg-btn');
-  workspaceBtn.type = 'button';
-  const workspaceBtnText = el('span');
-  const workspaceCountEl = el('span', 'braid-seg-count braid-mono', '0');
-  workspaceBtn.append(workspaceBtnText, workspaceCountEl);
-
-  const archivedBtn = el('button', 'braid-seg-btn');
-  archivedBtn.type = 'button';
-  const archivedBtnText = el('span');
-  const archivedCountEl = el('span', 'braid-seg-count braid-mono', '0');
-  archivedBtn.append(archivedBtnText, archivedCountEl);
-  segmented.append(workspaceBtn, archivedBtn);
+  const sessionBadge = el('span', 'braid-session-badge');
+  const sessionBadgeText = el('span');
+  const sessionCountEl = el('span', 'braid-seg-count braid-mono', '0');
+  sessionBadge.append(sessionBadgeText, sessionCountEl);
 
   const refreshBtn = el('button', 'braid-icon-btn braid-mono');
   refreshBtn.type = 'button';
@@ -209,7 +196,7 @@ function mount(container, adapter) {
   refreshGlyph.appendChild(svgNode(REFRESH_GLYPH_SVG));
   refreshBtn.appendChild(refreshGlyph);
 
-  sectionControls.append(segmented, refreshBtn);
+  sectionControls.append(sessionBadge, refreshBtn);
   sectionBar.append(sectionTitle, sectionControls);
 
   const workspaceStrip = el('div', 'braid-workspace-strip braid-mono');
@@ -259,12 +246,8 @@ function mount(container, adapter) {
     agentsGrid,
     fullSettingsBtn,
     sectionTitleText,
-    workspaceBtn,
-    workspaceBtnText,
-    workspaceCountEl,
-    archivedBtn,
-    archivedBtnText,
-    archivedCountEl,
+    sessionBadgeText,
+    sessionCountEl,
     refreshBtn,
     workspaceStrip,
     filterRow,
@@ -317,8 +300,6 @@ function mount(container, adapter) {
     ctx.renderAll();
   });
 
-  workspaceBtn.addEventListener('click', () => ctx.applyScopeSelection('workspace', true));
-  archivedBtn.addEventListener('click', () => ctx.applyScopeSelection('archived', true));
   refreshBtn.addEventListener('click', () => {
     void ctx.handleManualRefresh();
   });
@@ -348,9 +329,8 @@ function mount(container, adapter) {
 
   return {
     refresh: ctx.refresh,
-    setScope(nextScope) {
-      ctx.applyScopeSelection(nextScope, true);
-    },
+    // The right sidebar is session-only now; the no-op keeps older host callers working.
+    setScope() {},
     destroy() {
       state.destroyed = true;
       ctx.clearInlineDeleteConfirm();

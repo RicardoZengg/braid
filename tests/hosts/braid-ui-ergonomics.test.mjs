@@ -510,6 +510,7 @@ test('braid-board.css defines .braid-mini-btn and short file pills work', async 
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const ws = 'D:\\CodeApp\\workSpace\\braid';
     const job = makeJob('dsh-files-1', {
+      caller_match: true,
       prompt_preview: 'Check files',
       touched_files: ['D:\\CodeApp\\workSpace\\braid\\src\\ui\\parts\\workbench.js'],
     });

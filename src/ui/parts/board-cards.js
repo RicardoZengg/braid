@@ -237,7 +237,6 @@ function createBoardCards(ctx) {
     }
 
     const nextPillsSig = JSON.stringify([
-      Boolean(job.caller_match),
       job.worktree_name || '',
       job.workspace_root || '',
       job.target || '',
@@ -252,9 +251,6 @@ function createBoardCards(ctx) {
     if (rec.pillsSig !== nextPillsSig) {
       rec.pillsSig = nextPillsSig;
       rec.pillsWrap.textContent = '';
-      if (job.caller_match) {
-        rec.pillsWrap.appendChild(el('span', 'braid-pill is-session', tr.thisSession));
-      }
       if ((job.thread_size || 1) > 1) {
         rec.pillsWrap.appendChild(
           el('span', 'braid-pill is-thread', tr.threadBadge(job.thread_size))

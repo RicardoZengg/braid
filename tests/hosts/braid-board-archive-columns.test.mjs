@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 
+// Every card in this sidebar belongs to the calling conversation, so `caller_match` is the flag
+// that decides placement; `false` stands for a job delegated by another conversation.
 const makeJob = (id, extra = {}) => ({
   id,
   target: 'dsh',
   status: 'done',
   started_at: '2026-12-06T01:00:00Z',
+  caller_match: true,
   ...extra,
 });
 
@@ -22,11 +25,11 @@ function createAdapter(jobs, calls) {
   };
 }
 
-const segButtons = (c) => c.querySelectorAll('.braid-seg-btn');
-const segCount = (c, index) => segButtons(c)[index].children[1].textContent;
 const countCards = (c) => c.querySelectorAll('.braid-task-card').length;
+const sessionBadge = (c) => c.querySelector('.braid-session-badge');
+const sessionCount = (c) => sessionBadge(c).children[1].textContent;
 
-test('board splits into workspace and archived columns with accurate counters', async () => {
+test('board shows a quiet session counter instead of the workspace/archived tabs', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const jobs = [
       makeJob('j-live-1', { prompt_preview: 'Live one' }),
@@ -36,29 +39,45 @@ test('board splits into workspace and archived columns with accurate counters', 
     const board = BraidBoard.mount(container, createAdapter(jobs, []));
     await flushMicrotasks();
 
-    assert.equal(segButtons(container).length, 2, 'only two scope tabs remain');
-    assert.match(collectText(segButtons(container)[0]), /工作区|Workspace/u);
-    assert.match(collectText(segButtons(container)[1]), /已归档|Archived/u);
-    assert.equal(segCount(container, 0), '2');
-    assert.equal(segCount(container, 1), '1');
+    assert.equal(container.querySelectorAll('.braid-segmented').length, 0, 'no scope switcher');
+    assert.equal(container.querySelectorAll('.braid-seg-btn').length, 0, 'no scope tabs');
+    assert.ok(sessionBadge(container), 'the current-session badge takes their place');
+    assert.match(collectText(sessionBadge(container).children[0]), /本会话|this session/u);
+    assert.equal(sessionCount(container), '2');
 
-    // The workspace column never lists archived jobs.
-    assert.equal(countCards(container), 2);
+    assert.equal(countCards(container), 2, 'archived jobs stay out of the session list');
     assert.doesNotMatch(collectText(container), /Archived one/u);
 
-    segButtons(container)[1].click();
-    await flushMicrotasks();
-    assert.equal(countCards(container), 1);
-    assert.match(collectText(container.querySelector('.braid-task-card')), /Archived one/u);
-
-    segButtons(container)[0].click();
+    // The handle keeps a no-op setScope so older host callers cannot crash.
+    board.setScope('archived');
     await flushMicrotasks();
     assert.equal(countCards(container), 2);
     board.destroy();
   });
 });
 
-test('card archive button moves a job between the two columns', async () => {
+test('jobs from other conversations never reach the right sidebar', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const jobs = [
+      makeJob('mine', { prompt_preview: 'My own task' }),
+      makeJob('theirs', { caller_match: false, prompt_preview: 'Someone else task' }),
+      makeJob('theirs-archived', {
+        caller_match: false,
+        archived_at: '2026-12-06T03:00:00Z',
+        prompt_preview: 'Other archived task',
+      }),
+    ];
+    const board = BraidBoard.mount(container, createAdapter(jobs, []));
+    await flushMicrotasks();
+
+    assert.equal(countCards(container), 1);
+    assert.match(collectText(container.querySelector('.braid-task-card')), /My own task/u);
+    assert.equal(sessionCount(container), '1');
+    board.destroy();
+  });
+});
+
+test('card archive button removes the job from this session list at once', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const calls = [];
     const jobs = [makeJob('j-a', { prompt_preview: 'Task A' })];
@@ -73,21 +92,28 @@ test('card archive button moves a job between the two columns', async () => {
     archiveBtn.click();
     await flushMicrotasks();
     assert.deepEqual(calls.at(-1), { ids: ['j-a'], includeThread: true, archived: true });
-    assert.equal(countCards(container), 0, 'card left the workspace column');
-    assert.equal(segCount(container, 0), '0');
-    assert.equal(segCount(container, 1), '1');
+    assert.equal(countCards(container), 0, 'the card leaves the session list');
+    assert.equal(sessionCount(container), '0');
+    assert.match(
+      collectText(container.querySelector('.braid-empty-state')),
+      /当前会话暂无委派任务|No delegated tasks in this session/u
+    );
+    board.destroy();
+  });
+});
 
-    segButtons(container)[1].click();
+test('the empty state points at the workbench for other workspaces and archives', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const board = BraidBoard.mount(container, createAdapter([], []));
     await flushMicrotasks();
-    assert.equal(countCards(container), 1);
-    const archivedBtn = container.querySelector('.braid-row-archive-btn');
-    assert.equal(archivedBtn.dataset.archived, 'true');
 
-    archivedBtn.click();
-    await flushMicrotasks();
-    assert.deepEqual(calls.at(-1), { ids: ['j-a'], includeThread: true, archived: false });
-    assert.equal(countCards(container), 0, 'card left the archived column');
-    assert.match(collectText(container.querySelector('.braid-empty-state')), /已归档|Archived/u);
+    const empty = container.querySelector('.braid-empty-state');
+    const text = collectText(empty);
+    assert.match(text, /当前会话暂无委派任务|No delegated tasks in this session/u);
+    assert.match(
+      text,
+      /其他工作区及已归档记录请在左侧 Braid 工作台查看|Other workspaces and archived records/u
+    );
     board.destroy();
   });
 });
@@ -104,7 +130,7 @@ test('running cards hide the archive shortcut', async () => {
   });
 });
 
-test('scope counters follow collapsed threads, so multi-turn jobs never inflate them', async () => {
+test('the badge counts collapsed threads, so it always equals the visible cards', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const jobs = [
       makeJob('t1-turn-1', { prompt_preview: 'Thread one' }),
@@ -114,19 +140,24 @@ test('scope counters follow collapsed threads, so multi-turn jobs never inflate 
       ...Array.from({ length: 9 }, (_, i) => makeJob(`single-${i}`, { prompt_preview: `S${i}` })),
       makeJob('a1-turn-1', { archived_at: '2026-12-06T03:00:00Z' }),
       makeJob('a1-turn-2', { continued_from: 'a1-turn-1', archived_at: '2026-12-06T03:00:00Z' }),
-      makeJob('a2-single', { archived_at: '2026-12-06T03:00:00Z' }),
     ];
     const board = BraidBoard.mount(container, createAdapter(jobs, []));
     await flushMicrotasks();
 
-    // 13 raw jobs collapse into 11 workspace threads (two of them are 2-turn conversations).
-    assert.equal(segCount(container, 0), '11');
+    // 13 raw jobs: 11 live threads (two 2-turn conversations) plus one archived pair.
+    assert.equal(sessionCount(container), '11');
     assert.equal(countCards(container), 11, 'badge count equals the visible card count');
-    assert.equal(segCount(container, 1), '2', 'the archived pair counts once');
+    assert.equal(container.querySelector('.braid-board-filter').hidden, false);
 
-    segButtons(container)[1].click();
+    board.destroy();
+  });
+});
+
+test('the filter row hides itself while the session has fewer than four jobs', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const board = BraidBoard.mount(container, createAdapter([makeJob('only')], []));
     await flushMicrotasks();
-    assert.equal(countCards(container), 2);
+    assert.equal(container.querySelector('.braid-board-filter').hidden, true);
     board.destroy();
   });
 });

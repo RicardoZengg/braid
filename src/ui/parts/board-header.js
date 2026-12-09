@@ -16,12 +16,8 @@ function createBoardHeader(ctx) {
     agentsGrid,
     fullSettingsBtn,
     sectionTitleText,
-    workspaceBtn,
-    workspaceBtnText,
-    workspaceCountEl,
-    archivedBtn,
-    archivedBtnText,
-    archivedCountEl,
+    sessionBadgeText,
+    sessionCountEl,
     refreshBtn,
     workspaceStrip,
     errorBanner,
@@ -124,21 +120,14 @@ function createBoardHeader(ctx) {
     }
 
     sectionTitleText.textContent = tr.tasksTitle;
-    // Count the collapsed thread roots, not raw jobs: the list, the workbench and these two
-    // counters must agree even when a conversation has several turns. An empty expansion set
-    // keeps a user-expanded thread from making the header jump.
+    // The count mirrors the visible cards: collapsed thread roots of this session's live jobs.
+    // An empty expansion set keeps a user-expanded thread from making the header jump.
     const groupThreads = state.uiPrefs.groupThreads !== false;
-    const countRows = (list) => collapseThreadedJobs(list, groupThreads, new Set()).length;
-    const activeCount = countRows(state.jobs.filter((j) => !j.archived_at));
-    const archivedCount = countRows(state.jobs.filter((j) => Boolean(j.archived_at)));
-    workspaceBtnText.textContent = tr.scopeWorkspace;
-    archivedBtnText.textContent = tr.scopeArchived;
-    workspaceCountEl.textContent = String(activeCount);
-    archivedCountEl.textContent = String(archivedCount);
-    workspaceBtn.dataset.active = String(state.scope === 'workspace');
-    archivedBtn.dataset.active = String(state.scope === 'archived');
-    workspaceBtn.setAttribute('aria-selected', String(state.scope === 'workspace'));
-    archivedBtn.setAttribute('aria-selected', String(state.scope === 'archived'));
+    const sessionJobs = state.jobs.filter((j) => Boolean(j.caller_match) && !j.archived_at);
+    sessionBadgeText.textContent = tr.thisSession;
+    sessionCountEl.textContent = String(
+      collapseThreadedJobs(sessionJobs, groupThreads, new Set()).length
+    );
 
     refreshBtn.dataset.refreshing = String(state.manualRefreshing);
     refreshBtn.title = tr.refreshTip;

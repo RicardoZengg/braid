@@ -1,6 +1,6 @@
 # Braid 后续演进路线图（Roadmap）
 
-> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-08，当前最新正式发布 **`v1.2.0`**，tag 指向最终收口提交 `90b22bd`；`main` 另有已验收、尚未发版的增量：`35a3561` + 当前工作区改动）。
+> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-09，当前最新正式发布 **`v1.2.0`**，tag 指向最终收口提交 `90b22bd`；`main` 另有已验收、尚未发版的增量：`35a3561` + `7febe22` + `07f972c` + 当前工作区改动）。
 >
 > 本版路线图已**移除旧规划中边际收益偏低的外围项**（独立美元预算账本、跨项目全局收件箱、自定义脱敏规则、批量接入新 CLI 等统一降级至 Backlog），按依赖顺序拆分为 **4 个可独立发版、可量化验收的主线小版本（`v1.2 → v1.5`）**，由底向上稳步演进：
 
@@ -54,14 +54,16 @@
 
 ### `main` 主干已落地增量（未发版 · 待随 `v1.2.1` / `v1.3` 收口）
 
-> 发版后两批提交（`35a3561` + 当前工作区未提交改动）已由协调方全量验收通过：**403 项离线测试 / 400 通过 / 0 失败 / 3 项 POSIX-only 跳过**。
+> 发版后主干增量（`35a3561` / `7febe22` / `07f972c` + 当前工作区未提交改动）已由协调方全量验收通过：**421 项离线测试 / 418 通过 / 0 失败 / 3 项 POSIX-only 跳过**。
 
 - **未归档任务 5 天自动清理（`35a3561`）**：新增 `maxRetainedDays`（默认 `5`，合法 `0..365`，`0` 为关闭；设置页「超时与历史保留」新增输入项）。写入路径（`job-store.updateState` 的 `pruneOldJobs`）与看板加载路径（`maybePruneExpiredJobs`，5 分钟节流 + 命中前零写盘快检）双触发；按线程根聚合判定，保护运行中 / 已归档 / 未结束 flow 子任务 / 活跃多轮线程，绝不让 5 天淘汰把一段对话拆散。
-- **右侧侧边栏「工作区 / 已归档」两栏（`35a3561`）**：归档任务不再混入常规任务列表（`state.scope` 分流，空态文案明示「归档任务不参与 5 天自动清理」）；卡片保留「本会话」小徽章，并新增一键归档 / 移回工作区图标按钮（运行中不可归档）。
-- **计数口径统一**：`board-header.js` 两栏计数改用 `collapseThreadedJobs(..., new Set())` 按折叠后的线程计行，修复右侧 `13` vs 左侧 `11` 的错位——差值正是 2 条 `2 轮` 多轮线程。
+- **正版官方 Claude 暖羊皮纸色板与书刊排版（`07f972c`）**：`src/ui/parts/tokens.css`（807 行）把默认 `claude` 浅色切为正版暖米白羊皮纸——`#FAF9F5` 画布、`#F5F4EE` 侧栏、`#F0EEE6` 暖石气泡、`#141413` 暖碳墨色、`#D97757` 陶土橙，暗色对齐正版暖碳黑 `#262624`；`--braid-font-prose` 书刊衬线栈补入 `Georgia` 与 `Noto Serif SC`（UI 用 `Segoe UI Variable Text` / `Noto Sans SC`，代码用 `Cascadia Code`），新增 `--braid-code-inline-bg` / `--braid-code-inline-ink` 语义令牌。`markdown.css` 加抗锯齿 + `optimizeLegibility` + kerning/ligatures，正文 `15px/1.78`、标题 `600` 字重；行内代码彻底去边框改为浅暖微胶囊，列表弱灰 `::marker`、`12.5px` 暖纸代码块与圆角暖表头表格。
+- **过程流收敛为单一竖轨折叠块（`07f972c`）**：存在时间线时隐藏上方 `braid-exec-summary`，改动文件数并入唯一单行折叠头 + 单个旋转 `›`；展开后呈现正版 Claude 标志性的左侧 `1.5px` 暖灰竖向引导轨（`inspector-conversation.js` / `inspector-stage.js` / `inspector-timeline.js` / `workbench-live.css`）。`workbench-canvas.css` / `workbench-chrome.css` 同步：用户气泡去硬框无阴影 `18px` 圆角（默认收起 `144px` + 无框展开胶囊，元信息默认 `opacity: 0.62` 悬停亮起）、阅读列居中 `720px`、顶栏页签柔和药丸选中态、回复底栏去框轻量化；`src/ui/sync-dsh-client.mjs` 新增安全的 CSS 数字前导零压缩（`0.14s → .14s`，跳过字符串与 `url()`），`dsh/client.js` 仍保持在体积棘轮（`536,576 B`）内。
+- **右侧侧边栏收敛为「仅本会话未归档任务」**：移除「工作区 / 已归档」切换器，改为刷新按钮左侧的安静计数徽标（`collapseThreadedJobs` 按线程计数，恒等于可见卡片数）；右侧固定过滤 `caller_match && !archived_at`，其他会话与已归档记录统一在左侧 Workbench 查看（空态文案明示去处），卡片不再渲染多余的「本会话」小标签，仅保留一键归档 / 展开详情 / 删除与轮次 / `flow` / 只读 / `wt:` 徽章。
+- **主会话删除联动清理（`pruneDeletedHostSessions`，默认开启）**：新增 `src/host-session-sync.mjs`。Antigravity 侧经 `ListConversations({ includeArchived: true })` 缓存 `liveIds`，仅当 `GetConversation` 返回 `404 + not_found` 才判定会话已删除（归档会话仍为 `200`，5xx / 401 / 超时 / 未配置 env 一律视为未知）；DSH 侧经 `sessionPersistence.stat` 的 `null` / `ENOENT`（且 `persistence` 可信）判定。确认删除后按轨迹收集该会话下**全部非运行中任务（含已归档）** 调 `deleteWorkspaceJobs(..., { includeThread: true, cancelRunning: false })`，单次扫盘最多探测 8 个未知会话（30s 存活缓存轮转窗口）、同作用域 15s 节流 + in-flight 去重；宿主严格隔离（`agy` 清扫绝不触碰 `dsh` / `__cli__` 任务）。设置页「超时与历史保留」新增开关；新增 `tests/runtime/host-session-sync.test.mjs`（11 项）并将 `tests/hosts/braid-board-archive-columns.test.mjs` 更新至 7 项。
 - **父工作区自动聚合嵌套子 Git 仓**：`src/repo-family.mjs` 补扫 `~/.braid/trajectories/` 下的严格子目录轨迹（120s 缓存 + `watchFamilyDir` 失效），壳目录工作区（如 `dsjgch-cloud`）可直接看到并操作嵌套子仓（如 `gchgz-backend`）的运行中与历史任务；嵌套仓只记 `nested_repo_name`，**不设** `worktree_name`，避免假 `wt:` 徽标与误清理。
 - **左侧 Workbench 批量栏重构 + 空黑方块根因修复**：`patchKeyedChildren` 复用节点只走 `update()`，批量按钮在首次 `create()` 时未写 label 与 disabled 态，导致空节点闪烁成黑方块——改为建节点即 `paintBatchBtn()` 画全。批量操作同步改为紧凑圆角内联条（`.braid-wb-batch-bar`，样式拆入新增 `src/ui/parts/workbench-tree.css`），补齐「全选 / 取消全选（`x/y`）」「归档 / 恢复（`N`）」「带行内二次确认的批量删除（`N`）」。
-- **左侧全页跨工作区两级树**：新增 `src/ui/parts/workbench-workspaces.js`（`workbench.js` 由 503 行瘦身至 480 行，并移除 `LEGACY_LINE_BASELINES` 中原有的 534 行基线），聚合全部非空工作区（当前工作区置顶、其余按最新活动排序，按 `job.id` / `trajectory_id` 去重防父子仓重复）；`workbench-threads.js` 渲染「工作区 → 挂载会话 → 线程卡片」两级可折叠树（仅当存在第二个有内容的工作区才升起工作区头）；`inspector.js` 与 `inspector-*.js` 统一改为动态 `activeTrajectoryId()` 路由，跨工作区选中、归档、删除、Diff 与批量操作全部精准落到对应轨迹。`dsh/client.js` 因此增加约 `12 KB`，体积棘轮由 `524,288 B` 上调至 `536,576 B`（现 `536,248 B`）。
+- **左侧全页跨工作区两级树**：新增 `src/ui/parts/workbench-workspaces.js`（`workbench.js` 由 503 行瘦身至 480 行，并移除 `LEGACY_LINE_BASELINES` 中原有的 534 行基线），聚合全部非空工作区（当前工作区置顶、其余按最新活动排序，按 `job.id` / `trajectory_id` 去重防父子仓重复）；`workbench-threads.js` 渲染「工作区 → 挂载会话 → 线程卡片」两级可折叠树（仅当存在第二个有内容的工作区才升起工作区头）；`inspector.js` 与 `inspector-*.js` 统一改为动态 `activeTrajectoryId()` 路由，跨工作区选中、归档、删除、Diff 与批量操作全部精准落到对应轨迹。`dsh/client.js` 因此增加约 `12 KB`，体积棘轮由 `524,288 B` 上调至 `536,576 B`（现 `534,497 B`）。
 
 ---
 
@@ -100,7 +102,7 @@
 
 > 把日常最高频的「管理会话、盯实时状态、读流式输出、就地发起/对比/审查」打磨到顺手且克制的完成度。
 >
-> **进度（2026-12-08）**：`main` 已提前落地 Wave 2 的批量删除 / 卡片一键归档 / 跨工作区两级树与嵌套子仓聚合、Wave 3 的结构化折叠过程流与 Claude 风格呈现，以及未归档任务 5 天自动清理；其余项均未开始。以下清单已按当前代码核对，不再保留已完成的滞后描述。
+> **进度（2026-12-09）**：`main` 已提前落地 Wave 2 的批量删除 / 卡片一键归档 / 跨工作区两级树与嵌套子仓聚合 / 右侧收敛为仅当前会话，Wave 3 的结构化折叠过程流与正版 Claude 暖羊皮纸排版精修，以及未归档任务 5 天自动清理与 AGY/DSH 主会话删除联动清理；其余项均未开始。以下清单已按当前代码核对，不再保留已完成的滞后描述。
 
 ### Wave 1 · 细粒度状态监控与可靠回调（未开始）
 
@@ -117,7 +119,7 @@
 
 ### Wave 2 · 会话管理与高效组织（部分落地）
 
-- **多维筛选与 Flow 内联聚合**（待做 · 现状仅状态过滤：进行中 / 待你处理 / 已完成 / 台账归档）：侧栏新增 **全部 / Flow / 独立任务** 过滤及按 Harness / 模型 / Worktree 筛选；Flow 卡片支持在列表内联展开/收起子任务状态摘要。
+- **多维筛选与 Flow 内联聚合**（待做 · 现状：左侧 Workbench 仅四分桶状态导航（进行中 / 待你处理 / 已完成 / 台账归档），右侧仅当前会话 + 搜索过滤）：侧栏新增 **全部 / Flow / 独立任务** 过滤及按 Harness / 模型 / Worktree 筛选；Flow 卡片支持在列表内联展开/收起子任务状态摘要。
 - **置顶（Pin）与自定义备注标题**（待做）：支持重点线程置顶，以及为 `__cli__` 或无标题父会话设置本地自定义标题。
 - **多轮连贯对话流 & 串行预排续问队列**（待做）：
   - 支持在「单轮聚焦」与「纵向连贯对话流（第 `1 → N` 轮连续阅读）」间切换；Handoff 时支持同步选目标模型与 Effort；
@@ -130,7 +132,7 @@
 - **流式阅读与代码呈现**：
   - **智能贴底滚动（Sticky Auto-Scroll）**（待做）：在底部平滑跟随，上滑回看自动锁视口并浮出「↓ 回到最新」按钮；
   - **结构化可折叠工具卡片**（已完成 · `90b22bd`）：两行极简折叠过程头、淡出无边框分隔列表 + `›` 展开、思考首行摘要、语义 `动作 · 摘要` 工具行，连续只读步骤自动聚合；**剩余**：命令卡片展示退出码与 stdout/stderr 展开、文件改动卡片点击直达 Diff 对应文件；
-  - **排版与引用交互**（部分完成）：指令 / 执行轨迹 / 交付物视觉层次与思考块默认折叠（增量刷新不丢展开态）已就位，并已收口 Claude 风格圆角 Markdown 表格；**剩余**：零依赖轻量代码高亮（JS/TS/Python/Shell/JSON/Diff）、行号、长代码块折叠、长回复目录（TOC）与可点击 `file:line` 引用胶囊。
+  - **排版与引用交互**（部分完成）：指令 / 执行轨迹 / 交付物视觉层次、思考块默认折叠（增量刷新不丢展开态）与正版 Claude 暖羊皮纸排版（`07f972c`：`15px/1.78` 衬线正文、无边框行内代码微胶囊、单一 `1.5px` 竖轨折叠块、圆角暖表头表格）已就位；**剩余**：零依赖轻量代码高亮（JS/TS/Python/Shell/JSON/Diff）、行号、长代码块折叠、长回复目录（TOC）与可点击 `file:line` 引用胶囊。
 - **高实用性工作台视图**（全部待做）：
   - **轻量发起面板（Quick Composer / Flow Launcher）**：侧栏「+」直接选 Harness + 模型/Effort 或 Flow 模板发起任务并进入实时流式监控，无需切回聊天框敲命令；
   - **三范围 Diff 审阅切换**：Diff Tab 支持 **本轮改动（Turn） / 任务累计（Workspace，含未跟踪文件） / 分支基线（`merge-base..HEAD` 固定提交对比）**，补齐并排 Split Diff 与文件树导航；
@@ -218,7 +220,7 @@
 1. **打通 npmjs 自动发包（仍未发布）**：截至 2026-12-08，`@ricardozengg/braid` 在公共 registry 上仍为 404。`.github/workflows/release.yml` 已内置 `npm publish --access public`（预发布版本走 `--tag next`），未配置 `NPM_TOKEN` 时跳过并在 job summary 明示、GitHub Release 照常发布。待配置 `NPM_TOKEN`（或 npm OIDC Trusted Publishing）后跑一次 `workflow_dispatch` 验证 `npm install -g @ricardozengg/braid` 开箱即用。
 2. **升级 GitHub Actions 运行时**：测试矩阵已统一为 Node 22（活跃 LTS），`actions/checkout` 与 `actions/setup-node` 仍为 `v4`，需再升主版本以消除 Node 20 运行时弃用告警。
 3. **设置页多宿主一键同步与诊断懒加载**：在设置页提供一键检测并同步 5 端宿主机插件/技能（可视化触发 `braid install` 预览与执行），同时将 `doctor` 与模型目录探测改为异步懒加载，消除进入设置页卡顿。
-4. **`v1.2.1` 小步收口建议**：把 `main` 上已验收的发版后增量（5 天自动清理、右侧两栏、计数统一、嵌套子仓聚合、批量栏重构、跨工作区两级树）按 patch 版本发出，发版前依次执行 `npm run sync:ui`（本批 UI 已使 `dsh/client.js` 增至 `536,248 B`，棘轮同步上调至 `536,576 B`）、`npm run lint` / `format:check`、全量测试（本机当前 403 项）与 `node bin/braid.mjs install` 5 宿主同步，再由 Release 工作流跑三平台矩阵；无契约变更，可直接复用 `v1.2.0` 的 Release 流程。
+4. **`v1.2.1` 小步收口建议**：把 `main` 上已验收的发版后增量（5 天自动清理、嵌套子仓聚合、批量栏重构、跨工作区两级树、正版 Claude 暖羊皮纸视觉排版精修、右侧单会话收敛、AGY/DSH 主会话删除联动清理）按 patch 版本发出，发版前依次执行 `npm run sync:ui`（`dsh/client.js` 现为 `534,497 B`，棘轮维持 `536,576 B`）、`npm run lint` / `format:check`、全量测试（本机当前 421 项）与 `node bin/braid.mjs install` 5 宿主同步，再由 Release 工作流跑三平台矩阵；无契约变更，可直接复用 `v1.2.0` 的 Release 流程。
 
 ---
 

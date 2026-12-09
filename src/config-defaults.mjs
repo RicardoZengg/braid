@@ -14,6 +14,7 @@ export const BUILTIN_CONFIG = {
   updateCheck: true,
   maxRetainedJobs: 50,
   maxRetainedDays: 5,
+  pruneDeletedHostSessions: true,
   agents: {
     agy: { enabled: true },
     codex: { enabled: true },

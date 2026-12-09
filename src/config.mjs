@@ -198,6 +198,12 @@ function mergeConfigLayer(base, layer, { filePath, scope, overrides }) {
     overrides.maxRetainedDays = { value: layer.maxRetainedDays, source: filePath, scope };
     keys.push('maxRetainedDays');
   }
+  if (typeof layer.pruneDeletedHostSessions === 'boolean') {
+    const value = layer.pruneDeletedHostSessions;
+    out.pruneDeletedHostSessions = value;
+    overrides.pruneDeletedHostSessions = { value, source: filePath, scope };
+    keys.push('pruneDeletedHostSessions');
+  }
   const common = { filePath, scope, overrides, keys };
   for (const key of ['agents', 'defaults', 'mappings']) {
     mergeGroupWithProvenance({
@@ -431,6 +437,12 @@ function applyTopLevelScalars(next, patch) {
     if (n === null) delete next.maxRetainedDays;
     else if (isValidRetainedDays(n)) next.maxRetainedDays = n;
     else throw new Error('invalid maxRetainedDays (expected integer 0..365)');
+  }
+  if (Object.hasOwn(patch, 'pruneDeletedHostSessions')) {
+    const v = patch.pruneDeletedHostSessions;
+    if (v === null) delete next.pruneDeletedHostSessions;
+    else if (typeof v === 'boolean') next.pruneDeletedHostSessions = v;
+    else throw new Error('invalid pruneDeletedHostSessions (expected boolean)');
   }
 }
 

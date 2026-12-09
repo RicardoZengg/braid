@@ -9,9 +9,7 @@ function createBoardList(ctx) {
   }
 
   function emptyStateKey(tr) {
-    return [tr.emptyWorkspaceTitle, state.notice, state.scope, state.jobs.length, state.lang].join(
-      '|'
-    );
+    return [tr.sessionEmptyTitle, state.notice, state.jobs.length, state.lang].join('|');
   }
 
   function buildEmptyStateBox(tr) {
@@ -21,15 +19,10 @@ function createBoardList(ctx) {
         el('div', 'braid-empty-title', tr.waitingSessionTitle),
         el('div', 'braid-empty-sub', state.notice)
       );
-    } else if (state.scope === 'archived') {
-      box.append(
-        el('div', 'braid-empty-title', tr.emptyArchivedTitle),
-        el('div', 'braid-empty-sub', tr.emptyArchivedSub)
-      );
     } else {
       box.append(
-        el('div', 'braid-empty-title', tr.emptyWorkspaceTitle),
-        el('div', 'braid-empty-sub', tr.emptyWorkspaceSub)
+        el('div', 'braid-empty-title', tr.sessionEmptyTitle),
+        el('div', 'braid-empty-sub', tr.sessionEmptySub)
       );
     }
     return box;
@@ -51,12 +44,11 @@ function createBoardList(ctx) {
   function renderAll() {
     ctx.renderHeaderAndCaps();
     const tr = t();
+    // This sidebar is the current conversation's mailbox: other sessions and archived turns live
+    // in the left Workbench.
+    const scopedJobs = state.jobs.filter((j) => Boolean(j.caller_match) && !j.archived_at);
     filterInput.placeholder = tr.boardSearchPlaceholder;
-    filterRow.hidden = state.jobs.length < 4 && !state.searchQuery;
-    const scopedJobs =
-      state.scope === 'archived'
-        ? state.jobs.filter((j) => Boolean(j.archived_at))
-        : state.jobs.filter((j) => !j.archived_at);
+    filterRow.hidden = scopedJobs.length < 4 && !state.searchQuery;
     const q = state.searchQuery.trim().toLowerCase();
     const searched = q
       ? scopedJobs.filter((j) =>

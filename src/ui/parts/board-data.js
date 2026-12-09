@@ -32,14 +32,8 @@ function createBoardData(ctx) {
     markCopied(copyKey);
   }
 
-  function applyScopeSelection(nextScope, pinned) {
-    state.scope = nextScope === 'archived' ? 'archived' : 'workspace';
-    if (pinned) state.userPinnedScope = true;
-    ctx.renderAll();
-  }
-
   // Archive one card in place. The server expands `includeThread`, so every sibling turn of the
-  // thread moves with it and the card leaves the workspace column on the next render.
+  // thread moves with it and the card leaves this session's list on the next render.
   async function toggleArchiveJob(job) {
     if (!adapter || typeof adapter.archiveJobs !== 'function') return;
     if (state.archivingIds.has(job.id)) return;
@@ -245,7 +239,6 @@ function createBoardData(ctx) {
     clearInlineDeleteConfirm,
     markCopied,
     triggerDraftOrCopy,
-    applyScopeSelection,
     toggleArchiveJob,
     toggleAgentEnabled,
     toggleSettingsDrawer,

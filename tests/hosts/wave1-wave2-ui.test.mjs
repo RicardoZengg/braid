@@ -524,3 +524,34 @@ test('SSE status slows polling, hidden tab pauses, and jobId filters refreshes',
     wb.destroy();
   });
 });
+
+test('runtime settings expose the deleted-session prune toggle', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const patches = [];
+    const adapter = {
+      host: 'agy',
+      getSettings: async () => ({
+        ok: true,
+        config: { ui: {}, timeouts: {}, maxRetainedJobs: 50 },
+        enabled_agents: ALL_ENABLED,
+      }),
+      patchSettings: async (patch) => {
+        patches.push(patch);
+        return { ok: true, config: { ui: {}, timeouts: {} }, enabled_agents: ALL_ENABLED };
+      },
+      listModels: async () => ({ ok: true, targets: {}, defaults: {} }),
+    };
+    BraidBoard.mountSettings(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('[data-settings-tab="runtime"]').click();
+    await flushMicrotasks();
+
+    const cb = container.querySelector('[data-setting-toggle="prune-deleted-host"]');
+    assert.ok(cb, 'expected a deleted-session prune toggle');
+    assert.equal(cb.checked, true, 'pruning defaults to on');
+    cb.checked = false;
+    cb.emit('change');
+    await flushMicrotasks();
+    assert.deepEqual(patches.at(-1), { pruneDeletedHostSessions: false });
+  });
+});

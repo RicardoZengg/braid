@@ -14,6 +14,7 @@ import {
   resolveTrajectoryDirById,
   resolveTrajectoryWorkspaceById,
 } from '../src/job-manage.mjs';
+import { createDshDeletedProbe, reconcileDeletedHostSessions } from '../src/host-session-sync.mjs';
 import { createSidecarSseHub } from '../src/sidecar/sse.mjs';
 
 const DSH_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -184,8 +185,16 @@ function ctlJsonResponse(kind, body) {
   return { kind, text: JSON.stringify(body) };
 }
 
-async function runCtlAction(cwd, sessionId, payload, liveTitles = {}, trajectoryDir = null) {
+async function runCtlAction(
+  cwd,
+  sessionId,
+  payload,
+  liveTitles = {},
+  trajectoryDir = null,
+  connCtx = null
+) {
   const action = String(payload?.action || 'list').trim();
+  if (connCtx) await syncDeletedSessions(connCtx, cwd, action);
   return executeControlAction({
     action,
     workspace: cwd,
@@ -195,6 +204,21 @@ async function runCtlAction(cwd, sessionId, payload, liveTitles = {}, trajectory
     liveTitles,
     currentHost: 'dsh',
   });
+}
+
+// A deleted DSH conversation takes its delegated history (archived turns included) with it, but
+// the sweep is best-effort: a broken probe must never fail the read that triggered it.
+async function syncDeletedSessions(connCtx, cwd, action) {
+  if (action !== 'list' && action !== 'trajectories:list') return;
+  try {
+    await reconcileDeletedHostSessions({
+      host: 'dsh',
+      workspace: cwd,
+      allWorkspaces: action === 'trajectories:list',
+      liveSessionIds: connCtx.get?.('sessions'),
+      probeDeleted: createDshDeletedProbe(connCtx),
+    });
+  } catch {}
 }
 
 async function dispatchCtlAction(cwd, sessionId, payload) {
@@ -380,7 +404,7 @@ async function handleGlobalCtlAction(connCtx, sseHub, action, sessionId, payload
   if (targetDir) sseHub.releaseDirWatcher(targetDir);
   let res;
   try {
-    res = await runCtlAction(cwd, sessionId || null, payload, liveTitles);
+    res = await runCtlAction(cwd, sessionId || null, payload, liveTitles, null, connCtx);
   } catch (err) {
     if (targetDir) sseHub.ensureDirWatchers(targetDir);
     throw err;
@@ -425,7 +449,8 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
       sessionId || null,
       payload,
       liveTitles,
-      resolved.trajectoryDir
+      resolved.trajectoryDir,
+      connCtx
     );
     pushControlChange(sseHub, resolved.workspace, action, res, {
       trajectoryDir: resolved.trajectoryDir,
@@ -439,7 +464,7 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
   if (!cwd) {
     return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
   }
-  const res = await runCtlAction(cwd, sessionId, payload, liveTitles);
+  const res = await runCtlAction(cwd, sessionId, payload, liveTitles, null, connCtx);
   pushControlChange(sseHub, cwd, action, res);
   return ctlHttpJson(res.body, res.status);
 }
@@ -463,7 +488,7 @@ async function handleSessionlessCtl(connCtx, sseHub, action, payload, liveTitles
       200
     );
   }
-  const res = await runCtlAction(fallback.cwd, null, payload, liveTitles);
+  const res = await runCtlAction(fallback.cwd, null, payload, liveTitles, null, connCtx);
   if (action === 'list' && res.ok) {
     res.body = { ...res.body, resolved_session_id: fallback.sessionId || null };
   }

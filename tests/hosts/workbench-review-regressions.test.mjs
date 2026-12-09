@@ -511,6 +511,7 @@ test('Inspector renders is-error card and narrow sidebar tags attention callout'
             target: 'dsh',
             status: 'attention',
             started_at: '2026-12-06T12:00:00Z',
+            caller_match: true,
             prompt_preview: 'Long task',
           },
         ],

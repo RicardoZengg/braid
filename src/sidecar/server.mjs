@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { executeControlAction, resolveControlWorkspace } from '../control-actions.mjs';
 import { etagMatches } from '../board-cache.mjs';
+import { createAgyDeletedProbe, reconcileDeletedHostSessions } from '../host-session-sync.mjs';
 import { resolveTrajectoryDirById } from '../job-manage.mjs';
 import { evaluateSidecarRequest } from './security.mjs';
 import { createSidecarSseHub } from './sse.mjs';
@@ -20,7 +21,7 @@ const WHATWG_BAD_PORTS = new Set([
   6679, 6697, 10080,
 ]);
 
-let agyTitlesCache = { at: 0, map: {} };
+let agySessionsCache = { at: 0, map: {}, liveIds: new Set() };
 
 export function isWhatwgBadPort(port) {
   const n = Number(port);
@@ -28,19 +29,22 @@ export function isWhatwgBadPort(port) {
 }
 
 function deferAgyTitlesRetry(now) {
-  agyTitlesCache = {
+  agySessionsCache = {
     at: now - (SESSION_TITLES_TTL_MS - SESSION_TITLES_FAIL_COOLDOWN_MS),
-    map: agyTitlesCache.map,
+    map: agySessionsCache.map,
+    liveIds: agySessionsCache.liveIds,
   };
-  return agyTitlesCache.map;
+  return agySessionsCache;
 }
 
-async function fetchAgySessionTitles() {
+// Titles plus the live conversation ids: archived conversations count as live, so a title-less
+// entry still pins its delegated jobs in place.
+async function fetchAgySessions() {
   const lsAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const csrf = String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
-  if (!lsAddr || !csrf) return {};
+  if (!lsAddr || !csrf) return { at: 0, map: {}, liveIds: new Set() };
   const now = Date.now();
-  if (now - agyTitlesCache.at < SESSION_TITLES_TTL_MS) return agyTitlesCache.map;
+  if (now - agySessionsCache.at < SESSION_TITLES_TTL_MS) return agySessionsCache;
   try {
     const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/ListConversations`, {
       method: 'POST',
@@ -55,16 +59,38 @@ async function fetchAgySessionTitles() {
     if (!res.ok) return deferAgyTitlesRetry(now);
     const data = await res.json();
     const map = {};
+    const liveIds = new Set();
     for (const c of Array.isArray(data?.conversations) ? data.conversations : []) {
-      const id = c?.id;
+      if (!c?.id) continue;
+      liveIds.add(c.id);
       const title = (c?.annotations?.title || c?.state?.summary || '').trim();
-      if (id && title) map[id] = title;
+      if (title) map[c.id] = title;
     }
-    agyTitlesCache = { at: now, map };
-    return map;
+    agySessionsCache = { at: now, map, liveIds };
+    return agySessionsCache;
   } catch {
     return deferAgyTitlesRetry(now);
   }
+}
+
+// A deleted Antigravity conversation takes its delegated history (archived turns included) with
+// it; any failure here must never break the board/trajectory read that triggered the sweep.
+async function syncDeletedAgySessions({
+  workspace,
+  trajectoryDir = null,
+  allWorkspaces = false,
+  liveIds,
+}) {
+  try {
+    await reconcileDeletedHostSessions({
+      host: 'agy',
+      workspace,
+      trajectoryDir,
+      allWorkspaces,
+      liveSessionIds: liveIds,
+      probeDeleted: createAgyDeletedProbe(),
+    });
+  } catch {}
 }
 
 function sendResponse(res, status, contentType, body, headers = {}) {
@@ -147,12 +173,18 @@ async function serveBoardGet(req, res, url, wsParam, trajParam, workspaceFallbac
   }
   const conv =
     url.searchParams.get('conversationId') || process.env.ANTIGRAVITY_CONVERSATION_ID || null;
+  const agy = await fetchAgySessions();
+  await syncDeletedAgySessions({
+    workspace: resolved.workspace,
+    trajectoryDir: resolved.trajectoryDir,
+    liveIds: agy.liveIds,
+  });
   const out = await executeControlAction({
     action: trajParam ? 'trajectory:jobs' : 'list',
     workspace: resolved.workspace,
     trajectoryDir: resolved.trajectoryDir,
     sessionId: conv,
-    liveTitles: await fetchAgySessionTitles(),
+    liveTitles: agy.map,
     currentHost: 'agy',
   });
   const etag = out.body?.etag;
@@ -236,10 +268,12 @@ async function buildSimpleGetAction(url, ws) {
     };
   }
   if (url.pathname === '/api/trajectories') {
+    const agy = await fetchAgySessions();
+    await syncDeletedAgySessions({ workspace: ws, allWorkspaces: true, liveIds: agy.liveIds });
     return {
       action: 'trajectories:list',
       workspace: ws,
-      liveTitles: await fetchAgySessionTitles(),
+      liveTitles: agy.map,
       currentHost: 'agy',
     };
   }

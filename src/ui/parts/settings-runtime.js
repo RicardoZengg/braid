@@ -303,6 +303,18 @@ function renderSettingsRuntimeTab(ctx, tr) {
   daysInp.setAttribute('data-setting-input', 'max-retained-days');
   makeRow(tr.setMaxRetainedDays, daysInp);
 
+  const pruneWrap = el('label', 'braid-toggle');
+  const pruneCb = el('input', '');
+  pruneCb.type = 'checkbox';
+  pruneCb.checked = cfg.pruneDeletedHostSessions !== false;
+  pruneCb.setAttribute('data-setting-toggle', 'prune-deleted-host');
+  pruneCb.addEventListener('change', () => {
+    void ctx.applyPatch({ pruneDeletedHostSessions: Boolean(pruneCb.checked) });
+  });
+  pruneWrap.appendChild(pruneCb);
+  pruneWrap.appendChild(el('span', 'braid-toggle-track'));
+  makeRow(tr.setPruneDeletedHost, pruneWrap, tr.setPruneDeletedHostHint);
+
   const commitRuntimeFields = () => {
     const nextSend = sendTo.value.trim() || '60m';
     const nextAsk = askTo.value.trim() || '2m';
