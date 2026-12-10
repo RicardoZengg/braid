@@ -278,8 +278,11 @@ function isNeedsYouJob(job) {
 function syncTelemetryStrip(host, jobs, tr, opts) {
   if (!host) return null;
   host.setAttribute('data-telemetry-strip', 'true');
-  const list = Array.isArray(jobs) ? jobs : [];
+  // A continued/restarted round supersedes its parent: only the newest round of each thread counts,
+  // so the old round's settled attention/crashed never ghosts into "needs you" here.
+  const list = collapseThreadedJobs(Array.isArray(jobs) ? jobs : [], true);
   const o = opts || {};
+  const clickable = typeof o.onClickNeedsYou === 'function';
   const busy = list.filter((job) => !job.archived_at && isLiveRunning(job.status));
   const need = list.filter(isNeedsYouJob).length;
   if (busy.length === 0 && need === 0) {
@@ -297,7 +300,7 @@ function syncTelemetryStrip(host, jobs, tr, opts) {
     tr.telemetryActive(busy.length),
     tr.telemetryNeedsYou(need),
     Array.from(per, ([target, count]) => `${target}:${count}`).join(','),
-    typeof o.onClickNeedsYou === 'function' ? 1 : 0,
+    +clickable,
   ].join('|');
   if (host.dataset.telemetrySig === sig && host.children.length > 0) return host;
   host.dataset.telemetrySig = sig;
@@ -318,7 +321,6 @@ function syncTelemetryStrip(host, jobs, tr, opts) {
     }
   }
   if (need > 0) {
-    const clickable = typeof o.onClickNeedsYou === 'function';
     const attention = el(
       clickable ? 'button' : 'span',
       'braid-telemetry-attention',

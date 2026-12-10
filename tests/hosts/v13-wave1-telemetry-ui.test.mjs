@@ -120,6 +120,47 @@ test('telemetry strip stays quiet when idle and counts busy jobs', async () => {
   });
 });
 
+// A continued/restarted round supersedes its parent: the old round is done, so its settled
+// attention/crashed must not ghost into "needs you" on the strip.
+test('telemetry strip ignores superseded rounds of continued and restarted threads', async () => {
+  const threadJobs = (latestStatus) => [
+    boardJob({ id: 'round-1', status: 'attention', finished_at: NOW }),
+    boardJob({ id: 'round-2', status: latestStatus, continued_from: 'round-1', finished_at: NOW }),
+    boardJob({ id: 'restart-1', status: 'crashed', finished_at: NOW }),
+    boardJob({
+      id: 'restart-2',
+      status: latestStatus,
+      restarted_from: 'restart-1',
+      finished_at: NOW,
+    }),
+  ];
+
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter } = makeAdapter(threadJobs('done'));
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    const strip = container.querySelector('[data-telemetry-strip="true"]');
+    assert.ok(strip, 'the strip host is mounted');
+    assert.equal(strip.hidden, true, 'settled old rounds never ghost into the strip');
+    assert.equal(container.querySelector('[data-telemetry-needs-you="true"]'), null);
+    wb.destroy();
+  });
+
+  for (const latestStatus of ['attention', 'error']) {
+    await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+      const jobs = threadJobs(latestStatus);
+      jobs[3].status = 'done'; // one thread settles, the other still needs you
+      const { adapter } = makeAdapter(jobs);
+      const wb = BraidBoard.mountWorkbench(container, adapter);
+      await flushMicrotasks();
+      const needsYou = container.querySelector('[data-telemetry-needs-you="true"]');
+      assert.ok(needsYou, `${latestStatus}: the newest round is still surfaced`);
+      assert.match(collectText(needsYou), /1/, `${latestStatus}: only the newest round counts`);
+      wb.destroy();
+    });
+  }
+});
+
 test('a 1s tick rewrites the live clock and heartbeat age, pausing while hidden', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container, doc, timeouts }) => {
     const realNow = Date.now;
