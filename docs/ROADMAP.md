@@ -189,6 +189,7 @@
 - **显式驱动能力与配置来源透视**：收拢 5 驱动的原生 resume 限制、合法 Effort、模型上下文窗口与配置分层来源（`legacy / global / trajectory / workspace / explicit`），由现有驱动契约校验，直接服务手动选模、`braid doctor` 与 Handoff，避免重复维护多份事实表。
 - **清晰透明的 `install` 回执**：统一区分「文件已准备 / 宿主注册成功 / 需手动执行命令 / 注册失败」，消除 `install --host all` 对 DSH 默认不注册及 Claude/Grok 手动步骤在台账中含糊标成 `installedAt` 的误解，直接打印对应宿主的下一步可执行命令。
 - **设置页探测状态与失败反馈**：保留现有首绘与懒加载路径，把被静默忽略的设置读取与单模型后台探测异常显式呈现为「缓存可用 / 探测中 / 失败可重试」，诊断操作锚定当前选中 workspace 并消除同步阻塞探测。
+- **主会话监听与裁决子会话选项/方案确认（Parent-as-Decision-Maker）**：支持 `waiting_approval` 与结构化 `<braid-decision>` 摘要透出到 `observe`（`<= 8 KiB`）并触发 `braid wait` 立即早退唤醒主会话；在信封与宿主机技能模板固化「技术/授权内决策由主会话直接选择并 `continue`/`approve` 续跑，仅越界/高风险才升级给用户」的闭环协议。
 
 ### Slice 4C · 现有 Flow 失败可恢复深化、模块拆解与多工作区限并发刷新
 
