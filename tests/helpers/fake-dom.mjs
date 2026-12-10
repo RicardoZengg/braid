@@ -233,6 +233,16 @@ export async function withFakeBoardEnv(fn) {
     setInterval: globalThis.setInterval,
     clearInterval: globalThis.clearInterval,
     BraidBoard: globalThis.BraidBoard,
+    localStorage: globalThis.localStorage,
+  };
+  // Pin the saved UI language so DOM assertions do not depend on the host
+  // locale (readSavedLang falls back to navigator.language on a clean profile).
+  const storage = new Map([['braid-board-lang', 'zh']]);
+  globalThis.localStorage = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => storage.set(key, String(value)),
+    removeItem: (key) => storage.delete(key),
+    clear: () => storage.clear(),
   };
   globalThis.document = doc;
   globalThis.IntersectionObserver = class FakeIntersectionObserver {
