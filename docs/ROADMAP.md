@@ -166,30 +166,38 @@
 
 ---
 
-## 3. `v1.4`：底层契约稳固、多工作区稳态与现有 Flow 深化（下一步主线）
+## 3. `v1.4`：极简渐进披露交互、底层契约稳固与现有 Flow 深化（下一步主线）
 
-> 不造重型新平台、不提前堆新原语数量，集中把**五驱动手动派发与诊断体验、现有两套 Flow 模板与 4 原语/`staged` 的失败可恢复性、多工作区刷新开销与前端体积回血**彻底磨透。
+> 不造重型新平台、不提前堆新原语数量，先释放前端包体余量并把上下文/会话统计升级为 **Antigravity 风格双胶囊 + 详情 Popover**，再把**五驱动手动派发与诊断体验、现有两套 Flow 模板与 4 原语/`staged` 的失败可恢复性、多工作区刷新开销**彻底磨透。
+>
+> **可执行详细开发文档（可直接派发给其他 Coding Agent 逐切片落地）**：[`docs/v1.4-dev-spec.md`](v1.4-dev-spec.md)
 
-### Slice 4A · 五驱动手动派发契约、清晰 `install` 回执与设置页诊断反馈（原 Batch 1）
+### Slice 4A · `dsh/client.js` 体积回血 + Antigravity 风格双胶囊与详情 Popover
+
+- **`dsh/client.js` 体积回血（目标释放 ≥ 12 KB）**：当前包体 `571,139 / 571,200 B`（余量仅 61 B），其中 `dsh/client-bridge.js`（`30,981 B`）尚未走词法安全注释/空白压缩；扩展 `src/ui/sync-dsh-client.mjs`（保留宿主单测字符串契约）并清理前端冗余重复声明，同步下调 `RATCHET`，为后续 UI 打磨腾出健康空间。
+- **Antigravity 风格双胶囊 + 详情 Popover（渐进披露，去堆砌）**：
+  - 默认态把 Inspector 侧栏/主区原本摊平堆叠的「用量与轨迹」表格与进度条收拢为 **2 枚紧凑胶囊**（`◔ 18.5%` 上下文环形胶囊 + `36 步 · 98% 缓存` 会话统计胶囊），默认零视觉压迫；
+  - 点击/悬停展开 **「上下文窗口」Popover**：已使用占比 + `used / limit` + 分段色条（🟣 缓存复用上下文 / 🟠 本步新增输入 / ⬜ 剩余空间）+ 高水位（`>= 80%` 且已收敛）内联「转交其他代理」入口；
+  - 点击/悬停展开 **「会话统计」Popover**：轮次 / 工具步数 / 思考步数、完整模型名与强度、Token 明细与缓存命中率、参考费用（复用 `usage-ledger` 定价，无定价诚实省略）、以及从 `events.jsonl` 真实时间戳计算的 **工具用时 vs 模型用时**（绝不编造内部 Prompt 分段或虚假 TTFT）。
+- **右侧侧栏「待处理 N」点击跳转 + `usage-ledger` 归一化修复**：
+  - `src/ui/parts/board-list.js` 补齐 `onClickNeedsYou` 回调，点击右侧「待处理 N」可筛选/定位到对应任务卡片；
+  - 修复 `src/usage-ledger.mjs` `normalizeJobUsage` 漏读 `cached_tokens` / `cacheReadTokens` / `inputTokens` / `outputTokens` 的统计偏差。
+
+### Slice 4B · 五驱动显式能力/配置来源契约、清晰 `install` 回执与设置页探测反馈
 
 - **显式驱动能力与配置来源透视**：收拢 5 驱动的原生 resume 限制、合法 Effort、模型上下文窗口与配置分层来源（`legacy / global / trajectory / workspace / explicit`），由现有驱动契约校验，直接服务手动选模、`braid doctor` 与 Handoff，避免重复维护多份事实表。
 - **清晰透明的 `install` 回执**：统一区分「文件已准备 / 宿主注册成功 / 需手动执行命令 / 注册失败」，消除 `install --host all` 对 DSH 默认不注册及 Claude/Grok 手动步骤在台账中含糊标成 `installedAt` 的误解，直接打印对应宿主的下一步可执行命令。
 - **设置页探测状态与失败反馈**：保留现有首绘与懒加载路径，把被静默忽略的设置读取与单模型后台探测异常显式呈现为「缓存可用 / 探测中 / 失败可重试」，诊断操作锚定当前选中 workspace 并消除同步阻塞探测。
 
-### Slice 4B · 现有 Flow（`pr-review` / `bugfix-tdd` + 4 原语/`staged`）失败可恢复深化（原 Batch 2）
+### Slice 4C · 现有 Flow 失败可恢复深化、模块拆解与多工作区限并发刷新
 
+- **模块拆分债清理（先拆后改）**：`src/commands/flow.mjs` 已达 `569/600` 有效行、`src/ui/parts/inspector-banners.js` 已达 `499/500` 行，在新增 Flow/Banner 能力前先做轻量职责拆解。
 - **缺失/损坏产物显式报错与受控 Schema 修正**：区分有效 JSON `null`、文件缺失与 JSON 解析失败（不再让 `staged` 下游带着假 `null` 继续派发）；为 `staged` 补齐受控 Schema 自修能力（与 `agent` 对齐），并在大产物场景按有界摘要 + 文件路径指针传参。
 - **必过验证与审查 Blocker 收口**：保留普通 job 的既有退出契约，在现有 `pr-review` 与 `bugfix-tdd` 模板及技能示例中明确区分「必过验证」「正确性 review」与「可选 simplify」，禁止验证失败或 `refine` 耗尽轮次仍 `revise` 时静默顺滑进入交付步骤；失败 trace 清晰标出阶段、任务、job ID 与可执行恢复动作。
 - **`synthesize()` 有界扇出与显式部分成功**：为只读汇聚提供有界并发上限与可选 `allowPartial: true`（默认保持现有严格失败语义），部分分析员异常时在汇总上下文中明示缺席者与原因，避免一刀切报废其余已完成分析。
-- **模块拆分债清理**：`src/commands/flow.mjs` 已达 `569/600` 有效行、`src/ui/parts/inspector-banners.js` 已达 `499/500` 行，在新增任何 Flow/Banner 能力前先做轻量职责拆解。
+- **多工作区刷新限并发与按需 P2**：降低多工作区全量刷新请求放大，结合 SSE 断流恢复与隐藏页切回场景验收请求数、选中项与滚动位置稳定性；按需评估 Handoff 手选模型/Effort、`< 2 KiB` 精简交接摘要、无标题/`__cli__` 父会话自定义备注标题、分支基线 Diff（`merge-base..HEAD`）。
 
-### Slice 4C · 多工作区低成本刷新、前端体积回血与按需高频小增强（原 Batch 3）
-
-- **多工作区刷新限并发与按轨迹失效**：降低多工作区全量刷新请求放大，结合 SSE 断流恢复与隐藏页切回场景验收请求数、选中项与滚动位置稳定性。
-- **前端 `dsh/client.js` 体积回血（当前 `571,143 / 571,200 B`，余量仅 57 B）**：对 `dsh/client-bridge.js` 或公共重复 CSS/工具函数做结构性瘦身，释放 `>= 10 KB` 健康余量，防止后续 UI 迭代每次卡死棘轮。
-- **按需 P2（仅当真实日常场景反复卡壳时单项纳入）**：Handoff 同步手选目标模型与 Effort、一键复制 `< 2 KiB` 精简交接摘要、无标题/`__cli__` 父会话本地自定义备注标题、分支基线 Diff（`merge-base..HEAD`）、展开前一轮全文。
-
-**`v1.4` 推进顺序**：`Slice 4A`（驱动契约 + `install` 回执 + 设置页探测）→ `Slice 4B`（`flow.mjs` 瘦身 + 现有 Flow 失败可恢复 + `synthesize` 有界部分成功）→ `Slice 4C`（多工作区限并发刷新 + `dsh/client.js` 体积回血 + 按需 P2）。
+**`v1.4` 推进顺序**：`Slice 4A`（包体回血 + 双胶囊/Popover + 侧栏跳转 + ledger 修复）→ `Slice 4B`（驱动契约 + `install` 四态回执 + 设置页探测反馈）→ `Slice 4C`（`flow.mjs`/`inspector-banners.js` 拆解 + 现有 Flow 失败可恢复 + `synthesize` 有界部分成功 + 多工作区限并发）。
 
 ---
 
