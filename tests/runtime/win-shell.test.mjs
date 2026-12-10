@@ -70,6 +70,13 @@ test('a quoted Windows PATH entry still finds git.exe', () => {
   assert.equal(win(env, existsOnly([pathBash, pathGitExe])), pathBash);
 });
 
+test('a drive-letter PATH with `;` separators scans on any host OS', () => {
+  const pathBash = gitDir('bin', 'bash.exe');
+  const pathGitExe = gitDir('cmd', 'git.exe');
+  const env = { SHELL: '', PATH: [path.join('C:', 'Other', 'bin'), gitDir('cmd')].join(';') };
+  assert.equal(win(env, existsOnly([pathBash, pathGitExe])), pathBash);
+});
+
 test('probe priority: env vars, bash SHELL, PATH git.exe, where.exe, common paths', () => {
   const gbBash = bash('gb');
   const ccBash = bash('cc');

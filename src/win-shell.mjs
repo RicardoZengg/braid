@@ -41,15 +41,16 @@ function envPathKey(env) {
   return Object.keys(env).find((name) => name.toLowerCase() === 'path') || 'PATH';
 }
 
-function envPathEntries(env) {
+function envPathEntries(env, delimiter = path.delimiter) {
   return String(env[envPathKey(env)] || '')
-    .split(path.delimiter)
+    .split(delimiter)
     .map((entry) => entry.trim().replace(/^"|"$/gu, ''))
     .filter(Boolean);
 }
 
+// The scan only serves Windows installs, so Windows `;` splitting applies on every host OS.
 function resolveFromPathScan(env, existsSync) {
-  for (const dir of envPathEntries(env)) {
+  for (const dir of envPathEntries(env, path.win32.delimiter)) {
     const gitExe = firstExisting([path.join(dir, 'git.exe')], existsSync);
     if (!gitExe) continue;
     const bash = firstExisting(bashCandidatesFromGitExe(gitExe), existsSync);

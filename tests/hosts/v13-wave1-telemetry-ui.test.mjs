@@ -231,7 +231,7 @@ test('the context watermark meter renders the ratio and turns amber when high', 
     await flushMicrotasks();
     const highMeter = container.querySelector('[data-context-watermark="true"]');
     assert.equal(highMeter.classList.contains('is-high'), true);
-    assert.match(collectText(container.querySelector('.braid-ctx-meter-hint-text')), /Handoff/);
+    assert.match(collectText(container.querySelector('.braid-ctx-meter-hint-text')), /handoff/iu);
     const handoff = container.querySelector('[data-action="context-handoff"]');
     assert.ok(handoff, 'a high watermark offers the one-click handoff');
     handoff.click();

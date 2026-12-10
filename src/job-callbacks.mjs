@@ -79,12 +79,18 @@ function resolveCallbackTargets(cfg) {
 
 async function deliverWebhook({ url, payload, event, timeoutMs, fetchImpl }) {
   const at = new Date().toISOString();
+  // AbortSignal.timeout() unrefs its timer, so Node 22 can exit while this fetch is still pending.
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error('Webhook callback timed out')),
+    timeoutMs
+  );
   try {
     const res = await fetchImpl(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'user-agent': 'braid-callback' },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: controller.signal,
     });
     if (res?.ok) {
       return { kind: 'webhook', status: 'delivered', status_code: res.status, event, at };
@@ -106,6 +112,8 @@ async function deliverWebhook({ url, payload, event, timeoutMs, fetchImpl }) {
       event,
       at,
     };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
