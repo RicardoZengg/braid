@@ -33,7 +33,8 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run format:check
-      - run: npm test
+      # Per-file timeout turns a hung test into a named failure instead of burning the job window.
+      - run: node tests/run.mjs --test-concurrency=4 --test-timeout=240000
 
   test-windows:
     name: Tests (Windows)
