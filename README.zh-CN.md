@@ -37,17 +37,18 @@
 ## 核心能力
 
 - **五端对称委派（`Model × Harness`）** — 直接驱动本机已认证的官方无头 CLI（`agy`、`codex`、`claude`、`dsh`、`grok`），不走 API 反代，完整保留各家原生工具链与现有订阅额度。
-- **零轮询异步生命周期** — 后台派活（`braid send`）、单任务/批量并发等待（`braid wait <id1> <id2>`）、限长 `<= 8 KiB` 进度快照（`braid observe`）、原会话续接（`braid continue`）与整棵子进程树安全终止（`braid cancel`）。
+- **无墙钟误杀的异步生命周期与看门狗** — 后台 `braid send` 默认 `timeouts.send: "none"`（不再用固定墙钟掐断活跃推进中的任务），配套 5 驱动 `isTurnCompleted()` + `15s` 终态后收尾宽限、与 `none` 解耦的 `20m` 组合 `--wait` / `braid wait --fail-fast`、传输活性 vs 有效进展分层，以及零依赖轻量 `StuckDetector`（仅告警循环、绝不自动硬杀写任务）。
+- **Windows 默认 Git Bash 与安全跨工作区同步** — Windows 委托任务、`--verify` 与本地回调自动探测并默认使用 Git Bash（`src/win-shell.mjs`）；支持按目标工作区隔离的 AGY/DSH 删除会话联动清理（离线磁盘保守跳过）与未归档任务 5 天自动清理（`maxRetainedDays`）。
 - **跨 Harness 结构化交接（`braid handoff`）** — 把当前任务的上下文、父会话归属、Diff 摘要与线程血缘直接交接给另一家 Agent（如 `codex` 审查完一键转给 `claude` 修复），支持 CLI、MCP（`braid_handoff`）与工作台按钮触发。
 - **Claude 风格工作台与侧边栏（`agy`、`dsh`、`braid ui`）**：
-  - 纯白画布 + **6 套精选配色主题**（Terracotta / Cobalt / Sage / Plum / Slate / Amber）+ 暗色模式，并在 DeepSeek Harness 中提供独立的左侧主侧栏全屏工作台（`sidebar.panellist` + `main` 插槽）。
-  - **项目 → 父会话 → 线程 → 轮次**层级会话树，配备 **进行中 / 待处理 / 已完成 / 台账归档** 四分桶导航、宿主父会话标题自动解析、可点击 `handed_off_from` 交接徽标、运行中实时思考/工具流式时间线与批量归档。
-  - **待你处理（Needs You）** 收件箱与键盘快捷分诊（`j` / `k`、`a`）、双宿主 **SSE 实时推送**（覆盖 repo-family 兄弟 worktree）、工作台直连 `continue`/`restart`、安全工作区轨迹删除，以及**行级交互式 Diff 审查**（路径筛选、一键隐藏 lockfile/生成产物、切任务不丢的批注/续问草稿与过期提示）。
-- **受管 Git Worktree 隔离（`braid send --worktree`）** — 自动在仓库外创建隔离 worktree、支持 `.env` 安全镜像（`--mirror-env`）与脏工作区保护清理（`braid worktree cleanup`）。
-- **实证门禁、成本账本、体检修复与复盘导出**：
-  - `--verify "<命令>"` 在任务完成后自动实跑校验并记录证据，后续代码改动时实时标示实证是否过期（stale）。
+  - 正版官方 Claude 暖羊皮纸画布（`#FAF9F5`）+ **6 套精选配色主题** + 暗色模式，DeepSeek Harness 提供独立左侧跨工作区全屏工作台（`sidebar.panellist` + `main`）与忙碌态单行 **Live Telemetry Strip**。
+  - **工作区 → 父会话 → 线程 → 轮次**两级会话树（自动聚合嵌套子仓），配备四分桶导航、细粒度实时状态机与 1 秒本地走字、校准后的**上下文水位条**（支持 DeepSeek V4/V4.1 `1M` 与 Claude `[1m]`）、高对比度分段页签、运行态 Sticky Auto-Scroll（`↓ 回到最新`）、运行中起草追问草稿与超 24 行代码块折叠。
+  - **待你处理（Needs You）** 收件箱与键盘分诊（`j` / `k`、`a`）、双宿主 **SSE 实时推送**（运行态 `ETag`/`304`）、带 `failure_certainty` 分层的直连 `continue`/`restart`、安全工作区轨迹删除，以及**行级交互式 Diff 审查**（相对路径触及文件语义徽标点击直跳 Diff、路径筛选、隐藏 lockfile 与持久化批注/续问草稿）。
+- **受管 Git Worktree 隔离（`braid send --worktree`）** — 自动在仓库外创建隔离 worktree（Monorepo 自动保留子目录 `cwd`）、支持 `.env` 安全镜像（`--mirror-env`）与脏工作区保护清理（`braid worktree cleanup`）。
+- **实证门禁、终态回调、成本账本与复盘导出**：
+  - `--verify "<命令>"` 在任务完成后自动实跑校验并记录证据、检测过期（stale）；支持可选轻量 **Webhook / 本地脚本终态回调**与 DSH 幂等 `[braid-report]` 完成回注。
   - 30 天多工作区 Token 与费用账本（`braid usage` 及设置页卡片），以及一键导出脱敏 Markdown 复盘报告（`braid result --markdown` 及工作台导出按钮，内置 Mermaid 轮次/阶段图）。
-  - 敏感凭据脱敏护栏（`braid result --redact`）、卡死预警、零 Token 体检与窄范围可预览自动修复（`braid doctor --check --offline`、`braid doctor --fix --dry-run`、DSH `desktop`/`headless` 供应商漂移提醒）及归档保护清理（`braid prune --older-than 30d`）。
+  - 敏感凭据脱敏护栏（`braid result --redact`）、零 Token 体检与窄范围可预览自动修复（`braid doctor --check --offline`、`braid doctor --fix --dry-run`、DSH `desktop`/`headless` 供应商漂移提醒）及归档保护清理（`braid prune --older-than 30d`）。
 - **可编程与分段持久化工作流（`braid-flow`）** — 零宿主锁定的 `.mjs` 脚本编排，提供 `agent`、`synthesize`、`orchestrate`、`refine` 与支持断点恢复、阶段审批依据卡片的 `staged` 流水线，以及内置脚手架模板（`braid flow init <pr-review|bugfix-tdd>`）。
 
 ![Braid 连接 Antigravity、Codex、Claude Code、DeepSeek Harness 与 Grok Build](assets/design.svg)
@@ -220,21 +221,21 @@ export default async ({ prompt }) => {
 
 ## CLI 与 MCP 速查
 
-| CLI 子命令                           | MCP 工具 (`braid_*`) | 用途                                                                                           |
-| :----------------------------------- | :------------------- | :--------------------------------------------------------------------------------------------- |
-| `braid send`                         | `braid_send`         | 启动后台委派（支持 `--readonly`、`--worktree`、`--verify`、`--wait`）                          |
-| `braid ask`                          | `braid_ask`          | 秒级零工具前台问答                                                                             |
-| `braid continue`                     | `braid_continue`     | 续接同一目标原生会话（`--id` 或 `--last`）                                                     |
-| `braid handoff`                      | `braid_handoff`      | 跨 Harness 结构化交接，保留父会话与线程血缘                                                    |
-| `braid wait`                         | `braid_wait`         | 非阻塞等待 / 批量 `WaitAll`（退出码 `0` 完成 / `2` 运行中 / `3` 异常 / `4` 取消 / `5` 待处理） |
-| `braid observe`                      | `braid_observe`      | 限长 `<= 8 KiB` 活动进度快照（`phase`、`touched_files`）                                       |
-| `braid result`                       | `braid_result`       | 读取已完成输出（`--redact` 敏感脱敏、`--markdown` 脱敏复盘报告导出）                           |
-| `braid cancel` / `restart`           | `braid_cancel`       | 递归终止子进程树或重启任务                                                                     |
-| `braid flow`                         | `braid_flow`         | 初始化模板（`pr-review`/`bugfix-tdd`）、运行、列出、追踪、审批或恢复跨端工作流                 |
-| `braid worktree`                     | —                    | 列出或安全清理受管 Git worktree                                                                |
-| `braid usage` / `prune`              | —                    | 30 天用量与费用账本、归档保护旧轨迹清理与安全空工作区清理                                      |
-| `braid doctor` / `config` / `models` | —                    | 零 Token `--help` 校验、窄范围 `--fix [--dry-run]`、DSH 配置漂移检测、分层配置与模型发现       |
-| `braid install` / `uninstall` / `ui` | —                    | 五端宿主安装（含 `--dry-run`）、安全卸载与独立浏览器工作台                                     |
+| CLI 子命令                           | MCP 工具 (`braid_*`) | 用途                                                                                                     |
+| :----------------------------------- | :------------------- | :------------------------------------------------------------------------------------------------------- |
+| `braid send`                         | `braid_send`         | 启动后台委派（默认 `--timeout none` 不硬杀，支持 `--readonly`、`--worktree`、`--verify`、`--wait`）      |
+| `braid ask`                          | `braid_ask`          | 秒级零工具前台问答（默认有限 `2m`）                                                                      |
+| `braid continue`                     | `braid_continue`     | 续接同一目标原生会话（`--id` 或 `--last`）                                                               |
+| `braid handoff`                      | `braid_handoff`      | 跨 Harness 结构化交接，保留父会话与线程血缘                                                              |
+| `braid wait`                         | `braid_wait`         | 事件驱动等待 / 批量 `WaitAll`（`--fail-fast`；`0` 完成 / `2` 运行中 / `3` 异常 / `4` 取消 / `5` 待处理） |
+| `braid observe`                      | `braid_observe`      | 限长 `<= 8 KiB` 活动快照（`live_state`、`context_window`、`stuck_notice`、`touched_files`）              |
+| `braid result`                       | `braid_result`       | 读取已完成输出（`--redact` 敏感脱敏、`--markdown` 脱敏复盘报告导出）                                     |
+| `braid cancel` / `restart`           | `braid_cancel`       | 递归终止子进程树或重启任务                                                                               |
+| `braid flow`                         | `braid_flow`         | 初始化模板（`pr-review`/`bugfix-tdd`）、运行、列出、追踪、审批或恢复跨端工作流                           |
+| `braid worktree`                     | —                    | 列出或安全清理受管 Git worktree                                                                          |
+| `braid usage` / `prune`              | —                    | 30 天用量与费用账本、归档保护旧轨迹清理与安全空工作区清理                                                |
+| `braid doctor` / `config` / `models` | `braid_models`       | 零 Token `--help` 校验、窄范围 `--fix [--dry-run]`、DSH 配置漂移检测、分层配置与模型发现                 |
+| `braid install` / `uninstall` / `ui` | —                    | 五端宿主安装（含 `--dry-run`）、安全卸载与独立浏览器工作台                                               |
 
 ---
 

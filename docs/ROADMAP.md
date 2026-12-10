@@ -1,6 +1,6 @@
 # Braid 后续演进路线图（Roadmap）
 
-> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` / `v1.3.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-09，当前最新正式发布 **`v1.3.0`**，离线测试 **535 项 / 532 通过 / 0 失败 / 3 项 POSIX-only 跳过**）。
+> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` / `v1.3.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-10，当前主线已完成 **`v1.3.0`** 全部功能与联合终审；以下同步记录 `v1.3.0` 已交付基线与 `v1.4` 后续计划）。
 >
 > 本版路线图已根据 **实测与源码联合审查（Antigravity + Codex）** 全面收束：**移除过度膨胀的新视图、重型 Flow 平台与黑盒自动路由承诺**（全部退回 Backlog），聚焦「**把已有功能、底层核心逻辑、Windows 委派体验与页面交互细节打磨扎实**」，当前仅规划 `v1.3` 与 `v1.4` 两个务实主线小版本（`v1.5` 暂不立项）：
 
@@ -52,11 +52,11 @@
   - **macOS FSEvents 历史事件噪声**：`src/watch-wait.mjs` 改为「裸 fs 事件绝不结束等待」——防抖后必须 `check()` 为真才唤醒，macOS 对新监听目录回放历史创建事件时不再虚假唤醒；`src/flow/staged-runner.mjs` 相应改用子任务 `state.json` 的 `mtimeMs:size` 签名作为推进判据。
   - **5 宿主统一 `dsh-claude-style` 实时输出**：新增 `src/ui/parts/timeline-format.js`（工具族识别、入参容错解析、安静单行摘要），`inspector-timeline.js` 由 467 行收敛至 257 行（格式逻辑抽至 `timeline-format.js`），`inspector-conversation.js`、`workbench-live.css`、`markdown.css` 同步——两行极简折叠过程头、淡出无边框分隔列表 + `›` 展开、思考首行摘要、语义 `动作 · 摘要` 工具行、Claude 风格圆角 Markdown 表格。
 
-### `main` 主干已落地增量（未发版 · 归入 `v1.3.0` 轨道）
+### 已发布轨道基线 · `v1.3.0` ✅（2026-12-09 · 底层纠偏、Git Bash、无墙钟默认与看门狗收口）
 
-> `v1.2.0` 发版后的主干增量（`35a3561` / `7febe22` / `07f972c` / `3b26f78` + `v1.3` Wave 1 三切片 `dd19868` / `a84a93f` / `ce231be`）已全部提交并经协调方全量验收通过：**461 项离线测试 / 458 通过 / 0 失败 / 3 项 POSIX-only 跳过**，`dsh/client.js` 现为 `563,225 B`（棘轮 `565,760 B`）。
+> `v1.2.0` 之后的全部主干增量（`35a3561` → `1676623`）已完成交付并经 **Antigravity + Codex (`group/gpt-6.2-astra` · `high`)** 联合终审（6 P1 + 1 P2 全部修复并补测），`dsh/client.js` 守在 `571,143 B`（棘轮 `571,150 B`，严格低于 15% 瘦身红线 `571,200 B`），详细发行说明见 [`docs/releases/v1.3.0.md`](releases/v1.3.0.md)。
 >
-> - **`v1.3` Wave 1 完整交付（`dd19868` / `a84a93f` / `ce231be`）**：详见下方 `§2 · Wave 1`。
+> - **Wave 1 / 2 / 3 完整交付**：详见下方 `§2 · v1.3`。
 > - **前序体验与组织增量（`35a3561` / `7febe22` / `07f972c` / `3b26f78`）**：
 
 - **未归档任务 5 天自动清理（`35a3561`）**：新增 `maxRetainedDays`（默认 `5`，合法 `0..365`，`0` 为关闭；设置页「超时与历史保留」新增输入项）。写入路径（`job-store.updateState` 的 `pruneOldJobs`）与看板加载路径（`maybePruneExpiredJobs`，5 分钟节流 + 命中前零写盘快检）双触发；按线程根聚合判定，保护运行中 / 已归档 / 未结束 flow 子任务 / 活跃多轮线程，绝不让 5 天淘汰把一段对话拆散。
@@ -101,11 +101,9 @@
 
 ---
 
-## 2. `v1.3`：底层纠偏、Git Bash 默认执行与可信交互收口
+## 2. `v1.3`：底层纠偏、Git Bash、无墙钟默认与看门狗收口 ✅（已完成）
 
-> 目标：**“看得准、接得住、继续做”**——先把影响已有功能可信度的 3 条 P0 正确性边界与 Windows 默认 Git Bash 执行链打牢，再把日常最高频的流式阅读、草稿续问、工具卡与刷新稳态磨顺手，严守前端包体与模块化红线（不堆低频重型新视图）。
->
-> **进度（2026-12-09）**：**Wave 1 已全部落地（✅ 已完成 · `main` 未发版）**——无头 NDJSON 细粒度状态机与 1 秒本地 tick、双停滞阈值 + 上下文水位条 + Claude `[1m]` 透传、顶部 Live Telemetry Strip、5 驱动重连容错与确定性失败分层、`braid wait` 阻塞早退 / `--fail-fast`（MCP `fail_fast`）、模块化 `config-patch.mjs` + 轻量 Webhook/脚本回调 + DSH 幂等 `[braid-report]` 回注。`main` 亦已提前落地批量删除、卡片一键归档、跨工作区两级树与嵌套子仓聚合、右侧收敛为仅当前会话、结构化竖轨折叠过程流、正版 Claude 暖羊皮纸排版、未归档任务 5 天自动清理与 AGY/DSH 主会话删除联动清理。
+> 目标：**“看得准、接得住、继续做、不误杀”**——已全部完成 Wave 1、Wave 2、Wave 3（Slice 3A / 3B / 3C）与 Codex 联合终审收口（`35a3561` → `1676623`）。
 
 ### Wave 1 · 细粒度状态监控与可靠回调（✅ 已完成）
 
@@ -168,26 +166,30 @@
 
 ---
 
-## 3. `v1.4`：底层契约稳固、多工作区稳态与现有 Flow 深化
+## 3. `v1.4`：底层契约稳固、多工作区稳态与现有 Flow 深化（下一步主线）
 
-> 不造重型新平台、不提前堆新原语数量，集中把**五驱动手动派发与诊断体验、现有两套 Flow 模板与 4 原语/`staged` 的失败可恢复性、多工作区刷新开销**彻底磨透。
+> 不造重型新平台、不提前堆新原语数量，集中把**五驱动手动派发与诊断体验、现有两套 Flow 模板与 4 原语/`staged` 的失败可恢复性、多工作区刷新开销与前端体积回血**彻底磨透。
 
-### Batch 1 · 五驱动手动派发契约与宿主可诊断性
+### Slice 4A · 五驱动手动派发契约、清晰 `install` 回执与设置页诊断反馈（原 Batch 1）
 
 - **显式驱动能力与配置来源透视**：收拢 5 驱动的原生 resume 限制、合法 Effort、模型上下文窗口与配置分层来源（`legacy / global / trajectory / workspace / explicit`），由现有驱动契约校验，直接服务手动选模、`braid doctor` 与 Handoff，避免重复维护多份事实表。
 - **清晰透明的 `install` 回执**：统一区分「文件已准备 / 宿主注册成功 / 需手动执行命令 / 注册失败」，消除 `install --host all` 对 DSH 默认不注册及 Claude/Grok 手动步骤在台账中含糊标成 `installedAt` 的误解，直接打印对应宿主的下一步可执行命令。
 - **设置页探测状态与失败反馈**：保留现有首绘与懒加载路径，把被静默忽略的设置读取与单模型后台探测异常显式呈现为「缓存可用 / 探测中 / 失败可重试」，诊断操作锚定当前选中 workspace 并消除同步阻塞探测。
 
-### Batch 2 · 现有 Flow（`pr-review` / `bugfix-tdd` + 4 原语/`staged`）失败可恢复深化
+### Slice 4B · 现有 Flow（`pr-review` / `bugfix-tdd` + 4 原语/`staged`）失败可恢复深化（原 Batch 2）
 
 - **缺失/损坏产物显式报错与受控 Schema 修正**：区分有效 JSON `null`、文件缺失与 JSON 解析失败（不再让 `staged` 下游带着假 `null` 继续派发）；为 `staged` 补齐受控 Schema 自修能力（与 `agent` 对齐），并在大产物场景按有界摘要 + 文件路径指针传参。
 - **必过验证与审查 Blocker 收口**：保留普通 job 的既有退出契约，在现有 `pr-review` 与 `bugfix-tdd` 模板及技能示例中明确区分「必过验证」「正确性 review」与「可选 simplify」，禁止验证失败或 `refine` 耗尽轮次仍 `revise` 时静默顺滑进入交付步骤；失败 trace 清晰标出阶段、任务、job ID 与可执行恢复动作。
 - **`synthesize()` 有界扇出与显式部分成功**：为只读汇聚提供有界并发上限与可选 `allowPartial: true`（默认保持现有严格失败语义），部分分析员异常时在汇总上下文中明示缺席者与原因，避免一刀切报废其余已完成分析。
+- **模块拆分债清理**：`src/commands/flow.mjs` 已达 `569/600` 有效行、`src/ui/parts/inspector-banners.js` 已达 `499/500` 行，在新增任何 Flow/Banner 能力前先做轻量职责拆解。
 
-### Batch 3 · 多工作区低成本刷新与按需高频小增强
+### Slice 4C · 多工作区低成本刷新、前端体积回血与按需高频小增强（原 Batch 3）
 
-- **多工作区刷新限并发与按轨迹失效**：降低多工作区全量刷新请求放大，结合 SSE 断流恢复与隐藏页切回场景验收请求数、选中项与滚动位置稳定性（持续严守 `dsh/client.js` 体积棘轮）。
-- **按需 P2（仅当真实日常场景反复卡壳时再单项立项）**：分支基线 Diff（`merge-base..HEAD`）、按需展开前一轮全文、线程置顶或单一高频筛选——每项须对应一个现有界面明确完不成的具体动作。
+- **多工作区刷新限并发与按轨迹失效**：降低多工作区全量刷新请求放大，结合 SSE 断流恢复与隐藏页切回场景验收请求数、选中项与滚动位置稳定性。
+- **前端 `dsh/client.js` 体积回血（当前 `571,143 / 571,200 B`，余量仅 57 B）**：对 `dsh/client-bridge.js` 或公共重复 CSS/工具函数做结构性瘦身，释放 `>= 10 KB` 健康余量，防止后续 UI 迭代每次卡死棘轮。
+- **按需 P2（仅当真实日常场景反复卡壳时单项纳入）**：Handoff 同步手选目标模型与 Effort、一键复制 `< 2 KiB` 精简交接摘要、无标题/`__cli__` 父会话本地自定义备注标题、分支基线 Diff（`merge-base..HEAD`）、展开前一轮全文。
+
+**`v1.4` 推进顺序**：`Slice 4A`（驱动契约 + `install` 回执 + 设置页探测）→ `Slice 4B`（`flow.mjs` 瘦身 + 现有 Flow 失败可恢复 + `synthesize` 有界部分成功）→ `Slice 4C`（多工作区限并发刷新 + `dsh/client.js` 体积回血 + 按需 P2）。
 
 ---
 
@@ -201,7 +203,7 @@
 
 1. **打通 npmjs 自动发包（仍未发布）**：截至 2026-12-08，`@ricardozengg/braid` 在公共 registry 上仍为 404。`.github/workflows/release.yml` 已内置 `npm publish --access public`（预发布版本走 `--tag next`），未配置 `NPM_TOKEN` 时跳过并在 job summary 明示、GitHub Release 照常发布。待配置 `NPM_TOKEN`（或 npm OIDC Trusted Publishing）后跑一次 `workflow_dispatch` 验证 `npm install -g @ricardozengg/braid` 开箱即用。
 2. **升级 GitHub Actions 运行时**：测试矩阵已统一为 Node 22（活跃 LTS），`actions/checkout` 与 `actions/setup-node` 仍为 `v4`，需再升主版本以消除 Node 20 运行时弃用告警。
-3. **`v1.3.0` 发版收口策略（取代原 `v1.2.1` 建议）**：由于 `main` 已落地 `v1.3` Wave 1（新增 CLI `--fail-fast`、MCP `braid_wait.fail_fast`、`callbacks`/`dshReportReinject` 配置与前端遥测 UI，属 minor 级能力扩展），不再单独回切 `v1.2.1` patch；待 Wave 2 与 Wave 3 收口（或按需先切 `v1.3.0-rc.1` 预发布）后，统一执行 `npm run sync:ui`、`node bin/braid.mjs install`、9 处版本号升级、`npm run lint` / `format:check`、全量离线测试（`node tests/run.mjs --test-concurrency=4`）与真实 AGY/DSH 双端亮暗色视觉抽验，再由 `.github/workflows/release.yml` 跑三平台矩阵发布 `v1.3.0`。
+3. **`v1.3.0` CI 护航与 `v1.4` 节奏**：确保 GitHub Actions 三平台矩阵（Ubuntu / macOS / Windows）全绿发布 `v1.3.0` 后，按 `Slice 4A → 4B → 4C` 顺序推进 `v1.4.0`，并提前通过 `Slice 4C` 为 `dsh/client.js`（当前余量 57 B）与 `src/commands/flow.mjs`（569/600 行）释放健康余量。
 
 ---
 
