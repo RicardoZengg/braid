@@ -313,8 +313,8 @@ test('local command callbacks receive JSON on stdin plus BRAID_CALLBACK_* env', 
       assert.equal(observed.status, 'done');
       assert.equal(observed.target, 'codex');
       assert.equal(
-        path.resolve(observed.cwd).toLowerCase(),
-        path.resolve(os.tmpdir()).toLowerCase()
+        fs.realpathSync(observed.cwd).toLowerCase(),
+        fs.realpathSync(os.tmpdir()).toLowerCase()
       );
       const sent = JSON.parse(observed.stdin.trim());
       assert.equal(sent.job_id, job.id);
