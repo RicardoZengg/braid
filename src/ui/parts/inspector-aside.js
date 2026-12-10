@@ -278,25 +278,17 @@ function createInspectorAside(ctx) {
     if (usage || steps > 0 || ctxWin) {
       const uCard = el('div', 'braid-ins-meta-card');
       uCard.appendChild(el('div', 'braid-ins-aside-title', tr.insUsageTitle));
-      const uList = el('div', 'braid-ins-kv-list');
-      const addU = (k, v) => {
-        const r = el('div', 'braid-ins-kv');
-        r.appendChild(el('span', 'braid-ins-k', k));
-        r.appendChild(el('span', 'braid-ins-v braid-mono', v));
-        uList.appendChild(r);
-      };
-      if (steps > 0) addU(tr.insUsageSteps, String(steps));
-      if (usage && usage.input !== null) addU(tr.insUsageIn, formatNumberCompact(usage.input));
-      if (usage && usage.output !== null) addU(tr.insUsageOut, formatNumberCompact(usage.output));
-      if (usage && usage.cached !== null) addU(tr.insUsageCache, formatNumberCompact(usage.cached));
-      uCard.appendChild(uList);
-      const meter = renderContextWatermarkBar(ctxWin, tr, {
+      const uRow = renderInspectorMetrics(tr, st, {
+        steps,
+        usage,
+        ctxWin,
+        rerender: render,
         onHandoff: handoffAction(st.job, () => {
           st.showHandoffMenu = true;
           render();
         }),
       });
-      if (meter) uCard.appendChild(meter);
+      if (uRow) uCard.appendChild(uRow);
       aside.appendChild(uCard);
     }
 

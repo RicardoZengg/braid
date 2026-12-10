@@ -342,10 +342,12 @@ export function resolveTrajectoryWorkspaceById(trajectoryId, { includeJobCwd = f
   return loadTrajectoryJobs(trajDir).find((job) => job?.cwd)?.cwd || null;
 }
 
-export function runEnvironmentDoctor() {
+export function runEnvironmentDoctor({ workspaceRoot = null } = {}) {
   const targets = discoverAllTargets();
   const { allOk, contracts } = checkAllInstalledContracts(targets);
-  const loaded = loadEffectiveConfig({ workspaceRoot: repoRoot() });
+  // The active workspace wins over the daemon's cwd, so sessionless doctor reads the project
+  // the caller is looking at instead of whatever directory the process happened to start in.
+  const loaded = loadEffectiveConfig({ workspaceRoot: workspaceRoot || repoRoot() });
   return {
     ok: true,
     all_contracts_ok: allOk,

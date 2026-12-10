@@ -2,6 +2,7 @@ import { die, JOB_EXIT_CODES } from './cli-args.mjs';
 import { writeSettledJobResponse } from './job-diagnostics.mjs';
 import { liveJobStatus, loadState, lookupJob } from './job-store.mjs';
 import { bytes, excerpt } from './observation.mjs';
+import { boundPendingDecision, findWaitEarlyExit } from './pending-decision.mjs';
 import { readTextRetry } from './state-lock.mjs';
 import { jobWatchPaths, watchWait } from './watch-wait.mjs';
 
@@ -97,6 +98,8 @@ export function boundBatchRunningSummary(summary) {
   if (bytes(out) + 1 <= BATCH_SUMMARY_MAX_BYTES) return out;
 
   out.truncated = true;
+  // Decisions are the most verbose section; a bounded list is kept only while it fits outright.
+  delete out.pending_decisions;
   if (Array.isArray(out.jobs)) {
     out.jobs = out.jobs.map((j) => ({
       job_id: excerpt(j.job_id || '', 128).text,
@@ -170,10 +173,30 @@ export function findEarlyExitTrigger(entries, failFast = false) {
       triggerIds,
     };
   }
-  if (failFast !== true) return null;
-  const failed = entries.filter((e) => e.status === 'error' || e.status === 'crashed');
-  if (!failed.length) return null;
-  return { reason: 'fail_fast', exitCode: 3, triggerIds: failed.map((e) => e.job.id) };
+  if (failFast === true) {
+    const failed = entries.filter((e) => e.status === 'error' || e.status === 'crashed');
+    if (!failed.length) return null;
+    return { reason: 'fail_fast', exitCode: 3, triggerIds: failed.map((e) => e.job.id) };
+  }
+  // A still-running member can raise a parent decision, a loop notice or a sustained stall; the
+  // caller attaches the progress `snapshot`, so nothing here touches the filesystem.
+  const blocked = entries
+    .filter((e) => e.status === 'running' && e.snapshot)
+    .map((e) => ({ entry: e, hit: findWaitEarlyExit(e.job, e.snapshot) }))
+    .filter((x) => x.hit);
+  if (!blocked.length) return null;
+  return {
+    reason: blocked[0].hit.reason,
+    exitCode: 5,
+    triggerIds: blocked.map((x) => x.entry.job.id),
+    decisions: blocked
+      .filter((x) => x.hit.decision)
+      .slice(0, 3)
+      .map((x) => ({
+        job_id: x.entry.job.id,
+        ...boundPendingDecision(x.hit.decision, { summaryBytes: 300, optionBytes: 160 }),
+      })),
+  };
 }
 
 export function buildBatchEarlyExitSummary(entries, earlyExit) {
@@ -191,6 +214,7 @@ export function buildBatchEarlyExitSummary(entries, earlyExit) {
     early_exit: true,
     early_exit_reason: earlyExit.reason,
     trigger_job_ids: earlyExit.triggerIds,
+    ...(earlyExit.decisions?.length ? { pending_decisions: earlyExit.decisions } : {}),
     completed_ids: completedIds,
     pending_ids: pendingIds,
     jobs,
@@ -264,6 +288,13 @@ export async function waitForBatchJobs(ids, { root, budget, pollMs = 200, failFa
   const paths = entries.flatMap((entry) => jobWatchPaths(entry.job));
   const deadline = Date.now() + budget;
   let earlyExit;
+  // Only a running job can raise a decision/notice, and its progress file is what carries it.
+  const probe = (list) =>
+    list.map((entry) =>
+      entry.status === 'running'
+        ? { ...entry, snapshot: readJsonSafe(entry.job.progress_file) }
+        : entry
+    );
   while (entries.some((e) => e.status === 'running') && Date.now() < deadline) {
     await watchWait({
       paths,
@@ -273,17 +304,17 @@ export async function waitForBatchJobs(ids, { root, budget, pollMs = 200, failFa
         entries = readActive();
         return (
           !entries.some((e) => e.status === 'running') ||
-          Boolean(findEarlyExitTrigger(entries, failFast))
+          Boolean(findEarlyExitTrigger(probe(entries), failFast))
         );
       },
     });
-    earlyExit = findEarlyExitTrigger(entries, failFast);
+    earlyExit = findEarlyExitTrigger(probe(entries), failFast);
     if (earlyExit) break;
   }
 
   if (entries.some((e) => e.status === 'running')) {
     entries = readActive();
-    earlyExit = findEarlyExitTrigger(entries, failFast);
+    earlyExit = findEarlyExitTrigger(probe(entries), failFast);
     if (earlyExit) {
       process.stdout.write(JSON.stringify(buildBatchEarlyExitSummary(entries, earlyExit)) + '\n');
       process.exitCode = earlyExit.exitCode;

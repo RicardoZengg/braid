@@ -204,7 +204,7 @@ test('B10 sessionless workbench pins reads and writes to the listed session', as
   try {
     const stubMount = '(globalThis.__braidCap(adapter), { destroy() {} })';
     const loaded = loadDshClientModule(
-      clientCode.replace('BraidBoard.mountWorkbench(node, adapter)', stubMount),
+      clientCode.replace(/BraidBoard\.mountWorkbench\(node,\s*adapter\)/u, stubMount),
       { runEffects: true, firstRefCurrent: { textContent: '' } }
     );
     const components = new Map();

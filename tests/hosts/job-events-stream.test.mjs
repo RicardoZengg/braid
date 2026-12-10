@@ -257,6 +257,7 @@ test('missing, empty and undefined event files return the empty shape', () => {
       active_tool: null,
       reconnect_attempt: 0,
       last_event_ts: null,
+      timing_ms: { tool_ms: 0, tool_samples: 0 },
     };
     assert.deepEqual(readJobEventTimeline(undefined), emptyShape);
     assert.deepEqual(readJobEventTimeline(path.join(tmp, 'nope.events.jsonl')), emptyShape);

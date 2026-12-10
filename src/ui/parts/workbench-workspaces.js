@@ -17,6 +17,38 @@ function createWorkbenchWorkspaces(ctx) {
   const lastGoodBoards = new Map();
   let lastGoodList = [];
 
+  // Refreshing every workspace at once floods a slow host on a board with many of them, so the
+  // list is walked through a small pool. The active workspace and the one holding the selected
+  // job jump the queue: they are what the reader is looking at.
+  const MAX_CONCURRENT_TRAJ_FETCH = 3;
+
+  function firstTrajectoryIds() {
+    const jobs = Array.isArray(st.jobs) ? st.jobs : [];
+    const selected = jobs.find((job) => job && job.id === st.selectedId);
+    const selectedTraj = selected && (selected._trajectory_id || selected.trajectory_id);
+    return selectedTraj ? [selectedTraj] : [];
+  }
+
+  function orderForFetch(wanted) {
+    const first = new Set(firstTrajectoryIds());
+    const head = wanted.filter((traj) => traj.is_active || first.has(traj.id));
+    const tail = wanted.filter((traj) => !traj.is_active && !first.has(traj.id));
+    return head.concat(tail);
+  }
+
+  // `limit` lanes each pull the next item when their previous one settles: never more in flight.
+  async function runBounded(items, work, limit) {
+    let next = 0;
+    const lanes = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const item = items[next];
+        next += 1;
+        await work(item);
+      }
+    });
+    await Promise.all(lanes);
+  }
+
   // `trajectory:jobs` returns only the jobs of that one trajectory, so nested repos never repeat
   // the jobs the primary board already aggregated for them.
   async function fetchTrajectoryBoards() {
@@ -33,8 +65,9 @@ function createWorkbenchWorkspaces(ctx) {
     // A trajectory that really vanished (or emptied) drops out here, so deletions still land.
     const liveIds = new Set(wanted.map((traj) => traj.id));
     for (const id of lastGoodBoards.keys()) if (!liveIds.has(id)) lastGoodBoards.delete(id);
-    const boards = await Promise.all(
-      wanted.map(async (traj) => {
+    await runBounded(
+      orderForFetch(wanted),
+      async (traj) => {
         let board = null;
         try {
           board = await adapter.fetchTrajectoryJobs(traj.id);
@@ -42,10 +75,11 @@ function createWorkbenchWorkspaces(ctx) {
           /* transient: fall back to the last good snapshot below */
         }
         if (board && board.ok) lastGoodBoards.set(traj.id, { traj, board });
-        return lastGoodBoards.get(traj.id) || null;
-      })
+      },
+      MAX_CONCURRENT_TRAJ_FETCH
     );
-    lastGoodList = boards.filter(Boolean);
+    // `wanted` order, not fetch order, keeps the workspace list stable across refreshes.
+    lastGoodList = wanted.map((traj) => lastGoodBoards.get(traj.id) || null).filter(Boolean);
     return lastGoodList;
   }
 

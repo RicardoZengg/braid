@@ -3,9 +3,10 @@ import {
   DEFAULT_SEND_TIMEOUT,
   die,
   parseValidSendTimeout,
+  parseWaitTimeoutOverride,
   pickExplicitPermission,
   readTaskPrompt,
-  resolveWaitBudgetMs,
+  resolveCompositeWaitBudgetMs,
   validatePermissionsFlags,
 } from './cli-args.mjs';
 import { loadEffectiveConfig } from './config.mjs';
@@ -235,6 +236,14 @@ export function launchHandoffJob({
 export async function cmdHandoff(opts) {
   validatePermissionsFlags(opts);
   if (opts.wait && opts.json) die('cannot combine `--wait` and `--json`');
+  let waitOverride = null;
+  if (opts.waitTimeout !== undefined) {
+    try {
+      waitOverride = parseWaitTimeoutOverride(opts.waitTimeout);
+    } catch (err) {
+      die(err.message);
+    }
+  }
   const jobId = opts._[0] || opts.id;
   if (!jobId) die('`handoff` requires `<job-id>`');
   if (!opts.to) die('`handoff` requires `--to <agy|codex|claude|dsh|grok>`');
@@ -256,7 +265,7 @@ export async function cmdHandoff(opts) {
   });
   if (!res.ok) die(res.body.error || 'Handoff failed');
   if (opts.wait) {
-    const budget = resolveWaitBudgetMs(res.timeout, WAIT_TEARDOWN_GRACE_MS);
+    const budget = resolveCompositeWaitBudgetMs(res.timeout, waitOverride, WAIT_TEARDOWN_GRACE_MS);
     return waitForSingleJob(res.record.id, {
       root: res.root,
       budget,

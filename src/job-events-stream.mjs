@@ -50,6 +50,7 @@ function emptyTimeline() {
     active_tool: null,
     reconnect_attempt: 0,
     last_event_ts: null,
+    timing_ms: { tool_ms: 0, tool_samples: 0 },
   };
 }
 
@@ -91,11 +92,65 @@ function createState() {
     activeToolId: null,
     reconnectAttempt: 0,
     lastEventTs: null,
+    toolTiming: new Map(),
   };
 }
 
 function noteTs(state, ts) {
   if (ts !== null && ts !== undefined) state.lastEventTs = ts;
+}
+
+/* Tool runs overlap: a single span is merged before summing so wall time never double-counts. */
+function toEpochMs(ts) {
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  if (typeof ts !== 'string') return null;
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function noteToolTiming(state, id, status, ts) {
+  const at = toEpochMs(ts);
+  if (at === null) return;
+  let timing = state.toolTiming.get(id);
+  if (!timing) {
+    timing = { start: null, end: null };
+    state.toolTiming.set(id, timing);
+  }
+  if (status === 'running') {
+    if (timing.start === null || at < timing.start) timing.start = at;
+  } else if (timing.start !== null && timing.end === null) {
+    timing.end = at;
+  }
+}
+
+function genericToolOutput(event) {
+  return previewValue(event.rawOutput ?? event.error ?? event.output ?? event.content);
+}
+
+function summarizeToolTiming(state) {
+  const spans = [];
+  for (const timing of state.toolTiming.values()) {
+    if (timing.start === null || timing.end === null || timing.end < timing.start) continue;
+    spans.push([timing.start, timing.end]);
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let start = null;
+  let end = null;
+  for (const [spanStart, spanEnd] of spans) {
+    if (start === null) {
+      start = spanStart;
+      end = spanEnd;
+    } else if (spanStart <= end) {
+      if (spanEnd > end) end = spanEnd;
+    } else {
+      total += end - start;
+      start = spanStart;
+      end = spanEnd;
+    }
+  }
+  if (start !== null) total += end - start;
+  return { tool_ms: total, tool_samples: spans.length };
 }
 
 // States that prove the stream is healthy again: they clear a pending reconnect counter.
@@ -144,7 +199,7 @@ function pushError(state, text, ts) {
   leaveToolState(state, 'error');
 }
 
-function upsertTool(state, id, fields) {
+function upsertTool(state, id, fields, statusTs) {
   let item = state.toolIndex.get(id);
   if (!item) {
     item = {
@@ -162,6 +217,7 @@ function upsertTool(state, id, fields) {
   for (const [key, value] of Object.entries(fields)) {
     if (value !== undefined && value !== null && value !== '') item[key] = value;
   }
+  noteToolTiming(state, id, item.status, statusTs ?? fields.ts ?? item.ts);
   syncToolLiveState(state, item);
   return item;
 }
@@ -235,12 +291,17 @@ function normalizeDshTool(event, state, ts) {
     return;
   }
   const isError = Boolean(event.isError || event.is_error || event.error);
-  upsertTool(state, id, {
-    status: isError ? 'error' : 'done',
-    output_preview: previewValue(
-      event.error ?? event.output ?? event.rawOutput ?? event.result ?? event.content
-    ),
-  });
+  upsertTool(
+    state,
+    id,
+    {
+      status: isError ? 'error' : 'done',
+      output_preview: previewValue(
+        event.error ?? event.output ?? event.rawOutput ?? event.result ?? event.content
+      ),
+    },
+    ts
+  );
   countToolCallOnce(state, id);
 }
 
@@ -310,7 +371,7 @@ function normalizeClaudeEvent(event, state) {
     for (const block of blocks) normalizeClaudeAssistantBlock(block, state, ts);
     return;
   }
-  for (const block of blocks) normalizeClaudeToolResult(block, state);
+  for (const block of blocks) normalizeClaudeToolResult(block, state, ts);
 }
 
 function normalizeClaudeAssistantBlock(block, state, ts) {
@@ -331,13 +392,18 @@ function normalizeClaudeAssistantBlock(block, state, ts) {
   }
 }
 
-function normalizeClaudeToolResult(block, state) {
+function normalizeClaudeToolResult(block, state, ts) {
   if (block?.type !== 'tool_result') return;
   const id = block.tool_use_id || 'tool_result';
-  upsertTool(state, id, {
-    status: block.is_error ? 'error' : 'done',
-    output_preview: previewValue(block.content),
-  });
+  upsertTool(
+    state,
+    id,
+    {
+      status: block.is_error ? 'error' : 'done',
+      output_preview: previewValue(block.content),
+    },
+    ts
+  );
   countToolCallOnce(state, id);
 }
 
@@ -368,10 +434,15 @@ function normalizeGenericTool(event, state, type, ts) {
       ts,
     });
   } else {
-    upsertTool(state, id, {
-      status: genericToolStatus(event),
-      output_preview: previewValue(event.rawOutput ?? event.error ?? event.output ?? event.content),
-    });
+    upsertTool(
+      state,
+      id,
+      {
+        status: genericToolStatus(event),
+        output_preview: genericToolOutput(event),
+      },
+      ts
+    );
   }
   countToolCallOnce(state, id);
 }
@@ -536,6 +607,10 @@ function cachedTimeline(cacheKey, stat) {
   return cached;
 }
 
+function toolTimingFor(state, requested) {
+  return requested === 0 ? summarizeToolTiming(state) : { tool_ms: 0, tool_samples: 0 };
+}
+
 /**
  * Normalize a job's `events.jsonl` NDJSON stream into a compact UI timeline.
  * Supports incremental reads via `byteOffset` (partial trailing lines are never consumed).
@@ -591,5 +666,7 @@ export function readJobEventTimeline(
     active_tool: state.activeTool ? { ...state.activeTool } : null,
     reconnect_attempt: state.reconnectAttempt,
     last_event_ts: state.lastEventTs,
+    // A delta read starts a fresh state, so it reports zeros; the client keeps the previous sum.
+    timing_ms: toolTimingFor(state, requested),
   };
 }

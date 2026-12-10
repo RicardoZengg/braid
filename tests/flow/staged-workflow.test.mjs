@@ -16,6 +16,7 @@ import {
 import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { resumeStagedFlowWorker, runStagedWorkflow } from '../../src/flow/staged-runner.mjs';
 import { recordWorkerFailure } from '../../src/worker-shared.mjs';
+import { traceFilePath } from '../../src/flow/trace.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 function saveFlowJob(repo, id, overrides = {}) {
@@ -418,5 +419,86 @@ test('resumeStagedFlowWorker rejects done flows and clears stale cancel state', 
     assert.equal(after.cancel_requested_at, null);
     assert.equal(after.worker_identity, null);
     assert.equal(after.worker_started_at, null);
+  });
+});
+
+test('a required verify gate blocks the dependent stage with structured evidence', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    fs.writeFileSync(path.join(repo, 'fail.mjs'), 'process.exit(1);\n');
+    const flowPath = path.join(repo, 'gated.mjs');
+    fs.writeFileSync(
+      flowPath,
+      [
+        'export const workflow = {',
+        '  stages: [',
+        '    {',
+        "      key: 'fix',",
+        '      tasks: [',
+        '        {',
+        "          key: 'implement',",
+        "          target: 'codex',",
+        "          prompt: 'CODER_DEV_TASK',",
+        "          verify: 'node fail.mjs',",
+        '        },',
+        '      ],',
+        '    },',
+        '    {',
+        "      key: 'review',",
+        "      verifyGate: 'required',",
+        '      tasks: [',
+        '        {',
+        "          key: 'audit',",
+        "          target: 'agy',",
+        '          readonly: true,',
+        "          prompt: 'OPEN_PR_STEP',",
+        "          inputs: [{ stageKey: 'fix', taskKey: 'implement' }],",
+        '        },',
+        '      ],',
+        '    },',
+        '  ],',
+        '};',
+        '',
+      ].join('\n')
+    );
+
+    const started = runBraidInHome(['flow', flowPath, '--json', '--prompt', 'gate it'], {
+      cwd: repo,
+      home,
+    });
+    const flowId = JSON.parse(started.stdout).flow_id;
+    const blocked = runBraidInHome(['wait', flowId, '--timeout', '90s'], { cwd: repo, home });
+    assert.equal(blocked.code, 5, blocked.stderr);
+    assert.match(blocked.stdout, /verify_gate_blocked/u);
+
+    // Two saves land attention (workflow first, status second), so poll briefly instead of
+    // racing a loaded runner between them.
+    let flow = null;
+    for (let i = 0; i < 100; i += 1) {
+      flow = loadState(repo).jobs.find((j) => j.id === flowId);
+      if (flow?.status === 'attention') break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(flow.status, 'attention');
+    assert.equal(flow.reason, 'blocked');
+    assert.equal(flow.workflow.phase, 'attention');
+    const fix = flow.workflow.tasks['fix/implement'];
+    assert.ok(fix.job_id);
+    assert.equal(flow.workflow.tasks['review/audit'].phase, 'pending');
+    assert.equal(flow.workflow.tasks['review/audit'].job_id, null);
+    assert.equal(flow.workflow.gate_blocked.code, 'verify_gate_blocked');
+    assert.equal(flow.workflow.gate_blocked.stage, 'fix');
+    assert.equal(flow.workflow.gate_blocked.task, 'implement');
+    assert.equal(flow.workflow.gate_blocked.job_id, fix.job_id);
+    assert.equal(flow.workflow.gate_blocked.gate_stage, 'review');
+    const reviewJobs = loadState(repo).jobs.filter(
+      (j) => j.flow_id === flowId && j.flow_stage === 'review'
+    );
+    assert.equal(reviewJobs.length, 0, 'gated stage must not dispatch');
+
+    const trace = JSON.parse(fs.readFileSync(traceFilePath(flowId, repo), 'utf8'));
+    assert.ok(
+      trace.steps.some((s) => s.stage === 'fix' && s.jobId === fix.job_id && s.status === 'error'),
+      'trace must carry stage/task/job_id evidence'
+    );
   });
 });

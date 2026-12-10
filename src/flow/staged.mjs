@@ -1,13 +1,32 @@
 import { createHash } from 'node:crypto';
 import { getDriver } from '../drivers/index.mjs';
+import { FlowError } from './errors.mjs';
 import { validateSchemaDefinition } from './schema.mjs';
 
 const KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/u;
 const TERMINAL_BAD = new Set(['failed', 'error', 'crashed', 'canceled', 'attention']);
+const MANIFEST_PATH_FIELDS = new Set([
+  'output',
+  'artifact',
+  'artifacts',
+  'script',
+  'scriptPath',
+  'script_path',
+  'worktree',
+]);
+const DRIVE_RE = /^[a-zA-Z]:/u;
+
+function keyError(why) {
+  return new FlowError('invalid_stage_key', {
+    why,
+    expected: '1-48 alphanumeric, _ or - characters',
+    nextSteps: ['rename the stage/task/pool with a valid key'],
+  });
+}
 
 function assertKey(val, label) {
   if (typeof val !== 'string' || !KEY_RE.test(val.trim())) {
-    throw new Error(`Invalid ${label} "${val}": use 1-48 alphanumeric, _ or - characters.`);
+    throw keyError(`Invalid ${label} "${val}": use 1-48 alphanumeric, _ or - characters.`);
   }
   return val.trim();
 }
@@ -18,10 +37,18 @@ function normalizeTaskInputs(rawInputs, key, priorStageTasks) {
     const sKey = assertKey(inp?.stageKey, `input.stageKey in task "${key}"`);
     const tKey = inp?.taskKey ? assertKey(inp.taskKey, `input.taskKey in task "${key}"`) : null;
     if (!priorStageTasks.has(sKey)) {
-      throw new Error(`Task "${key}" references unknown or forward stage "${sKey}".`);
+      throw new FlowError('unknown_stage', {
+        why: `Task "${key}" references unknown or forward stage "${sKey}".`,
+        expected: 'a stage declared earlier in `stages`',
+        nextSteps: ['move the referenced stage before this task or fix the input'],
+      });
     }
     if (tKey && !priorStageTasks.get(sKey).has(tKey)) {
-      throw new Error(`Task "${key}" references unknown task "${sKey}/${tKey}".`);
+      throw new FlowError('unknown_stage', {
+        why: `Task "${key}" references unknown task "${sKey}/${tKey}".`,
+        expected: 'a task declared in that earlier stage',
+        nextSteps: ['fix the input task key'],
+      });
     }
     inputs.push({ stageKey: sKey, taskKey: tKey });
   }
@@ -30,12 +57,22 @@ function normalizeTaskInputs(rawInputs, key, priorStageTasks) {
 
 function normalizeTask(rawTask, stageIdx, priorStageTasks) {
   if (!rawTask || typeof rawTask !== 'object' || Array.isArray(rawTask)) {
-    throw new Error(`Stage #${stageIdx} task must be an object.`);
+    throw new FlowError('invalid_stage:task', {
+      why: `Stage #${stageIdx} task must be an object.`,
+      expected: 'a task object with key, target and prompt',
+      nextSteps: ['fix the task entry'],
+    });
   }
   const key = assertKey(rawTask.key, `stage #${stageIdx} task key`);
   const driver = getDriver(String(rawTask.target || '').trim());
   const prompt = typeof rawTask.prompt === 'string' ? rawTask.prompt.trim() : '';
-  if (!prompt) throw new Error(`Task "${key}" requires a non-empty prompt.`);
+  if (!prompt) {
+    throw new FlowError('invalid_stage:prompt', {
+      why: `Task "${key}" requires a non-empty prompt.`,
+      expected: 'a non-empty prompt string',
+      nextSteps: ['add a prompt to the task'],
+    });
+  }
   const schema = rawTask.schema !== undefined ? rawTask.schema : null;
   validateSchemaDefinition(schema);
   const verify =
@@ -64,50 +101,135 @@ function normalizePools(rawPools) {
     const key = assertKey(k, 'pool name');
     const n = Number(v);
     if (!Number.isInteger(n) || n < 1) {
-      throw new Error(`Pool "${key}" concurrency limit must be a positive integer.`);
+      throw new FlowError('invalid_stage:pool', {
+        why: `Pool "${key}" concurrency limit must be a positive integer.`,
+        expected: 'a positive integer',
+        nextSteps: ['fix the pool limit'],
+      });
     }
     pools[key] = n;
   }
   return pools;
 }
 
+function manifestPathProblem(value) {
+  const raw = String(value).trim();
+  if (!raw) return null;
+  const slashed = raw.replace(/\\/gu, '/');
+  if (slashed.startsWith('//')) return 'UNC path';
+  if (DRIVE_RE.test(raw)) return 'Windows drive path';
+  if (slashed.startsWith('/')) return 'absolute path';
+  if (slashed.split('/').some((segment) => segment === '..')) return '`..` segment';
+  return null;
+}
+
+function checkManifestFields(obj, label) {
+  if (!obj || typeof obj !== 'object') return;
+  for (const [field, raw] of Object.entries(obj)) {
+    if (!MANIFEST_PATH_FIELDS.has(field)) continue;
+    for (const value of Array.isArray(raw) ? raw : [raw]) {
+      if (typeof value !== 'string') continue;
+      const problem = manifestPathProblem(value);
+      if (!problem) continue;
+      throw new FlowError('invalid_stage_path', {
+        why: `${label}.${field} must stay inside the workspace: "${value}" is a ${problem}.`,
+        expected: 'a relative artifact/script path inside the workspace',
+        nextSteps: ['use a workspace-relative path without .., drive letters or UNC prefixes'],
+      });
+    }
+  }
+}
+
+/** Reject absolute, `..`, Windows drive and UNC paths in every stage-manifest path field. */
+export function validateStageManifestPaths(manifest) {
+  if (!manifest || typeof manifest !== 'object') return manifest;
+  const modules = Array.isArray(manifest.modules) ? manifest.modules : [];
+  for (const mod of modules) checkManifestFields(mod, 'module');
+  const stages = Array.isArray(manifest.stages) ? manifest.stages : [];
+  for (const [i, stage] of stages.entries()) {
+    checkManifestFields(stage, `stage #${i}`);
+    for (const [j, task] of (Array.isArray(stage?.tasks) ? stage.tasks : []).entries()) {
+      checkManifestFields(task, `stage #${i} task #${j}`);
+    }
+  }
+  return manifest;
+}
+
 export function validateStagedWorkflowDefinition(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('Staged workflow export must be an object with `stages`.');
+    throw new FlowError('invalid_stage:shape', {
+      why: 'Staged workflow export must be an object with `stages`.',
+      expected: 'export default ({ prompt }) => ({ stages: [...] })',
+      nextSteps: ['see `braid flow init` for a template'],
+    });
   }
   if (!Array.isArray(raw.stages) || raw.stages.length === 0) {
-    throw new Error('Staged workflow requires a non-empty `stages` array.');
+    throw new FlowError('invalid_stage:shape', {
+      why: 'Staged workflow requires a non-empty `stages` array.',
+      expected: 'at least one stage',
+      nextSteps: ['add a stage to the workflow'],
+    });
   }
+  validateStageManifestPaths(raw);
   const pools = normalizePools(raw.pools);
   const priorStageTasks = new Map();
   const stages = [];
   for (let i = 0; i < raw.stages.length; i += 1) {
     const rs = raw.stages[i];
     if (!rs || typeof rs !== 'object' || Array.isArray(rs)) {
-      throw new Error(`Stage #${i} must be an object.`);
+      throw new FlowError('invalid_stage:stage', {
+        why: `Stage #${i} must be an object.`,
+        expected: 'a stage object with key and tasks',
+        nextSteps: ['fix the stage entry'],
+      });
     }
     const key = assertKey(rs.key, `stage #${i} key`);
-    if (priorStageTasks.has(key)) throw new Error(`Duplicate stage key "${key}".`);
+    if (priorStageTasks.has(key)) {
+      throw new FlowError('invalid_stage_key:duplicate', {
+        why: `Duplicate stage key "${key}".`,
+        expected: 'unique stage keys',
+        nextSteps: ['rename one of the stages'],
+      });
+    }
     if (!Array.isArray(rs.tasks) || rs.tasks.length === 0) {
-      throw new Error(`Stage "${key}" requires a non-empty \`tasks\` array.`);
+      throw new FlowError('invalid_stage:tasks', {
+        why: `Stage "${key}" requires a non-empty \`tasks\` array.`,
+        expected: 'at least one task',
+        nextSteps: ['add a task to the stage'],
+      });
     }
     const taskKeys = new Set();
     const tasks = [];
     for (const rt of rs.tasks) {
       const task = normalizeTask(rt, i, priorStageTasks);
       if (taskKeys.has(task.key)) {
-        throw new Error(`Duplicate task key "${task.key}" in stage "${key}".`);
+        throw new FlowError('invalid_stage_key:duplicate', {
+          why: `Duplicate task key "${task.key}" in stage "${key}".`,
+          expected: 'unique task keys within a stage',
+          nextSteps: ['rename one of the tasks'],
+        });
       }
       taskKeys.add(task.key);
       tasks.push(task);
     }
     priorStageTasks.set(key, taskKeys);
-    stages.push({
+    const stage = {
       key,
       title: typeof rs.title === 'string' && rs.title.trim() ? rs.title.trim() : key,
       requiresApproval: Boolean(rs.requiresApproval),
       tasks,
-    });
+    };
+    if (rs.verifyGate !== undefined) {
+      if (rs.verifyGate !== 'required') {
+        throw new FlowError('invalid_stage_key:verify_gate', {
+          why: `Stage "${key}" has an unknown verifyGate "${rs.verifyGate}".`,
+          expected: "verifyGate: 'required' or omit it",
+          nextSteps: ['set verifyGate to "required" only when a preceding verify must pass'],
+        });
+      }
+      stage.verifyGate = 'required';
+    }
+    stages.push(stage);
   }
   const canonical = JSON.stringify({ stages, pools });
   const definitionHash = createHash('sha256').update(canonical).digest('hex').slice(0, 16);
@@ -134,10 +256,18 @@ export function renderStageTaskPrompt(task, basePrompt, stageOutputs, prevStageK
   for (const inp of task.inputs || []) {
     const stageVal = stageOutputs[inp.stageKey];
     if (stageVal === undefined) {
-      throw new Error(`Missing required output for stage "${inp.stageKey}".`);
+      throw new FlowError('invalid_stage_output:missing', {
+        why: `Missing required output for stage "${inp.stageKey}".`,
+        expected: 'a completed earlier stage',
+        nextSteps: ['re-run the stage or drop the input dependency'],
+      });
     }
     if (inp.taskKey && stageVal[inp.taskKey] === undefined) {
-      throw new Error(`Missing required output for task "${inp.stageKey}/${inp.taskKey}".`);
+      throw new FlowError('invalid_stage_output:missing', {
+        why: `Missing required output for task "${inp.stageKey}/${inp.taskKey}".`,
+        expected: 'a completed earlier task',
+        nextSteps: ['re-run the task or drop the input dependency'],
+      });
     }
   }
   return out;
@@ -148,6 +278,7 @@ export function taskSlotKey(stageKey, taskKey) {
 }
 
 function applySingleTaskObservation(taskDef, tState, obs) {
+  if ('verification' in obs) tState.verification = obs.verification || null;
   if (obs.status === 'done') {
     if (taskDef.schema && !obs.result_ref && !tState.result_ref) {
       tState.phase = 'failed';
@@ -178,6 +309,27 @@ function applyTaskObservations(def, next, observations) {
       applySingleTaskObservation(taskDef, tState, obs);
     }
   }
+}
+
+// A gated stage may not start while an earlier task's mandatory verification failed.
+function findFailedVerification(def, wf, gateStageKey) {
+  for (const stage of def.stages) {
+    if (stage.key === gateStageKey) break;
+    for (const task of stage.tasks) {
+      if (!task.verify) continue;
+      const tState = wf.tasks[taskSlotKey(stage.key, task.key)];
+      if (tState?.verification && tState.verification.ok !== true) {
+        return {
+          stage: stage.key,
+          task: task.key,
+          target: task.target,
+          job_id: tState.job_id || null,
+          command: tState.verification.command || task.verify,
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function selectPoolBoundedDispatches(stageDef, next) {
@@ -213,6 +365,22 @@ export function reduceStagedWorkflow(def, snapshot, observations = {}) {
   for (const stageDef of def.stages) {
     const sState = next.stages.find((s) => s.key === stageDef.key);
     if (!sState || sState.phase === 'done') continue;
+
+    const gateFailure =
+      stageDef.verifyGate === 'required' ? findFailedVerification(def, next, stageDef.key) : null;
+    if (gateFailure) {
+      sState.phase = 'attention';
+      sState.error =
+        `verify_gate_blocked: mandatory verification "${gateFailure.command}" failed ` +
+        `in ${gateFailure.stage}/${gateFailure.task}` +
+        (gateFailure.job_id ? ` (job ${gateFailure.job_id})` : '') +
+        `; stage "${stageDef.key}" not started`;
+      next.phase = 'attention';
+      next.waiting_stage = null;
+      next.error = sState.error;
+      next.gate_blocked = { code: 'verify_gate_blocked', ...gateFailure, gate_stage: stageDef.key };
+      return { next, toDispatch: [], enteredApproval: null, gateBlocked: next.gate_blocked };
+    }
 
     if (stageDef.requiresApproval && !sState.approved_at) {
       sState.phase = 'waiting_approval';

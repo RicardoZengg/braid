@@ -4,7 +4,7 @@ import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
 import { loadEffectiveConfig } from '../config.mjs';
 import { stripDeliverableFooter } from '../envelope.mjs';
 import { redactSensitiveText } from '../guardrails.mjs';
-import { extractWorkspaceDeltaPaths, lookupJob } from '../job-store.mjs';
+import { extractWorkspaceDeltaPaths, liveJobStatus, lookupJob } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { signalGroup } from '../process-tree.mjs';
 import {
@@ -23,14 +23,21 @@ import {
   collectChildObservations,
   ensureWorkflowCheckpoint,
   markStagedTaskRunning,
+  readStagedOutput,
   readVerifiedStageResult,
   reconcileStagedWorkflow,
   releaseStagedFlowResumeClaim,
+  resolvePlaceholders,
   saveWorkflowCheckpoint,
   writeVerifiedStageResult,
 } from './checkpoint.mjs';
 import { publishFlowStage, readFinishedTurnText } from './runtime.mjs';
-import { appendSchemaInstruction, extractStructuredJson, validateJsonSchema } from './schema.mjs';
+import {
+  appendSchemaInstruction,
+  buildSchemaRepairPrompt,
+  extractStructuredJson,
+  validateJsonSchema,
+} from './schema.mjs';
 import {
   reduceStagedWorkflow,
   renderStageTaskPrompt,
@@ -75,7 +82,10 @@ function collectStageOutputs(def, wf, root) {
         // workspace delta 截断会连带移除验证页脚；后续评审仍需真实验证证据。
         if (verification && !sObj[t.key].includes(verification)) sObj[t.key] += verification;
       } else {
-        sObj[t.key] = '';
+        // No artifact survived the pause: consume whatever was re-injected via setStagedOutput.
+        const stagedOutput = `${wf._flowId || 'flow'}.${slot.replace('/', '.')}`;
+        const staged = readStagedOutput({ workspace: root, stagedOutput });
+        sObj[t.key] = staged === null ? '' : resolvePlaceholders(staged, { stages: outputs });
       }
     }
     if (hasAny) outputs[stage.key] = sObj;
@@ -83,24 +93,117 @@ function collectStageOutputs(def, wf, root) {
   return outputs;
 }
 
-function verifyAndRecordTaskCompletion(flowId, stageKey, taskDef, o, entry, root, trace) {
-  const { cleanText } = readFinishedTurnText(o.job, 'done');
+const REPAIR_POLL_MS = 80;
+const REPAIR_OVERHEAD_MS = 60_000;
+const SCHEMA_REPAIR_ROLE = ':schema-repair';
+
+function waitForJob(jobId, root, signal, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    const tick = () => {
+      if (signal?.aborted) {
+        reject(Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' }));
+        return;
+      }
+      const found = lookupJob(jobId, root);
+      const job = found?.job || null;
+      const status = job ? liveJobStatus(job) : 'crashed';
+      if (job && ['done', 'error', 'crashed', 'canceled', 'attention'].includes(status)) {
+        resolve({ status, job });
+      } else if (Date.now() > deadline) {
+        resolve({ status: 'attention', job });
+      } else {
+        setTimeout(tick, REPAIR_POLL_MS);
+      }
+    };
+    tick();
+  });
+}
+
+// Spec §3.2 item 2: at most ONE bounded .continue() repair, only with a resumable conversation.
+function launchRepairJob(flowId, stageKey, taskDef, o, failedCheck, context) {
+  const spec = context.spec || {};
+  return launchDetachedJob({
+    target: taskDef.target,
+    prompt: buildSchemaRepairPrompt(taskDef.schema, failedCheck.errors),
+    readonly: taskDef.readonly,
+    permissions: spec.permissions || null,
+    explicitConfigPath: spec.explicit_config_path || null,
+    model: o.job.model || taskDef.model || undefined,
+    effort: o.job.effort || taskDef.effort || undefined,
+    timeout: o.job.timeout || undefined,
+    prior: o.job,
+    conversationId: o.job.conversation_id,
+    continuedFrom: o.job.id,
+    flowMeta: {
+      flowId,
+      parentJobId: flowId,
+      flowStage: stageKey,
+      flowRole: `${taskDef.key}${SCHEMA_REPAIR_ROLE}`,
+      workflowTask: { flow_id: flowId, stage_key: stageKey, task_key: taskDef.key },
+      ownerPid: context.ctx?.ownerPid || process.pid,
+      ownerIdentity: context.ctx?.ownerIdentity || null,
+    },
+    cwd: o.job.cwd || spec.cwd || undefined,
+  });
+}
+
+async function repairSchemaOnce(flowId, stageKey, taskDef, o, failedCheck, root, context) {
+  const tState = context.wf?.tasks?.[context.slot];
+  if (!o.job.conversation_id || !tState || tState.schema_repair_attempted) return null;
+  tState.schema_repair_attempted = true;
+  const repairJob = launchRepairJob(flowId, stageKey, taskDef, o, failedCheck, context);
+  const spec = context.spec || {};
+  const timeoutMs =
+    parseValidSendTimeout(o.job.timeout || spec.timeout || resolveConfiguredSendTimeout(root)) +
+    REPAIR_OVERHEAD_MS;
+  const { status, job } = await waitForJob(repairJob.id, root, context.signal, timeoutMs);
+  if (status !== 'done' || !job) {
+    return { check: { ok: false, errors: [`self-repair job ${status}`] }, jobId: repairJob.id };
+  }
+  const parsed = extractStructuredJson(readFinishedTurnText(job, 'done').cleanText);
+  return {
+    check: parsed.ok
+      ? validateJsonSchema(parsed.value, taskDef.schema)
+      : { ok: false, errors: ['no valid JSON found in repair response'] },
+    value: parsed.value,
+    jobId: repairJob.id,
+  };
+}
+
+async function verifyAndRecordTaskCompletion(
+  flowId,
+  stageKey,
+  taskDef,
+  o,
+  entry,
+  root,
+  trace,
+  context
+) {
+  let evidenceJobId = o.job.id;
   if (taskDef.schema) {
-    const parsed = extractStructuredJson(cleanText);
-    const check = parsed.ok
+    const parsed = extractStructuredJson(readFinishedTurnText(o.job, 'done').cleanText);
+    let check = parsed.ok
       ? validateJsonSchema(parsed.value, taskDef.schema)
       : { ok: false, errors: ['no valid JSON found in response'] };
+    let value = parsed.value;
     if (!check.ok) {
+      const repaired = await repairSchemaOnce(flowId, stageKey, taskDef, o, check, root, context);
+      if (repaired) {
+        check = repaired.check;
+        value = repaired.value;
+        evidenceJobId = repaired.jobId;
+      }
+    }
+    if (!check.ok) {
+      const suffix = evidenceJobId === o.job.id ? '' : ' after self-repair';
       entry.status = 'failed';
-      entry.error = `Schema validation failed: ${check.errors.join('; ')}`;
+      entry.error =
+        `Schema validation failed${suffix} (stage ${stageKey} task ${taskDef.key} ` +
+        `job ${evidenceJobId}): ${check.errors.join('; ')}`;
     } else {
-      entry.result_ref = writeVerifiedStageResult(
-        flowId,
-        stageKey,
-        taskDef.key,
-        parsed.value,
-        root
-      );
+      entry.result_ref = writeVerifiedStageResult(flowId, stageKey, taskDef.key, value, root);
     }
   }
   if (trace) {
@@ -110,23 +213,33 @@ function verifyAndRecordTaskCompletion(flowId, stageKey, taskDef, o, entry, root
       target: taskDef.target,
       model: o.job.model || taskDef.model,
       status: entry.status === 'done' ? 'done' : 'error',
-      jobId: o.job.id,
+      jobId: evidenceJobId,
       startedAt: o.job.started_at,
       finishedAt: o.job.finished_at || new Date().toISOString(),
+      summary: entry.status === 'done' ? '' : entry.error,
     });
   }
 }
 
-function finalizeCompletedTaskResults(flowId, def, wf, rawObs, root, trace) {
+async function finalizeCompletedTaskResults(flowId, def, wf, rawObs, root, trace, context = {}) {
   const enriched = {};
   for (const stage of def.stages) {
     for (const taskDef of stage.tasks) {
       const slot = taskSlotKey(stage.key, taskDef.key);
       const o = rawObs[slot];
       if (!o) continue;
-      const entry = { status: o.status, error: o.error, result_ref: o.result_ref };
+      const entry = {
+        status: o.status,
+        error: o.error,
+        result_ref: o.result_ref,
+        verification: o.job?.verification || null,
+      };
       if (o.status === 'done' && !o.result_ref && wf.tasks[slot]?.phase !== 'done') {
-        verifyAndRecordTaskCompletion(flowId, stage.key, taskDef, o, entry, root, trace);
+        await verifyAndRecordTaskCompletion(flowId, stage.key, taskDef, o, entry, root, trace, {
+          ...context,
+          wf,
+          slot,
+        });
       }
       enriched[slot] = entry;
     }
@@ -329,7 +442,15 @@ export async function runStagedWorkflow({
       throw Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' });
     }
     const rawObs = collectChildObservations(flowJobId, root);
-    const observations = finalizeCompletedTaskResults(flowJobId, def, wf, rawObs, root, trace);
+    const observations = await finalizeCompletedTaskResults(
+      flowJobId,
+      def,
+      wf,
+      rawObs,
+      root,
+      trace,
+      { spec, signal, ctx }
+    );
     const reduced = reduceStagedWorkflow(def, wf, observations);
     wf = reduced.next;
     // 等待期间工作流不变时不要再整文件写 state.json。
@@ -339,6 +460,28 @@ export async function runStagedWorkflow({
         return { kind: 'staged_superseded' };
       }
       savedWf = JSON.stringify(wf);
+    }
+
+    if (reduced.gateBlocked) {
+      const g = reduced.gateBlocked;
+      if (trace) {
+        recordTraceStep(trace, {
+          stage: g.stage,
+          role: g.task,
+          target: g.target,
+          status: 'error',
+          jobId: g.job_id,
+          finishedAt: new Date().toISOString(),
+          summary: wf.error,
+        });
+      }
+      return {
+        kind: 'staged_blocked',
+        blocked: true,
+        stageKey: g.gate_stage,
+        text: wf.error,
+        evidence: wf.gate_blocked || g,
+      };
     }
 
     const settled = handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx);

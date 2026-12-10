@@ -13,12 +13,22 @@ function pickNum(...candidates) {
 }
 
 export function normalizeJobUsage(job) {
-  const u = job?.usage && typeof job.usage === 'object' ? job.usage : null;
-  const input = pickNum(u?.input_tokens, u?.prompt_tokens, u?.input);
-  const output = pickNum(u?.output_tokens, u?.completion_tokens, u?.output);
-  const cached = pickNum(u?.cached_input_tokens, u?.cache_read_input_tokens, u?.cached);
-  const cost = pickNum(job?.native?.total_cost_usd, job?.total_cost_usd, u?.total_cost_usd);
-  const hasAny = Boolean(u || cost > 0);
+  const u = job && job.usage && typeof job.usage === 'object' ? job.usage : {};
+  const input = pickNum(u.input_tokens, u.inputTokens, u.prompt_tokens, u.input);
+  const output = pickNum(u.output_tokens, u.outputTokens, u.completion_tokens, u.output);
+  const cached = pickNum(
+    u.cached_input_tokens,
+    u.cached_tokens,
+    u.cache_read_input_tokens,
+    u.cachedTokens,
+    u.cacheReadTokens
+  );
+  const cost = pickNum(
+    job && job.native && job.native.total_cost_usd,
+    job && job.total_cost_usd,
+    u.total_cost_usd
+  );
+  const hasAny = Boolean((job && job.usage) || cost > 0);
   return {
     has_usage: hasAny,
     input_tokens: input,

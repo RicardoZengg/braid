@@ -13,12 +13,27 @@ function createModelPickerData(ctx) {
     }
   }
 
+  function setProbe(targetId, status, reason) {
+    if (!state.modelProbe) state.modelProbe = {};
+    state.modelProbe[targetId] = { status, reason: reason || '' };
+  }
+
+  // Three visible states (cached|probing|error) with a compact reason: a failing background probe
+  // must never disappear into a silent catch, or the row keeps showing stale models with no Retry.
+  function settleProbe(targetId, status, reason) {
+    setProbe(targetId, status, reason);
+    ctx.bumpModelsRev();
+    if (!state.openMenuKey) ctx.renderModels();
+  }
+
   async function refreshPendingTarget(targetId, mySeq) {
     if (!adapter || typeof adapter.listModels !== 'function') return;
+    settleProbe(targetId, 'probing', '');
     try {
       const res = await adapter.listModels({ target: targetId, refresh: true });
       if (state.destroyed || mySeq !== ctx.loadSeq) return;
       if (!res || res.ok === false || !res.targets || !res.targets[targetId] || !state.models) {
+        settleProbe(targetId, 'error', (res && (res.error || res.message)) || t().setProbeError);
         return;
       }
       state.models.targets = {
@@ -41,10 +56,15 @@ function createModelPickerData(ctx) {
         state.models.mappings = { ...(state.models.mappings || {}), ...res.mappings };
       }
       writeAdapterModelsCache(adapter, state.models);
-      ctx.bumpModelsRev();
-      if (!state.openMenuKey) ctx.renderModels();
-    } catch {
-      /* ignore silent background probe errors */
+      const info = res.targets[targetId];
+      settleProbe(
+        targetId,
+        info && info.error ? 'error' : 'cached',
+        (info && (info.error || info.warning)) || ''
+      );
+    } catch (err) {
+      if (state.destroyed || mySeq !== ctx.loadSeq) return;
+      settleProbe(targetId, 'error', (err && err.message) || t().setProbeError);
     }
   }
 
@@ -70,6 +90,15 @@ function createModelPickerData(ctx) {
       const targets = res.targets || {};
       const mappings = res.mappings || {};
       state.models = { targets, defaults, mappings };
+      state.modelProbe = {};
+      for (const targetId of Object.keys(targets)) {
+        const info = targets[targetId] || {};
+        setProbe(
+          targetId,
+          info.error ? 'error' : info.pending_probe ? 'probing' : 'cached',
+          info.error || info.warning || ''
+        );
+      }
       if (state.modelsNoticeTone === 'error') {
         state.modelsNotice = '';
         state.modelsNoticeTone = '';
@@ -188,9 +217,14 @@ function createModelPickerData(ctx) {
     ctx.activeSlots = nextSlots || null;
   }
 
+  function retryProbe(targetId) {
+    if (!adapter || typeof adapter.listModels !== 'function') return;
+    void refreshPendingTarget(targetId, ctx.loadSeq);
+  }
+
   function setSavedSlots(nextSlots) {
     ctx.activeSavedSlots = nextSlots || null;
   }
 
-  return { ensureLoaded, loadModels, saveModelDefault, setSavedSlots, setSlots };
+  return { ensureLoaded, loadModels, retryProbe, saveModelDefault, setSavedSlots, setSlots };
 }

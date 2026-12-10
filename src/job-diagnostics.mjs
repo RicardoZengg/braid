@@ -11,6 +11,7 @@ import {
 } from './cli-args.mjs';
 import { findJob, liveJobStatus, repoRoot, resolveJob } from './job-store.mjs';
 import { redactSensitiveText } from './guardrails.mjs';
+import { derivePendingDecision, parseDecisionBlock } from './pending-decision.mjs';
 import { fileExistsRetry, readTextRetry } from './state-lock.mjs';
 
 export const CRASH_SANDBOX_HINT =
@@ -210,6 +211,7 @@ export function readObservation(job) {
   try {
     snapshot = JSON.parse(readTextRetry(job.progress_file));
   } catch {}
+  const pendingDecision = derivePendingDecision(job, snapshot);
   return boundSnapshot({
     ...snapshot,
     job_id: job.id,
@@ -224,6 +226,7 @@ export function readObservation(job) {
     // bounded advisory loop notice. All three stay inside the `<= 8 KiB` contract.
     last_progress_at: snapshot.last_progress_at || null,
     stuck_notice: snapshot.stuck_notice || null,
+    ...(pendingDecision ? { pending_decision: pendingDecision } : {}),
     touched_files_count: Array.isArray(snapshot.touched_files) ? snapshot.touched_files.length : 0,
     context_window: computeContextWatermark({
       target: job.target,
@@ -284,6 +287,11 @@ export function readTerminalObservation(job, status) {
   const finishedAt = job.finished_at || final.finished_at || null;
   const native = final.native || job.native;
   const endMs = Date.parse(finishedAt) || Date.now();
+  // A child that ended its turn on a decision never got one: surface it without changing the
+  // job's real status (the orchestrator decides and continues).
+  const pendingDecision = derivePendingDecision(job, {
+    pending_decision: parseDecisionBlock(readTail(job.result_file, 8192), { strict: true }),
+  });
   const snapshot = {
     job_id: job.id,
     target: job.target,
@@ -296,6 +304,7 @@ export function readTerminalObservation(job, status) {
     result_file: job.result_file,
     result_available: fileExistsRetry(job.result_file),
     ...(native ? { native } : {}),
+    ...(pendingDecision ? { pending_decision: pendingDecision } : {}),
     collection: {
       command: `braid result ${job.id}`,
       instruction:

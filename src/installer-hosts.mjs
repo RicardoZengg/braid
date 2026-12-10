@@ -109,6 +109,35 @@ export function writeInstallManifest(manifest, manifestPath = installManifestPat
   return manifestPath;
 }
 
+// v1.4 B2: one receipt per host, so `install --host all` can never read as "all registered".
+// registered = the host CLI ran and succeeded; prepared = only files were written (dry-run);
+// manual_step_required = nothing was attempted, the user must run next_command;
+// failed = the CLI ran and errored, with the reason kept for the human output.
+export function registrationReceipt({
+  dryRun = false,
+  attempted = false,
+  ok = false,
+  error = '',
+  nextCommand = '',
+} = {}) {
+  if (dryRun) return { registration_status: 'prepared' };
+  if (attempted && ok) return { registration_status: 'registered' };
+  const receipt = attempted
+    ? { registration_status: 'failed', error: error || 'registration command failed' }
+    : { registration_status: 'manual_step_required' };
+  if (nextCommand) receipt.next_command = nextCommand;
+  return receipt;
+}
+
+export function registrationFailureReason(registration, fallback = 'registration command failed') {
+  const step = (registration?.details || []).find((d) => d && d.status !== 0);
+  if (!step) return fallback;
+  const message = String(step.stderr || step.stdout || `exit ${step.status}`)
+    .split('\n')[0]
+    .trim();
+  return `${step.step}: ${message}`.slice(0, 200);
+}
+
 export function installForDshHost({
   discovered = {},
   dryRun = false,
@@ -146,6 +175,7 @@ export function installForDshHost({
     registration.details.push(formatCliStep('dsh_plugin_add', res));
   }
 
+  const nextCommand = `dsh plugin --profile desktop add "${packageRoot}"`;
   return {
     host: 'dsh',
     dryRun,
@@ -153,10 +183,14 @@ export function installForDshHost({
     files: [patchPath, pkgPath, clientPath],
     synced,
     registration,
-    installCommands: [
-      `dsh plugin --profile desktop add "${packageRoot}"`,
-      'dsh plugin --profile desktop add github:RicardoZengg/braid',
-    ],
+    installCommands: [nextCommand, 'dsh plugin --profile desktop add github:RicardoZengg/braid'],
+    ...registrationReceipt({
+      dryRun,
+      attempted: registration.attempted,
+      ok: registration.ok,
+      error: registrationFailureReason(registration, 'dsh plugin registration failed'),
+      nextCommand,
+    }),
   };
 }
 
@@ -212,6 +246,11 @@ export function installForClaudeHost({ dryRun = false, packageRoot = PACKAGE_ROO
       'claude plugin marketplace add RicardoZengg/braid',
       'claude plugin install braid@braid',
     ],
+    ...registrationReceipt({
+      dryRun,
+      nextCommand:
+        'claude plugin marketplace add RicardoZengg/braid && claude plugin install braid@braid',
+    }),
   };
 }
 
@@ -269,6 +308,11 @@ export function installForGrokHost({ dryRun = false, packageRoot = PACKAGE_ROOT 
       'grok plugin marketplace add RicardoZengg/braid',
       'grok plugin install braid@braid --trust',
     ],
+    ...registrationReceipt({
+      dryRun,
+      nextCommand:
+        'grok plugin marketplace add RicardoZengg/braid && grok plugin install braid@braid --trust',
+    }),
   };
 }
 

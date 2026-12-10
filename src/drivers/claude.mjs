@@ -1,4 +1,5 @@
 import { createActivityTracker, excerpt } from '../observation.mjs';
+import { DRIVER_CAPABILITIES } from '../driver-capabilities.mjs';
 import { BUILTIN_CONFIG, loadEffectiveConfig } from '../targets.mjs';
 import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
 
@@ -238,6 +239,7 @@ function finalizeClaudeStream({
 
 export const claudeDriver = {
   id: 'claude',
+  capabilities: DRIVER_CAPABILITIES.claude,
   displayName: 'Anthropic Claude Code CLI',
   installHint:
     'Claude Code CLI was not found. Install `@anthropic-ai/claude-code` or `brew install claude`' +

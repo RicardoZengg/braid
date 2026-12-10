@@ -270,3 +270,86 @@ test('the batch bar paints labels up front and deletes per trajectory', async ()
     wb.destroy();
   });
 });
+
+test('workspace refresh keeps at most three trajectory fetches in flight', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const ids = ['traj-cloud', 'traj-one', 'traj-two', 'traj-backend', 'traj-three', 'traj-four'];
+    const order = [];
+    let inFlight = 0;
+    let peak = 0;
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: CLOUD, sessionId: 'sess-cloud' }),
+      fetchBoard: async () => {
+        const job = makeJob('cloud-done-1', {
+          caller_host: 'agy',
+          caller_session_id: 'sess-cloud',
+          workspace_root: CLOUD,
+        });
+        return {
+          workspace: CLOUD,
+          trajectory_id: 'traj-cloud',
+          project: { name: 'dsjgch-cloud' },
+          session_titles: {},
+          jobs: [job],
+        };
+      },
+      listTrajectories: async () => ({
+        ok: true,
+        trajectories: ids.map((id) => ({
+          id,
+          workspace_root: `/repo/${id}`,
+          is_active: id === 'traj-cloud',
+          total: 1,
+        })),
+      }),
+      // Both an await gap and the counters are what prove the pool is bounded.
+      fetchTrajectoryJobs: async (trajectoryId) => {
+        order.push(trajectoryId);
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await Promise.resolve();
+        await Promise.resolve();
+        inFlight -= 1;
+        const job = makeJob(`${trajectoryId}-job`, {
+          caller_host: 'agy',
+          caller_session_id: `sess-${trajectoryId}`,
+          workspace_root: `/repo/${trajectoryId}`,
+          trajectory_id: trajectoryId,
+        });
+        return {
+          ok: true,
+          workspace: `/repo/${trajectoryId}`,
+          project: { name: trajectoryId },
+          jobs: [job],
+        };
+      },
+      fetchDetail: async (id) => ({ ok: true, job_id: id, job: makeJob(id), prompt: 'p' }),
+      fetchDiff: async () => ({ ok: true, is_git: true, files: [], diff: '' }),
+    };
+
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    for (let i = 0; i < 20 && order.length < ids.length; i += 1) await flushMicrotasks();
+
+    // Select a card in a non-active workspace: it joins the active one in the first wave.
+    container
+      .querySelector('[data-workspace-group="traj-backend"]')
+      .querySelector('.braid-wb-card')
+      .click();
+    await flushMicrotasks();
+    order.length = 0;
+    peak = 0;
+
+    wb.refresh();
+    for (let i = 0; i < 20 && order.length < ids.length; i += 1) await flushMicrotasks();
+
+    assert.deepEqual(
+      order.slice(0, 2).sort(),
+      ['traj-backend', 'traj-cloud'],
+      'the active workspace and the selected one are fetched before the rest'
+    );
+    assert.equal(order.length, ids.length, 'every workspace is still fetched once');
+    assert.equal(peak, 3, 'never more than three trajectory:jobs requests in flight');
+    wb.destroy();
+  });
+});

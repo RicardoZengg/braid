@@ -202,7 +202,9 @@
         return fetchJson(`/api/export-markdown?${q.toString()}`, { headers: buildHeaders() });
       },
       runDoctor() {
-        return fetchJson('/api/doctor', { headers: buildHeaders() });
+        const q = new URLSearchParams();
+        if (currentWorkspace) q.set('workspace', currentWorkspace);
+        return fetchJson(`/api/doctor?${q.toString()}`, { headers: buildHeaders() });
       },
       fetchUsage(opts) {
         const q = new URLSearchParams();

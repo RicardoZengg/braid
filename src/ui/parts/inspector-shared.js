@@ -1,4 +1,5 @@
-/* Shared inspector helpers: brand icons, toasts, chimes, formatting and job stamps. */
+/* Shared inspector helpers: brand icons, toasts, chimes, formatting, job stamps,
+   the lifecycle stepper and the usage summary that several inspector panels read. */
 function brandIcon(targetId, size) {
   const wrap = el('span', 'braid-brand-icon-wrap');
   wrap.style.display = 'inline-flex';
@@ -204,6 +205,10 @@ function mergeIncrementalTimeline(prev, delta, cap) {
     else if (item.kind === 'thinking') thinking += 1;
   }
   const timeline = { ...base, ...patch, items: items.length > cap ? items.slice(-cap) : items };
+  // A delta read carries zeroed tool timing (fresh state); keep the running sum from the first read.
+  if (base.timing_ms && !(patch.timing_ms && patch.timing_ms.tool_samples)) {
+    timeline.timing_ms = base.timing_ms;
+  }
   timeline.total_tool_calls = monotonicCount(base.total_tool_calls, patch.total_tool_calls, tools);
   timeline.total_thinking = monotonicCount(base.total_thinking, patch.total_thinking, thinking);
   // An empty block must not blank the live fields the mounted process head is reading.
@@ -233,4 +238,81 @@ function scrollNodeToBottom(node, smooth) {
 /** A live run and a flow job have nowhere to hand off yet: omit the action, never a dead button. */
 function handoffAction(job, fn) {
   return job && !isLiveRunning(job.status) && job.target !== 'flow' ? fn : undefined;
+}
+
+// --- lifecycle stepper, usage summary and status words (shared by banners, conversation, aside, metrics) ---
+
+function buildLifecycleStepper(job, tr) {
+  const status = String((job && job.status) || 'running');
+  const isRunning = status === 'running' || status === 'queued';
+  const isDone = status === 'done';
+  const isAttention = status === 'attention';
+  const isErr = status === 'error' || status === 'crashed';
+  const isCanceled = status === 'canceled' || status === 'cancelled';
+  const finalLabel = isAttention
+    ? tr.insStepAttention || tr.insStepError
+    : isErr
+      ? tr.insStepError
+      : isCanceled
+        ? tr.insStepCanceled
+        : tr.insStepDone;
+  const finalState = isRunning
+    ? 'pending'
+    : isDone
+      ? 'done'
+      : isAttention
+        ? 'attention'
+        : isErr
+          ? 'error'
+          : 'muted';
+
+  const steps = [
+    { label: tr.insStepDispatched, state: 'done' },
+    { label: tr.insStepRunning, state: isRunning ? 'active' : 'done' },
+    {
+      label: tr.insStepResult,
+      state: isRunning ? 'pending' : isDone ? 'done' : isErr ? 'error' : 'muted',
+    },
+    { label: finalLabel, state: finalState },
+  ];
+  const bar = el('div', 'braid-stepper');
+  steps.forEach((step, idx) => {
+    if (idx > 0) {
+      const conn = el('span', 'braid-stepper-line');
+      if (step.state === 'done' || step.state === 'active') conn.classList.add('is-lit');
+      bar.appendChild(conn);
+    }
+    const item = el('div', `braid-stepper-node is-${step.state}`);
+    const dot = el('span', 'braid-stepper-dot');
+    dot.textContent = step.state === 'done' ? '✓' : step.state === 'error' ? '!' : '';
+    item.appendChild(dot);
+    item.appendChild(el('span', 'braid-stepper-label', step.label));
+    bar.appendChild(item);
+  });
+  return bar;
+}
+
+function extractUsageSummary(job) {
+  const u = job && job.usage && typeof job.usage === 'object' ? job.usage : null;
+  if (!u) return null;
+  const input = u.input_tokens ?? u.inputTokens ?? u.prompt_tokens ?? u.promptTokens ?? null;
+  const output =
+    u.output_tokens ?? u.outputTokens ?? u.completion_tokens ?? u.completionTokens ?? null;
+  const cached =
+    u.cached_input_tokens ??
+    u.cached_tokens ??
+    u.cache_read_input_tokens ??
+    u.cachedTokens ??
+    u.cacheReadTokens ??
+    null;
+  if (input === null && output === null && cached === null) return null;
+  return { input, output, cached };
+}
+
+function formatStatusWord(status, tr) {
+  if (status === 'running' || status === 'queued') return tr.insStepRunning;
+  if (status === 'done') return tr.insStepDone;
+  if (status === 'attention') return tr.insStepAttention || tr.insStepError;
+  if (status === 'canceled' || status === 'cancelled') return tr.insStepCanceled;
+  return tr.insStepError;
 }

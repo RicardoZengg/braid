@@ -153,7 +153,7 @@ test('refine() maxRounds=0, consecutive default stage separation, non-code & JS 
         '  const capped = await refine(pass0, {',
         "    evaluator: reviewer, criteria: 'TWO_FIX_CRITERIA', maxRounds: 1,",
         '  });',
-        '  assert.equal(capped.passed, false); assert.equal(capped.blocked, false);',
+        '  assert.equal(capped.passed, false); assert.equal(capped.blocked, true);',
         "  assert.ok(capped.feedback.length > 0); assert.equal(capped.verdict, 'revise');",
         '  assert.equal(capped.rounds, 1);',
         '  assert.equal(capped.evaluations.length, 2);',

@@ -13,9 +13,10 @@ import {
   die,
   durationToMs,
   parseFiniteTimeout,
+  parseWaitTimeoutOverride,
   pickExplicitPermission,
   readTaskPrompt,
-  resolveWaitBudgetMs,
+  resolveCompositeWaitBudgetMs,
   validatePermissionsFlags,
   validateSendTimeout,
 } from '../cli-args.mjs';
@@ -49,12 +50,22 @@ function validateWaitFlags(opts) {
   }
 }
 
-async function waitForLaunchedJob(record, { root, timeout, detail }) {
+function resolveWaitOverride(opts) {
+  validateWaitFlags(opts);
+  if (opts.waitTimeout === undefined) return null;
+  try {
+    return parseWaitTimeoutOverride(opts.waitTimeout);
+  } catch (err) {
+    die(err.message);
+  }
+}
+
+async function waitForLaunchedJob(record, { root, timeout, detail, waitOverride = null }) {
   process.stderr.write(`[braid] job ${record.id} started (${detail})\n`);
   // Keep the command alive past the worker's hard timeout so hard_timeout -> attention (exit 5)
   // finishes recording before the command exits (prevents Windows Job Object premature reaping).
-  // A `none` worker is never killed by this budget: it is one collection window only.
-  const budget = resolveWaitBudgetMs(timeout, WAIT_TEARDOWN_GRACE_MS);
+  // An unlimited worker has no deadline: wait until it settles instead of truncating at 20m.
+  const budget = resolveCompositeWaitBudgetMs(timeout, waitOverride, WAIT_TEARDOWN_GRACE_MS);
   return waitForSingleJob(record.id, { root, budget, cancelOnSignal: true });
 }
 
@@ -91,7 +102,7 @@ function anchorWorktreeCwd(invokeCwd, root, opts) {
 export async function cmdSend(opts) {
   if (!opts.to) die('`send` requires `--to <agy|codex|claude|dsh|grok>`');
   validatePermissionsFlags(opts);
-  validateWaitFlags(opts);
+  const waitOverride = resolveWaitOverride(opts);
   const prompt = readTaskPrompt(opts);
   const root = repoRoot(process.cwd());
   const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath: opts.config });
@@ -145,7 +156,7 @@ export async function cmdSend(opts) {
     (record.effort ? `, effort=${record.effort}` : '');
 
   if (opts.wait) {
-    return waitForLaunchedJob(record, { root, timeout, detail: summary });
+    return waitForLaunchedJob(record, { root, timeout, waitOverride, detail: summary });
   }
 
   if (opts.json) {
@@ -454,7 +465,7 @@ function resolveExistingJobCwd(job, fallbackRoot, explicitCwd = null) {
 
 export async function cmdContinue(opts) {
   validatePermissionsFlags(opts);
-  validateWaitFlags(opts);
+  const waitOverride = resolveWaitOverride(opts);
   const root = repoRoot();
   const { job: prev, root: jobRoot } = resolveContinuationSourceJob(opts, root);
   if (liveJobStatus(prev) === 'running') {
@@ -497,7 +508,7 @@ export async function cmdContinue(opts) {
 
   const detail = `continuing ${prev.id} on ${record.target}, session=${record.conversation_id}`;
   if (opts.wait) {
-    return waitForLaunchedJob(record, { root: repoRoot(targetCwd), timeout, detail });
+    return waitForLaunchedJob(record, { root: repoRoot(targetCwd), timeout, waitOverride, detail });
   }
 
   if (opts.json) {
@@ -536,7 +547,7 @@ function buildRestartPrior(prev, spec) {
 
 export async function cmdRestart(opts) {
   validatePermissionsFlags(opts);
-  validateWaitFlags(opts);
+  const waitOverride = resolveWaitOverride(opts);
   const prevId = opts._[0] || opts.id;
   if (!prevId) die('`restart` requires `<job-id>`');
   const root = repoRoot();
@@ -578,6 +589,7 @@ export async function cmdRestart(opts) {
     return waitForLaunchedJob(record, {
       root: repoRoot(targetCwd),
       timeout,
+      waitOverride,
       detail: `restarted ${prev.id} on ${record.target}`,
     });
   }

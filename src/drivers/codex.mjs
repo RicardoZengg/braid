@@ -1,4 +1,5 @@
 import { createActivityTracker, createParser, excerpt } from '../observation.mjs';
+import { DRIVER_CAPABILITIES } from '../driver-capabilities.mjs';
 import { BUILTIN_CONFIG, loadEffectiveConfig } from '../targets.mjs';
 import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
 
@@ -185,6 +186,7 @@ function finalizeCodexStream({
 
 export const codexDriver = {
   id: 'codex',
+  capabilities: DRIVER_CAPABILITIES.codex,
   displayName: 'OpenAI Codex CLI',
   installHint:
     'Codex CLI was not found. Install `@openai/codex` or Codex.app ' +

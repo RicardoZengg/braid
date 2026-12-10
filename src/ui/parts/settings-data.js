@@ -50,6 +50,7 @@ function createSettingsData(ctx) {
       return null;
     }
     let res = null;
+    st.loadError = '';
     try {
       res = await adapter.getSettings({ includeTargets: Boolean(includeTargets) });
       if (st.destroyed) return null;
@@ -65,9 +66,12 @@ function createSettingsData(ctx) {
           applyBraidAppearance(st.palette, st.themeMode, root);
         }
         if (res.targets) st.targets = res.targets;
+      } else if (res) {
+        st.loadError = res.error || res.message || t().setLoadFailed;
       }
-    } catch {
-      /* ignore transient read error */
+    } catch (err) {
+      // Never leave the panel silently empty: a failed read keeps the reason for the warning bar.
+      if (!st.destroyed) st.loadError = (err && err.message) || t().setLoadFailed;
     } finally {
       st.loading = false;
       if (!st.destroyed) {

@@ -389,6 +389,7 @@ const WORKSPACE_SCOPED_GLOBAL_ACTIONS = new Set([
   'models',
   'settings:get',
   'settings:patch',
+  'doctor',
   'usage',
 ]);
 

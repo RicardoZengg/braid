@@ -12,6 +12,7 @@ import { cliCommandPrefix, resolveBraidBinPath } from '../installer-templates.mj
 import { workspaceStateDir } from '../job-store.mjs';
 import { excerpt } from '../observation.mjs';
 import { processIdentity } from '../process-tree.mjs';
+import { isAgentPreset } from './agent-preset.mjs';
 import { collectGitManifest } from './git-delta.mjs';
 import {
   assertFlowAdmissionOpen,
@@ -26,7 +27,6 @@ import { evalStageName, fixStageName } from './trace-render.mjs';
 
 const WORKER_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/u;
 const ROSTER_ID_CHARS = 8;
-const PROPOSAL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const REFINABLE_SESSION_KINDS = new Set(['agent', 'orchestrate', 'refine']);
 const VALID_VERDICTS = new Set(['pass', 'revise', 'blocked']);
 const MAX_AUTHOR_SUMMARY_BYTES = 4 * 1024;
@@ -63,9 +63,7 @@ const REFINE_VERDICT_SCHEMA = {
   },
 };
 
-export function isAgentPreset(candidate) {
-  return typeof candidate === 'function' && candidate.isBraidAgent === true;
-}
+export { isAgentPreset };
 
 // --- 1. agent() ---
 
@@ -123,81 +121,9 @@ export function agent(spec, options = {}) {
 
 // --- 2. synthesize() ---
 
-function validateSynthesizeInputs(prompt, opts) {
-  requireNonEmptyPrompt(prompt, 'synthesize(prompt, options) prompt');
-  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) {
-    throw new Error('synthesize(prompt, options) expects an options object.');
-  }
-  const { agents, synthesizer } = opts;
-  if (!Array.isArray(agents) || agents.length === 0) {
-    throw new Error('synthesize() requires a non-empty `agents` array of agent(...) presets.');
-  }
-  if (!agents.every(isAgentPreset)) {
-    throw new Error('synthesize() `agents` only accepts agent(...) presets.');
-  }
-  if (!isAgentPreset(synthesizer)) {
-    throw new Error('synthesize() requires a `synthesizer` agent(...) preset.');
-  }
-}
-
-function buildSynthesisPrompt(prompt, proposals) {
-  const blocks = proposals.map((p, idx) => {
-    const letter = PROPOSAL_ALPHABET[idx % PROPOSAL_ALPHABET.length];
-    const label = idx >= PROPOSAL_ALPHABET.length ? `${letter}${idx}` : letter;
-    return `### Proposal ${label}\n${p.text}`;
-  });
-  return (
-    `You are synthesizing ${proposals.length} independent blind analyses for the task below.\n` +
-    `Align genuine consensus, surface concrete trade-offs or disagreements without papering ` +
-    `over them, and produce a clear, actionable synthesis.\n\n` +
-    `## Original Prompt\n${prompt.trim()}\n\n` +
-    `## Blind Proposals\n\n${blocks.join('\n\n---\n\n')}`
-  );
-}
-
-export async function synthesize(prompt, opts = {}) {
-  validateSynthesizeInputs(prompt, opts);
-  const { agents, synthesizer, stage = 'synthesize' } = opts;
-  const groupId = createStageGroupId(stage);
-  const ctx = ensureFlowContext();
-  publishFlowStage(ctx, { phase: stage, stepLabel: `${stage}:analyze`, status: 'running' });
-
-  const groupAbort = new AbortController();
-  let firstErr = null;
-  const settled = await Promise.allSettled(
-    agents.map((member, i) =>
-      runAgentTurn(member, prompt, {
-        readonly: true,
-        schema: null,
-        stage,
-        groupId,
-        role: member.role || `analyst-${i + 1}`,
-        signal: groupAbort.signal,
-      }).catch((err) => {
-        if (!firstErr) firstErr = err;
-        groupAbort.abort();
-        throw err;
-      })
-    )
-  );
-  if (firstErr) throw firstErr;
-  const proposals = settled.map((s) => s.value);
-
-  const synthPrompt = buildSynthesisPrompt(prompt, proposals);
-  const synthTurn = await runAgentTurn(synthesizer, synthPrompt, {
-    readonly: true,
-    stage,
-    groupId,
-    role: 'synthesizer',
-  });
-  return {
-    kind: 'synthesize',
-    text: synthTurn.text,
-    data: synthTurn.data,
-    proposals,
-    synthesizer: synthTurn,
-  };
-}
+// Lives in synthesize.mjs (line-cap gate); re-exported so both `braid/flow` specifiers
+// stay identical.
+export { synthesize } from './synthesize.mjs';
 
 // --- 3. orchestrate() ---
 
@@ -560,12 +486,13 @@ async function runJsEvaluation({ evaluator, session, round, stage, groupId, crit
   return { round, ...normalized };
 }
 
-function buildRefineResult(finalSession, finalEval, rounds, evaluations) {
+function buildRefineResult(finalSession, finalEval, rounds, evaluations, maxRounds = rounds) {
+  const exhausted = finalEval.verdict === 'revise' && rounds >= maxRounds;
   return {
     ...finalSession,
     kind: 'refine',
     passed: finalEval.verdict === 'pass',
-    blocked: finalEval.verdict === 'blocked',
+    blocked: finalEval.verdict === 'blocked' || exhausted,
     verdict: finalEval.verdict,
     rounds,
     summary: finalEval.summary,
@@ -610,7 +537,7 @@ export async function refine(session, opts = {}) {
   let lastEval = await runEval(0, null);
   evaluations.push(lastEval);
   if (lastEval.verdict === 'pass' || lastEval.verdict === 'blocked' || maxRounds === 0) {
-    return buildRefineResult(currentSession, lastEval, 0, evaluations);
+    return buildRefineResult(currentSession, lastEval, 0, evaluations, maxRounds);
   }
 
   for (let round = 1; round <= maxRounds; round++) {
@@ -626,8 +553,8 @@ export async function refine(session, opts = {}) {
     lastEval = await runEval(round, lastEval);
     evaluations.push(lastEval);
     if (lastEval.verdict === 'pass' || lastEval.verdict === 'blocked') {
-      return buildRefineResult(currentSession, lastEval, round, evaluations);
+      return buildRefineResult(currentSession, lastEval, round, evaluations, maxRounds);
     }
   }
-  return buildRefineResult(currentSession, lastEval, maxRounds, evaluations);
+  return buildRefineResult(currentSession, lastEval, maxRounds, evaluations, maxRounds);
 }

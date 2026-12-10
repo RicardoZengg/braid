@@ -437,7 +437,7 @@ test('dsh client registers left-sidebar, main workbench and settings icon slots'
   assert.equal(slotComponents.get('settings.section.icon')({}).props.size, 16);
 
   // The main slot mounts the full workbench (not the narrow pane).
-  assert.match(clientCode, /BraidBoard\.mountWorkbench\(node, adapter\)/);
+  assert.match(clientCode, /BraidBoard\.mountWorkbench\(node,\s*adapter\)/);
 });
 
 test('workbench expand toggle is present with zero tasks', async () => {

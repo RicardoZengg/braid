@@ -74,6 +74,30 @@ function createModelPickerView(ctx) {
     ctx.pendingModelFocus = null;
   }
 
+  function probeHint(tr, targetId, probe) {
+    const hint = el('div', 'braid-model-hint is-inline');
+    hint.dataset.state = probe.status === 'probing' ? 'loading' : 'error';
+    hint.dataset.probeState = probe.status;
+    hint.appendChild(
+      el(
+        'span',
+        'braid-model-probe-text',
+        probe.status === 'probing'
+          ? tr.setProbeProbing
+          : `${tr.setProbeError}: ${probe.reason || tr.modelsError}`
+      )
+    );
+    if (probe.status !== 'probing') {
+      const retry = el('button', 'braid-mini-btn braid-model-probe-retry', tr.setProbeRetry);
+      retry.type = 'button';
+      retry.setAttribute('data-action', 'settings-retry-probe');
+      retry.setAttribute('data-target', targetId);
+      retry.addEventListener('click', () => ctx.retryProbe(targetId));
+      hint.appendChild(retry);
+    }
+    return hint;
+  }
+
   function renderInlineSlots(tr, animateOpen) {
     const discovered = (state.models && state.models.targets) || {};
     const defaults = (state.models && state.models.defaults) || {};
@@ -87,6 +111,8 @@ function createModelPickerView(ctx) {
         continue;
       }
       slot.hidden = false;
+      const probe = state.modelProbe && state.modelProbe[targetId];
+      slot.dataset.probeState = probe ? probe.status : 'cached';
       if (state.modelsLoading) {
         const l = el('div', 'braid-model-hint is-inline', tr.modelsLoading);
         l.dataset.state = 'loading';
@@ -101,6 +127,10 @@ function createModelPickerView(ctx) {
       }
       const info = discovered[targetId];
       const models = Array.isArray(info && info.models) ? info.models : [];
+      if (!models.length && probe) {
+        slot.appendChild(probeHint(tr, targetId, probe));
+        continue;
+      }
       if (!models.length) {
         const emptyHint = el(
           'div',
@@ -119,6 +149,7 @@ function createModelPickerView(ctx) {
         ctx.buildModelLine(tr, targetId, 'ask', models, targetDefaults, targetMappings)
       );
       slot.appendChild(lines);
+      if (probe && probe.status === 'error') slot.appendChild(probeHint(tr, targetId, probe));
     }
     finalizeRenderedPopover(animateOpen);
   }
@@ -250,9 +281,11 @@ function createModelPickerView(ctx) {
       const info = discovered[targetId];
       if (!info) continue;
       rendered += 1;
+      const probe = state.modelProbe && state.modelProbe[targetId];
       const targetDefaults = defaults[targetId] || {};
       const row = el('div', 'braid-model-row');
       row.dataset.configured = String(hasTargetOverride(targetDefaults));
+      row.dataset.probeState = probe ? probe.status : 'cached';
 
       const head = el('div', 'braid-model-head');
       const headTop = el('div', 'braid-model-head-top');
@@ -279,6 +312,11 @@ function createModelPickerView(ctx) {
 
       const models = Array.isArray(info.models) ? info.models : [];
       if (!models.length) {
+        if (probe) {
+          row.appendChild(probeHint(tr, targetId, probe));
+          ctx.modelBody.appendChild(row);
+          continue;
+        }
         const emptyHint = el(
           'div',
           'braid-model-hint is-inline',
@@ -296,6 +334,7 @@ function createModelPickerView(ctx) {
         ctx.buildModelLine(tr, targetId, 'ask', models, targetDefaults, targetMappings)
       );
       row.appendChild(lines);
+      if (probe && probe.status === 'error') row.appendChild(probeHint(tr, targetId, probe));
       ctx.modelBody.appendChild(row);
     }
     if (!rendered) {

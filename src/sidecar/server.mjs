@@ -234,7 +234,9 @@ async function serveJobOrDiffGet(res, url, wsParam, trajParam, workspaceFallback
 }
 
 async function buildSimpleGetAction(url, ws) {
-  if (url.pathname === '/api/doctor') return { action: 'doctor', currentHost: 'agy' };
+  if (url.pathname === '/api/doctor') {
+    return { action: 'doctor', workspace: ws, currentHost: 'agy' };
+  }
   if (url.pathname === '/api/usage') {
     const days = url.searchParams.get('days');
     return {
@@ -294,7 +296,14 @@ async function serveGetRoute(req, res, url, workspaceFallback) {
   ) {
     return serveJobOrDiffGet(res, url, wsParam, trajParam, workspaceFallback);
   }
-  const simple = await buildSimpleGetAction(url, wsParam || workspaceFallback || process.cwd());
+  // `/api/doctor` and `/api/settings` are sessionless GETs: a trajectoryId must resolve to the
+  // workspace the trajectory belongs to, not fall back to the daemon's process.cwd().
+  let simpleWs = wsParam || workspaceFallback || process.cwd();
+  if (trajParam) {
+    const resolved = resolveControlWorkspace({ trajectoryId: trajParam });
+    if (resolved.ok && resolved.workspace) simpleWs = resolved.workspace;
+  }
+  const simple = await buildSimpleGetAction(url, simpleWs);
   if (!simple) return false;
   const out = await executeControlAction(simple);
   if (url.pathname === '/api/trajectories' && !out.body.session_titles) {

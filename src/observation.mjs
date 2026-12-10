@@ -1,9 +1,12 @@
 import { StringDecoder } from 'node:string_decoder';
 import { normalizeUsageTokens } from './context-window.mjs';
+import { boundPendingDecision, parseDecisionBlock } from './pending-decision.mjs';
 import { createStuckDetector } from './stuck-detector.mjs';
 
 const SNAPSHOT_MAX_BYTES = 8192;
 const ACTIVE_TOOL_SUMMARY_BYTES = 120;
+// Larger than the biggest legal `<braid-decision>` block (300 + 6 * 160 chars) with slack.
+const DECISION_PROBE_MAX_CHARS = 12_000;
 
 /** Fine-grained headless state; `phase` stays as the coarse, backward-compatible companion. */
 export const LIVE_STATES = new Set([
@@ -103,6 +106,19 @@ export function boundSnapshot(snapshot) {
   }
   if (bytes(out) + 1 > SNAPSHOT_MAX_BYTES) {
     out.active_tool = null;
+    out.truncated = true;
+  }
+  // A decision outlives progress detail, so it is clipped before it is ever dropped.
+  if (bytes(out) + 1 > SNAPSHOT_MAX_BYTES && out.pending_decision) {
+    out.pending_decision = boundPendingDecision(out.pending_decision, {
+      summaryBytes: 300,
+      optionBytes: 160,
+    });
+    out.truncated = true;
+  }
+  if (bytes(out) + 1 > SNAPSHOT_MAX_BYTES && out.pending_decision) {
+    delete out.pending_decision;
+    out.decision_truncated = true;
     out.truncated = true;
   }
   if (bytes(out) + 1 > SNAPSHOT_MAX_BYTES) {
@@ -309,6 +325,7 @@ export function createActivityTracker() {
     last_event_at: null,
     last_progress_at: null,
     stuck_notice: null,
+    pending_decision: null,
     recent_activities: [],
     touched_files: [],
     latest_text: null,
@@ -317,6 +334,19 @@ export function createActivityTracker() {
   const seenToolKeys = new Set();
   const toolState = { activeKey: null };
   const stuckDetector = createStuckDetector();
+  // `latest_text` is tail-bounded, so the decision block is parsed from its own accumulator;
+  // a delta stream may split the tag across chunks.
+  let decisionProbe = '';
+
+  const noteDecision = (text, delta) => {
+    if (data.pending_decision || typeof text !== 'string') return;
+    decisionProbe = delta ? decisionProbe + text : text;
+    if (decisionProbe.length > DECISION_PROBE_MAX_CHARS) {
+      decisionProbe = decisionProbe.slice(-DECISION_PROBE_MAX_CHARS);
+    }
+    const found = parseDecisionBlock(decisionProbe);
+    if (found) data.pending_decision = found;
+  };
 
   const touch = () => {
     data.last_event_at = new Date().toISOString();
@@ -384,6 +414,7 @@ export function createActivityTracker() {
   const updateText = (params) => {
     const now = touchProgress();
     data.phase = 'responding';
+    noteDecision(params.text, params.delta);
     applyText(data, toolState, params, now);
     clearStuck();
   };

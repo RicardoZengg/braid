@@ -73,6 +73,20 @@ const parsed = isCodex ? parseCodexArgs(argv) : parseAgyArgs(argv);
 const prompt = fs.readFileSync(0, 'utf8');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Concurrency observation hooks (see tests/flow/synthesize-partial-and-concurrency.test.mjs).
+const traceDir = process.env.FAKE_FLOW_TRACE_DIR || '';
+const traceId = `${process.pid}-${randomUUID().slice(0, 8)}`;
+function tracePhase(phase) {
+  if (!traceDir) return;
+  try {
+    fs.appendFileSync(path.join(traceDir, 'turns.log'), `${phase} ${traceId} ${Date.now()}\n`);
+  } catch {}
+}
+tracePhase('start');
+process.on('exit', () => tracePhase('end'));
+const delayMs = Number(process.env.FAKE_FLOW_DELAY_MS || 0);
+if (delayMs > 0) await sleep(delayMs);
+
 function emitResponse(text) {
   const lines = isCodex
     ? [

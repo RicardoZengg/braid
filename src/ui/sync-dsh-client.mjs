@@ -30,6 +30,7 @@ const CSS_PARTS = [
   'workbench-live.css',
   'workbench-telemetry.css',
   'settings.css',
+  'settings-feedback.css',
 ];
 const JS_PARTS = [
   'i18n.js',
@@ -58,6 +59,7 @@ const JS_PARTS = [
   'diff-review.js',
   'inspector-shared.js',
   'telemetry-strip.js',
+  'inspector-metrics.js',
   'timeline-format.js',
   'inspector-timeline.js',
   'inspector-actions.js',
@@ -224,6 +226,11 @@ function readCodeToken(src, start, prev) {
     let end = start + 1;
     while (end < src.length && NUMBER_RE.test(src[end])) end += 1;
     return { type: 'number', value: src.slice(start, end), end };
+  }
+  // `++`/`--` must stay one token: split in two, `needsSpace` has to separate them and `i++`
+  // becomes `i+ +` (a syntax error).
+  if ((ch === '+' || ch === '-') && src[start + 1] === ch) {
+    return { type: 'punct', value: ch + ch, end: start + 2 };
   }
   return { type: 'punct', value: ch, end: start + 1 };
 }
@@ -448,13 +455,18 @@ function boardJsForClient(rawJs) {
   return `${BUNDLE_CONTRACT}\n// prettier-ignore\n${minifyJs(stripped)}`;
 }
 
+// Both injections land after slimming: a template literal and the board bundle are already at
+// their final shape, and the bridge's own comments (the JS markers) would be stripped first.
+const JS_SLOT_LITERAL = `'__BRAID_JS_SLOT__'`;
+const JS_SLOT_RE = /(['"])__BRAID_JS_SLOT__\1/u;
+const CSS_SLOT_RE = /(['"])__BRAID_BOARD_CSS_PLACEHOLDER__\1/u;
+
 export function buildDshClientBundle({ boardCss, boardJs } = {}) {
   const css = normalizeLf(boardCss ?? buildBoardCssBundle()).trim();
   const rawBoardJs = normalizeLf(boardJs ?? buildBoardJsBundle());
   const bridge = normalizeLf(fs.readFileSync(DSH_BRIDGE_PATH, 'utf8'));
 
-  const cssMarker = "'__BRAID_BOARD_CSS_PLACEHOLDER__'";
-  if (!bridge.includes(cssMarker)) {
+  if (!CSS_SLOT_RE.test(bridge)) {
     throw new Error('Missing CSS injection marker in dsh/client-bridge.js');
   }
   const jsMarkerRe = / {4}\/\* __BRAID_JS_START__ \*\/[\s\S]*?\/\* __BRAID_JS_END__ \*\//u;
@@ -462,10 +474,11 @@ export function buildDshClientBundle({ boardCss, boardJs } = {}) {
     throw new Error('Missing JS injection marker in dsh/client-bridge.js');
   }
 
-  const withCss = bridge.replace(cssMarker, `\`\n${escapeTemplateLiteral(css)}\n\``);
-  const withJs = withCss.replace(jsMarkerRe, () => boardJsForClient(rawBoardJs));
-  const withGlobals = withJs.replace(/^\/\* global [^\n]*\*\//u, DSH_GLOBALS);
-  return `${GENERATED_LINE}\n${withGlobals}`;
+  const slotted = bridge.replace(jsMarkerRe, () => JS_SLOT_LITERAL);
+  const slim = minifyJs(slotted);
+  const withCss = slim.replace(CSS_SLOT_RE, () => `\`\n${escapeTemplateLiteral(css)}\n\``);
+  const withJs = withCss.replace(JS_SLOT_RE, () => boardJsForClient(rawBoardJs));
+  return `${GENERATED_LINE}\n${DSH_GLOBALS}\n${withJs}`;
 }
 
 function writeIfChanged(filePath, content, write) {

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BUILTIN_CONFIG, braidHomeDir } from './config.mjs';
+import { DRIVER_CAPABILITIES } from './driver-capabilities.mjs';
 import { buildSpawnCommand, resolveTargetBinary, runSpawnCommandAsync } from './targets.mjs';
 
 export const MODEL_TARGETS = ['agy', 'codex', 'dsh', 'claude', 'grok'];
@@ -13,10 +14,12 @@ export const MODELS_CACHE_VERSION = 2;
 
 const EFFORT_SUFFIX_RE = /^(.*)-(low|medium|high|xhigh)$/i;
 const EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-const CODEX_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
-const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const DSH_FALLBACK_EFFORTS = ['off', 'low', 'high', 'max'];
-const GROK_EFFORTS = ['low', 'medium', 'high'];
+const AGY_EFFORTS = DRIVER_CAPABILITIES.agy.efforts;
+const AGY_STANDARD_EFFORTS = AGY_EFFORTS.filter((effort) => effort !== 'xhigh');
+const CODEX_EFFORTS = DRIVER_CAPABILITIES.codex.efforts;
+const CLAUDE_EFFORTS = DRIVER_CAPABILITIES.claude.efforts;
+const DSH_FALLBACK_EFFORTS = DRIVER_CAPABILITIES.dsh.efforts;
+const GROK_EFFORTS = DRIVER_CAPABILITIES.grok.efforts;
 // Where a target's model list comes from decides whether it may be cached: a network probe
 // costs seconds, while local config is cheap to re-read and the owning app can rewrite it
 // under us (magpie regenerates the codex catalog in place), so those are always read live.
@@ -205,8 +208,8 @@ export function effortsForTarget(target, modelId) {
     const match = EFFORT_SUFFIX_RE.exec(String(modelId || ''));
     const family = match ? match[1] : String(modelId || '');
     return /^gemini-4-(neon|hydrogen)$/iu.test(family)
-      ? ['low', 'medium', 'high', 'xhigh']
-      : ['low', 'medium', 'high'];
+      ? [...AGY_EFFORTS]
+      : [...AGY_STANDARD_EFFORTS];
   }
   if (target === 'codex') return [...CODEX_EFFORTS];
   if (target === 'claude') return [...CLAUDE_EFFORTS];

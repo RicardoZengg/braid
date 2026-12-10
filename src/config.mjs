@@ -24,6 +24,39 @@ import { replaceFile, withStateLock } from './state-lock.mjs';
 
 export { BUILTIN_CONFIG, CONFIGURABLE_AGENT_IDS, TARGET_MODEL_SHORTCUTS };
 
+/** The fixed order in which config layers win: later layers override earlier ones. */
+export const CONFIG_PROVENANCE = Object.freeze({
+  BUILTIN: 'builtin',
+  GLOBAL: 'global',
+  TRAJECTORY: 'trajectory',
+  WORKSPACE: 'workspace',
+  EXPLICIT: 'explicit',
+});
+
+export const CONFIG_PROVENANCE_ORDER = Object.freeze(Object.values(CONFIG_PROVENANCE));
+
+/** `legacy_global` is the old XDG file: it still belongs to the global provenance layer. */
+export function configProvenanceForScope(scope) {
+  return scope === 'legacy_global' ? CONFIG_PROVENANCE.GLOBAL : scope;
+}
+
+/** Layer-by-layer provenance for `braid config --json`, doctor, and settings reuse. */
+export function describeConfigProvenance(sources) {
+  return [
+    {
+      provenance: CONFIG_PROVENANCE.BUILTIN,
+      path: null,
+      keys: Object.keys(BUILTIN_CONFIG),
+    },
+    ...(sources || []).map((source) => ({
+      provenance: configProvenanceForScope(source.scope),
+      scope: source.scope,
+      path: source.path,
+      keys: source.keys,
+    })),
+  ];
+}
+
 export function braidHomeDir() {
   return (
     process.env.BRAID_HOME || process.env.BRAID_CONFIG_DIR || path.join(os.homedir(), '.braid')
@@ -281,7 +314,13 @@ export function loadEffectiveConfig({
     applyLayer('explicit', resolved, data);
   }
 
-  return { config: merged, loadedFiles, sources, overrides };
+  return {
+    config: merged,
+    loadedFiles,
+    sources,
+    overrides,
+    provenance: describeConfigProvenance(sources),
+  };
 }
 
 export function resolveEffectivePermissions(

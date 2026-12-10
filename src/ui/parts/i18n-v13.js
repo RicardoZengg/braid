@@ -114,3 +114,49 @@ Object.assign(I18N.en, {
   codeShowAll: (n) => `Show all ${n} lines`,
   codeCollapse: 'Collapse code',
 });
+
+/* v1.4 Slice 4A: clean tool-family live states, dual inspector metric pills and popovers. */
+Object.assign(I18N.zh, {
+  liveStateRead: '查阅代码中',
+  liveStateSearch: '检索代码中',
+  liveStateEdit: '编辑代码中',
+  liveStateExecTest: '运行测试中',
+  liveStateExec: '执行命令中',
+  liveStateToolGeneric: '调用工具中',
+  liveStateStuck: '疑似循环',
+  metricsUncachedInput: '未缓存输入',
+  metricsFree: '剩余空间',
+  metricsCost: '参考费用',
+  metricsToolShare: '工具耗时',
+});
+
+Object.assign(I18N.en, {
+  liveStateRead: 'Reading code',
+  liveStateSearch: 'Searching code',
+  liveStateEdit: 'Editing code',
+  liveStateExecTest: 'Running checks',
+  liveStateExec: 'Running command',
+  liveStateToolGeneric: 'Using tools',
+  liveStateStuck: 'Possible loop',
+  metricsUncachedInput: 'Uncached input',
+  metricsFree: 'Free space',
+  metricsCost: 'Estimated cost',
+  metricsToolShare: 'Tool time',
+});
+
+/* v1.4 Slice 4B: settings probe feedback — failed reads and failed probes stay visible. */
+Object.assign(I18N.zh, {
+  setLoadFailed: '设置加载失败',
+  setLoadRetry: '重试加载',
+  setProbeProbing: '探测模型中',
+  setProbeError: '模型探测失败',
+  setProbeRetry: '重试',
+});
+
+Object.assign(I18N.en, {
+  setLoadFailed: 'Settings failed to load',
+  setLoadRetry: 'Retry load',
+  setProbeProbing: 'Probing models',
+  setProbeError: 'Model probe failed',
+  setProbeRetry: 'Retry',
+});

@@ -1,4 +1,5 @@
 import { createActivityTracker, createParser, excerpt } from '../observation.mjs';
+import { DRIVER_CAPABILITIES } from '../driver-capabilities.mjs';
 import { resolveDshModelAndEffort, writeDshModelPatchFile } from './dsh-protocol.mjs';
 import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
 
@@ -172,6 +173,7 @@ function applyDshTerminalEvent(event, state) {
 
 export const dshDriver = {
   id: 'dsh',
+  capabilities: DRIVER_CAPABILITIES.dsh,
   displayName: 'DeepSeek Harness CLI',
   installHint:
     'DeepSeek Harness CLI (`dsh`) was not found. ' +

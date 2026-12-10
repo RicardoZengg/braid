@@ -82,6 +82,30 @@ export function resolveWaitBudgetMs(workerTimeout, graceMs = 30_000) {
   return durationToMs(workerTimeout) + graceMs;
 }
 
+/**
+ * `--wait` follow-through for `send/continue/restart/handoff`: an unlimited worker has no wall
+ * clock, so its collection wait must not stop at the 20m collection window. An explicit
+ * `--wait-timeout` (`none` means forever) always wins; a finite worker keeps its +grace budget.
+ */
+export function resolveCompositeWaitBudgetMs(
+  workerTimeout,
+  waitOverrideMs = null,
+  graceMs = 30_000
+) {
+  if (waitOverrideMs !== null && waitOverrideMs !== undefined) return waitOverrideMs;
+  if (isUnlimitedTimeout(workerTimeout)) return Infinity;
+  return durationToMs(workerTimeout) + graceMs;
+}
+
+export function parseWaitTimeoutOverride(raw) {
+  if (isUnlimitedTimeout(raw)) return Infinity;
+  const ms = durationToMs(raw);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    throw new Error(`invalid --wait-timeout "${raw}" (examples: none, 100s, 20m)`);
+  }
+  return ms;
+}
+
 /** Finite positive duration only (`ask`, outer `flow` budget, config patch): `none` is rejected. */
 export function parseFiniteTimeout(
   rawTimeout,
@@ -109,6 +133,7 @@ const VALUE_FLAGS = new Set([
   '--model',
   '--effort',
   '--timeout',
+  '--wait-timeout',
   '--prompt',
   '--prompt-file',
   '--host',
@@ -179,6 +204,7 @@ const VALUE_FLAG_ALIASES = {
   '--prompt-file': 'promptFile',
   '--job': 'id',
   '--older-than': 'olderThan',
+  '--wait-timeout': 'waitTimeout',
   '--caller-host': 'callerHost',
   '--caller-session': 'callerSession',
   '--caller-title': 'callerTitle',
@@ -339,24 +365,25 @@ export function printHelp() {
     '  braid send --to <agy|codex|claude|dsh|grok> [--readonly|--writable]',
     '    [--restricted|--unrestricted] [--worktree [name]] [--mirror-env] [--verify <cmd>]',
     '    [--wait] [--raw] [--model <id>] [--effort <low|medium|high|xhigh|max>]',
-    '    [--timeout <dur>] [--config <path>]',
+    '    [--timeout <dur>] [--wait-timeout <dur|none>] [--config <path>]',
     '    [--caller-host <host>] [--caller-session <id>] [--caller-title <title>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
     '  braid ask  --to <agy|codex|claude|dsh|grok> [--restricted|--unrestricted]',
     '    [--model <id>] [--effort <lvl>] [--timeout <dur>] [--config <path>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
     '  braid continue (--id <job-id> | --last [--to <target>]) [--wait]',
-    '    [--restricted|--unrestricted] [--timeout <dur>] [--model <id>] [--effort <lvl>]',
+    '    [--wait-timeout <dur|none>] [--restricted|--unrestricted] [--timeout <dur>]',
+    '    [--model <id>] [--effort <lvl>]',
     '    [--caller-host <host>] [--caller-session <id>] [--caller-title <title>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
     '  braid wait [<job-id>...] [--timeout <dur>] [--fail-fast]',
     '  braid observe [<job-id>]',
     '  braid result [<job-id>] [--markdown] [--redact]',
     '  braid cancel <job-id>',
-    '  braid restart <job-id> [--wait] [--timeout <dur>]',
+    '  braid restart <job-id> [--wait] [--wait-timeout <dur|none>] [--timeout <dur>]',
     '  braid handoff <job-id> --to <agy|codex|claude|dsh|grok> [--prompt <note>]',
     '    [--readonly|--writable] [--model <id>] [--effort <lvl>] [--timeout <dur>]',
-    '    [--wait] [--json]',
+    '    [--wait] [--wait-timeout <dur|none>] [--json]',
     '  braid status [<job-id>]',
     '  braid flow <name|path> [--wait] [--foreground] [--restricted|--unrestricted]',
     '    [--timeout <dur>] [--config <path>] [--json] (--prompt <t> | --prompt-file <p> | --stdin)',

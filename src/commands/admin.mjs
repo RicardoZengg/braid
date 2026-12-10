@@ -301,7 +301,7 @@ export function cmdConfig(opts) {
     return;
   }
 
-  const { config, loadedFiles, sources, overrides } = loadEffectiveConfig({
+  const { config, loadedFiles, sources, overrides, provenance } = loadEffectiveConfig({
     workspaceRoot: root,
     explicitConfigPath: opts.config,
   });
@@ -311,6 +311,7 @@ export function cmdConfig(opts) {
     trajectory_dir: workspaceTrajectoryDir(root),
     loaded_files: loadedFiles,
     sources,
+    provenance,
     overrides,
     stale_overrides: staleOverrides,
     effective_config: config,
@@ -331,34 +332,53 @@ export function cmdConfig(opts) {
   process.stdout.write(JSON.stringify(config, null, 2) + '\n');
 }
 
-function formatCodexRegistrationStatus(reg) {
-  if (!reg.attempted) return 'skipped';
-  return reg.ok ? 'OK' : 'WARN (see --json)';
+function formatRegistrationStatus(r) {
+  if (r.registration_status === 'registered') return 'registered';
+  if (r.registration_status === 'prepared') return 'prepared (dry-run)';
+  if (r.registration_status === 'failed') return `FAILED: ${r.error || 'see --json'}`;
+  return 'manual step required';
+}
+
+// Anything not registered/prepared gets its own clearly separated block, so `install --host all`
+// can never read as "everything registered" at a glance.
+export function printNextStepCommands(results) {
+  const pending = results.filter(
+    (r) => r.registration_status === 'manual_step_required' || r.registration_status === 'failed'
+  );
+  if (!pending.length) return;
+  const lines = ['', '--- Next step commands (registration not complete) ---'];
+  for (const r of pending) {
+    lines.push(`  ${r.host}: ${r.next_command || r.installCommands?.join(' && ') || '(none)'}`);
+    if (r.error) lines.push(`    reason: ${r.error}`);
+  }
+  lines.push('');
+  process.stdout.write(lines.join('\n') + '\n');
 }
 
 function printInstallHostResult(r, prefix) {
   if (r.host === 'agy') {
     process.stdout.write(
-      `${prefix}Antigravity host bundle -> ${r.pluginDir}\n` + `  skills: ${r.skills.join(', ')}\n`
+      `${prefix}Antigravity host bundle -> ${r.pluginDir}\n` +
+        `  skills: ${r.skills.join(', ')}\n` +
+        `  registration: ${formatRegistrationStatus(r)}\n`
     );
   } else if (r.host === 'codex') {
-    const regStatus = formatCodexRegistrationStatus(r.registration);
     process.stdout.write(
       `${prefix}Codex host bundle -> ${r.packageRoot} (marketplace: ${r.marketplaceRoot})\n` +
         `  skills: ${r.skills.join(', ')}\n` +
-        `  codex plugin registration: ${regStatus}\n`
+        `  codex plugin registration: ${formatRegistrationStatus(r)}\n`
     );
   } else if (r.host === 'dsh') {
-    const regStatus = formatCodexRegistrationStatus(r.registration);
     process.stdout.write(
       `${prefix}DeepSeek Harness bundle -> ${r.packageRoot}\n` +
-        `  dsh plugin registration: ${regStatus}\n` +
+        `  dsh plugin registration: ${formatRegistrationStatus(r)}\n` +
         `  install command: ${r.installCommands[1]}\n`
     );
   } else if (r.host === 'claude' || r.host === 'grok') {
     process.stdout.write(
       `${prefix}${r.host} plugin manifests -> ${r.pluginRoot}\n` +
-        `  install: ${r.installCommands.join(' && ')}\n`
+        `  install: ${r.installCommands.join(' && ')}\n` +
+        `  registration: ${formatRegistrationStatus(r)}\n`
     );
   }
 }
@@ -392,6 +412,7 @@ export function cmdInstall(opts) {
       `${outcome.targetsPath}\n`
   );
   for (const r of outcome.results) printInstallHostResult(r, prefix);
+  printNextStepCommands(outcome.results);
   if (!dryRun) {
     const { overrides } = loadEffectiveConfig({ workspaceRoot: repoRoot() });
     printStaleOverridesWarning(detectStaleConfigOverrides(overrides));

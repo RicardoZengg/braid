@@ -3,7 +3,6 @@
 const LIVE_RUNNING_STATUSES = new Set(['running', 'queued']);
 const NEEDS_YOU_STATUSES = new Set(['attention', 'error', 'crashed']);
 const HEARTBEAT_WARN_SEC = 60;
-const TOOL_SUMMARY_MAX = 32;
 
 function isLiveRunning(status) {
   return LIVE_RUNNING_STATUSES.has(String(status || ''));
@@ -34,15 +33,42 @@ function activeToolOf(job, detail) {
   return (progress && progress.active_tool) || (job && job.active_tool) || null;
 }
 
+/** Tool pills name a clean activity, never the raw tool call or its JSON payload. */
+const TOOL_TEST_RE = /test|lint|check|pytest|jest|vitest|typecheck|tsc|eslint|prettier|build/iu;
+const TOOL_TITLE_MAX = 160;
+
+function stuckNotice(job, detail) {
+  const progress = detail && detail.progress;
+  return (job && job.stuck_notice) || (progress && progress.stuck_notice) || null;
+}
+
+function toolFamilyLabel(tool, tr) {
+  const name = String((tool && tool.name) || '');
+  const family = name === 'job_output' ? 'exec' : liveToolFamily(name);
+  if (family === 'read') return tr.liveStateRead;
+  if (family === 'search') return tr.liveStateSearch;
+  if (family === 'edit') return tr.liveStateEdit;
+  if (family === 'exec') {
+    const summary = String((tool && tool.summary) || '');
+    // A JSON payload is output, not the command line: never let its words pick the label.
+    const keywordText = summary.trim().startsWith('{') ? name : `${name} ${summary}`;
+    return TOOL_TEST_RE.test(keywordText) ? tr.liveStateExecTest : tr.liveStateExec;
+  }
+  return tr.liveStateToolGeneric;
+}
+
+function toolRawTitle(tool) {
+  if (!tool) return '';
+  const name = (tool && tool.name) || 'tool';
+  return clipText(`${name}${tool.summary ? ` · ${tool.summary}` : ''}`, TOOL_TITLE_MAX);
+}
+
 function liveStateLabel(job, detail, tr) {
   const state = liveStateSource(job, detail);
+  if (stuckNotice(job, detail)) return tr.liveStateStuck;
   if (state === 'initializing') return tr.liveStateInit;
   if (state === 'thinking') return tr.liveStateThinking;
-  if (state === 'tool_running') {
-    const tool = activeToolOf(job, detail);
-    const summary = clipText((tool && tool.summary) || '', TOOL_SUMMARY_MAX);
-    return tr.liveStateTool((tool && tool.name) || 'tool', summary);
-  }
+  if (state === 'tool_running') return toolFamilyLabel(activeToolOf(job, detail), tr);
   if (state === 'reconnecting') return tr.liveStateReconnecting(reconnectAttempt(job, detail));
   if (state === 'stalled') return tr.liveStateStalled;
   if (state === 'waiting_approval') return tr.liveStateWaitingApproval;
@@ -96,7 +122,9 @@ function formatLiveStateBadge(job, detail, tr, nowMs) {
   if (!view.running && view.state !== 'waiting_approval') return null;
   const badge = el('span', `braid-live-state-badge ${liveStateTone(view.state)}`, view.label);
   badge.setAttribute('data-live-state', view.state);
-  badge.title = view.label;
+  // The raw call stays in the tooltip so the pill itself never leaks a tool name or JSON.
+  const tool = view.state === 'tool_running' ? activeToolOf(job, detail) : null;
+  badge.title = tool ? toolRawTitle(tool) : view.label;
   return badge;
 }
 

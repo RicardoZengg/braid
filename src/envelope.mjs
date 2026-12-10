@@ -152,10 +152,13 @@ export function buildPromptEnvelope({
   if (raw) return { header: '', separator: '' };
   const language = responseLanguage === 'zh' || responseLanguage === 'en' ? responseLanguage : null;
   if (isContinuation) {
-    const modeNote = readonly
-      ? '[braid follow-up | mode: readonly — do not create, edit, or delete files]'
-      : '[braid follow-up | mode: writable — ' +
-        'never run git commit/push/reset/checkout unless explicitly asked]';
+    const modeNote =
+      (readonly
+        ? '[braid follow-up | mode: readonly — do not create, edit, or delete files]'
+        : '[braid follow-up | mode: writable — ' +
+          'never run git commit/push/reset/checkout unless explicitly asked]') +
+      '\n(Headless turn: never wait on stdin; to hand a decision back, emit one ' +
+      '<braid-decision> block with its options and end your turn cleanly.)';
     const languageNote =
       language === 'zh'
         ? '\n\nreply in Simplified Chinese.'
@@ -175,6 +178,9 @@ export function buildPromptEnvelope({
     '- Safety guardrails (default-closed unless the task explicitly asks): ' +
       'never run `git commit`, `git push`, `git reset`, `git clean`, branch switches, ' +
       'package publishes, or destructive system commands.',
+    '- Non-interactive: run headless and never wait on stdin; when you need the parent to ' +
+      'decide, emit one `<braid-decision>{"kind":"plan|option","summary":"...",' +
+      '"options":["A: ...","B: ..."]}</braid-decision>` block and end your turn cleanly.',
     '- Begin your final response with `Status: DONE`, `Status: DONE_WITH_CONCERNS`, ' +
       'or `Status: BLOCKED` followed by a concise, concrete report.',
   ];

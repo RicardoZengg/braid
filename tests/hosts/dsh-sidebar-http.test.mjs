@@ -329,7 +329,7 @@ test('DSH client bundle posts to api/braid/ctl and rejects HTML 200 fallbacks', 
   try {
     const stubMount = '(globalThis.__braidCap(adapter), { destroy() {} })';
     const loaded = loadDshClientModule(
-      clientCode.replace('BraidBoard.mount(node, adapter)', stubMount),
+      clientCode.replace(/BraidBoard\.mount\(node,\s*adapter\)/u, stubMount),
       { runEffects: true, firstRefCurrent: { textContent: '' } }
     );
     let SidebarBody = null;

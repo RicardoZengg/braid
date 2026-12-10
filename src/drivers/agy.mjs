@@ -1,5 +1,6 @@
 import { createActivityTracker, excerpt } from '../observation.mjs';
 import { isUnlimitedTimeout } from '../cli-args.mjs';
+import { DRIVER_CAPABILITIES } from '../driver-capabilities.mjs';
 import {
   createAgyErrorCollector,
   formatAgyNativeResult,
@@ -73,6 +74,7 @@ function projectAgyStepUpdate(step, conversationId, tracker) {
 
 export const agyDriver = {
   id: 'agy',
+  capabilities: DRIVER_CAPABILITIES.agy,
   displayName: 'Google Antigravity CLI',
   installHint:
     'AGY CLI was not found. Install it from https://antigravity.google/docs/cli/install and verify with `agy --version`.',

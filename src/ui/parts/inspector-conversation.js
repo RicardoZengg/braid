@@ -339,10 +339,20 @@ function createInspectorConversation(ctx) {
         }
       }
     }
+    const usage = extractUsageSummary(st.job);
+    const metricsRow = renderInspectorMetrics(tr, st, {
+      steps: resolveToolCallCount(),
+      usage,
+      rerender: render,
+      onHandoff: handoffAction(st.job, () => {
+        st.showHandoffMenu = true;
+        render();
+      }),
+    });
+    if (metricsRow) acts.appendChild(metricsRow);
     foot.appendChild(acts);
 
     const meta = el('div', 'braid-msg-foot-meta braid-mono');
-    const usage = extractUsageSummary(st.job);
     if (usage) {
       const total = (Number(usage.input) || 0) + (Number(usage.output) || 0);
       if (total > 0) meta.appendChild(el('span', '', `${formatNumberCompact(total)} tok`));

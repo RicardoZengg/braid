@@ -8,7 +8,10 @@ const PR_REVIEW_SOURCE = `import { agent, synthesize } from '@ricardozengg/braid
 
 // 可替换 target/model；所有评审与汇总保持只读。
 const reviewInstructions =
-  'Inspect the requested diff and connected code. Return JSON with findings: ' +
+  'Gate order: (1) verification evidence is mandatory — when a verify command or ' +
+  'recorded result exists, check it first and report a failure as blocking; ' +
+  '(2) the correctness review is required; (3) simplification advice is optional and ' +
+  'never blocks. Inspect the requested diff and connected code. Return JSON with findings: ' +
   '[{ severity, citation: "file:line", evidence, impact, suggestion }]. ' +
   'Only report verified issues; return an empty findings array when none are found. ' +
   'Never invent file locations, test results, or claims.';
@@ -72,14 +75,18 @@ export const workflow = {
           prompt:
             'Fix {{prompt}} using this diagnosis: {{stages.reproduce.diagnose}}. ' +
             'First add and run a regression test that fails for the reported bug; ' +
-            'then make the smallest fix and rerun tests. Report commands, exit codes, ' +
-            'changed files, and remaining uncertainty. Do not commit or publish.',
+            'then make the smallest fix and rerun npm test. Mandatory verify: the ' +
+            'recorded verification must pass before review — report a failure instead of ' +
+            'claiming success. Report commands, exit codes, changed files, and remaining ' +
+            'uncertainty. Do not commit or publish.',
         },
       ],
     },
     {
       key: 'review',
       title: 'Cross-model verification',
+      // 硬门：前序 fix 任务的强制 verify 未通过时，本阶段不得启动。
+      verifyGate: 'required',
       tasks: [
         {
           key: 'audit',
@@ -89,9 +96,12 @@ export const workflow = {
           inputs: [{ stageKey: 'fix', taskKey: 'implement' }],
           prompt:
             'Read-only review of the diff for {{prompt}}. Fix report and recorded ' +
-            'verification evidence: {{stages.fix.implement}}. Inspect the regression ' +
-            'test and code, check the verification status, and cite file:line findings. ' +
-            'Flag missing or failed verification; never invent passing test results.',
+            'verification evidence: {{stages.fix.implement}}. Gates: (1) mandatory verify ' +
+            '— the recorded npm test verification must have passed; it is a hard gate, ' +
+            'so if it failed, report the failure and stop; (2) required correctness review ' +
+            '— inspect the regression test and code, then cite file:line findings; ' +
+            '(3) optional simplify — suggest simplifications but never block on them. ' +
+            'Never invent passing test results.',
         },
       ],
     },

@@ -1,4 +1,5 @@
 import { createActivityTracker, excerpt } from '../observation.mjs';
+import { DRIVER_CAPABILITIES } from '../driver-capabilities.mjs';
 import { BUILTIN_CONFIG, loadEffectiveConfig } from '../targets.mjs';
 import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
 
@@ -368,6 +369,7 @@ function validateGrokForegroundParsed(parsed, { stderr, exitCode }) {
 
 export const grokDriver = {
   id: 'grok',
+  capabilities: DRIVER_CAPABILITIES.grok,
   displayName: 'xAI Grok Build CLI',
   installHint:
     'Grok Build CLI (`grok`) was not found. Install from https://x.ai/cli and verify with ' +

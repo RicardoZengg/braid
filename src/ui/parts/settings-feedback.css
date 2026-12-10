@@ -1,0 +1,33 @@
+/* v1.4 Slice 4B: restrained feedback chrome for a failed settings read and probe errors. */
+.braid-set-warnbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--braid-amber);
+  border-radius: 8px;
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.braid-set-warnbar-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.braid-set-warnbar-retry,
+.braid-model-probe-retry {
+  min-height: 22px;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.braid-model-probe-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

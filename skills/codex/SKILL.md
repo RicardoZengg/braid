@@ -40,6 +40,11 @@ Always prefer the bundled `braid` MCP tools over raw shell command calls—they 
    - Never mask a failed or incomplete delegation with a silent host-side substitute—surface the delegation failure first.
    - When `readonly: true` was used for a review, present the findings before auto-applying controversial edits if the user only asked for a review.
 
+- **Parent-as-decision-maker** — an early-exit wait (`5` / attention) may carry a bounded `pending_decision` (`kind`, `summary`, `options`, `resume`):
+  - Decide in-authority choices yourself (technical approach, implementation detail, non-destructive gates) and answer with `braid_continue {cwd, id, prompt}` or `braid flow approve <flow_id> [stage]` (CLI).
+  - Summarize out-of-bounds decisions to the user first (product direction, destructive migration, external contract change, ambiguous requirements), then relay their answer.
+  - Children are headless and never wait on stdin: they emit a `<braid-decision>` block and end their turn, or a staged flow pauses at `waiting_approval`. Never leave a job blocked on a decision you are allowed to make.
+
 ## 2. CLI Fallback (only if `braid` MCP server is unavailable)
 
 Run unsandboxed in your workspace directory:

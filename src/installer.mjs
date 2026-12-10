@@ -19,6 +19,8 @@ import {
   installForGrokHost,
   installManifestPath,
   readInstallManifest,
+  registrationFailureReason,
+  registrationReceipt,
   writeInstallManifest,
 } from './installer-hosts.mjs';
 import { renderCodexDrawReference } from './codex-draw-reference.mjs';
@@ -115,7 +117,14 @@ export function installForAgyHost({
     'braid-jobs',
   ];
   if (dryRun) {
-    return { host: 'agy', dryRun: true, pluginDir, sidecar: sidecarPath, skills };
+    return {
+      host: 'agy',
+      dryRun: true,
+      pluginDir,
+      sidecar: sidecarPath,
+      skills,
+      registration_status: 'prepared',
+    };
   }
 
   fs.mkdirSync(skillsRoot, { recursive: true });
@@ -184,6 +193,8 @@ export function installForAgyHost({
       ...(flowMounted ? ['braid-flow'] : []),
       'braid-jobs',
     ],
+    // agy registers by discovering the written plugin bundle; no host CLI step exists.
+    registration_status: 'registered',
   };
 }
 
@@ -411,6 +422,7 @@ export function installForCodexHost({
         'braid:jobs',
       ],
       registration: { attempted: false, ok: false, details: [] },
+      registration_status: 'prepared',
     };
   }
   const isSourceRepo = path.resolve(packageRoot) === path.resolve(PACKAGE_ROOT);
@@ -457,6 +469,9 @@ export function installForCodexHost({
     registerWithCodexCli && codexBin
       ? registerCodexLocalMarketplace(codexBin, marketplaceRoot)
       : { attempted: false, ok: false, details: [] };
+  const nextCommand =
+    `codex --enable plugins plugin marketplace add "${marketplaceRoot}" && ` +
+    'codex --enable plugins plugin add braid@braid-local';
 
   return {
     host: 'codex',
@@ -468,6 +483,12 @@ export function installForCodexHost({
       'braid:jobs',
     ],
     registration,
+    ...registrationReceipt({
+      attempted: registration.attempted,
+      ok: registration.ok,
+      error: registrationFailureReason(registration, 'codex plugin registration failed'),
+      nextCommand,
+    }),
   };
 }
 
@@ -478,6 +499,11 @@ function recordInstallManifest(results) {
     manifest.hosts[r.host] = {
       installedAt: new Date().toISOString(),
       version: PACKAGE_VERSION,
+      // The ledger records how far registration actually got; installedAt alone only means
+      // files were written, which is exactly what must not read as "registered".
+      registration_status: r.registration_status || 'prepared',
+      ...(r.next_command ? { next_command: r.next_command } : {}),
+      ...(r.error ? { error: r.error } : {}),
       ...(r.pluginDir ? { pluginDir: r.pluginDir } : {}),
       ...(r.marketplaceRoot ? { marketplaceRoot: r.marketplaceRoot } : {}),
       ...(r.packageRoot ? { packageRoot: r.packageRoot } : {}),

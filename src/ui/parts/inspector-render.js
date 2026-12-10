@@ -98,7 +98,7 @@ function createInspectorRender(ctx) {
       return;
     }
     st.renderDeferred = false;
-    if (stageApi.needsRebuild()) renderNow();
+    if ((opts && opts.force) || stageApi.needsRebuild()) renderNow();
     else stageApi.patchStage();
   }
 

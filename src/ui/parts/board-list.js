@@ -41,13 +41,27 @@ function createBoardList(ctx) {
     return true;
   }
 
+  // The telemetry strip's "待处理 N" jumps to the first card that needs a human, then flashes it.
+  let lastVisible = [];
+  let flashTimer = null;
+
+  function revealNeedsYou() {
+    const job = lastVisible.find(isNeedsYouJob);
+    const card = job ? cardRecords.get(job.id)?.card : null;
+    if (!card) return;
+    if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'nearest' });
+    card.classList.add('is-needs-you-flash');
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => card.classList.remove('is-needs-you-flash'), 1400);
+  }
+
   function renderAll() {
     ctx.renderHeaderAndCaps();
     const tr = t();
     // This sidebar is the current conversation's mailbox: other sessions and archived turns live
     // in the left Workbench.
     const scopedJobs = state.jobs.filter((j) => Boolean(j.caller_match) && !j.archived_at);
-    syncTelemetryStrip(telemetryStrip, scopedJobs, tr);
+    syncTelemetryStrip(telemetryStrip, scopedJobs, tr, { onClickNeedsYou: revealNeedsYou });
     filterInput.placeholder = tr.boardSearchPlaceholder;
     filterRow.hidden = scopedJobs.length < 4 && !state.searchQuery;
     const q = state.searchQuery.trim().toLowerCase();
@@ -62,6 +76,7 @@ function createBoardList(ctx) {
       state.expandedThreadRoots
     );
     if (renderEmptyState(visibleJobs)) return;
+    lastVisible = visibleJobs;
 
     const emptyNode = listEl.querySelector('.braid-empty-state');
     if (emptyNode) emptyNode.remove();

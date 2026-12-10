@@ -391,7 +391,11 @@ const CONTROL_ACTION_HANDLERS = {
   'settings:patch': ({ workspace, payload }) => handleSettingsPatch(workspace, payload),
   'trajectories:list': handleTrajectoriesList,
   'trajectory:delete': handleTrajectoryDelete,
-  doctor: () => ({ ok: true, status: 200, body: runEnvironmentDoctor() }),
+  doctor: ({ workspace }) => ({
+    ok: true,
+    status: 200,
+    body: runEnvironmentDoctor({ workspaceRoot: workspace }),
+  }),
   usage: ({ workspace, payload }) => ({
     ok: true,
     status: 200,

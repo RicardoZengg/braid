@@ -42,6 +42,7 @@ function mount(container, adapter) {
     models: null,
     modelsLoading: false,
     modelsError: '',
+    modelProbe: {},
     modelsExpanded: false,
     modelsNotice: '',
     modelsNoticeTone: '',

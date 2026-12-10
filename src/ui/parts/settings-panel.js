@@ -18,6 +18,7 @@ function mountSettings(container, adapter, opts) {
     themeMode: readSavedThemeMode(),
     activeTab: initialTab,
     loading: true,
+    loadError: '',
     scanning: false,
     saving: false,
     config: null,
@@ -58,6 +59,7 @@ function mountSettings(container, adapter, opts) {
     modelsLoading: false,
     modelsRefreshing: false,
     modelsError: '',
+    modelProbe: {},
     modelsExpanded: true,
     modelsNotice: '',
     modelsNoticeTone: '',
@@ -139,6 +141,25 @@ function mountSettings(container, adapter, opts) {
     }
     hdr.appendChild(hdrActions);
     root.appendChild(hdr);
+
+    // A failed settings read keeps the shell usable and offers one restrained way back in.
+    if (st.loadError) {
+      const warn = el('div', 'braid-set-warnbar');
+      warn.setAttribute('data-settings-load-error', 'true');
+      warn.setAttribute('role', 'status');
+      warn.appendChild(
+        el('span', 'braid-set-warnbar-text', `${tr.setLoadFailed}: ${st.loadError}`)
+      );
+      const retryLoad = el('button', 'braid-mini-btn braid-set-warnbar-retry', tr.setLoadRetry);
+      retryLoad.type = 'button';
+      retryLoad.setAttribute('data-action', 'settings-retry-load');
+      retryLoad.addEventListener('click', () => {
+        retryLoad.disabled = true;
+        void ctx.loadSettings(true);
+      });
+      warn.appendChild(retryLoad);
+      root.appendChild(warn);
+    }
 
     const tabs = el('nav', 'braid-set-tabs');
     const tabDefs = [

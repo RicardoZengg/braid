@@ -11,6 +11,8 @@ import {
   isUnlimitedTimeout,
   parseFiniteTimeout,
   parseValidSendTimeout,
+  parseWaitTimeoutOverride,
+  resolveCompositeWaitBudgetMs,
   resolveSendBudgetMs,
   resolveWaitBudgetMs,
 } from '../../src/cli-args.mjs';
@@ -451,6 +453,94 @@ test(
       });
       assert.equal(collected.code, 0, collected.stdout);
       assert.equal(readJob(repo, jobId).status, 'done');
+    });
+  }
+);
+
+test('composite --wait has no fixed ceiling for a timeout=none worker', () => {
+  assert.equal(resolveCompositeWaitBudgetMs('none'), Infinity);
+  assert.equal(resolveCompositeWaitBudgetMs('NONE', null), Infinity);
+  assert.equal(resolveCompositeWaitBudgetMs('30m'), durationToMs('30m') + 30_000);
+  assert.equal(resolveCompositeWaitBudgetMs('30m', 5_000, 30_000), 5_000);
+
+  assert.equal(parseWaitTimeoutOverride('none'), Infinity);
+  assert.equal(parseWaitTimeoutOverride('250ms'), 250);
+  assert.throws(() => parseWaitTimeoutOverride('bogus'), /invalid --wait-timeout/u);
+  assert.throws(() => parseWaitTimeoutOverride('0'), /invalid --wait-timeout/u);
+
+  // Standalone wait and MCP wait keep the fixed 20m collection window.
+  assert.equal(resolveWaitBudgetMs('none'), durationToMs(DEFAULT_SEND_WAIT_TIMEOUT));
+});
+
+test(
+  'send --wait --timeout none waits to the terminal state instead of truncating',
+  { timeout: 60_000 },
+  async () => {
+    await withTempWorkspace(async ({ repo, home }) => {
+      const env = { DSH_BIN: FAKE_DSH, FAKE_DSH_DELAY_MS: '600' };
+      const sent = runBraidInHome(
+        ['send', '--to', 'dsh', '--wait', '--timeout', 'none', '--prompt', 'wait to done'],
+        { cwd: repo, home, env }
+      );
+      assert.equal(sent.code, 0, sent.stdout + sent.stderr);
+      const jobs = loadState(repo).jobs || [];
+      assert.equal(jobs.length, 1);
+      assert.equal(jobs[0].status, 'done');
+    });
+  }
+);
+
+test(
+  '--wait-timeout caps the composite wait while the worker keeps running',
+  { timeout: 90_000 },
+  async () => {
+    await withTempWorkspace(async ({ repo, home }) => {
+      const env = { DSH_BIN: FAKE_DSH, FAKE_DSH_DELAY_MS: '2500' };
+      const sent = runBraidInHome(
+        [
+          'send',
+          '--to',
+          'dsh',
+          '--wait',
+          '--timeout',
+          'none',
+          '--wait-timeout',
+          '250ms',
+          '--prompt',
+          'capped wait',
+        ],
+        { cwd: repo, home, env }
+      );
+      assert.equal(sent.code, 2, sent.stdout + sent.stderr);
+      const jobs = loadState(repo).jobs || [];
+      assert.equal(jobs.length, 1);
+      const jobId = jobs[0].id;
+      assert.equal(readJob(repo, jobId).status, 'running');
+
+      // The standalone wait window is unchanged: it still collects the abandoned worker.
+      const collected = runBraidInHome(['wait', jobId, '--timeout', '30s'], {
+        cwd: repo,
+        home,
+        env,
+      });
+      assert.equal(collected.code, 0, collected.stdout);
+      assert.equal(readJob(repo, jobId).status, 'done');
+    });
+  }
+);
+
+test(
+  'invalid --wait-timeout is rejected before launching any job',
+  { timeout: 30_000 },
+  async () => {
+    await withTempWorkspace(async ({ repo, home }) => {
+      const sent = runBraidInHome(
+        ['send', '--to', 'dsh', '--wait', '--wait-timeout', 'bogus', '--prompt', 'bad wait'],
+        { cwd: repo, home, env: { DSH_BIN: FAKE_DSH } }
+      );
+      assert.equal(sent.code, 1, sent.stdout + sent.stderr);
+      assert.match(sent.stdout + sent.stderr, /invalid --wait-timeout/u);
+      assert.equal((loadState(repo).jobs || []).length, 0);
     });
   }
 );

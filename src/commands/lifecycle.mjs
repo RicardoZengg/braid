@@ -7,8 +7,10 @@ import {
   JOB_EXIT_CODES,
 } from '../cli-args.mjs';
 import { buildRedactedMarkdownExport } from '../export-markdown.mjs';
-import { renderJobResponse } from '../job-diagnostics.mjs';
-import { fileExistsRetry } from '../state-lock.mjs';
+import { readObservation, renderJobResponse } from '../job-diagnostics.mjs';
+import { boundSnapshot } from '../observation.mjs';
+import { findWaitEarlyExit } from '../pending-decision.mjs';
+import { fileExistsRetry, readTextRetry } from '../state-lock.mjs';
 import {
   findJob,
   liveJobStatus,
@@ -98,8 +100,18 @@ async function awaitApprovalSettlement(refresh, graceMs = APPROVAL_SETTLE_GRACE_
   }
 }
 
+function readProgressSnapshot(job) {
+  if (!job?.progress_file) return null;
+  try {
+    return JSON.parse(readTextRetry(job.progress_file));
+  } catch {
+    return null;
+  }
+}
+
 async function awaitJobSettlement({ targetId, findTarget, sig, deadline, pollMs, job, status }) {
   const pausedForApproval = () => job?.workflow?.phase === 'waiting_approval';
+  let earlyExit = null;
   while (status === 'running') {
     const limit = sig?.state.deadline ?? deadline;
     if (limit - Date.now() <= 0) break;
@@ -112,10 +124,17 @@ async function awaitJobSettlement({ targetId, findTarget, sig, deadline, pollMs,
         job = findTarget(targetId);
         if (!job) die('job record disappeared from state.json');
         status = liveJobStatus(job);
-        return status !== 'running' || pausedForApproval();
+        // A staged approval settles by itself into `attention`, whose deliverable already names
+        // the approval command: early-exiting here would replace it with a thinner snapshot.
+        if (status !== 'running' || pausedForApproval()) return true;
+        // Progress files live under `jobs/`, which the trajectory watcher never sees, so this
+        // rides the poll heartbeat instead of a filesystem event.
+        earlyExit = findWaitEarlyExit(job, readProgressSnapshot(job));
+        return Boolean(earlyExit);
       },
     });
     terminateSignaledWorker(sig, job, status);
+    if (earlyExit) break;
     if (status !== 'running' || !pausedForApproval()) continue;
     await awaitApprovalSettlement(() => {
       job = findTarget(targetId);
@@ -124,7 +143,32 @@ async function awaitJobSettlement({ targetId, findTarget, sig, deadline, pollMs,
     });
     break;
   }
-  return { job, status };
+  return { job, status, earlyExit };
+}
+
+function waitEarlyExitHint(earlyExit) {
+  if (earlyExit.decision?.resume) {
+    return (
+      `Early exit: decide the pending ${earlyExit.decision.kind}, ` +
+      `then resume with \`${earlyExit.decision.resume}\`.`
+    );
+  }
+  return (
+    `Early exit: inspect with \`braid observe <job_id>\`, ` +
+    'then `braid continue --id <job_id> --prompt "..."` or `braid cancel <job_id>`.'
+  );
+}
+
+function writeWaitEarlyExit(job, earlyExit) {
+  const body = boundSnapshot({
+    ...readObservation(job),
+    early_exit: true,
+    early_exit_reason: earlyExit.reason,
+    ...(earlyExit.decision ? { pending_decision: earlyExit.decision } : {}),
+    hint: waitEarlyExitHint(earlyExit),
+  });
+  process.stdout.write(JSON.stringify(body) + '\n');
+  process.exitCode = earlyExit.exitCode;
 }
 
 export async function waitForSingleJob(
@@ -150,8 +194,10 @@ export async function waitForSingleJob(
   const sig = cancelOnSignal ? attachSignalCancel(targetId, () => jobRoot) : null;
   try {
     const effectiveBudget =
-      Number.isFinite(budget) && budget >= 0 ? budget : durationToMs(DEFAULT_WAIT_TIMEOUT);
-    const { job } = await awaitJobSettlement({
+      budget === Infinity || (Number.isFinite(budget) && budget >= 0)
+        ? budget
+        : durationToMs(DEFAULT_WAIT_TIMEOUT);
+    const { job, earlyExit } = await awaitJobSettlement({
       targetId,
       findTarget,
       sig,
@@ -160,6 +206,10 @@ export async function waitForSingleJob(
       job: initial,
       status: liveJobStatus(initial),
     });
+    if (earlyExit && liveJobStatus(job) === 'running') {
+      writeWaitEarlyExit(job, earlyExit);
+      return;
+    }
     return renderJobResponse(job, { root: jobRoot });
   } finally {
     sig?.detach();

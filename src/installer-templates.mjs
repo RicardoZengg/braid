@@ -237,6 +237,24 @@ function renderAgyLaunchAndWaitSections(targetId, cmd, doc, useInlineWait) {
   );
 }
 
+/**
+ * Parent-as-decision-maker loop: decide in-authority choices, escalate the rest, always
+ * continue from a decision instead of re-waiting on a blocked child.
+ */
+function renderDecisionProtocolLines({ resume, approve }) {
+  return (
+    `- **Parent-as-decision-maker** — an early-exit wait (\`5\` / attention) may carry a ` +
+    `bounded \`pending_decision\` (\`kind\`, \`summary\`, \`options\`, \`resume\`):\n` +
+    `  - Decide in-authority choices yourself (technical approach, implementation detail, ` +
+    `non-destructive gates) and answer with ${resume} or ${approve}.\n` +
+    `  - Summarize out-of-bounds decisions to the user first (product direction, destructive ` +
+    `migration, external contract change, ambiguous requirements), then relay their answer.\n` +
+    `  - Children are headless and never wait on stdin: they emit a \`<braid-decision>\` block ` +
+    `and end their turn, or a staged flow pauses at \`waiting_approval\`. Never leave a job ` +
+    `blocked on a decision you are allowed to make.\n`
+  );
+}
+
 export function renderAgyHostTargetSkill({ targetId, braidBin, platform = process.platform }) {
   const doc = TARGET_DOCS[targetId];
   const cmd = cliCommandPrefix(braidBin);
@@ -286,6 +304,10 @@ export function renderAgyHostTargetSkill({ targetId, braidBin, platform = proces
     `the delegation failure first.\n` +
     `  - When \`--readonly\` was used for a review, present the findings to the user before ` +
     `auto-applying controversial edits if they only asked for a review.\n` +
+    renderDecisionProtocolLines({
+      resume: `\`${cmd} continue --id <job-id> --prompt "<decision>"\``,
+      approve: `\`${cmd} flow approve <flow-id> [stage]\``,
+    }) +
     extraSection
   );
 }
@@ -327,7 +349,11 @@ export function renderAgyHostJobsSkill({ braidBin, platform = process.platform }
     `- \`${cmd} flow <name|path>${useInlineWait ? ' --wait' : ''} --prompt "..."\` — launch ` +
     `programmable cross-harness workflows (inspect stage profiles via \`flow trace [<id>]\`).\n` +
     `- \`${cmd} config\` — inspect effective config & model mappings (\`~/.braid/config.json\` ` +
-    `+ \`<workspace>/.braid/config.json\`).\n`
+    `+ \`<workspace>/.braid/config.json\`).\n\n` +
+    renderDecisionProtocolLines({
+      resume: `\`${cmd} continue --id <job-id> --prompt "<decision>"\``,
+      approve: `\`${cmd} flow approve <flow-id> [stage]\``,
+    })
   );
 }
 
@@ -437,7 +463,11 @@ export function renderCodexHostTargetSkill({ targetId, braidBin }) {
     `substitute—surface the delegation failure first.\n` +
     `   - When \`readonly: true\` was used for a review, present the findings before ` +
     `auto-applying controversial edits if the user only asked for a review.\n\n` +
-    `## 2. CLI Fallback (only if \`braid\` MCP server is unavailable)\n\n` +
+    renderDecisionProtocolLines({
+      resume: '`braid_continue {cwd, id, prompt}`',
+      approve: '`braid flow approve <flow_id> [stage]` (CLI)',
+    }) +
+    `\n## 2. CLI Fallback (only if \`braid\` MCP server is unavailable)\n\n` +
     `Run unsandboxed in your workspace directory:\n` +
     `\`\`\`bash\n${cmd} send --to ${targetId} [--readonly] --prompt "<task>"\n` +
     `${cmd} wait <job-id...> --timeout 10m\n\`\`\`\n` +
@@ -463,7 +493,11 @@ export function renderCodexHostJobsSkill() {
     `- \`braid_cancel\` — cancel a running \`job_id\`.\n` +
     `- \`braid_status\` — list recorded jobs for \`cwd\`.\n` +
     `- \`braid_flow\` — launch, list, or inspect traces of programmable cross-harness ` +
-    `workflows.\n`
+    `workflows.\n\n` +
+    renderDecisionProtocolLines({
+      resume: '`braid_continue {cwd, id, prompt}`',
+      approve: '`braid flow approve <flow_id> [stage]` (CLI)',
+    })
   );
 }
 

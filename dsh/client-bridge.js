@@ -496,7 +496,14 @@ window.__ModuleLoader__.load({
           };
         },
         async runDoctor() {
-          return postBraidCtl(getSid(), { action: 'doctor' }, { allowSessionless: true });
+          return postBraidCtl(
+            getSid(),
+            {
+              action: 'doctor',
+              ...(pinnedTrajectoryId ? { trajectoryId: pinnedTrajectoryId } : {}),
+            },
+            { allowSessionless: true }
+          );
         },
         async fetchUsage(opts) {
           return postBraidCtl(
@@ -634,7 +641,11 @@ window.__ModuleLoader__.load({
         async getSettings(opts) {
           return postBraidCtl(
             pinnedSid(),
-            { action: 'settings:get', includeTargets: Boolean(opts && opts.includeTargets) },
+            {
+              action: 'settings:get',
+              includeTargets: Boolean(opts && opts.includeTargets),
+              ...(pinnedTrajectoryId ? { trajectoryId: pinnedTrajectoryId } : {}),
+            },
             { allowSessionless: true }
           );
         },

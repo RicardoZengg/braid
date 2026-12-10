@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   liveJobStatus,
   loadState,
@@ -12,6 +12,7 @@ import {
 } from '../job-store.mjs';
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
 import { atomicJSON } from '../stream-worker.mjs';
+import { FlowError } from './errors.mjs';
 import { taskSlotKey } from './staged.mjs';
 
 export function buildInitialWorkflowState(def) {
@@ -19,6 +20,7 @@ export function buildInitialWorkflowState(def) {
     key: s.key,
     title: s.title,
     requires_approval: Boolean(s.requiresApproval),
+    verify_gate: s.verifyGate || null,
     phase: 'pending',
     approved_at: null,
     approved_via: null,
@@ -68,13 +70,26 @@ export function ensureWorkflowCheckpoint(flowId, def, specFile, root) {
   persistFrozenWorkflowSpec(specFile, def);
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
-    if (!job) throw new Error(`Flow job "${flowId}" not found in state.json.`);
+    if (!job) {
+      throw new FlowError('unknown_flow', {
+        why: `Flow job "${flowId}" not found in state.json.`,
+        expected: 'an existing flow job id',
+        nextSteps: ['braid flow list'],
+      });
+    }
     if (job.workflow) {
       if (job.workflow.definition_hash !== def.definitionHash) {
-        throw new Error(
-          `Workflow definition drifted on disk (expected hash ${job.workflow.definition_hash}, ` +
-            `got ${def.definitionHash}); refusing to resume under modified stages.`
-        );
+        throw new FlowError('staged_flow_conflict', {
+          why:
+            `Workflow definition drifted on disk (expected hash ` +
+            `${job.workflow.definition_hash}, got ${def.definitionHash}); refusing to resume ` +
+            `under modified stages.`,
+          expected: job.workflow.definition_hash,
+          nextSteps: [
+            'restore the workflow file that started this flow, or start a new flow',
+            `braid flow trace ${flowId}`,
+          ],
+        });
       }
       return job.workflow;
     }
@@ -178,12 +193,29 @@ export function writeVerifiedStageResult(flowId, stageKey, taskKey, data, root) 
   return file;
 }
 
-export function readVerifiedStageResult(resultRef) {
-  if (!resultRef || !fs.existsSync(resultRef)) return null;
+export function readVerifiedStageResult(resultRef, meta = {}) {
+  if (!resultRef) return null;
+  let raw;
   try {
-    return JSON.parse(fs.readFileSync(resultRef, 'utf8'));
+    raw = fs.readFileSync(resultRef, 'utf8');
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+    throw new FlowError('invalid_stage_output:missing', {
+      why: `Stage artifact is missing: ${resultRef}`,
+      expected: 'a verified stage artifact on disk',
+      nextSteps: ['restore the artifact or re-run the stage', 'braid flow resume <flow-id>'],
+      ...meta,
+    });
+  }
+  try {
+    return JSON.parse(raw);
   } catch {
-    return null;
+    throw new FlowError('malformed_stage_output:json', {
+      why: `Stage artifact is not valid JSON: ${resultRef}`,
+      expected: 'JSON written by writeVerifiedStageResult',
+      nextSteps: [`braid flow repair ${resultRef} <base-checksum>`],
+      ...meta,
+    });
   }
 }
 
@@ -380,4 +412,197 @@ export function collectChildObservations(flowId, root) {
     };
   }
   return obs;
+}
+
+// --- Recovery primitives: re-inject an artifact and consume it again after a pause ---
+
+const STAGED_OUTPUT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u;
+const PLACEHOLDER_RE = /\{\{([a-zA-Z0-9_.]+)\}\}/gu;
+
+function stagedOutputFile(workspace, stagedOutput) {
+  if (typeof stagedOutput !== 'string' || !STAGED_OUTPUT_RE.test(stagedOutput)) {
+    throw new FlowError('invalid_stage_output:staged_output', {
+      why:
+        `Invalid staged output name "${stagedOutput}": use 1-128 alphanumeric, ., _ or ` +
+        `- characters.`,
+      expected: 'a flat staged output name such as "<flow-id>.<stage>.<task>"',
+      nextSteps: ['re-inject the artifact under a plain name'],
+    });
+  }
+  return path.join(workspaceStateDir(workspace), 'staged-output', `${stagedOutput}.json`);
+}
+
+function ensureStagedOutputDir(file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  return file;
+}
+
+/** Write half of readStagedOutput: persist an artifact so a paused flow can consume it again. */
+export function setStagedOutput({ workspace, stagedOutput, value } = {}) {
+  const file = ensureStagedOutputDir(stagedOutputFile(workspace, stagedOutput));
+  atomicJSON(file, value === undefined ? null : value);
+  return file;
+}
+
+export function readStagedOutput({ workspace, stagedOutput } = {}) {
+  const file = stagedOutputFile(workspace, stagedOutput);
+  if (!fs.existsSync(file)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    throw new FlowError('malformed_stage_output:staged', {
+      why: `Staged output is not valid JSON: ${file}`,
+      expected: 'JSON previously written by setStagedOutput',
+      nextSteps: [`braid flow repair ${file} <base-checksum>`],
+    });
+  }
+}
+
+function lookupPlaceholder(vars, key) {
+  let current = vars;
+  for (const part of key.split('.')) {
+    if (current === null || typeof current !== 'object' || !(part in current)) return undefined;
+    current = current[part];
+  }
+  return current;
+}
+
+/** Replace `{{dotted.path}}` placeholders; unknown placeholders stay verbatim. */
+export function resolvePlaceholders(input, vars = {}) {
+  if (typeof input === 'string') {
+    return input.replace(PLACEHOLDER_RE, (full, key) => {
+      const value = lookupPlaceholder(vars, key);
+      if (value === undefined) return full;
+      const text = typeof value === 'string' ? value : JSON.stringify(value);
+      return text === undefined ? full : text;
+    });
+  }
+  if (Array.isArray(input)) return input.map((item) => resolvePlaceholders(item, vars));
+  if (input && typeof input === 'object') {
+    const out = {};
+    for (const [key, value] of Object.entries(input)) out[key] = resolvePlaceholders(value, vars);
+    return out;
+  }
+  return input;
+}
+
+// --- repairArtifact v2: re-read from disk, hash it, and require the caller's base checksum ---
+
+function realpathOrNull(target) {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    try {
+      return fs.realpathSync(target);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function resolveWorkspaceArtifact(workspace, artifact) {
+  const root = path.resolve(String(workspace || process.cwd()));
+  const abs = path.resolve(root, String(artifact || ''));
+  const rel = path.relative(root, abs);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new FlowError('invalid_stage_output:artifact', {
+      why: `Artifact path escapes the workspace: ${artifact}`,
+      expected: 'a path inside the flow workspace',
+      nextSteps: ['pass the artifact path exactly as written in the flow checkpoint'],
+    });
+  }
+  if (!fs.existsSync(abs)) {
+    throw new FlowError('invalid_stage_output:missing', {
+      why: `Artifact is missing: ${abs}`,
+      expected: 'an artifact written by the flow run',
+      nextSteps: ['restore the artifact or re-run the stage'],
+    });
+  }
+  // Lexical checks miss symlinks: a path inside the workspace can resolve outside it.
+  const realRoot = realpathOrNull(root);
+  const realAbs = realpathOrNull(abs);
+  if (realRoot && realAbs && realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) {
+    throw new FlowError('invalid_stage_output:artifact', {
+      why: `Artifact path escapes the workspace through a symlink: ${artifact}`,
+      expected: 'a path inside the flow workspace',
+      nextSteps: ['write the artifact inside the workspace instead of through a symlink'],
+    });
+  }
+  return { abs, rel: rel.split(path.sep).join('/') };
+}
+
+function sha256File(file) {
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+function verifyArtifact(file) {
+  const bytes = fs.readFileSync(file);
+  const checksum = createHash('sha256').update(bytes).digest('hex');
+  try {
+    const value = JSON.parse(bytes.toString('utf8'));
+    return { ok: true, checksum, bytes: bytes.length, value };
+  } catch (err) {
+    return { ok: false, checksum, bytes: bytes.length, error: err.message };
+  }
+}
+
+function repairListedStages(workspace, stages) {
+  return stages.map((entry) => {
+    const artifact = typeof entry === 'string' ? entry : entry?.artifact;
+    try {
+      const target = resolveWorkspaceArtifact(workspace, artifact);
+      return {
+        artifact: target.rel,
+        ok: true,
+        code: 'verified',
+        checksum: sha256File(target.abs),
+        reverify: verifyArtifact(target.abs),
+      };
+    } catch (err) {
+      if (!(err instanceof FlowError)) throw err;
+      return { artifact: String(artifact ?? ''), ok: false, code: err.code, error: err.evidence };
+    }
+  });
+}
+
+export function repairArtifact({
+  workspace,
+  artifact,
+  baseChecksum = null,
+  value,
+  stages = null,
+} = {}) {
+  const { abs, rel } = resolveWorkspaceArtifact(workspace, artifact);
+  const current = sha256File(abs);
+  if (!baseChecksum) {
+    throw new FlowError('repair_base_checksum_required', {
+      why:
+        `repairArtifact requires base_checksum (the checksum being repaired); ` +
+        `current is ${current}.`,
+      expected: current,
+      nextSteps: [`braid flow repair ${rel} ${current}`],
+    });
+  }
+  if (baseChecksum !== current) {
+    throw new FlowError('artifact_checksum_mismatch', {
+      why:
+        `Artifact checksum mismatch for ${rel}: caller expected ${baseChecksum}, ` +
+        `file is ${current}.`,
+      expected: baseChecksum,
+      nextSteps: [`braid flow repair ${rel} ${current}`],
+    });
+  }
+  if (value !== undefined) atomicJSON(abs, value);
+  const result = {
+    ok: true,
+    code: 'repaired',
+    artifact: rel,
+    checksum: current,
+    reverify: verifyArtifact(abs),
+  };
+  if (Array.isArray(stages)) {
+    result.stages = repairListedStages(workspace, stages);
+    if (result.stages.some((stage) => !stage.ok)) result.code = 'repair_incomplete';
+  }
+  return result;
 }

@@ -230,7 +230,7 @@ test('a 1s tick rewrites the live clock and heartbeat age, pausing while hidden'
   });
 });
 
-test('the context watermark meter renders the ratio and turns amber when high', async () => {
+test('the context watermark pill opens its ratio popover and handoff', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const calm = makeAdapter([
       boardJob({
@@ -246,14 +246,19 @@ test('the context watermark meter renders the ratio and turns amber when high', 
     ]);
     const calmWb = BraidBoard.mountWorkbench(container, calm.adapter);
     await flushMicrotasks();
-    const meter = container.querySelector('[data-context-watermark="true"]');
-    assert.ok(meter, 'the aside renders the watermark meter');
-    assert.equal(
-      container.querySelector('.braid-ctx-meter-label').textContent,
-      '62% · 124,000/200,000'
+    const row = container.querySelector('[data-metrics-row="true"]');
+    assert.ok(row, 'the aside renders the watermark capsule');
+    assert.equal(row.getAttribute('data-context-watermark'), 'true');
+    assert.equal(row.classList.contains('is-high'), false);
+    assert.match(
+      collectText(row.querySelector('[data-metric-pill="context"]')),
+      /62% · 124\.0k\/200\.0k/u
     );
-    assert.equal(meter.classList.contains('is-high'), false);
-    assert.equal(container.querySelector('[data-action="context-handoff"]'), null);
+    assert.equal(
+      container.querySelector('[data-metric-popover="context"]'),
+      null,
+      'the ratio stays closed until the capsule is clicked'
+    );
     calmWb.destroy();
 
     const high = makeAdapter([
@@ -270,10 +275,20 @@ test('the context watermark meter renders the ratio and turns amber when high', 
     ]);
     const highWb = BraidBoard.mountWorkbench(container, high.adapter);
     await flushMicrotasks();
-    const highMeter = container.querySelector('[data-context-watermark="true"]');
-    assert.equal(highMeter.classList.contains('is-high'), true);
-    assert.match(collectText(container.querySelector('.braid-ctx-meter-hint-text')), /handoff/iu);
-    const handoff = container.querySelector('[data-action="context-handoff"]');
+    const highRow = container.querySelector('[data-metrics-row="true"]');
+    assert.equal(highRow.getAttribute('data-context-watermark'), 'true');
+    assert.equal(highRow.classList.contains('is-high'), true);
+    const pill = highRow.querySelector('[data-metric-pill="context"]');
+    pill.click();
+    await flushMicrotasks();
+    const pop = container.querySelector('[data-metric-popover="context"]');
+    assert.ok(pop, 'clicking the capsule opens the ratio popover');
+    assert.equal(
+      container.querySelector('[data-metric-pill="context"]').getAttribute('aria-expanded'),
+      'true'
+    );
+    assert.match(collectText(pop), /handoff/iu);
+    const handoff = pop.querySelector('[data-action="context-handoff"]');
     assert.ok(handoff, 'a high watermark offers the one-click handoff');
     handoff.click();
     await flushMicrotasks();
@@ -531,4 +546,84 @@ test('a settled job never renders the stuck strip from a lingering notice', asyn
       wb.destroy();
     });
   }
+});
+
+// Slice 4A: the card capsule names the tool family, never the raw tool call or its JSON payload.
+test('the card capsule maps tool families and hides raw tool names and payloads', async () => {
+  const cases = [
+    ['read_file', '查阅代码中', 'read'],
+    ['grep', '检索代码中', 'search'],
+    ['apply_edits', '编辑代码中', 'edit'],
+    ['job_output', '执行命令中', 'exec'],
+    ['run_checks', '运行测试中', 'checks'],
+    ['todos', '调用工具中', 'other'],
+  ];
+  for (const [name, expected, label] of cases) {
+    await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+      const raw = '{"job_id":"job-1","cmd":"npm test"}';
+      const job = boardJob({
+        active_tool: { name, summary: raw },
+        live_state: 'tool_running',
+      });
+      const board = BraidBoard.mount(container, makeAdapter([job], {}, {}).adapter);
+      await flushMicrotasks();
+      const badge = container.querySelector('.braid-live-state-badge');
+      assert.ok(badge, `${label}: the running card renders a capsule`);
+      assert.equal(collectText(badge), expected);
+      assert.doesNotMatch(collectText(badge), /[{}]|"job_id"|job_output/u);
+      assert.match(
+        badge.title,
+        new RegExp(name, 'u'),
+        'the raw tool name only lives in the tooltip'
+      );
+      assert.match(badge.title, /npm test/u, 'the raw summary only lives in the tooltip');
+      board.destroy();
+    });
+  }
+});
+
+// Slice 4A: thinking / responding / stalled / loop notices get their own clean capsule text.
+test('the card capsule names clean process states, including a loop notice', async () => {
+  const cases = [
+    ['thinking', '思考中', {}],
+    ['responding', '生成回复中', {}],
+    ['stalled', '疑似停滞', {}],
+    ['thinking', '疑似循环', { stuck_notice: { pattern: 'repeated_error', count: 3 } }],
+  ];
+  for (const [state, expected, extra] of cases) {
+    await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+      const job = boardJob({ live_state: state, ...extra });
+      const board = BraidBoard.mount(container, makeAdapter([job], {}, {}).adapter);
+      await flushMicrotasks();
+      const badge = container.querySelector('.braid-live-state-badge');
+      assert.ok(badge, `${state}: the running card renders a capsule`);
+      assert.equal(collectText(badge), expected);
+      assert.doesNotMatch(collectText(badge), /[{}]|"job_id"|job_output/u);
+      board.destroy();
+    });
+  }
+});
+
+// Slice 4A: the right-sidebar attention pill reveals the first needs-you card in place.
+test('the attention pill flashes the first needs-you card instead of jumping away', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const jobs = [
+      boardJob({ id: 'job-needs', status: 'attention', prompt_preview: 'Needs a human' }),
+      boardJob({ id: 'job-run', status: 'running', prompt_preview: 'Still running' }),
+    ];
+    const board = BraidBoard.mount(container, makeAdapter(jobs, {}, {}).adapter);
+    await flushMicrotasks();
+    const pill = container.querySelector('[data-telemetry-needs-you="true"]');
+    assert.ok(pill, 'the strip reports the needs-you count');
+    pill.click();
+    const flashed = container.querySelector('.braid-task-card.is-needs-you-flash');
+    assert.ok(flashed, 'the first needs-you card is flashed in this sidebar');
+    assert.match(collectText(flashed), /Needs a human/u);
+    assert.equal(
+      container.querySelector('[data-telemetry-needs-you="true"]'),
+      pill,
+      'the click never navigates away from this sidebar'
+    );
+    board.destroy();
+  });
 });
