@@ -12,7 +12,14 @@ import { FLOW_MCP_TOOL, runFlowMcpTool } from '../../src/mcp/flow-tool.mjs';
 import { callTool } from '../../src/mcp/tools.mjs';
 import { clearRepoFamilyCaches, gitCommonDir, repoIndexFilePath } from '../../src/repo-family.mjs';
 import { wireWorkerCancelSignal } from '../../src/worker-shared.mjs';
-import { BIN, FAKE_FLOW_CLI, makeTempGitRepo, RM_OPTS, runFlowBraid } from '../helpers/flow.mjs';
+import {
+  BIN,
+  FAKE_FLOW_CLI,
+  makeTempGitRepo,
+  rmFlowDir,
+  RM_OPTS,
+  runFlowBraid,
+} from '../helpers/flow.mjs';
 
 test('finishJob keeps launch order and ID-less wait stays pinned to latest job', async () => {
   const repo = makeTempGitRepo('braid-wait-pin-');
@@ -141,6 +148,7 @@ test('owner watchdog, corrupt sibling teardown error, and absolute --config', as
   const wtDir = path.join(os.tmpdir(), `braid-wt-${Date.now()}`);
   const cfgDir = `${repo}-braid-cfg`;
   const prevHome = process.env.BRAID_HOME;
+  let flowId;
   try {
     // 1. Owner-death watchdog fires on dead PID and mismatched identity
     const specFile = path.join(tmp, 'w.spec.json');
@@ -195,7 +203,8 @@ test('owner watchdog, corrupt sibling teardown error, and absolute --config', as
       { cwd: repo }
     );
     assert.equal(runRes.code, 0, runRes.stderr);
-    const { flow_id: flowId } = JSON.parse(runRes.stdout);
+    const { flow_id: runFlowId } = JSON.parse(runRes.stdout);
+    flowId = runFlowId;
     const waitRes = runFlowBraid(['wait', flowId, '--timeout', '45s'], { cwd: repo });
     assert.equal(waitRes.code, 5);
     const flowJob = (loadState(repo).jobs || []).find((j) => j.id === flowId);
@@ -212,11 +221,14 @@ test('owner watchdog, corrupt sibling teardown error, and absolute --config', as
   } finally {
     if (prevHome === undefined) delete process.env.BRAID_HOME;
     else process.env.BRAID_HOME = prevHome;
+    // A blocked flow's detached worker can still be flushing state into cfgDir;
+    // cancel it (best effort) so teardown does not race with a live writer.
+    if (flowId) runFlowBraid(['cancel', flowId], { cwd: repo });
     spawnSync('git', ['worktree', 'remove', '--force', wtDir], { cwd: repo });
-    fs.rmSync(wtDir, RM_OPTS);
-    fs.rmSync(tmp, RM_OPTS);
-    fs.rmSync(repo, RM_OPTS);
-    fs.rmSync(cfgDir, RM_OPTS);
+    rmFlowDir(wtDir);
+    rmFlowDir(tmp);
+    rmFlowDir(repo);
+    rmFlowDir(cfgDir);
   }
 });
 
