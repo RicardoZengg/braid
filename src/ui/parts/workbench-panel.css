@@ -208,7 +208,6 @@ button.braid-ins-touched-item {
 }
 
 .braid-metrics-anchor {
-  position: relative;
   display: inline-flex;
   min-width: 0;
 }
@@ -276,9 +275,10 @@ button.braid-ins-touched-item {
   box-shadow: var(--braid-popover-shadow);
 }
 
-.braid-metric-popover.is-stats {
-  left: auto;
+.braid-ins-aside .braid-metric-popover {
   right: 0;
+  width: auto;
+  max-width: 100%;
 }
 
 .braid-metric-head {

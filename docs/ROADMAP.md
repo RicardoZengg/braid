@@ -1,6 +1,6 @@
 # Braid 后续演进路线图（Roadmap）
 
-> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` / `v1.3.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-11，**`v1.3.0` / `v1.4.0` / `v1.4.1` 均已发布**，主线暂停于 `v1.5` 暂不立项；以下同步记录 `v1.3.0` / `v1.4.0` 已交付基线、`v1.4.1` 维护版本与后续计划）。
+> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` / `v1.3.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-11，**`v1.3.0` / `v1.4.0` / `v1.4.1` / `v1.4.2` 均已发布**，主线暂停于 `v1.5` 暂不立项；以下同步记录 `v1.3.0` / `v1.4.0` 已交付基线、`v1.4.1` / `v1.4.2` 维护版本与后续计划）。
 >
 > 本版路线图已根据 **实测与源码联合审查（Antigravity + Codex）** 全面收束：**移除过度膨胀的新视图、重型 Flow 平台与黑盒自动路由承诺**（全部退回 Backlog），聚焦「**把已有功能、底层核心逻辑、Windows 委派体验与页面交互细节打磨扎实**」，当前仅规划 `v1.3` 与 `v1.4` 两个务实主线小版本（`v1.5` 暂不立项）：
 
@@ -209,6 +209,10 @@
 - **`PATH` 优先的目标二进制发现（`ENV > PATH > targets.json > fallback`）**：`resolveTargetBinary()` 优先命中 `PATH`，升级后的 CLI 或变更的 `PATH` 立即生效，不再被 `~/.braid/targets.json` 旧路径固定；`targets.json` 继续作为剥离 `PATH` 的 GUI/MCP/detached 宿主回退，`braid install` 仍会刷新固定路径。
 - **Inspector 与多工作区可靠性**：删除动作检查 `res.deleted` 并提示 `skipped_running`/错误；同 ID 跨轨迹切换重置状态并以 `activeTrajectoryId()` 丢弃过期详情请求；已加载的空 Prompt 回退显示 `job.id`。
 - **测试隔离与稳态**：`staged-artifact-and-repair.test.mjs` 将 `BRAID_HOME` / `BRAID_CONFIG_DIR` 隔离到临时目录（不再写入 `~/.braid/`），`6d06687` 在收尾前先收敛 blocked flow，消除 Linux `ENOTEMPTY` 抖动。
+
+### `v1.4.2` 维护版本（✅ 已发布）
+
+- **Inspector 右侧指标浮层裁切修复**：移除 `.braid-metrics-anchor` 的 `position: relative` 与 `.braid-metric-popover.is-stats` 的左向偏移，并将 `.braid-ins-aside .braid-metric-popover` 改为与卡片内容齐平（`right: 0; width: auto; max-width: 100%`），彻底消除窄侧栏下浮层左侧被 `overflow-y: auto` 裁切的问题，同步更新 `dsh/client.js`（`578,719 B`）并补齐回归测试。
 
 ---
 

@@ -1,6 +1,9 @@
 // Slice 4A A3: dual metric capsules (context ring + efficiency rollup), one popover at a time.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ROOT_DIR } from '../helpers/paths.mjs';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 
 const NOW = '2026-12-09T00:00:00Z';
@@ -158,4 +161,28 @@ test('a high context capsule offers the handoff action', async () => {
     assert.ok(container.querySelector('[data-handoff-agent="codex"]'));
     wb.destroy();
   });
+});
+
+test('aside metrics popover stays within the row width without left clipping', () => {
+  const css = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'ui', 'parts', 'workbench-panel.css'),
+    'utf8'
+  );
+  const anchorBlock = /\.braid-metrics-anchor\s*\{([^}]*)\}/u.exec(css);
+  assert.ok(anchorBlock, 'expected .braid-metrics-anchor rule');
+  assert.doesNotMatch(
+    anchorBlock[1],
+    /\bposition\s*:\s*relative\b/u,
+    'anchor must not trap popover positioning to a narrow pill'
+  );
+  assert.doesNotMatch(
+    css,
+    /\.braid-metric-popover\.is-stats\s*\{[^}]*\bright\s*:\s*0\b/u,
+    'stats popover must not project 248px leftward from a mid-row pill'
+  );
+  const asidePop = /\.braid-ins-aside\s+\.braid-metric-popover\s*\{([^}]*)\}/u.exec(css);
+  assert.ok(asidePop, 'expected .braid-ins-aside .braid-metric-popover containment rule');
+  assert.match(asidePop[1], /\bright\s*:\s*0\b/u);
+  assert.match(asidePop[1], /\bwidth\s*:\s*auto\b/u);
+  assert.match(asidePop[1], /\bmax-width\s*:\s*100%/u);
 });
