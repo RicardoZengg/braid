@@ -304,6 +304,55 @@ function armPostCompletionGrace(ctx) {
   );
 }
 
+// Harnesses that emit no native timestamp still need an arrival time on every NDJSON record.
+const STAMP_KEYS = ['ts', 'timestamp', 'time', 'braid_ts'];
+
+function hasNativeTimestamp(event) {
+  return STAMP_KEYS.some((key) => event[key] !== undefined && event[key] !== null);
+}
+
+function stampLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return line;
+  let event;
+  try {
+    event = JSON.parse(trimmed);
+  } catch {
+    return line;
+  }
+  if (!event || typeof event !== 'object' || Array.isArray(event) || hasNativeTimestamp(event)) {
+    return line;
+  }
+  return JSON.stringify({ ...event, braid_ts: new Date().toISOString() });
+}
+
+// Complete JSON object lines get `braid_ts`; partial lines stay buffered until their newline or
+// stream end. The `event` handed to `session.acceptEvent` is parsed from the untouched chunk.
+function createBraidStampWriter(rawFd) {
+  let pending = '';
+  const writeLine = (line, addNewline) => {
+    const stamped = stampLine(line.endsWith('\r') ? line.slice(0, -1) : line);
+    fs.writeSync(rawFd, addNewline ? `${stamped}\n` : stamped);
+  };
+  return {
+    write(chunk) {
+      pending += chunk.toString('utf8');
+      let index = pending.indexOf('\n');
+      while (index !== -1) {
+        const line = pending.slice(0, index);
+        pending = pending.slice(index + 1);
+        if (line.length === 0) fs.writeSync(rawFd, '\n');
+        else writeLine(line, true);
+        index = pending.indexOf('\n');
+      }
+    },
+    end() {
+      if (pending.length > 0) writeLine(pending, false);
+      pending = '';
+    },
+  };
+}
+
 function wireChildOutputPipes({
   child,
   rawFd,
@@ -314,6 +363,7 @@ function wireChildOutputPipes({
   safely,
   stop,
 }) {
+  const stampWriter = createBraidStampWriter(rawFd);
   const parser = createParser(
     (event) => {
       if (session.acceptEvent(event) && state.child?.exitCode === null) procTracker.track();
@@ -332,7 +382,7 @@ function wireChildOutputPipes({
   child.stdout.on('data', (chunk) =>
     safely(() => {
       noteChildActivity(state, session);
-      fs.writeSync(rawFd, chunk);
+      stampWriter.write(chunk);
       state.stdoutTail = excerpt(state.stdoutTail + chunk.toString('utf8'), 8192, true).text;
       parser.write(chunk);
     })
@@ -345,7 +395,7 @@ function wireChildOutputPipes({
       state.stderr = excerpt(state.stderr + chunk.toString('utf8'), 8192, true).text;
     })
   );
-  return parser;
+  return { parser, stampWriter };
 }
 
 function createStreamState() {
@@ -431,7 +481,7 @@ function startChildTracking(opts, ctx, rawFd, budget) {
     windowsVerbatimArguments: opts.windowsVerbatimArguments,
   });
   const lifecycle = observeChildLifecycle(state.child, state);
-  const parser = wireChildOutputPipes({ child: state.child, rawFd, ...ctx });
+  const { parser, stampWriter } = wireChildOutputPipes({ child: state.child, rawFd, ...ctx });
   procTracker.track();
   const stallMs = Number(process.env.BRAID_STALL_WARN_MS) || 180_000;
   const toolStallMs = Number(process.env.BRAID_TOOL_STALL_WARN_MS) || 600_000;
@@ -460,10 +510,10 @@ function startChildTracking(opts, ctx, rawFd, budget) {
   if (hardDeadline !== null) {
     state.deadline = setTimeout(() => stop('hard_timeout'), Math.max(0, hardDeadline - Date.now()));
   }
-  return { ...lifecycle, parser };
+  return { ...lifecycle, parser, stampWriter };
 }
 
-async function finishChildExecution(opts, ctx, { exited, closed, parser }) {
+async function finishChildExecution(opts, ctx, { exited, closed, parser, stampWriter }) {
   const { driver, binary, job } = opts;
   const { state, session, procTracker, publish, cleanup, safely } = ctx;
   const outcome = await exited;
@@ -474,7 +524,10 @@ async function finishChildExecution(opts, ctx, { exited, closed, parser }) {
   if (!state.stopping) state.stopping = cleanup(procTracker.track());
   await state.stopping;
   await drainChildStreams(state.child, closed, session, driver.displayName);
-  safely(() => parser.end());
+  safely(() => {
+    parser.end();
+    stampWriter.end();
+  });
   const finalized = session.finalize(state.exitCode, {
     reason: state.reason,
     killedSignal: outcome.killedSignal,
@@ -506,8 +559,8 @@ export async function runStreaming(opts) {
 
   try {
     life.publish();
-    const { exited, closed, parser } = startChildTracking(opts, ctx, rawFd, budget);
-    return await finishChildExecution(opts, ctx, { exited, closed, parser });
+    const { exited, closed, parser, stampWriter } = startChildTracking(opts, ctx, rawFd, budget);
+    return await finishChildExecution(opts, ctx, { exited, closed, parser, stampWriter });
   } catch (error) {
     if (!state.stopping && state.child?.pid) await life.cleanup();
     if (!error.native) {

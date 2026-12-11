@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readJobEventTimeline } from '../../src/job-events-stream.mjs';
+import { emptyEventTelemetry } from '../../src/context-window.mjs';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 
 function withTempDir(fn) {
@@ -258,6 +259,7 @@ test('missing, empty and undefined event files return the empty shape', () => {
       reconnect_attempt: 0,
       last_event_ts: null,
       timing_ms: { tool_ms: 0, tool_samples: 0 },
+      telemetry: emptyEventTelemetry(),
     };
     assert.deepEqual(readJobEventTimeline(undefined), emptyShape);
     assert.deepEqual(readJobEventTimeline(path.join(tmp, 'nope.events.jsonl')), emptyShape);

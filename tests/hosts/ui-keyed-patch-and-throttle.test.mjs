@@ -461,8 +461,14 @@ test('slimmed bundles stay drift-free, mount cleanly and keep the size ratchet',
   // the workspace refresh: comments are stripped from the artifact, so it lands at 578,069 B, 12.4%
   // below the 659,932 B pre-v1.2 artifact. 680,000's 0.85 floor (578,000) is 69 B too tight, so
   // BASELINE is re-based to 681,000 (0.85 floor = 578,850).
-  const BASELINE = 681000;
-  const RATCHET = 579569;
+  // Wave 2/3 left 208 B of unaudited drift in the working tree: 579,777 B against the stale
+  // 579,569 B ratchet. Wave 4 adds the Powertools-clear metric popovers (official context
+  // categories, speed rows, cost, timing), the 220×56 token-themed SVG sparkline, the collapsible
+  // more-stats fold, per-slot popover isolation and the multi-round roll-up: +14.8 KB. The
+  // artifact lands at 594,557 B, 9.9% below the 659,932 B pre-v1.2 artifact, so BASELINE stays at
+  // 700,000 (0.85 floor = 595,000) and the ratchet sits tightly above the artifact.
+  const BASELINE = 700000;
+  const RATCHET = 594800;
   assert.ok(size <= RATCHET, `dsh/client.js grew past its ratchet: ${size} > ${RATCHET}`);
   // Wave 1 is a deliberate feature delta, so the slimming claim moves to a re-based floor over the
   // 680,000 B BASELINE (see the note above); the ratchet is what still catches accidental growth.

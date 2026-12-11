@@ -264,6 +264,26 @@ test('grok foreground and stream protocol enforce end_turn and correlate tool ca
   assert.equal(fin.native.stop_reason, 'end_turn');
 });
 
+test('grok tool_call_update reuses the call input, so long paths never fake a loop', () => {
+  const longPath = `src/${'nested/'.repeat(30)}Service.java`;
+  const session = grokDriver.createStreamSession();
+  for (let i = 0; i < 4; i += 1) {
+    session.acceptEvent({
+      type: 'tool_call',
+      toolCallId: `call-${i}`,
+      toolName: 'read_file',
+      rawInput: { path: longPath, offset: i * 400 + 1 },
+    });
+    session.acceptEvent({
+      type: 'tool_call_update',
+      toolCallId: `call-${i}`,
+      status: 'completed',
+      rawOutput: 'ok',
+    });
+  }
+  assert.equal(session.snapshot().stuck_notice, null, 'four different pages are not a loop');
+});
+
 test('grok stream failures reject hook_stopped, structured error, max_tokens, and crash', () => {
   const hookSess = grokDriver.createStreamSession();
   hookSess.acceptEvent({

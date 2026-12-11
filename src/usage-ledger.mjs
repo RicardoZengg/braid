@@ -29,12 +29,19 @@ export function normalizeJobUsage(job) {
     u.total_cost_usd
   );
   const hasAny = Boolean((job && job.usage) || cost > 0);
+  const target = String((job && job.target) || '').toLowerCase();
+  // DSH/Claude/AGY report uncached input next to a separate cache count; Codex/OpenAI fold the
+  // cached prefix into `input_tokens`, so adding it there would double count.
+  const separateCache =
+    typeof u.input_includes_cache === 'boolean'
+      ? !u.input_includes_cache
+      : target === 'dsh' || target === 'claude' || target === 'agy';
   return {
     has_usage: hasAny,
     input_tokens: input,
     output_tokens: output,
     cached_tokens: cached,
-    total_tokens: input + output,
+    total_tokens: input + output + (separateCache ? cached : 0),
     cost_usd: cost,
   };
 }

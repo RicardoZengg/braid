@@ -183,6 +183,104 @@ test('the tracker splits transport liveness from effective progress', () => {
   );
 });
 
+// Wave 1: a 160-char preview of one long path made every page of it look like the same call.
+const LONG_PATH = `src/${'deep/'.repeat(40)}Service.java`;
+
+test('paged reads of one long path are distinct, so they never fire repeated_result', () => {
+  const detector = createStuckDetector();
+  for (let i = 0; i < 4; i += 1) {
+    detector.recordToolCompletion({
+      key: `page-${i}`,
+      tool: 'read_file',
+      status: 'done',
+      // The offset sits past char 160, exactly where the old preview cut the arguments off.
+      inputPreview: { path: LONG_PATH, offset: i * 400 + 1, limit: 400 },
+      outputPreview: 'identical body preview',
+    });
+  }
+  assert.equal(detector.snapshot(), null, 'four different offsets are not four identical calls');
+});
+
+test('alternating read and edit on one long path is progress, not ping_pong', () => {
+  const detector = createStuckDetector();
+  for (let i = 0; i < 6; i += 1) {
+    const reads = i % 2 === 0;
+    detector.recordToolCompletion({
+      key: `s${i}`,
+      tool: reads ? 'read_file' : 'apply_edits',
+      status: 'done',
+      inputPreview: reads
+        ? `${LONG_PATH} offset ${i * 100 + 1} limit 100`
+        : `${LONG_PATH} hunk ${i} @@ -${i},4 +${i},6 @@`,
+      outputPreview: 'ok',
+    });
+  }
+  assert.equal(detector.snapshot(), null, 'every side carries a different offset or hunk');
+});
+
+test('identical tool, input and full output still fire on every loop pattern', () => {
+  const same = `${LONG_PATH} offset 1 limit 100`;
+  const repeated = createStuckDetector();
+  for (let i = 0; i < 4; i += 1) {
+    repeated.recordToolCompletion({
+      key: `r${i}`,
+      tool: 'read_file',
+      status: 'done',
+      inputPreview: same,
+      outputPreview: 'same body',
+    });
+  }
+  assert.equal(repeated.snapshot().pattern, 'repeated_result');
+  assert.equal(repeated.snapshot().count, 4);
+
+  const sides = [`${LONG_PATH} offset 1`, `${LONG_PATH} offset 2`];
+  const pingPong = createStuckDetector();
+  for (let i = 0; i < 6; i += 1) {
+    pingPong.recordToolCompletion({
+      key: `p${i}`,
+      tool: 'read_file',
+      status: 'done',
+      inputPreview: sides[i % 2],
+      outputPreview: 'same body',
+    });
+  }
+  assert.equal(pingPong.snapshot().pattern, 'ping_pong');
+  assert.equal(pingPong.snapshot().count, 6);
+
+  const errors = createStuckDetector();
+  for (let i = 0; i < 3; i += 1) {
+    errors.recordToolCompletion({
+      key: `e${i}`,
+      tool: 'read_file',
+      status: 'error',
+      inputPreview: same,
+      outputPreview: 'same failure',
+    });
+  }
+  assert.equal(errors.snapshot().pattern, 'repeated_error');
+  assert.equal(errors.snapshot().count, 3);
+});
+
+test('a completion with no tool input is never accused of looping', () => {
+  const calls = (detector, outputs, status = 'done') => {
+    for (const [i, output] of outputs.entries()) {
+      detector.recordToolCompletion({ key: `n${i}`, tool: 'bash', status, outputPreview: output });
+    }
+  };
+
+  const repeated = createStuckDetector();
+  calls(repeated, ['ok', 'ok', 'ok', 'ok']);
+  assert.equal(repeated.snapshot(), null, 'the same "ok" from four unknown calls is not a loop');
+
+  const pingPong = createStuckDetector();
+  calls(pingPong, ['ok', 'fine', 'ok', 'fine', 'ok', 'fine']);
+  assert.equal(pingPong.snapshot(), null, 'no input means no proof of a two-call alternation');
+
+  const errors = createStuckDetector();
+  calls(errors, ['boom', 'boom', 'boom'], 'error');
+  assert.equal(errors.snapshot().pattern, 'repeated_error', 'a failure is specific without input');
+});
+
 test('the tracker exposes the loop notice and clears it on new files or replies', () => {
   const tracker = createActivityTracker();
   for (let i = 0; i < 3; i += 1) {
@@ -218,6 +316,34 @@ test('the tracker exposes the loop notice and clears it on new files or replies'
   assert.ok(tracker.snapshot().stuck_notice, 'the loop is detected again');
   tracker.updateText({ key: 'text-1', text: 'Reporting a different outcome.' });
   assert.equal(tracker.snapshot().stuck_notice, null, 'a new reply clears the notice');
+});
+
+test('the tracker resolves a result-only completion from its call input', () => {
+  const longPath = `src/${'nested/'.repeat(30)}Service.java`;
+  const tracker = createActivityTracker();
+  for (let i = 0; i < 4; i += 1) {
+    // DSH/Claude/Grok shape: the call carries the input, the result repeats no input.
+    tracker.upsertActivity({
+      key: `call-${i}`,
+      tool: 'read_file',
+      status: 'running',
+      input: `${longPath} offset ${i * 400 + 1}`,
+    });
+    tracker.upsertActivity({ key: `call-${i}`, tool: 'read_file', status: 'done', output: 'ok' });
+  }
+  assert.equal(tracker.snapshot().stuck_notice, null, 'four different pages are not a loop');
+
+  // The same truly identical call four times is still a loop.
+  for (let i = 4; i < 8; i += 1) {
+    tracker.upsertActivity({
+      key: `loop-${i}`,
+      tool: 'read_file',
+      status: 'running',
+      input: 'src/a.mjs',
+    });
+    tracker.upsertActivity({ key: `loop-${i}`, tool: 'read_file', status: 'done', output: 'ok' });
+  }
+  assert.equal(tracker.snapshot().stuck_notice.pattern, 'repeated_result');
 });
 
 test('the stall clock follows effective progress, not transport liveness', () => {

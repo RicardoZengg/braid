@@ -161,6 +161,124 @@ test('claude stream session projects tool_use, touched_files, tool_result, and r
   assert.equal(fin.native.subtype, 'success');
 });
 
+test('dsh step_end usage is cumulative while the live watermark stays on the latest step', () => {
+  const session = dshDriver.createStreamSession();
+  session.acceptEvent({
+    type: 'status',
+    phase: 'step_end',
+    step: 1,
+    usage: { inputTokens: 1000, cacheReadTokens: 9000, outputTokens: 100, totalTokens: 10100 },
+  });
+  assert.deepEqual(session.snapshot().usage, {
+    input_tokens: 1000,
+    output_tokens: 100,
+    cached_tokens: 9000,
+  });
+  session.acceptEvent({
+    type: 'status',
+    phase: 'step_end',
+    step: 2,
+    usage: { inputTokens: 500, cacheReadTokens: 9500, outputTokens: 50, totalTokens: 10050 },
+  });
+  assert.deepEqual(session.snapshot().usage, {
+    input_tokens: 500,
+    output_tokens: 50,
+    cached_tokens: 9500,
+  });
+  session.acceptEvent({ type: 'final', text: 'done' });
+  const fin = session.finalize(0);
+  assert.deepEqual(fin.payload.usage, {
+    input_tokens: 1500,
+    cached_tokens: 18500,
+    output_tokens: 150,
+    total_tokens: 20150,
+    steps: 2,
+    context_usage: { input_tokens: 500, cached_tokens: 9500, output_tokens: 50 },
+  });
+});
+
+test('claude assistant usage feeds context_usage and modelUsage supplies the window limit', () => {
+  const session = claudeDriver.createStreamSession();
+  session.acceptEvent({
+    type: 'assistant',
+    message: {
+      content: [{ type: 'text', text: 'Step one.' }],
+      usage: {
+        input_tokens: 120_000,
+        cache_read_input_tokens: 40_000,
+        cache_creation_input_tokens: 0,
+        output_tokens: 10,
+      },
+    },
+  });
+  session.acceptEvent({
+    type: 'assistant',
+    message: {
+      content: [{ type: 'text', text: 'Step two.' }],
+      usage: {
+        input_tokens: 500,
+        cache_read_input_tokens: 9_000,
+        cache_creation_input_tokens: 100,
+        output_tokens: 20,
+      },
+    },
+  });
+  session.acceptEvent({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    session_id: 'claude-official',
+    result: 'Status: DONE',
+    usage: { input_tokens: 1_200, output_tokens: 30 },
+    total_cost_usd: 0.01,
+    modelUsage: { 'claude-sonnet-4-6': { contextWindow: 200_000 } },
+  });
+  const fin = session.finalize(0);
+  assert.equal(fin.native.total_cost_usd, 0.01);
+  assert.deepEqual(fin.payload.usage.context_usage, {
+    input_tokens: 500,
+    cache_read_input_tokens: 9_000,
+    cache_creation_input_tokens: 100,
+    output_tokens: 20,
+  });
+  assert.equal(fin.payload.usage.context_window_limit, 200_000);
+  assert.equal(fin.payload.usage.input_tokens, 1_200);
+});
+
+test('claude and dsh tool results reuse the call input, so long paths never fake a loop', () => {
+  const longPath = `src/${'nested/'.repeat(30)}Service.java`;
+  const claude = claudeDriver.createStreamSession();
+  const dsh = dshDriver.createStreamSession();
+  for (let i = 0; i < 4; i += 1) {
+    claude.acceptEvent({
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: `tu${i}`,
+            name: 'Read',
+            input: { file_path: longPath, offset: i * 400 + 1 },
+          },
+        ],
+      },
+    });
+    claude.acceptEvent({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: `tu${i}`, content: 'ok' }] },
+    });
+    dsh.acceptEvent({
+      type: 'tool_call',
+      id: `c${i}`,
+      name: 'read_file',
+      input: { path: longPath, offset: i * 400 + 1 },
+    });
+    dsh.acceptEvent({ type: 'tool_result', id: `c${i}`, name: 'read_file', output: 'ok' });
+  }
+  assert.equal(claude.snapshot().stuck_notice, null, 'four claude pages are not a loop');
+  assert.equal(dsh.snapshot().stuck_notice, null, 'four dsh pages are not a loop');
+});
+
 test('dsh model/effort resolution, out-of-tree --patch overlay, and stream projection', () => {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-dsh-unit-'));
   const prevHome = process.env.BRAID_HOME;

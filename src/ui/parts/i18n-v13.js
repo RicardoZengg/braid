@@ -126,7 +126,7 @@ Object.assign(I18N.zh, {
   liveStateStuck: '疑似循环',
   metricsUncachedInput: '未缓存输入',
   metricsFree: '剩余空间',
-  metricsCost: '参考费用',
+  metricsCost: 'API 参考费用',
   metricsToolShare: '工具耗时',
 });
 
@@ -140,7 +140,7 @@ Object.assign(I18N.en, {
   liveStateStuck: 'Possible loop',
   metricsUncachedInput: 'Uncached input',
   metricsFree: 'Free space',
-  metricsCost: 'Estimated cost',
+  metricsCost: 'API reference cost',
   metricsToolShare: 'Tool time',
 });
 
@@ -159,4 +159,57 @@ Object.assign(I18N.en, {
   setProbeProbing: 'Probing models',
   setProbeError: 'Model probe failed',
   setProbeRetry: 'Retry',
+});
+
+/* v1.4 Wave 4: Powertools-clear metric popovers, the SVG sparkline and the multi-round roll-up. */
+Object.assign(I18N.zh, {
+  metricsSparkDual: '速度与缓存',
+  metricsSparkSpeed: '生成速度',
+  metricsSparkOutput: '输出 Token',
+  metricsSparkMeta: (steps, avgTps) => `${steps} 步 · 均值 ${avgTps} tok/s`,
+  metricsSparkSteps: (steps) => `${steps} 步输出`,
+  metricsSparkLegendSpeed: '速度 (tok/s)',
+  metricsSparkLegendOutput: '输出 Token',
+  metricsSparkLegendCache: '缓存命中率 (%)',
+  metricsStepsPill: (steps) => `${steps} 步`,
+  metricsTurnsSteps: '轮次 / 步数',
+  metricsTotalTokens: '累计 Token',
+  metricsAvgSpeed: '平均速度',
+  metricsPeakSpeed: '峰值速度',
+  metricsLatestSpeed: '最新速度',
+  metricsCacheHit: '缓存命中',
+  metricsMoreStats: '更多统计',
+  metricsLessStats: '收起统计',
+  metricsThinkingTokens: '思考 Token',
+  metricsThreadTotal: '多轮累计',
+  metricsModelTime: '模型用时',
+  metricsTtft: '首 Token 延迟',
+  metricsCostNative: '后端原生计费',
+  metricsCostEstimated: '按公开价目估算',
+});
+
+Object.assign(I18N.en, {
+  metricsSparkDual: 'Speed & cache',
+  metricsSparkSpeed: 'Speed',
+  metricsSparkOutput: 'Output tokens',
+  metricsSparkMeta: (steps, avgTps) => `${steps} steps · avg ${avgTps} tok/s`,
+  metricsSparkSteps: (steps) => `${steps} steps`,
+  metricsSparkLegendSpeed: 'Speed (tok/s)',
+  metricsSparkLegendOutput: 'Output tokens',
+  metricsSparkLegendCache: 'Cache hit (%)',
+  metricsStepsPill: (steps) => `${steps} steps`,
+  metricsTurnsSteps: 'Turns / steps',
+  metricsTotalTokens: 'Total tokens',
+  metricsAvgSpeed: 'Avg speed',
+  metricsPeakSpeed: 'Peak speed',
+  metricsLatestSpeed: 'Latest speed',
+  metricsCacheHit: 'Cache hit',
+  metricsMoreStats: 'More statistics',
+  metricsLessStats: 'Fewer statistics',
+  metricsThinkingTokens: 'Thinking tokens',
+  metricsThreadTotal: 'Thread total',
+  metricsModelTime: 'Model time',
+  metricsTtft: 'First token',
+  metricsCostNative: 'Billed by the backend',
+  metricsCostEstimated: 'Estimated from public pricing',
 });

@@ -273,15 +273,21 @@ function createInspectorAside(ctx) {
     aside.appendChild(card);
 
     const steps = ctx.resolveToolCallCount();
-    const usage = extractUsageSummary((st.detail && st.detail.job) || st.job);
+    const jobData = (st.detail && st.detail.job) || st.job;
+    const usage = extractUsageSummary(jobData);
     const ctxWin = resolveContextWindow(st.job, st.detail);
     if (usage || steps > 0 || ctxWin) {
       const uCard = el('div', 'braid-ins-meta-card');
       uCard.appendChild(el('div', 'braid-ins-aside-title', tr.insUsageTitle));
       const uRow = renderInspectorMetrics(tr, st, {
+        slot: 'aside',
         steps,
         usage,
         ctxWin,
+        usageStats: jobData.usage_stats || null,
+        telemetry:
+          jobData.telemetry || (st.detail && st.detail.timeline && st.detail.timeline.telemetry),
+        threadUsage: (st.detail && st.detail.thread_usage) || null,
         rerender: render,
         onHandoff: handoffAction(st.job, () => {
           st.showHandoffMenu = true;

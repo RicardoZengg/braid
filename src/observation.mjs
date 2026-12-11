@@ -5,6 +5,7 @@ import { createStuckDetector } from './stuck-detector.mjs';
 
 const SNAPSHOT_MAX_BYTES = 8192;
 const ACTIVE_TOOL_SUMMARY_BYTES = 120;
+const MAX_TOOL_INPUTS = 512;
 // Larger than the biggest legal `<braid-decision>` block (300 + 6 * 160 chars) with slack.
 const DECISION_PROBE_MAX_CHARS = 12_000;
 
@@ -265,6 +266,19 @@ function feedStuckDetector(data, stuckDetector, { key, tool, status, input, outp
   );
 }
 
+/** `{ ...params, input }` with the call's remembered input, so a result-only completion is fair. */
+function withRememberedInput(toolInputs, params) {
+  if (params.key !== undefined && params.input !== undefined) {
+    toolInputs.set(params.key, params.input);
+    if (toolInputs.size > MAX_TOOL_INPUTS) toolInputs.delete(toolInputs.keys().next().value);
+  }
+  // A running call keeps its input for the completion that follows; a completed one drops it.
+  if (params.status !== 'done' && params.status !== 'error') return params;
+  const input = params.input !== undefined ? params.input : toolInputs.get(params.key);
+  toolInputs.delete(params.key);
+  return { ...params, input };
+}
+
 function recordTouchedFileIn(data, filePath) {
   if (!filePath || typeof filePath !== 'string') return;
   const bounded = excerpt(filePath, 200).text;
@@ -332,7 +346,10 @@ export function createActivityTracker() {
     warnings: [],
   };
   const seenToolKeys = new Set();
-  const toolState = { activeKey: null };
+  // Per-tool bookkeeping: who owns `active_tool`, plus each call's raw input for its completion.
+  // The input map is bounded and an entry is dropped once its call completes, so a reused key
+  // can never read stale arguments.
+  const toolState = { activeKey: null, inputs: new Map() };
   const stuckDetector = createStuckDetector();
   // `latest_text` is tail-bounded, so the decision block is parsed from its own accumulator;
   // a delta stream may split the tag across chunks.
@@ -408,7 +425,7 @@ export function createActivityTracker() {
 
   const upsertActivity = (params) => {
     applyActivity(data, seenToolKeys, toolState, params, touchProgress());
-    feedStuckDetector(data, stuckDetector, params);
+    feedStuckDetector(data, stuckDetector, withRememberedInput(toolState.inputs, params));
   };
 
   const updateText = (params) => {

@@ -59,6 +59,7 @@ const JS_PARTS = [
   'diff-review.js',
   'inspector-shared.js',
   'telemetry-strip.js',
+  'inspector-metrics-chart.js',
   'inspector-metrics.js',
   'timeline-format.js',
   'inspector-timeline.js',

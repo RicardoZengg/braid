@@ -15,8 +15,11 @@ import {
   summarizeBoardProgress,
   summarizeCallbackReceipts,
 } from './board-cache.mjs';
+import { readAgySessionTelemetry } from './agy-session-db.mjs';
 import { enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
-import { computeContextWatermark } from './context-window.mjs';
+import { applyJobUsageTelemetry, summarizeThreadUsage } from './context-window.mjs';
+import { describeUsageTelemetry } from './context-window.mjs';
+import { readCodexRolloutTelemetry } from './codex-rollout.mjs';
 import {
   cancelFlowDescendants,
   cancelJobTree,
@@ -131,6 +134,16 @@ function enrichTerminalFields(job, status) {
   };
 }
 
+function readNativeTelemetry(job) {
+  if (job.target === 'codex' && job.conversation_id) {
+    return readCodexRolloutTelemetry(job.conversation_id, { model: job.model });
+  }
+  if (job.target === 'agy' && job.conversation_id) {
+    return readAgySessionTelemetry(job.conversation_id);
+  }
+  return null;
+}
+
 function readCachedSpecMeta(specFile) {
   if (!specFile) return null;
   if (specMetaCache.has(specFile)) return specMetaCache.get(specFile);
@@ -204,7 +217,8 @@ function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
   const specMeta = readCachedSpecMeta(job.spec_file);
   const progress = readJsonCached(job.progress_file);
   const { finishedAt, reason, branch, usage, workspaceDelta } = enrichTerminalFields(job, status);
-  const effectiveUsage = usage || progress?.usage || null;
+  const nativeTelemetry = readNativeTelemetry(job);
+  const effectiveUsage = usage || progress?.usage || nativeTelemetry?.usage || null;
   return {
     id: job.id,
     target: job.target,
@@ -228,16 +242,17 @@ function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
     ...summarizeBoardProgress(progress),
     // Both must follow the progress spread: a settled job unlinks progress.json, and its
     // terminal usage/live state would otherwise be clobbered by `null` / `'initializing'`.
-    usage: effectiveUsage,
+    ...describeUsageTelemetry({
+      target: job.target,
+      model: job.model,
+      usage: effectiveUsage,
+      nativeCostUsd: job.native?.total_cost_usd,
+      nativeTelemetry,
+    }),
     live_state: resolveBoardLiveState(job, status, progress),
     ...extractJobLineageFields(job),
     reason,
     has_result: fileExistsRetry(job.result_file),
-    context_window: computeContextWatermark({
-      target: job.target,
-      model: job.model,
-      usage: effectiveUsage,
-    }),
     failure_certainty: job.failure_certainty || null,
     report_reinject: compactReportReinject(job.report_reinject),
     callback_receipts: summarizeCallbackReceipts(job.callback_receipts),
@@ -382,11 +397,15 @@ function extractPromptAndEnvelope(spec, full) {
 
 function buildDetailThreadTurns(familyEntries, threadIds) {
   const byId = new Map(familyEntries.map((f) => [f.job.id, f.job]));
-  return threadIds
+  const turns = threadIds
     .map((id) => familyEntries.find((f) => f.job.id === id))
     .filter(Boolean)
     .map(({ job: tj, entry: te }) => {
       const t = buildBoardJobItem(tj, null, te);
+      if (!t.usage) {
+        const prior = readJobEventTimeline(tj.events_file).telemetry;
+        if (prior?.usage) applyJobUsageTelemetry(t, tj, null, prior);
+      }
       const src = t.handed_off_from ? byId.get(t.handed_off_from) : null;
       return {
         id: t.id,
@@ -403,9 +422,11 @@ function buildDetailThreadTurns(familyEntries, threadIds) {
         handed_off_from: t.handed_off_from,
         handed_off_from_target: src?.target || null,
         has_result: t.has_result,
+        usage_stats: t.usage_stats,
       };
     })
     .sort((a, b) => String(a.started_at || '').localeCompare(String(b.started_at || '')));
+  return { turns, usage: turns.length > 1 ? summarizeThreadUsage(turns) : null };
 }
 
 function buildHandedOffFromMeta(rawJob, allRawJobs) {
@@ -478,6 +499,8 @@ export function readBoardJobDetail(
     timelineOnly,
   });
   if (incremental) return incremental;
+  const timeline = readJobEventTimeline(rawJob.events_file);
+  applyJobUsageTelemetry(item, rawJob, readNativeTelemetry(rawJob), timeline.telemetry);
   const spec = readJsonCached(rawJob.spec_file);
   const progress = sanitizeProgressDetail(readJsonCached(rawJob.progress_file));
   const { combinedEnv, promptEx, envelopeEx } = extractPromptAndEnvelope(spec, full);
@@ -493,6 +516,7 @@ export function readBoardJobDetail(
   }
   const enrichedRaw = { ...rawJob, finished_at: item.finished_at, reason: item.reason };
   const threadIds = collectThreadJobIds(allRawJobs, rawJob);
+  const threadTurns = buildDetailThreadTurns(familyEntries, threadIds);
   const handedOffFromMeta = buildHandedOffFromMeta(rawJob, allRawJobs);
   // One workspace snapshot per detail build: every freshness probe reuses it.
   const freshnessMemo = new Map();
@@ -524,7 +548,8 @@ export function readBoardJobDetail(
     envelope: envelopeEx.text,
     workspace_delta: workspaceDelta.slice(0, 50),
     thread_job_ids: threadIds,
-    thread_turns: buildDetailThreadTurns(familyEntries, threadIds),
+    thread_turns: threadTurns.turns,
+    thread_usage: threadTurns.usage,
     flow_child_ids: rawJob.target === 'flow' ? collectFlowChildIds(allRawJobs, rawJob) : [],
     flow_trace: readFlowTraceSummary(rawJob),
     ...(handedOffFromMeta ? { handed_off_from_meta: handedOffFromMeta } : {}),
@@ -534,7 +559,7 @@ export function readBoardJobDetail(
     ...verifyExtra,
     diagnostics: diagnosticPacket(enrichedRaw),
     progress,
-    timeline: readJobEventTimeline(rawJob.events_file),
+    timeline,
     result_text: resultEx.text,
     result_truncated: resultEx.truncated,
     log_tail: readTail(rawJob.log_file, LOG_TAIL_MAX_BYTES),

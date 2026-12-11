@@ -209,6 +209,7 @@ function projectGrokToolCall(event, ctx) {
     ]),
   ];
   ctx.toolNames.set(id, name);
+  if (input !== undefined) ctx.toolInputs.set(id, input);
   if (event.kind) ctx.toolKinds.set(id, event.kind);
   ctx.tracker.upsertActivity({
     key: id,
@@ -226,10 +227,17 @@ function projectGrokToolUpdate(event, ctx) {
   const kind = event.kind || ctx.toolKinds.get(id);
   const touchedFiles = extractGrokLocationFiles(name, event, kind);
   const output = pickGrokToolOutput(event);
+  const status = resolveGrokUpdateStatus(event);
+  const terminal = status === 'done' || status === 'error';
+  // A `tool_call_update` rarely repeats its input: reuse the call's input so the loop detector
+  // can tell two different files apart, then drop it.
+  const input = terminal ? ctx.toolInputs.get(id) : undefined;
+  if (terminal) ctx.toolInputs.delete(id);
   ctx.tracker.upsertActivity({
     key: id,
     tool: name,
-    status: resolveGrokUpdateStatus(event),
+    status,
+    ...(input !== undefined ? { input } : {}),
     ...(output !== undefined ? { output } : {}),
     ...(touchedFiles.length ? { touchedFiles } : {}),
   });
@@ -440,6 +448,7 @@ export const grokDriver = {
     const state = {
       tracker,
       toolNames: new Map(),
+      toolInputs: new Map(),
       toolKinds: new Map(),
       toolSeq: 0,
       sessionId: null,

@@ -263,7 +263,7 @@ button.braid-ins-touched-item {
   z-index: 40;
   width: 248px;
   max-width: calc(100vw - 24px);
-  max-height: 282px;
+  max-height: 320px;
   overflow-y: auto;
   padding: 10px 12px;
   display: flex;
@@ -349,6 +349,145 @@ button.braid-ins-touched-item {
   font-size: 11px;
   line-height: 1.35;
   color: var(--braid-amber-ink);
+}
+
+/* Wave 4: the stats rollup carries the sparkline, the more-stats fold and the timing tail. */
+.braid-metric-popover.is-stats {
+  max-height: 420px;
+}
+
+/* Footer popovers rise above the quick-followup input instead of covering it. */
+.braid-msg-foot .braid-metric-popover {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.braid-spark-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px 6px;
+  border: 1px solid var(--braid-divider);
+  border-radius: 9px;
+  background: var(--braid-surface-subtle);
+}
+
+.braid-spark-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--braid-secondary);
+}
+
+.braid-spark-title {
+  font-weight: 600;
+}
+
+.braid-spark-meta {
+  font-size: 11px;
+  color: var(--braid-muted);
+  white-space: nowrap;
+}
+
+.braid-spark-plot {
+  display: block;
+}
+
+.braid-spark-svg {
+  display: block;
+  width: 100%;
+  height: 56px;
+  overflow: visible;
+}
+
+.braid-spark-legend,
+.braid-spark-last {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--braid-muted);
+}
+
+.braid-spark-legend-item::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 3px;
+  margin-right: 4px;
+  border-radius: 2px;
+  vertical-align: middle;
+}
+
+.braid-spark-legend-item.is-primary::before {
+  background: var(--braid-accent);
+}
+
+.braid-spark-legend-item.is-cache::before {
+  background: var(--braid-green);
+}
+
+.braid-spark-ttft {
+  color: var(--braid-secondary);
+}
+
+.braid-metric-more-btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 0;
+  border: none;
+  background: transparent;
+  font-size: 11.5px;
+  color: var(--braid-accent-ink);
+  cursor: pointer;
+}
+
+.braid-metric-more-btn:hover {
+  text-decoration: underline;
+}
+
+.braid-metric-more-caret {
+  font-size: 9px;
+}
+
+.braid-metric-sep {
+  height: 1px;
+  background: var(--braid-divider);
+}
+
+/* AGY's official context breakdown cycles these six category tones. */
+.braid-metric-bar-cat-0,
+.braid-metric-dot.is-cat-0 {
+  background: var(--braid-accent-ink);
+}
+
+.braid-metric-bar-cat-1,
+.braid-metric-dot.is-cat-1 {
+  background: var(--braid-purple-ink);
+}
+
+.braid-metric-bar-cat-2,
+.braid-metric-dot.is-cat-2 {
+  background: var(--braid-green-ink);
+}
+
+.braid-metric-bar-cat-3,
+.braid-metric-dot.is-cat-3 {
+  background: var(--braid-amber-ink);
+}
+
+.braid-metric-bar-cat-4,
+.braid-metric-dot.is-cat-4 {
+  background: var(--braid-link);
+}
+
+.braid-metric-bar-cat-5,
+.braid-metric-dot.is-cat-5 {
+  background: var(--braid-red-ink);
 }
 
 .braid-task-card.is-needs-you-flash {

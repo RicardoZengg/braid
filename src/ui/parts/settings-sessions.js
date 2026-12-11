@@ -329,6 +329,7 @@ function renderSettingsSessionsTab(ctx, tr) {
                   openInspector({
                     job,
                     trajectoryId: traj.id,
+                    resolveJob: (id) => trajJobs.find((j) => j.id === id) || null,
                     adapter,
                     getLang: () => st.lang,
                     getEnabledAgents: () => st.enabledAgents,

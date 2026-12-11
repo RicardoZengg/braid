@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 /* Lightweight, memory-only loop detector over completed tool calls (OpenHands-inspired).
 
    It only ever *reports* a notice: nothing here stops a job, downgrades its status or touches
@@ -10,8 +12,8 @@ const DEFAULT_WINDOW = 12;
 const PING_PONG_TAIL = 6;
 const MAX_SEEN_KEYS = 512;
 
-/** One comparable form for tool names, inputs and outputs: separators, whitespace, length. */
-export function normalizeSnippet(text) {
+/** One comparable form for inputs and outputs: separators and whitespace normalized. */
+function canonicalText(text) {
   // MCP arguments and results arrive as objects: `String()` would collapse every distinct one
   // into `[object Object]` and fake a repeated_result loop.
   let raw = text;
@@ -25,19 +27,30 @@ export function normalizeSnippet(text) {
   return String(raw ?? '')
     .replace(/\\/gu, '/')
     .replace(/\s+/gu, ' ')
-    .trim()
-    .slice(0, SNIPPET_MAX);
+    .trim();
+}
+
+/** Diagnostic preview only: a 160-char cut may collide and must never decide a loop. */
+export function normalizeSnippet(text) {
+  return canonicalText(text).slice(0, SNIPPET_MAX);
+}
+
+/** Full-content identity: paged reads of one long path differ only after the first 160 chars. */
+function fingerprint(text) {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
 function toEntry({ status, tool, inputPreview, outputPreview }) {
   const name = normalizeSnippet(tool);
-  const output = normalizeSnippet(outputPreview);
+  const inputCanon = canonicalText(inputPreview);
+  const outputCanon = canonicalText(outputPreview);
   return {
     status,
     name,
-    actionKey: `${name}|${normalizeSnippet(inputPreview)}`,
-    outcomeKey: `${status}|${output}`,
-    hasOutput: Boolean(output),
+    actionKey: `${name}|${inputCanon ? fingerprint(inputCanon) : ''}`,
+    outcomeKey: `${status}|${outputCanon ? fingerprint(outputCanon) : ''}`,
+    hasInput: Boolean(inputCanon),
+    hasOutput: Boolean(outputCanon),
   };
 }
 
@@ -54,11 +67,14 @@ function repeatedRun(window, min, ok) {
   return count >= min ? count : 0;
 }
 
-/** `ABABAB` in the tail: two calls alternating with a real outcome on every step. */
+/** `ABABAB` in the tail: two calls alternating, each side proven by its input and outcome. */
 function isPingPong(window) {
   const tail = window.slice(-PING_PONG_TAIL);
   if (tail.length < PING_PONG_TAIL) return false;
-  if (!tail.every((entry) => entry.hasOutput || entry.status === 'error')) return false;
+  // A failed call is its own evidence; a `done` call without both sides is not comparable.
+  if (!tail.every((entry) => entry.status === 'error' || (entry.hasInput && entry.hasOutput))) {
+    return false;
+  }
   const keys = tail.map((entry) => `${entry.actionKey}|${entry.outcomeKey}`);
   return (
     keys[0] === keys[2] &&
@@ -73,7 +89,8 @@ function detectPattern(window) {
   // A repeated failure is the most specific signal, so it wins over a repeated result.
   const errors = repeatedRun(window, 3, (entry) => entry.status === 'error');
   if (errors) return { pattern: 'repeated_error', count: errors };
-  const results = repeatedRun(window, 4, (entry) => entry.hasOutput);
+  // Without the call's input, the same short output ("ok") is no evidence of the same call.
+  const results = repeatedRun(window, 4, (entry) => entry.hasInput && entry.hasOutput);
   if (results) return { pattern: 'repeated_result', count: results };
   if (isPingPong(window)) return { pattern: 'ping_pong', count: PING_PONG_TAIL };
   return null;

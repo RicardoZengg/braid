@@ -11,7 +11,7 @@ function createInspectorConversation(ctx) {
     onSelectJobId,
   } = ctx;
 
-  function renderTurnStrip(tr) {
+  function buildTurnStrip(tr) {
     const turns = st.detail && Array.isArray(st.detail.thread_turns) ? st.detail.thread_turns : [];
     if (turns.length <= 1) return null;
     const bar = el('div', 'braid-turn-strip');
@@ -19,9 +19,7 @@ function createInspectorConversation(ctx) {
       const isActive = turn.id === st.job.id;
       const chip = el('button', `braid-turn-chip${isActive ? ' is-active' : ''}`);
       chip.type = 'button';
-      chip.appendChild(
-        el('span', `braid-wb-dot is-${turn.status === 'running' ? 'running' : turn.status}`)
-      );
+      chip.appendChild(el('span', `braid-wb-dot ${statusTone(turn.status)}`));
       chip.appendChild(el('span', '', tr.insTurnChip(idx + 1, turns.length)));
       if (turn.handed_off_from) {
         const hoTag = el(
@@ -33,13 +31,26 @@ function createInspectorConversation(ctx) {
         hoTag.title = `${tr.handoffFromBadge(turn.handed_off_from_target)} (${turn.handed_off_from})`;
         chip.appendChild(hoTag);
       }
-      chip.title = turn.prompt_preview || turn.id;
+      chip.title = [
+        formatStatusWord(turn.status, tr),
+        turn.elapsed_ms ? formatClockDuration(turn.elapsed_ms) : '',
+        turn.prompt_preview || turn.id,
+      ]
+        .filter(Boolean)
+        .join(' · ');
       chip.addEventListener('click', () => {
-        if (!isActive && typeof onSelectJobId === 'function') onSelectJobId(turn.id);
+        if (!isActive && typeof onSelectJobId === 'function') onSelectJobId(turn.id, turn);
       });
       bar.appendChild(chip);
     });
     return bar;
+  }
+
+  // The strip rides inside the prompt region: that block is what the in-place detail patch
+  // repaints, so a thread that only arrives with the detail still mounts its chips. renderNow's
+  // own slot must stay empty, otherwise the bar would be mounted twice.
+  function renderTurnStrip() {
+    return null;
   }
 
   function renderUserPromptBubble(tr) {
@@ -48,6 +59,12 @@ function createInspectorConversation(ctx) {
     const isLong = Boolean(promptText && isLongBlock(promptText, 7, 360));
     const isCollapsed = isLong && !st.promptExpanded;
     const wrap = el('div', 'braid-msg-user-wrap');
+    const turnBar = buildTurnStrip(tr);
+    if (turnBar) {
+      // Full width: the prompt column right-aligns each of its children.
+      setStyleProp(turnBar, 'align-self', 'stretch');
+      wrap.appendChild(turnBar);
+    }
 
     const bubble = el('div', `braid-msg-user${isCollapsed ? ' is-collapsed' : ''}`);
     const body = el('div', 'braid-msg-user-body');
@@ -342,10 +359,16 @@ function createInspectorConversation(ctx) {
         }
       }
     }
-    const usage = extractUsageSummary(st.job);
+    const jobData = (st.detail && st.detail.job) || st.job;
+    const usage = extractUsageSummary(jobData);
     const metricsRow = renderInspectorMetrics(tr, st, {
+      slot: 'footer',
       steps: resolveToolCallCount(),
       usage,
+      usageStats: jobData.usage_stats || null,
+      telemetry:
+        jobData.telemetry || (st.detail && st.detail.timeline && st.detail.timeline.telemetry),
+      threadUsage: (st.detail && st.detail.thread_usage) || null,
       rerender: render,
       onHandoff: handoffAction(st.job, () => {
         st.showHandoffMenu = true;
@@ -357,7 +380,9 @@ function createInspectorConversation(ctx) {
 
     const meta = el('div', 'braid-msg-foot-meta braid-mono');
     if (usage) {
-      const total = (Number(usage.input) || 0) + (Number(usage.output) || 0);
+      const total =
+        Number(jobData.usage_stats?.total_tokens) ||
+        (Number(usage.input) || 0) + (Number(usage.output) || 0);
       if (total > 0) meta.appendChild(el('span', '', `${formatNumberCompact(total)} tok`));
     }
     if (st.job.finished_at || st.job.started_at) {

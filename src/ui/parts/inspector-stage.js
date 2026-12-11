@@ -118,6 +118,11 @@ function createInspectorStage(ctx) {
       d.result_truncated ? 1 : 0,
       d.prompt_truncated ? 1 : 0,
       d.full ? 1 : 0,
+      st.metricPopover || '',
+      st.metricMoreOpen ? 1 : 0,
+      st.job.usage_stats?.total_tokens || 0,
+      st.job.context_window?.used_tokens || 0,
+      Array.isArray(d.thread_turns) ? d.thread_turns.length : 0,
     ].join('\u0004');
   }
 
@@ -132,6 +137,11 @@ function createInspectorStage(ctx) {
       st.asideOpen ? 1 : 0,
       d.progress ? JSON.stringify(d.progress).length : 0,
       d.workspace_delta ? d.workspace_delta.length : 0,
+      st.metricPopover || '',
+      st.metricMoreOpen ? 1 : 0,
+      st.job.usage_stats?.total_tokens || 0,
+      st.job.context_window?.used_tokens || 0,
+      Array.isArray(d.thread_turns) ? d.thread_turns.length : 0,
     ].join('\u0005');
   }
 

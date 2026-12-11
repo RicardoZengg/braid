@@ -139,6 +139,7 @@ function projectAssistantBlocks(blocks, ctx) {
       const id = block.id || `tool_${Date.now()}`;
       const name = block.name || 'tool';
       ctx.toolNames.set(id, name);
+      if (block.input !== undefined) ctx.toolInputs.set(id, block.input);
       ctx.tracker.upsertActivity({
         key: id,
         tool: name,
@@ -156,10 +157,15 @@ function projectUserToolResults(blocks, ctx) {
     if (block?.type !== 'tool_result') continue;
     const id = block.tool_use_id || 'tool_result';
     const tool = ctx.toolNames.get(id) || 'tool';
+    // A `tool_result` rarely repeats its input: reuse the `tool_use` input so the loop detector
+    // can tell two different files apart, then drop it.
+    const input = ctx.toolInputs.get(id);
+    ctx.toolInputs.delete(id);
     ctx.tracker.upsertActivity({
       key: id,
       tool,
       status: block.is_error ? 'error' : 'done',
+      ...(input !== undefined ? { input } : {}),
       output: block.content,
     });
   }
@@ -177,6 +183,46 @@ function formatClaudeNative(resultEvent, exitCode, streamError, recoveredError =
       : {}),
     ...(streamError ? { stream_error: excerpt(streamError, 512).text } : {}),
     ...(recoveredError ? { recovered_stream_error: excerpt(recoveredError, 512).text } : {}),
+  };
+}
+
+function claudeNumber(...values) {
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return undefined;
+}
+
+// The last assistant message's usage is the current context window; `result.usage` is the
+// cumulative turn total and must not drive the live context watermark.
+function claudeContextUsage(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  return {
+    input_tokens: claudeNumber(usage.input_tokens) ?? 0,
+    cache_read_input_tokens: claudeNumber(usage.cache_read_input_tokens) ?? 0,
+    cache_creation_input_tokens: claudeNumber(usage.cache_creation_input_tokens) ?? 0,
+    output_tokens: claudeNumber(usage.output_tokens) ?? 0,
+  };
+}
+
+function claudeModelContextWindow(resultEvent) {
+  const modelUsage = resultEvent?.modelUsage;
+  if (!modelUsage || typeof modelUsage !== 'object') return null;
+  const entries = Array.isArray(modelUsage) ? modelUsage : Object.values(modelUsage);
+  for (const entry of entries) {
+    const limit = claudeNumber(entry?.contextWindow, entry?.context_window);
+    if (limit && limit > 0) return limit;
+  }
+  return null;
+}
+
+function claudePayloadUsage(resultEvent, latestContextUsage, contextWindowLimit) {
+  const resultUsage = resultEvent?.usage;
+  if (!resultUsage || typeof resultUsage !== 'object') return null;
+  return {
+    ...resultUsage,
+    ...(latestContextUsage ? { context_usage: latestContextUsage } : {}),
+    ...(contextWindowLimit ? { context_window_limit: contextWindowLimit } : {}),
   };
 }
 
@@ -199,6 +245,8 @@ function finalizeClaudeStream({
   transientErrorMessage,
   lastAssistantText,
   sessionId,
+  latestContextUsage = null,
+  contextWindowLimit = null,
   meta = {},
 }) {
   // A retryable mid-stream error only recovers when a clean result actually completes the turn —
@@ -227,7 +275,7 @@ function finalizeClaudeStream({
       payload: {
         response: responseText ?? '',
         conversation_id: resultEvent?.session_id || sessionId,
-        usage: resultEvent?.usage || null,
+        usage: claudePayloadUsage(resultEvent, latestContextUsage, contextWindowLimit),
       },
       completed: Boolean(resultEvent),
       streamFailure: null,
@@ -313,9 +361,12 @@ export const claudeDriver = {
   createStreamSession({ onConversation = () => {} } = {}) {
     const tracker = createActivityTracker();
     const toolNames = new Map();
+    const toolInputs = new Map();
     let sessionId = null;
     let lastAssistantText = null;
     let resultEvent = null;
+    let latestContextUsage = null;
+    let contextWindowLimit = null;
     let streamError = null;
     let transientErrorMessage = null;
     let reconnectAttempt = 0;
@@ -335,6 +386,7 @@ export const claudeDriver = {
     const projCtx = {
       tracker,
       toolNames,
+      toolInputs,
       getSessionId: () => sessionId,
       setLastText: (txt) => {
         lastAssistantText = txt;
@@ -354,10 +406,11 @@ export const claudeDriver = {
       acceptEvent(event) {
         tracker.touch();
         const liveUsage = event?.message?.usage || event?.usage;
-        if (liveUsage) tracker.setUsage(liveUsage);
+        tracker.setUsage(liveUsage);
         captureSession(event?.session_id);
         const type = event?.type;
         if (type === 'assistant') {
+          latestContextUsage = claudeContextUsage(event.message?.usage) || latestContextUsage;
           projectAssistantBlocks(event.message?.content, projCtx);
           return false;
         }
@@ -367,6 +420,7 @@ export const claudeDriver = {
         }
         if (type === 'result') {
           resultEvent = event;
+          contextWindowLimit = claudeModelContextWindow(event);
           if (isClaudeErrorResult(event)) {
             streamError = extractClaudeErrorMessage(event);
           } else if (typeof event.result === 'string') {
@@ -400,6 +454,8 @@ export const claudeDriver = {
           transientErrorMessage,
           lastAssistantText,
           sessionId,
+          latestContextUsage,
+          contextWindowLimit,
           meta,
         });
       },

@@ -177,6 +177,7 @@ function createBoardCards(ctx) {
         job: rec.jobRef,
         detail: state.details.get(rec.jobRef.id) || null,
         adapter,
+        resolveJob: (id) => state.jobs.find((j) => j.id === id) || null,
         getLang: () => state.lang,
         getEnabledAgents: () => state.enabledAgents,
         getParentTitle: (j) => findParentSessionTitleForJob(state.sessionTree, j, t()),

@@ -1,4 +1,12 @@
 import fs from 'node:fs';
+import {
+  createEventTelemetryState,
+  emptyEventTelemetry,
+  ingestEventTelemetry,
+  noteToolTiming,
+  summarizeEventTelemetry,
+  summarizeToolTiming,
+} from './context-window.mjs';
 import { extractReconnectAttempt, isTransientReconnectEvent } from './drivers/reconnect-utils.mjs';
 
 const THINKING_CAP = 1200;
@@ -51,6 +59,7 @@ function emptyTimeline() {
     reconnect_attempt: 0,
     last_event_ts: null,
     timing_ms: { tool_ms: 0, tool_samples: 0 },
+    telemetry: emptyEventTelemetry(),
   };
 }
 
@@ -74,7 +83,7 @@ function firstString(...candidates) {
 }
 
 function eventTs(event) {
-  const raw = event?.ts ?? event?.timestamp ?? event?.time;
+  const raw = event?.ts ?? event?.timestamp ?? event?.time ?? event?.braid_ts;
   return typeof raw === 'string' || typeof raw === 'number' ? raw : null;
 }
 
@@ -93,6 +102,7 @@ function createState() {
     reconnectAttempt: 0,
     lastEventTs: null,
     toolTiming: new Map(),
+    telemetry: createEventTelemetryState(),
   };
 }
 
@@ -100,57 +110,8 @@ function noteTs(state, ts) {
   if (ts !== null && ts !== undefined) state.lastEventTs = ts;
 }
 
-/* Tool runs overlap: a single span is merged before summing so wall time never double-counts. */
-function toEpochMs(ts) {
-  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
-  if (typeof ts !== 'string') return null;
-  const ms = Date.parse(ts);
-  return Number.isFinite(ms) ? ms : null;
-}
-
-function noteToolTiming(state, id, status, ts) {
-  const at = toEpochMs(ts);
-  if (at === null) return;
-  let timing = state.toolTiming.get(id);
-  if (!timing) {
-    timing = { start: null, end: null };
-    state.toolTiming.set(id, timing);
-  }
-  if (status === 'running') {
-    if (timing.start === null || at < timing.start) timing.start = at;
-  } else if (timing.start !== null && timing.end === null) {
-    timing.end = at;
-  }
-}
-
 function genericToolOutput(event) {
   return previewValue(event.rawOutput ?? event.error ?? event.output ?? event.content);
-}
-
-function summarizeToolTiming(state) {
-  const spans = [];
-  for (const timing of state.toolTiming.values()) {
-    if (timing.start === null || timing.end === null || timing.end < timing.start) continue;
-    spans.push([timing.start, timing.end]);
-  }
-  spans.sort((a, b) => a[0] - b[0]);
-  let total = 0;
-  let start = null;
-  let end = null;
-  for (const [spanStart, spanEnd] of spans) {
-    if (start === null) {
-      start = spanStart;
-      end = spanEnd;
-    } else if (spanStart <= end) {
-      if (spanEnd > end) end = spanEnd;
-    } else {
-      total += end - start;
-      start = spanStart;
-      end = spanEnd;
-    }
-  }
-  if (start !== null) total += end - start;
-  return { tool_ms: total, tool_samples: spans.length };
 }
 
 // States that prove the stream is healthy again: they clear a pending reconnect counter.
@@ -575,7 +536,10 @@ function consumeLines(consumed, state) {
     } catch {
       continue;
     }
-    if (event && typeof event === 'object' && !Array.isArray(event)) normalizeEvent(event, state);
+    if (event && typeof event === 'object' && !Array.isArray(event)) {
+      ingestEventTelemetry(state.telemetry, event);
+      normalizeEvent(event, state);
+    }
   }
 }
 
@@ -645,6 +609,7 @@ export function readJobEventTimeline(
   if (truncated) state.items = state.items.slice(-cap);
   const nextOffset = start + Buffer.byteLength(consumed, 'utf8');
   const wasTruncated = Boolean(cached && cached.truncated);
+  const toolTiming = toolTimingFor(state, requested);
   if (requested === 0) {
     rememberTimeline(cacheKey, {
       ino: stat.ino,
@@ -667,6 +632,9 @@ export function readJobEventTimeline(
     reconnect_attempt: state.reconnectAttempt,
     last_event_ts: state.lastEventTs,
     // A delta read starts a fresh state, so it reports zeros; the client keeps the previous sum.
-    timing_ms: toolTimingFor(state, requested),
+    timing_ms: toolTiming,
+    telemetry: summarizeEventTelemetry(state.telemetry, toolTiming, {
+      partial: requested > 0,
+    }),
   };
 }

@@ -1,6 +1,6 @@
 # Braid 后续演进路线图（Roadmap）
 
-> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` / `v1.3.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-11，**`v1.3.0` / `v1.4.0` / `v1.4.1` / `v1.4.2` 均已发布**，主线暂停于 `v1.5` 暂不立项；以下同步记录 `v1.3.0` / `v1.4.0` 已交付基线、`v1.4.1` / `v1.4.2` 维护版本与后续计划）。
+> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` / `v1.3.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-11，**`v1.3.0` / `v1.4.0` / `v1.4.1` / `v1.4.2` / `v1.4.3` 均已发布**，主线暂停于 `v1.5` 暂不立项；以下同步记录 `v1.3.0` / `v1.4.0` 已交付基线、`v1.4.1` / `v1.4.2` / `v1.4.3` 维护版本与后续计划）。
 >
 > 本版路线图已根据 **实测与源码联合审查（Antigravity + Codex）** 全面收束：**移除过度膨胀的新视图、重型 Flow 平台与黑盒自动路由承诺**（全部退回 Backlog），聚焦「**把已有功能、底层核心逻辑、Windows 委派体验与页面交互细节打磨扎实**」，当前仅规划 `v1.3` 与 `v1.4` 两个务实主线小版本（`v1.5` 暂不立项）：
 
@@ -213,6 +213,11 @@
 ### `v1.4.2` 维护版本（✅ 已发布）
 
 - **Inspector 右侧指标浮层裁切修复**：移除 `.braid-metrics-anchor` 的 `position: relative` 与 `.braid-metric-popover.is-stats` 的左向偏移，并将 `.braid-ins-aside .braid-metric-popover` 改为与卡片内容齐平（`right: 0; width: auto; max-width: 100%`），彻底消除窄侧栏下浮层左侧被 `overflow-y: auto` 裁切的问题，同步更新 `dsh/client.js`（`578,719 B`）并补齐回归测试。
+
+### `v1.4.3` 维护版本（✅ 已发布）
+
+- **循环检测精度与弹窗切轮修复**：`observation.mjs` 与 `dsh`/`claude`/`grok` 驱动保留 `tool_call` 输入并在 `tool_result` 关联，`stuck-detector.mjs` 改用完整规范化 SHA-256 指纹消除长路径分页读/交替编辑误报；`inspector-modal.js` 补齐 `onSelectJobId`/`resolveJob` 实现弹窗内原地切换历史轮次，轮次圆点改走 `statusTone()` 修复异常轮显绿。
+- **官方原生遥测与 Powertools 风格指标面板**：新增 `codex-rollout.mjs`（直读官方 `token_count` 与 `model_context_window`）、`agy-session-db.mjs`（零依赖 `node:sqlite` + protobuf 读取官方窗口上限、上下文分类与 `ttftMs`/`streamingMs`）及 `pricing.mjs`，补齐 DSH `step_end` 持久化、`braid_ts` 到达时间戳与历史 `events.jsonl` 回填；新增 `inspector-metrics-chart.js` 双曲线 SVG 趋势图、多轮汇总、底部向上弹层与 `aside`/`footer` 槽位隔离（`dsh/client.js` `594,557 B`）。
 
 ---
 

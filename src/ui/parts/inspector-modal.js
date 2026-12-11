@@ -9,6 +9,30 @@ function openInspector(opts) {
 
   let ctrl = null;
   let closed = false;
+  let currentJob = opts.job || null;
+  // Turn chips re-target the open modal in place: a turn the board has not loaded still resolves
+  // through its thread summary, and ensureDetail() then hydrates the authoritative job record.
+  function selectJobInModal(jobId, turnHint) {
+    const nextJob =
+      (typeof opts.resolveJob === 'function' && opts.resolveJob(jobId)) ||
+      (turnHint && typeof turnHint === 'object'
+        ? Object.assign({}, turnHint, {
+            _trajectory_id:
+              turnHint._trajectory_id ||
+              (currentJob && currentJob._trajectory_id) ||
+              opts.trajectoryId ||
+              null,
+          })
+        : {
+            id: jobId,
+            target: (currentJob && currentJob.target) || 'agy',
+            status: 'done',
+            _trajectory_id: (currentJob && currentJob._trajectory_id) || opts.trajectoryId || null,
+          });
+    currentJob = nextJob;
+    if (ctrl) ctrl.setJob(nextJob);
+    if (typeof opts.onSelectJobId === 'function') opts.onSelectJobId(jobId, turnHint);
+  }
   const close = () => {
     if (closed) return;
     closed = true;
@@ -34,6 +58,7 @@ function openInspector(opts) {
     getEnabledAgents: opts.getEnabledAgents,
     getParentTitle: opts.getParentTitle,
     trajectoryId: opts.trajectoryId,
+    onSelectJobId: selectJobInModal,
     onDeleted: (id) => {
       if (typeof opts.onDeleted === 'function') opts.onDeleted(id);
       close();
