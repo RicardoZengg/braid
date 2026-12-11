@@ -28,8 +28,23 @@ const DEFINITION = {
   stages: [{ key: 'dev', title: 'Dev', tasks: [{ key: 'api', target: 'codex', prompt: 'build' }] }],
 };
 
-function tempRepo() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'braid-c2-'));
+async function withIsolatedRepo(fn) {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-c2-'));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-c2-home-'));
+  const prevHome = process.env.BRAID_HOME;
+  const prevConfig = process.env.BRAID_CONFIG_DIR;
+  process.env.BRAID_HOME = home;
+  process.env.BRAID_CONFIG_DIR = home;
+  try {
+    return await fn(repo);
+  } finally {
+    if (prevHome === undefined) delete process.env.BRAID_HOME;
+    else process.env.BRAID_HOME = prevHome;
+    if (prevConfig === undefined) delete process.env.BRAID_CONFIG_DIR;
+    else process.env.BRAID_CONFIG_DIR = prevConfig;
+    fs.rmSync(repo, RM);
+    fs.rmSync(home, RM);
+  }
 }
 
 function sha256(file) {
@@ -64,9 +79,8 @@ function saveFlowJob(repo, id) {
   return specFile;
 }
 
-test('paused artifact re-injected with setStagedOutput is read back and resolved', () => {
-  const repo = tempRepo();
-  try {
+test('paused artifact re-injected with setStagedOutput is read back and resolved', async () => {
+  await withIsolatedRepo((repo) => {
     const stagedOutput = 'flow_1.dev.api';
     const value = { text: 'recovered {{stages.dev.title}}', tags: ['{{tag}}'] };
     const file = setStagedOutput({ workspace: repo, stagedOutput, value });
@@ -96,14 +110,11 @@ test('paused artifact re-injected with setStagedOutput is read back and resolved
       catchErr(() => readStagedOutput({ workspace: repo, stagedOutput: 'bad' })).code,
       'malformed_stage_output:staged'
     );
-  } finally {
-    fs.rmSync(repo, RM);
-  }
+  });
 });
 
-test('repairArtifact v2 requires base_checksum, rejects a mismatch and re-verifies', () => {
-  const repo = tempRepo();
-  try {
+test('repairArtifact v2 requires base_checksum, rejects a mismatch and re-verifies', async () => {
+  await withIsolatedRepo((repo) => {
     const abs = path.join(repo, 'artifacts', 'dev.api.json');
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, JSON.stringify({ answer: 1 }));
@@ -170,9 +181,7 @@ test('repairArtifact v2 requires base_checksum, rejects a mismatch and re-verifi
       catchErr(() => repairArtifact({ workspace: repo, artifact: 'artifacts/none.json' })).code,
       'invalid_stage_output:missing'
     );
-  } finally {
-    fs.rmSync(repo, RM);
-  }
+  });
 });
 
 test('invalid stage definitions and artifacts carry stable evidence and exit codes', async () => {
@@ -223,8 +232,7 @@ test('invalid stage definitions and artifacts carry stable evidence and exit cod
 });
 
 test('repeated checkpoint claim under a drifted definition is a staged_flow_conflict', async () => {
-  const repo = tempRepo();
-  try {
+  await withIsolatedRepo(async (repo) => {
     const flowId = 'flow_conflict_1';
     const specFile = saveFlowJob(repo, flowId);
     const def = validateStagedWorkflowDefinition(DEFINITION);
@@ -260,14 +268,11 @@ test('repeated checkpoint claim under a drifted definition is a staged_flow_conf
     );
     assert.equal(absent.error.code, 'unknown_flow');
     assert.equal(absent.exit_code, 3);
-  } finally {
-    fs.rmSync(repo, RM);
-  }
+  });
 });
 
-test('stage artifacts report code evidence and manifest paths cannot escape', () => {
-  const repo = tempRepo();
-  try {
+test('stage artifacts report code evidence and manifest paths cannot escape', async () => {
+  await withIsolatedRepo((repo) => {
     const missing = catchErr(() => readVerifiedStageResult(path.join(repo, 'nope.json')));
     assert.equal(missing.code, 'invalid_stage_output:missing');
     assert.equal(missing.evidence.expected, 'a verified stage artifact on disk');
@@ -280,9 +285,7 @@ test('stage artifacts report code evidence and manifest paths cannot escape', ()
 
     const written = writeVerifiedStageResult('flow_1', 'dev', 'api', { a: 1 }, repo);
     assert.deepEqual(readVerifiedStageResult(written), { a: 1 });
-  } finally {
-    fs.rmSync(repo, RM);
-  }
+  });
 
   const badPaths = [
     '../escape.json',
@@ -316,35 +319,35 @@ test('stage artifacts report code evidence and manifest paths cannot escape', ()
   assert.equal(integrated.code, 'invalid_stage_path');
 });
 
-test('artifact containment rejects symlinks that escape the workspace', () => {
-  const repo = tempRepo();
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-outside-'));
-  try {
-    fs.writeFileSync(path.join(outside, 'secret.json'), JSON.stringify({ leak: true }));
-    const link = path.join(repo, 'escape');
-    let linked = true;
+test('artifact containment rejects symlinks that escape the workspace', async () => {
+  await withIsolatedRepo((repo) => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-outside-'));
     try {
-      fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
-    } catch {
-      linked = false; // Symlink privilege unavailable: skip only the escape assertion.
+      fs.writeFileSync(path.join(outside, 'secret.json'), JSON.stringify({ leak: true }));
+      const link = path.join(repo, 'escape');
+      let linked = true;
+      try {
+        fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+      } catch {
+        linked = false; // Symlink privilege unavailable: skip only the escape assertion.
+      }
+      if (linked) {
+        const err = catchErr(() =>
+          repairArtifact({
+            workspace: repo,
+            artifact: 'escape/secret.json',
+            baseChecksum: 'deadbeef',
+            value: { leak: true },
+          })
+        );
+        assert.equal(err.code, 'invalid_stage_output:artifact');
+        assert.match(err.evidence.why, /symlink/u);
+        assert.equal(err.evidence.code, 'invalid_stage_output:artifact');
+      }
+    } finally {
+      fs.rmSync(outside, RM);
     }
-    if (linked) {
-      const err = catchErr(() =>
-        repairArtifact({
-          workspace: repo,
-          artifact: 'escape/secret.json',
-          baseChecksum: 'deadbeef',
-          value: { leak: true },
-        })
-      );
-      assert.equal(err.code, 'invalid_stage_output:artifact');
-      assert.match(err.evidence.why, /symlink/u);
-      assert.equal(err.evidence.code, 'invalid_stage_output:artifact');
-    }
-  } finally {
-    fs.rmSync(repo, RM);
-    fs.rmSync(outside, RM);
-  }
+  });
 });
 
 test('staged schema failure self-repairs once through the resumable conversation', () => {

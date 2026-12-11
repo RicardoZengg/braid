@@ -168,11 +168,12 @@ export function resolveTargetBinary(targetId) {
   const fromEnv = process.env[spec.envVar];
   if (fromEnv) return fromEnv;
 
-  const pinned = loadPinnedTargets()[targetId]?.binary;
-  if (pinned && isExecutableFile(pinned)) return pinned;
-
   const fromPath = whichBinary(spec.binName);
   if (fromPath) return fromPath;
+
+  // Fallback for stripped-PATH hosts (GUI sidebars, MCP, detached workers) after PATH lookup.
+  const pinned = loadPinnedTargets()[targetId]?.binary;
+  if (pinned && isExecutableFile(pinned)) return pinned;
 
   for (const stem of fallbackCandidates(spec)) {
     const found = resolveWithExts(stem);

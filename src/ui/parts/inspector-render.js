@@ -40,6 +40,43 @@ function createInspectorRender(ctx) {
 
   let stageRef = null;
 
+  async function handleDeleteJob(tr) {
+    try {
+      if (!st.deleteConfirm) {
+        st.deleteConfirm = true;
+        st.deleteTimer = setTimeout(() => {
+          st.deleteConfirm = false;
+          st.deleteTimer = null;
+          if (!st.destroyed) render();
+        }, DELETE_CONFIRM_MS);
+        render();
+        return;
+      }
+      clearDelTimer();
+      const id = st.job.id;
+      const res = await adapter.deleteJobs({
+        ids: [id],
+        trajectoryId: activeTrajectoryId(),
+        cancelRunning: st.job.status === 'running',
+      });
+      if (res && res.ok && (!Array.isArray(res.deleted) || res.deleted.length > 0)) {
+        showBraidToast(`${tr.deleteBtn} ✓`, 'ok');
+        if (typeof onDeleted === 'function') onDeleted(id);
+        return;
+      }
+      const skip = res && Array.isArray(res.skipped_running) ? res.skipped_running.length : 0;
+      showBraidToast(
+        skip > 0
+          ? tr.setSessionsDelSkippedRunning(skip)
+          : (res && res.error) || tr.diffReviewErrToast,
+        'error'
+      );
+    } catch (err) {
+      showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
+    }
+    if (!st.destroyed) render();
+  }
+
   function tabStampNow() {
     return [
       st.detailStamp,
@@ -252,34 +289,9 @@ function createInspectorRender(ctx) {
       );
       delBtn.type = 'button';
       delBtn.title = tr.deleteTip;
+      delBtn.setAttribute('data-action', 'delete-job');
       if (!st.deleteConfirm) delBtn.appendChild(svgNode(TRASH_GLYPH_SVG));
-      delBtn.addEventListener('click', async () => {
-        try {
-          if (!st.deleteConfirm) {
-            st.deleteConfirm = true;
-            st.deleteTimer = setTimeout(() => {
-              st.deleteConfirm = false;
-              st.deleteTimer = null;
-              if (!st.destroyed) render();
-            }, DELETE_CONFIRM_MS);
-            render();
-            return;
-          }
-          clearDelTimer();
-          const targetJobId = st.job.id;
-          const res = await adapter.deleteJobs({
-            ids: [targetJobId],
-            trajectoryId: activeTrajectoryId(),
-            cancelRunning: st.job.status === 'running',
-          });
-          if (res && res.ok) {
-            showBraidToast(`${tr.deleteBtn} ✓`, 'ok');
-            if (typeof onDeleted === 'function') onDeleted(targetJobId);
-          }
-        } catch (err) {
-          showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
-        }
-      });
+      delBtn.addEventListener('click', () => void handleDeleteJob(tr));
       tools.appendChild(delBtn);
     }
 

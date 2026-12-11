@@ -318,8 +318,11 @@ function handleWorktreeCleanup({ workspace, payload }) {
   return { ok: res.ok, status: res.ok ? 200 : res.dirty ? 409 : 400, body: res };
 }
 
-function handleTrajectoriesList({ workspace, liveTitles }) {
-  const trajectories = listAllTrajectories({ activeWorkspace: workspace || null });
+function handleTrajectoriesList({ workspace, liveTitles, currentHost }) {
+  const trajectories = listAllTrajectories({
+    activeWorkspace: workspace || null,
+    currentHost,
+  });
   const hasTitles = Object.keys(liveTitles).length > 0;
   return {
     ok: true,

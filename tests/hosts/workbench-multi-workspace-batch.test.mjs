@@ -353,3 +353,86 @@ test('workspace refresh keeps at most three trajectory fetches in flight', async
     wb.destroy();
   });
 });
+
+test('Inspector delete failures, trajectory reset, and empty prompt fallback', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const detailCalls = [];
+    let deleteResult = {
+      ok: true,
+      deleted: [],
+      skipped_running: [{ id: 'flow_dup_1', status: 'running' }],
+    };
+    const jobA = {
+      id: 'flow_dup_1',
+      target: 'flow',
+      status: 'error',
+      model: 'default',
+      trajectory_id: 'traj-a',
+      started_at: '2026-12-10T10:00:00Z',
+      prompt_preview: '',
+    };
+    const jobB = { ...jobA, trajectory_id: 'traj-b' };
+    let currentJobs = [jobA];
+    const adapter = {
+      host: 'agy',
+      fetchBoard: async () => ({
+        workspace: '/ws',
+        trajectory_id: currentJobs[0].trajectory_id,
+        jobs: currentJobs,
+        session_titles: {},
+      }),
+      fetchDetail: async (id, opts) => {
+        detailCalls.push({ id, traj: opts?.trajectoryId || null });
+        const isB = opts?.trajectoryId === 'traj-b';
+        return {
+          ok: true,
+          job_id: id,
+          job: isB ? jobB : jobA,
+          prompt: isB ? 'Second trajectory prompt' : '',
+          result_text: '',
+          timeline: { items: [], total_tool_calls: 0, byte_offset: 0 },
+        };
+      },
+      fetchDiff: async () => ({ ok: true, is_git: true, files: [], diff: '' }),
+      deleteJobs: async () => deleteResult,
+    };
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const promptBody = container.querySelector('.braid-msg-user-body');
+    assert.ok(promptBody, 'prompt bubble must mount');
+    assert.equal(
+      collectText(promptBody).trim(),
+      'flow_dup_1',
+      'loaded empty prompt must fall back to job id instead of staying on loading text'
+    );
+
+    const delBtn = container.querySelector('[data-action="delete-job"]');
+    assert.ok(delBtn, 'inspector delete button must mount');
+    delBtn.click();
+    await flushMicrotasks();
+    container.querySelector('[data-action="delete-job"]').click();
+    await flushMicrotasks();
+    assert.ok(
+      globalThis.document.body.querySelector('.braid-toast-error'),
+      'empty deleted list with skipped_running must surface an error toast'
+    );
+
+    deleteResult = { ok: true, deleted: ['flow_dup_1'], skipped_running: [] };
+    currentJobs = [jobB];
+    container.querySelector('[data-action="delete-job"]').click();
+    await flushMicrotasks();
+    container.querySelector('[data-action="delete-job"]').click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.ok(
+      detailCalls.some((c) => c.traj === 'traj-a') && detailCalls.some((c) => c.traj === 'traj-b'),
+      `expected detail fetch for both trajectories, got ${JSON.stringify(detailCalls)}`
+    );
+    assert.match(collectText(container.querySelector('.braid-msg-user-body')), /Second trajectory/);
+    wb.destroy();
+  });
+});

@@ -1,6 +1,6 @@
 # Braid 后续演进路线图（Roadmap）
 
-> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` / `v1.3.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-10，**`v1.3.0` 与 `v1.4.0` 均已发布**，主线暂停于 `v1.5` 暂不立项；以下同步记录 `v1.3.0` / `v1.4.0` 已交付基线与后续计划）。
+> 本文档记录 **Braid** 在 `v1.0.0` / `v1.2.0` / `v1.3.0` 之后的演进状态与分阶段版本规划（最后同步：2026-12-11，**`v1.3.0` / `v1.4.0` / `v1.4.1` 均已发布**，主线暂停于 `v1.5` 暂不立项；以下同步记录 `v1.3.0` / `v1.4.0` 已交付基线、`v1.4.1` 维护版本与后续计划）。
 >
 > 本版路线图已根据 **实测与源码联合审查（Antigravity + Codex）** 全面收束：**移除过度膨胀的新视图、重型 Flow 平台与黑盒自动路由承诺**（全部退回 Backlog），聚焦「**把已有功能、底层核心逻辑、Windows 委派体验与页面交互细节打磨扎实**」，当前仅规划 `v1.3` 与 `v1.4` 两个务实主线小版本（`v1.5` 暂不立项）：
 
@@ -202,6 +202,13 @@
 - **多工作区刷新限并发与按需 P2**：降低多工作区全量刷新请求放大，结合 SSE 断流恢复与隐藏页切回场景验收请求数、选中项与滚动位置稳定性；按需评估 Handoff 手选模型/Effort、`< 2 KiB` 精简交接摘要、无标题/`__cli__` 父会话自定义备注标题、分支基线 Diff（`merge-base..HEAD`）。
 
 **`v1.4` 推进顺序**：`Slice 4A`（包体回血 + 双胶囊/Popover + 侧栏跳转 + ledger 修复）→ `Slice 4B`（驱动契约 + `install` 四态回执 + 设置页探测反馈）→ `Slice 4C`（`flow.mjs`/`inspector-banners.js` 拆解 + 现有 Flow 失败可恢复 + `synthesize` 有界部分成功 + 多工作区限并发）。
+
+### `v1.4.1` 维护版本（✅ 已发布）
+
+- **按宿主隔离的侧边栏与工作台**：`normalizeHostId()` 统一 `antigravity` / `deepseek-harness` / `claude-code` / `codex-cli` / `grok-cli` 别名，`isJobVisibleToHost()` 在 `listWorkspaceBoard()` 与 `listAllTrajectories()` 中按当前宿主过滤共享工作区的任务、计数与 ETag；仅属于另一宿主的轨迹不再出现在侧边栏与设置页，空轨迹仍可清理，`deleteTrajectoryById` 保留全量状态 `409` 保护。
+- **`PATH` 优先的目标二进制发现（`ENV > PATH > targets.json > fallback`）**：`resolveTargetBinary()` 优先命中 `PATH`，升级后的 CLI 或变更的 `PATH` 立即生效，不再被 `~/.braid/targets.json` 旧路径固定；`targets.json` 继续作为剥离 `PATH` 的 GUI/MCP/detached 宿主回退，`braid install` 仍会刷新固定路径。
+- **Inspector 与多工作区可靠性**：删除动作检查 `res.deleted` 并提示 `skipped_running`/错误；同 ID 跨轨迹切换重置状态并以 `activeTrajectoryId()` 丢弃过期详情请求；已加载的空 Prompt 回退显示 `job.id`。
+- **测试隔离与稳态**：`staged-artifact-and-repair.test.mjs` 将 `BRAID_HOME` / `BRAID_CONFIG_DIR` 隔离到临时目录（不再写入 `~/.braid/`），`6d06687` 在收尾前先收敛 blocked flow，消除 Linux `ENOTEMPTY` 抖动。
 
 ---
 

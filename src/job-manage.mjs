@@ -10,6 +10,7 @@ import {
 import { detectDshConfigDrift } from './dsh-config-drift.mjs';
 import { checkAllInstalledContracts } from './contract-check.mjs';
 import { loadJobMap, readJobWorkspaceDiff, resolveTargetWorkspace } from './job-diff.mjs';
+import { isJobVisibleToHost } from './host-sessions.mjs';
 import {
   liveJobStatus,
   loadTrajectoryJobs,
@@ -263,12 +264,22 @@ function measureDirBytes(dirPath) {
   return total;
 }
 
-function summarizeTrajectoryDir(dirName, trajDir, activeWorkspace) {
+function summarizeTrajectoryDir(dirName, trajDir, activeWorkspace, currentHost = null) {
   const stateRes = readTrajectoryStateStrict(trajDir);
   const jobs = stateRes.ok ? stateRes.state.jobs : loadTrajectoryJobs(trajDir);
-  const counts = { total: jobs.length, running: 0, done: 0, error: 0, canceled: 0, attention: 0 };
+  const scoped = Boolean(currentHost) && jobs.length > 0;
+  const visibleJobs = scoped ? jobs.filter((job) => isJobVisibleToHost(job, currentHost)) : jobs;
+  if (scoped && visibleJobs.length === 0) return null;
+  const counts = {
+    total: visibleJobs.length,
+    running: 0,
+    done: 0,
+    error: 0,
+    canceled: 0,
+    attention: 0,
+  };
   let lastActivityAt = null;
-  for (const job of jobs) {
+  for (const job of visibleJobs) {
     const st = liveJobStatus(job);
     if (st === 'running') counts.running += 1;
     else if (st === 'done') counts.done += 1;
@@ -293,12 +304,12 @@ function summarizeTrajectoryDir(dirName, trajDir, activeWorkspace) {
     delete_block_reason: meta.delete_block_reason,
     bytes: measureDirBytesCached(trajDir),
     last_activity_at: lastActivityAt,
-    archived: jobs.filter((j) => Boolean(j.archived_at)).length,
+    archived: visibleJobs.filter((j) => Boolean(j.archived_at)).length,
     ...counts,
   };
 }
 
-export function listAllTrajectories({ activeWorkspace = null } = {}) {
+export function listAllTrajectories({ activeWorkspace = null, currentHost = null } = {}) {
   const rootDir = path.join(braidHomeDir(), 'trajectories');
   if (!fs.existsSync(rootDir)) return [];
   let activeResolved = null;
@@ -315,7 +326,8 @@ export function listAllTrajectories({ activeWorkspace = null } = {}) {
     if (entry.name.startsWith('.')) continue; // 删除隔离目录 `.trash-*`
     const trajDir = path.join(rootDir, entry.name);
     if (!fs.existsSync(path.join(trajDir, 'state.json'))) continue;
-    items.push(summarizeTrajectoryDir(entry.name, trajDir, activeResolved));
+    const summary = summarizeTrajectoryDir(entry.name, trajDir, activeResolved, currentHost);
+    if (summary) items.push(summary);
   }
   items.sort((a, b) => {
     if (a.is_active !== b.is_active) return a.is_active ? -1 : 1;

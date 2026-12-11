@@ -59,7 +59,10 @@ function createInspectorConversation(ctx) {
         })
       );
     } else {
-      body.textContent = tr.loadingDetail;
+      body.textContent =
+        st.detail && st.detailJobId === st.job.id && !st.detailLoading
+          ? st.job.id
+          : tr.loadingDetail;
     }
     bubble.appendChild(body);
     if (isLong) {

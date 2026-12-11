@@ -16,9 +16,25 @@ export function isSafeSessionId(raw) {
   return SAFE_ID_RE.test(s);
 }
 
+const HOST_ID_ALIASES = {
+  antigravity: 'agy',
+  'deepseek-harness': 'dsh',
+  'claude-code': 'claude',
+  'codex-cli': 'codex',
+  'grok-cli': 'grok',
+};
+
 export function normalizeHostId(raw) {
   const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  return s || null;
+  if (!s) return null;
+  return HOST_ID_ALIASES[s] || s;
+}
+
+export function isJobVisibleToHost(job, currentHost) {
+  const scopedHost = normalizeHostId(currentHost);
+  if (!scopedHost) return true;
+  const host = normalizeHostId(job?.root_caller?.host || job?.caller_host || null);
+  return !host || host === 'cli' || host === scopedHost;
 }
 
 export function makeParentSessionKey(host, sessionId) {

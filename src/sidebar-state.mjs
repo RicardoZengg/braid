@@ -28,7 +28,11 @@ import { diagnosticPacket, readTail } from './job-diagnostics.mjs';
 import { buildWorkflowApprovalEvidence } from './flow/approval-evidence.mjs';
 import { readFlowTraceSummary } from './flow/trace.mjs';
 import { readJobEventTimeline } from './job-events-stream.mjs';
-import { extractSessionRefsFromJobs, resolveHostSessions } from './host-sessions.mjs';
+import {
+  extractSessionRefsFromJobs,
+  isJobVisibleToHost,
+  resolveHostSessions,
+} from './host-sessions.mjs';
 import {
   liveJobStatus,
   loadState,
@@ -312,9 +316,12 @@ export function listWorkspaceBoard(
   if (!trajectoryDir && workspace) maybePruneExpiredJobs(workspace);
   const normalizedCaller =
     typeof callerSessionId === 'string' && callerSessionId.trim() ? callerSessionId.trim() : null;
-  const { entries: familyEntries, primaryDir } = trajectoryDir
+  const { entries: allFamilyEntries, primaryDir } = trajectoryDir
     ? { entries: collectTrajectoryEntries(trajectoryDir, workspace), primaryDir: trajectoryDir }
     : collectFamilyJobs(workspace);
+  const familyEntries = currentHost
+    ? allFamilyEntries.filter((item) => isJobVisibleToHost(item.job, currentHost))
+    : allFamilyEntries;
   const rawJobs = familyEntries.map((item) => item.job);
   const threadSizes = buildThreadSizeIndex(rawJobs);
   const flowCounts = buildFlowChildCountIndex(rawJobs);

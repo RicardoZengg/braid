@@ -58,6 +58,7 @@ function createInspectorStage(ctx) {
     const d = st.detail || {};
     return [
       d.prompt || st.job.prompt_preview || '',
+      st.detail && st.detailJobId === st.job.id && !st.detailLoading ? 1 : 0,
       d.has_envelope ? 1 : 0,
       d.envelope || '',
       st.promptExpanded ? 1 : 0,

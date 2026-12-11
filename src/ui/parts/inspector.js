@@ -168,14 +168,17 @@ function createInspectorController(container, opts) {
     else if (!silent) st.detailLoading = true;
     if (!silent) render();
     const seq = (st.detailSeq += 1);
-    const reqOpts = { full: useFull, trajectoryId: activeTrajectoryId() };
+    const trajId = activeTrajectoryId();
+    const reqOpts = { full: useFull, trajectoryId: trajId };
     if (incremental) {
       reqOpts.sinceOffset = Number(st.detail.timeline.byte_offset);
       reqOpts.timelineOnly = true;
     }
     try {
       const res = await adapter.fetchDetail(jobId, reqOpts);
-      if (st.destroyed || !st.job || st.job.id !== jobId) return;
+      if (st.destroyed || !st.job || st.job.id !== jobId || activeTrajectoryId() !== trajId) {
+        return;
+      }
       if (res && res.ok) {
         if (incremental && res.incremental) {
           mergeIncrementalDetail(res, jobId);
@@ -390,12 +393,15 @@ function createInspectorController(container, opts) {
     setJob(job, initialTab) {
       const prevId = st.job && st.job.id;
       const nextId = job && job.id;
+      const prevTraj = (st.job && st.job._trajectory_id) || null;
+      const nextTraj = (job && job._trajectory_id) || null;
+      const sameJob = prevId === nextId && prevTraj === nextTraj;
       const prevStamp = jobContentStamp(st.job);
-      if (prevId && prevId !== nextId) flushJobDraft(prevId);
+      if (prevId && !sameJob) flushJobDraft(prevId);
       st.job = job || null;
       const nextStamp = jobContentStamp(st.job);
       if (initialTab) st.activeTab = initialTab;
-      if (prevId !== nextId) {
+      if (!sameJob) {
         clearDelTimer();
         st.mainScrollEl = null;
         st.stickScroll = true;
@@ -421,13 +427,13 @@ function createInspectorController(container, opts) {
         hydrateJobDraft(nextId);
       }
       // Board refreshes re-send the same job every few hundred ms; only rebuild when it changed.
-      const changed = prevId !== nextId || nextStamp !== prevStamp;
-      if (changed || initialTab) render({ deferIfTyping: prevId === nextId });
+      const changed = !sameJob || nextStamp !== prevStamp;
+      if (changed || initialTab) render({ deferIfTyping: sameJob });
       if (st.job) {
-        const silent = prevId === nextId && Boolean(st.detail);
+        const silent = sameJob && Boolean(st.detail);
         if (changed || !st.detail) {
           void ensureDetail(false, silent);
-          if (st.activeTab === 'diff') void ensureDiff(prevId === nextId && Boolean(st.diff));
+          if (st.activeTab === 'diff') void ensureDiff(sameJob && Boolean(st.diff));
         }
         startLivePoll();
         startTickTimer();

@@ -8,14 +8,20 @@ import {
   clearHostSessionsCache,
   decodePbtxtTitle,
   extractSessionRefsFromJobs,
+  normalizeHostId,
   resolveHostSessions,
 } from '../../src/host-sessions.mjs';
-import { archiveWorkspaceJobs } from '../../src/job-manage.mjs';
-import { loadState, updateState } from '../../src/job-store.mjs';
+import {
+  archiveWorkspaceJobs,
+  deleteTrajectoryById,
+  deleteWorkspaceJobs,
+  listAllTrajectories,
+} from '../../src/job-manage.mjs';
+import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { buildSessionTree, buildThreadSizeIndex } from '../../src/session-tree.mjs';
 import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
 import { resolveJobAttribution } from '../../src/worker-shared.mjs';
-import { withTempWorkspace } from '../helpers/sidebar.mjs';
+import { withTempWorkspace, withTempWorkspaces } from '../helpers/sidebar.mjs';
 
 test('parseCliArgs accepts explicit caller attribution flags', () => {
   const { opts } = parseCliArgs([
@@ -549,5 +555,74 @@ test('listWorkspaceBoard forwards currentHost so hostless live sessions resolve 
       if (savedHome === undefined) delete process.env.BRAID_HOME;
       else process.env.BRAID_HOME = savedHome;
     }
+  });
+});
+
+test('normalizeHostId and host isolation work across board and trajectories', async () => {
+  assert.equal(normalizeHostId(' Antigravity '), 'agy');
+  assert.equal(normalizeHostId('deepseek-harness'), 'dsh');
+  assert.equal(normalizeHostId('CLAUDE-CODE'), 'claude');
+  assert.equal(normalizeHostId('codex-cli'), 'codex');
+  assert.equal(normalizeHostId('Grok-CLI'), 'grok');
+  assert.equal(normalizeHostId('  '), null);
+  const mk = (id, host, hhmm, extra) => ({
+    id,
+    target: 'codex',
+    status: 'done',
+    caller_host: host,
+    started_at: `2026-12-06T${hhmm}:00Z`,
+    finished_at: `2026-12-06T${hhmm}:30Z`,
+    ...extra,
+  });
+  const sum = (t) => `${t.total}/${t.done}/${t.error}/${t.archived}/${t.last_activity_at}`;
+  await withTempWorkspaces(2, async ({ repos: [sharedRepo, dshRepo], home }) => {
+    updateState((st) => {
+      st.jobs.push(
+        mk('j-agy', 'agy', '09:00', { caller_session_id: 'a1', archived_at: '2026-12-06T09:06Z' }),
+        mk('j-dsh', 'dsh', '11:00', { caller_session_id: 'd1', status: 'error' }),
+        mk('j-dsh-cont', 'agy', '10:02', {
+          root_caller: { host: 'dsh', session_id: 'd1' },
+          continued_from: 'j-dsh',
+          thread_id: 'j-dsh',
+        }),
+        mk('j-cli', 'cli', '10:00', { target: 'dsh' })
+      );
+    }, sharedRepo);
+    updateState((st) => {
+      st.jobs.push(mk('dsh-only', 'dsh', '12:00', { caller_session_id: 'd2' }));
+    }, dshRepo);
+    const boardIds = (h) =>
+      listWorkspaceBoard(sharedRepo, h ? { currentHost: h } : {})
+        .jobs.map((j) => j.id)
+        .sort()
+        .join(',');
+    assert.equal(boardIds('agy'), 'j-agy,j-cli');
+    assert.equal(boardIds('dsh'), 'j-cli,j-dsh,j-dsh-cont');
+    assert.equal(boardIds(null), 'j-agy,j-cli,j-dsh,j-dsh-cont');
+
+    const ghostId = 'ghost-empty-traj';
+    fs.mkdirSync(path.join(home, 'trajectories', ghostId), { recursive: true });
+    fs.writeFileSync(path.join(home, 'trajectories', ghostId, 'state.json'), '{"jobs":[]}\n');
+    const [sharedId, dshOnlyId] = [sharedRepo, dshRepo].map((r) =>
+      path.basename(workspaceStateDir(r))
+    );
+    const agyList = listAllTrajectories({ currentHost: 'agy' });
+    assert.equal(
+      agyList.some((t) => t.id === dshOnlyId),
+      false
+    );
+    assert.ok(agyList.some((t) => t.id === ghostId));
+    assert.equal(sum(agyList.find((t) => t.id === sharedId)), '2/2/0/1/2026-12-06T10:00:30Z');
+    const dshList = listAllTrajectories({ currentHost: 'dsh' });
+    assert.ok(dshList.some((t) => t.id === dshOnlyId) && dshList.some((t) => t.id === ghostId));
+    assert.equal(sum(dshList.find((t) => t.id === sharedId)), '3/2/1/0/2026-12-06T11:00:30Z');
+    assert.equal((await deleteWorkspaceJobs(sharedRepo, { ids: ['j-agy', 'j-cli'] })).ok, true);
+    assert.equal(
+      listAllTrajectories({ currentHost: 'agy' }).some((t) => t.id === sharedId),
+      false
+    );
+    const delTraj = deleteTrajectoryById(sharedId);
+    assert.equal(delTraj.ok, false);
+    assert.equal(delTraj.status, 409);
   });
 });

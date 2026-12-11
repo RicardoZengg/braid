@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BRAID_BIN as BIN, FAKE_FILES } from '../helpers/paths.mjs';
 import { rmTree } from '../helpers/windows.mjs';
+import { resolveTargetBinary, savePinnedTargets } from '../../src/targets.mjs';
 
 const { agy: FAKE_AGY, codex: FAKE_CODEX } = FAKE_FILES;
 
@@ -402,5 +403,55 @@ test('disabled agents block send/ask/flow fast and maxRetainedJobs prunes excess
   } finally {
     rmTree(repo);
     rmTree(`${repo}-braid-cfg`);
+  }
+});
+
+test('resolveTargetBinary prefers ENV > PATH > pinned targets.json fallback', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-target-order-'));
+  const saved = {
+    BRAID_HOME: process.env.BRAID_HOME,
+    BRAID_CONFIG_DIR: process.env.BRAID_CONFIG_DIR,
+    CODEX_BIN: process.env.CODEX_BIN,
+    PATH: process.env.PATH,
+  };
+  try {
+    const binName = process.platform === 'win32' ? 'codex.cmd' : 'codex';
+    const mkBin = (sub) => {
+      const dir = path.join(tmp, sub);
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, binName);
+      fs.writeFileSync(file, process.platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\n');
+      if (process.platform !== 'win32') fs.chmodSync(file, 0o755);
+      return { dir, file };
+    };
+    const pinnedBin = mkBin('pinned-old');
+    const pathBin = mkBin('path-new');
+    const envBin = mkBin('env-override');
+    const emptyDir = path.join(tmp, 'empty-path');
+    fs.mkdirSync(emptyDir, { recursive: true });
+
+    process.env.BRAID_HOME = path.join(tmp, 'braid-home');
+    delete process.env.BRAID_CONFIG_DIR;
+    delete process.env.CODEX_BIN;
+    savePinnedTargets({ codex: { binary: pinnedBin.file, version: '0.172.0', phase: 1 } });
+
+    // PATH wins over stale pinned targets.json
+    process.env.PATH = pathBin.dir;
+    assert.equal(path.resolve(resolveTargetBinary('codex')), path.resolve(pathBin.file));
+
+    // Stripped PATH falls back to pinned targets.json
+    process.env.PATH = emptyDir;
+    assert.equal(path.resolve(resolveTargetBinary('codex')), path.resolve(pinnedBin.file));
+
+    // Explicit env var wins over both PATH and pinned targets.json
+    process.env.PATH = pathBin.dir;
+    process.env.CODEX_BIN = envBin.file;
+    assert.equal(path.resolve(resolveTargetBinary('codex')), path.resolve(envBin.file));
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmTree(tmp);
   }
 });
