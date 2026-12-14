@@ -471,10 +471,11 @@ function seedJob(repo, fields, events) {
   fs.mkdirSync(jobsDir, { recursive: true });
   const eventsFile = path.join(jobsDir, `${fields.id}.events.jsonl`);
   writeLines(eventsFile, events);
+  const now = Date.now();
   const shared = {
     cwd: repo,
-    started_at: '2026-12-11T10:00:00Z',
-    finished_at: '2026-12-11T10:10:00Z',
+    started_at: new Date(now - 600_000).toISOString(),
+    finished_at: new Date(now - 60_000).toISOString(),
     spec_file: path.join(jobsDir, `${fields.id}.spec.json`),
     log_file: path.join(jobsDir, `${fields.id}.log`),
     result_file: path.join(jobsDir, `${fields.id}.result.md`),

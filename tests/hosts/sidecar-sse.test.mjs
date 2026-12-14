@@ -409,3 +409,40 @@ test('W2-5 sidecar SSE tells a different view it was evicted before closing it',
     }
   });
 });
+
+test('sidecar SSE releaseDirWatcher suppresses re-attach until restored or recreated', async () => {
+  await withTempWorkspaces(1, async ({ repos: [repo] }) => {
+    const hub = createSidecarSseHub({ heartbeatMs: 60_000, debounceMs: 20 });
+    const client = createFakeSseClient();
+    const trajDir = workspaceTrajectoryDir(repo);
+    const jobsDir = path.join(trajDir, 'jobs');
+    fs.mkdirSync(jobsDir, { recursive: true });
+    try {
+      hub.handleRequest(client.req, client.res, { workspace: repo });
+      await client.next();
+      const before = hub.watcherCount();
+      assert.ok(before >= 2);
+
+      // While the original dir still exists on disk, pending-dir polling must not re-open handles.
+      hub.releaseDirWatcher(trajDir);
+      assert.equal(hub.watcherCount(), before - 2);
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      assert.equal(hub.watcherCount(), before - 2, 'released dir must stay unwatched while intact');
+
+      // Explicit restore (refused deletion) re-attaches immediately.
+      hub.ensureDirWatchers(trajDir);
+      assert.equal(hub.watcherCount(), before);
+
+      // Delete + synchronous recreate replaces dir identity, so polling auto-reattaches.
+      hub.releaseDirWatcher(trajDir);
+      assert.equal(hub.watcherCount(), before - 2);
+      fs.rmSync(trajDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      fs.mkdirSync(jobsDir, { recursive: true });
+      const frame = await client.next(3000, (f) => f.event === 'board_changed');
+      assert.equal(frame.event, 'board_changed');
+      assert.ok(hub.watcherCount() >= 2, 'recreated dir must re-attach watchers automatically');
+    } finally {
+      hub.close();
+    }
+  });
+});

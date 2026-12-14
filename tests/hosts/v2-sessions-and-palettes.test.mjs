@@ -565,20 +565,21 @@ test('normalizeHostId and host isolation work across board and trajectories', as
   assert.equal(normalizeHostId('codex-cli'), 'codex');
   assert.equal(normalizeHostId('Grok-CLI'), 'grok');
   assert.equal(normalizeHostId('  '), null);
+  const day = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
   const mk = (id, host, hhmm, extra) => ({
     id,
     target: 'codex',
     status: 'done',
     caller_host: host,
-    started_at: `2026-12-06T${hhmm}:00Z`,
-    finished_at: `2026-12-06T${hhmm}:30Z`,
+    started_at: `${day}T${hhmm}:00Z`,
+    finished_at: `${day}T${hhmm}:30Z`,
     ...extra,
   });
   const sum = (t) => `${t.total}/${t.done}/${t.error}/${t.archived}/${t.last_activity_at}`;
   await withTempWorkspaces(2, async ({ repos: [sharedRepo, dshRepo], home }) => {
     updateState((st) => {
       st.jobs.push(
-        mk('j-agy', 'agy', '09:00', { caller_session_id: 'a1', archived_at: '2026-12-06T09:06Z' }),
+        mk('j-agy', 'agy', '09:00', { caller_session_id: 'a1', archived_at: `${day}T09:06Z` }),
         mk('j-dsh', 'dsh', '11:00', { caller_session_id: 'd1', status: 'error' }),
         mk('j-dsh-cont', 'agy', '10:02', {
           root_caller: { host: 'dsh', session_id: 'd1' },
@@ -612,10 +613,10 @@ test('normalizeHostId and host isolation work across board and trajectories', as
       false
     );
     assert.ok(agyList.some((t) => t.id === ghostId));
-    assert.equal(sum(agyList.find((t) => t.id === sharedId)), '2/2/0/1/2026-12-06T10:00:30Z');
+    assert.equal(sum(agyList.find((t) => t.id === sharedId)), `2/2/0/1/${day}T10:00:30Z`);
     const dshList = listAllTrajectories({ currentHost: 'dsh' });
     assert.ok(dshList.some((t) => t.id === dshOnlyId) && dshList.some((t) => t.id === ghostId));
-    assert.equal(sum(dshList.find((t) => t.id === sharedId)), '3/2/1/0/2026-12-06T11:00:30Z');
+    assert.equal(sum(dshList.find((t) => t.id === sharedId)), `3/2/1/0/${day}T11:00:30Z`);
     assert.equal((await deleteWorkspaceJobs(sharedRepo, { ids: ['j-agy', 'j-cli'] })).ok, true);
     assert.equal(
       listAllTrajectories({ currentHost: 'agy' }).some((t) => t.id === sharedId),
