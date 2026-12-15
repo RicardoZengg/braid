@@ -111,6 +111,8 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
         needs_attention: anyErr,
         archived: allArch,
         worktree_name: head.worktree_name || null,
+        worktree_status: head.worktree_status,
+        needs_cleanup: head.needs_cleanup,
         prompt_preview: head.prompt_preview || turns[0].prompt_preview || '',
         latest_at: head.finished_at || head.started_at || '',
         turn_count: turns.length,

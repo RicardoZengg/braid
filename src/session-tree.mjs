@@ -236,33 +236,17 @@ export function buildSessionTree(
   return { sessions, stats };
 }
 
+function conversationKey(job) {
+  if (!job.conversation_id) return null;
+  const { host, sessionId } = resolveJobRootCaller(job);
+  return JSON.stringify([host, sessionId, job.target, job.conversation_id]);
+}
+
 export function collectThreadJobIds(allJobs, seedJob) {
   if (!seedJob?.id) return [];
-  const byId = new Map(allJobs.map((j) => [j.id, j]));
-  const visited = new Set([seedJob.id]);
-  const queue = [seedJob];
-  while (queue.length > 0) {
-    const cur = queue.shift();
-    for (const j of allJobs) {
-      if (visited.has(j.id)) continue;
-      const sameConv = Boolean(
-        cur.conversation_id && j.conversation_id && cur.conversation_id === j.conversation_id
-      );
-      const sameThread = Boolean(cur.thread_id && j.thread_id && cur.thread_id === j.thread_id);
-      const linked =
-        j.continued_from === cur.id ||
-        cur.continued_from === j.id ||
-        j.handed_off_from === cur.id ||
-        cur.handed_off_from === j.id ||
-        j.restarted_from === cur.id ||
-        cur.restarted_from === j.id;
-      if (sameConv || sameThread || linked) {
-        visited.add(j.id);
-        queue.push(byId.get(j.id) || j);
-      }
-    }
-  }
-  return [...visited];
+  const { byId, find } = buildThreadComponents([seedJob, ...allJobs]);
+  const root = find(seedJob.id);
+  return [...byId].filter((id) => find(id) === root);
 }
 
 export function collectFlowChildIds(allJobs, seedJob) {
@@ -291,15 +275,13 @@ function linkThreadLineage(allJobs, byId, union, { tidLeader, convLeader }) {
   };
   const links = [link('continued_from'), link('handed_off_from'), link('restarted_from')];
   const leader = (map, key) => (j) => {
-    if (!key(j)) return;
-    const prev = map.get(key(j));
+    const value = key(j);
+    if (!value) return;
+    const prev = map.get(value);
     if (prev) union(j.id, prev);
-    else map.set(key(j), j.id);
+    else map.set(value, j.id);
   };
-  const leaders = [
-    leader(tidLeader, (j) => j.thread_id),
-    leader(convLeader, (j) => j.conversation_id),
-  ];
+  const leaders = [leader(tidLeader, (j) => j.thread_id), leader(convLeader, conversationKey)];
   for (const j of allJobs) {
     if (!j?.id) continue;
     for (const fn of links) fn(j);

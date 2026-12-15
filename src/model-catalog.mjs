@@ -2,8 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { stripVTControlCharacters } from 'node:util';
 import { BUILTIN_CONFIG, braidHomeDir } from './config.mjs';
 import { DRIVER_CAPABILITIES } from './driver-capabilities.mjs';
+import { isAgyEffortFamily } from './drivers/agy-protocol.mjs';
 import { buildSpawnCommand, resolveTargetBinary, runSpawnCommandAsync } from './targets.mjs';
 
 export const MODEL_TARGETS = ['agy', 'codex', 'dsh', 'claude', 'grok'];
@@ -48,19 +50,17 @@ function cleanScalar(raw) {
     .replace(/^["']|["']$/gu, '');
 }
 
-// `agy models` prints one line per model/effort pair: `<id>\t<label>`.
+// `agy models` prints one line per model/effort pair: `<id>\t<label>` (or multi-space columns).
 // Group the effort variants back into one picker entry per family.
 export function parseAgyModels(stdout) {
   const grouped = new Map();
-  for (const line of String(stdout || '').split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    if (!trimmed || !trimmed.includes('\t')) continue;
-    const [rawId, ...labelParts] = trimmed.split('\t');
-    const id = rawId.trim();
-    if (!id || /\s/u.test(id)) continue;
-    const match = EFFORT_SUFFIX_RE.exec(id);
-    const family = match ? match[1] : id;
-    const label = labelParts.join(' ').trim() || family;
+  for (const line of stripVTControlCharacters(String(stdout || '')).split(/\r?\n/u)) {
+    const [rawId, ...labels] = line.trim().split(/\t| {2,}/u);
+    if (!rawId || !labels.length || /\s/u.test(rawId)) continue;
+    const labelText = labels.join(' ').trim();
+    const match = EFFORT_SUFFIX_RE.exec(rawId);
+    const family = match ? match[1] : rawId;
+    const label = labelText || family;
     if (!grouped.has(family)) {
       grouped.set(family, {
         id: family,
@@ -68,9 +68,16 @@ export function parseAgyModels(stdout) {
         efforts: [],
       });
     }
-    if (match) grouped.get(family).efforts.push(match[2]);
+    if (match) grouped.get(family).efforts.push(match[2].toLowerCase());
   }
-  return [...grouped.values()].map((m) => ({ ...m, efforts: sortEfforts(m.efforts) }));
+  return [...grouped.values()].map((m) => ({
+    ...m,
+    efforts: m.efforts.length
+      ? sortEfforts(m.efforts)
+      : isAgyEffortFamily(m.id)
+        ? effortsForTarget('agy', m.id)
+        : [],
+  }));
 }
 
 export function parseCodexModelsCache(raw) {
@@ -205,8 +212,11 @@ export function parseDshProfileModels(yamlText) {
 
 export function effortsForTarget(target, modelId) {
   if (target === 'agy') {
-    const match = EFFORT_SUFFIX_RE.exec(String(modelId || ''));
-    const family = match ? match[1] : String(modelId || '');
+    const raw = String(modelId || '').trim();
+    const agyMap = BUILTIN_CONFIG.mappings?.agy || {};
+    const mapped = agyMap[raw] || agyMap[raw.toLowerCase()] || raw;
+    const match = EFFORT_SUFFIX_RE.exec(mapped);
+    const family = match ? match[1] : mapped;
     return /^gemini-4-(neon|hydrogen)$/iu.test(family)
       ? [...AGY_EFFORTS]
       : [...AGY_STANDARD_EFFORTS];
@@ -390,9 +400,12 @@ function probeGrokModels(deps, readFile) {
 // agy lists every variant it can run; when the probe cannot reach the service keep the
 // families braid already aliases so the picker still offers something usable.
 function builtinAgyModels() {
+  const seen = new Set();
   const models = [];
-  for (const id of new Set(Object.values(BUILTIN_CONFIG.mappings?.agy || {}))) {
+  for (const id of Object.values(BUILTIN_CONFIG.mappings?.agy || {})) {
     const family = String(id).replace(EFFORT_SUFFIX_RE, '$1');
+    if (seen.has(family)) continue;
+    seen.add(family);
     models.push({ id: family, label: family, efforts: effortsForTarget('agy', family) });
   }
   return models;

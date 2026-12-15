@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { summarizeCallbackReceipts } from '../../src/board-cache.mjs';
 import { BUILTIN_CONFIG } from '../../src/config-defaults.mjs';
 import { loadEffectiveConfig, patchGlobalConfig } from '../../src/config.mjs';
 import {
@@ -10,8 +13,15 @@ import {
   dispatchJobCallbacks,
   resolveCallbackEventName,
 } from '../../src/job-callbacks.mjs';
-import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
-import { withTempWorkspace } from '../helpers/sidebar.mjs';
+import { claimStagedFlowResume } from '../../src/flow/checkpoint.mjs';
+import {
+  loadState,
+  recoverWorkerExit,
+  updateJob,
+  updateState,
+  workspaceStateDir,
+} from '../../src/job-store.mjs';
+import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 const API_KEY = `sk-${'a'.repeat(32)}`;
 const GITHUB_TOKEN = `ghp_${'b'.repeat(30)}`;
@@ -84,6 +94,10 @@ test('callbacks defaults, layered merge, and patch validation', async () => {
       /invalid callbacks\.events entry "nope"/u
     );
     assert.throws(
+      () => patchGlobalConfig({ callbacks: { webhookIdempotent: 'yes' } }),
+      /invalid callbacks\.webhookIdempotent/u
+    );
+    assert.throws(
       () => patchGlobalConfig({ callbacks: { events: [] } }),
       /invalid callbacks\.events/u
     );
@@ -112,6 +126,7 @@ test('callbacks defaults, layered merge, and patch validation', async () => {
       dshReportReinject: true,
       callbacks: {
         webhookUrl: 'http://127.0.0.1:9/hook',
+        webhookIdempotent: true,
         command: 'node --version',
         events: ['done', 'waiting_approval', 'done'],
         timeoutMs: 1500,
@@ -122,6 +137,13 @@ test('callbacks defaults, layered merge, and patch validation', async () => {
     assert.equal(applied.config.callbacks.command, 'node --version');
     assert.deepEqual(applied.config.callbacks.events, ['done', 'waiting_approval']);
     assert.equal(applied.config.callbacks.timeoutMs, 1500);
+    assert.equal(applied.config.callbacks.webhookIdempotent, true);
+    setupCallbacks(repo, { webhookUrl: 'http://127.0.0.1:9/different' });
+    const replaced = loadEffectiveConfig({ workspaceRoot: repo });
+    assert.ok(!replaced.config.callbacks.webhookIdempotent);
+    fs.unlinkSync(path.join(repo, '.braid', 'config.json'));
+    const changed = patchGlobalConfig({ callbacks: { webhookUrl: 'http://127.0.0.1:9/new' } });
+    assert.ok(!changed.config.callbacks.webhookIdempotent);
 
     patchGlobalConfig({ callbacks: null, dshReportReinject: null });
     const reset = loadEffectiveConfig({ workspaceRoot: repo });
@@ -347,5 +369,258 @@ test('local command callbacks receive JSON on stdin plus BRAID_CALLBACK_* env', 
     assert.equal(timedOut[0].status, 'failed');
     assert.equal(timedOut[0].error, 'timeout');
     assert.ok(Date.now() - startedAt < 2400);
+  });
+});
+
+async function waitForReceipt(repo, id, count = 1) {
+  const deadline = Date.now() + 45_000;
+  while (Date.now() < deadline) {
+    const job = loadState(repo).jobs.find((entry) => entry.id === id);
+    if (
+      job?.callback_receipts?.length === count &&
+      job.callback_receipts.every((item) => item.status !== 'pending')
+    ) {
+      return job;
+    }
+    await delay(40);
+  }
+  const status = loadState(repo).jobs.find((entry) => entry.id === id)?.status;
+  assert.fail('No settled callback receipt for ' + id + ' (status=' + status + ')');
+}
+
+function setupCallbacks(repo, callbacks) {
+  fs.mkdirSync(path.join(repo, '.braid'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.braid', 'config.json'), JSON.stringify({ callbacks }));
+}
+
+test('done + failed verification + partial delivery remain three independent results', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const bodies = [];
+    const webhook = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      bodies.push(JSON.parse(body));
+      res.writeHead(500).end();
+    });
+    await new Promise((resolve) => webhook.listen(0, '127.0.0.1', resolve));
+    try {
+      const output = path.join(home, 'callback.json');
+      const script = path.join(home, 'callback.mjs');
+      fs.writeFileSync(
+        script,
+        "import fs from 'node:fs'; fs.writeFileSync(process.env.CB_OUT, fs.readFileSync(0));"
+      );
+      setupCallbacks(repo, {
+        webhookUrl: 'http://127.0.0.1:' + webhook.address().port,
+        command: `"${process.execPath}" "${script}"`,
+      });
+      const opts = { cwd: repo, home, env: { CB_OUT: output, BRAID_NO_UPDATE_CHECK: '1' } };
+      const send = [
+        'send',
+        '--to',
+        'codex',
+        '--writable',
+        '--prompt',
+        'task',
+        '--config',
+        '.braid/config.json',
+      ];
+      const result = runBraidInHome(
+        [...send, '--verify', 'node -e "process.exit(7)"', '--json'],
+        opts
+      );
+      assert.equal(result.code, 0, result.stderr);
+      const { job_id: id } = JSON.parse(result.stdout);
+      const job = await waitForReceipt(repo, id, 2);
+      assert.equal(runBraidInHome(['wait', id], opts).code, 0);
+      assert.equal(bodies.length, 1);
+      const [payload] = bodies;
+      assert.deepEqual(JSON.parse(fs.readFileSync(output, 'utf8')), payload);
+      assert.equal(payload.event, 'done');
+      assert.equal(payload.exit_code, 0);
+      assert.equal(payload.warnings, true);
+      assert.equal(payload.verification.ok, false);
+      assert.equal(payload.verification.exit_code, 7);
+      assert.equal(payload.verification.verified_at, job.verification.verified_at);
+      assert.ok(!JSON.stringify(payload).includes('process.exit'));
+      const digest = summarizeCallbackReceipts(job.callback_receipts);
+      assert.equal(digest.status, 'partial');
+      assert.equal(digest.delivered, 1);
+      assert.equal(digest.count, 2);
+      assert.equal(job.callback_receipts[0].status_code, 500);
+      assert.equal(job.callback_receipts[1].exit_code, 0);
+    } finally {
+      webhook.close();
+    }
+  });
+});
+
+test('approval receipts settle only on their own execution after a fast resume', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const job = makeJob(repo, {
+      status: 'attention',
+      reason: 'waiting_approval',
+      parent_job_id: 'parent',
+      flow_stage: 'review',
+      report_reinject: { status: 'pending' },
+      workflow: {
+        execution_seq: 1,
+        phase: 'waiting_approval',
+        waiting_stage: 'ship',
+        stages: [{ key: 'ship' }],
+      },
+    });
+    updateState((state) => state.jobs.push(job), repo);
+    const config = {
+      callbacks: { webhookUrl: 'https://hooks.example.test/braid', webhookIdempotent: true },
+    };
+    let attempts = 0;
+    let complete;
+    const sending = dispatchJobCallbacks(job, {
+      root: repo,
+      config,
+      fetchImpl: () => {
+        attempts++;
+        return new Promise((resolve) => {
+          complete = resolve;
+        });
+      },
+    });
+    const pending = loadState(repo).jobs[0].callback_receipts?.[0];
+    const claim = claimStagedFlowResume(job.id, repo);
+    const resumed = updateJob(
+      job.id,
+      { status: 'done', finished_at: new Date().toISOString() },
+      repo
+    );
+    const receipts = await dispatchJobCallbacks(resumed, {
+      root: repo,
+      config,
+      fetchImpl: okFetch(),
+    });
+    complete({ ok: false, status: 503 });
+    await sending;
+    assert.equal(attempts, 1, 'do not retry a superseded approval');
+    assert.equal(pending?.status, 'pending');
+    assert.equal(pending.event, 'waiting_approval');
+    assert.equal(pending.execution_seq, 1);
+    assert.equal(pending.parent_job_id, 'parent');
+    assert.equal(pending.flow_stage, 'review');
+    assert.ok(!claim.job.callback_receipts?.length);
+    assert.ok(!claim.job.report_reinject);
+    assert.equal(receipts[0].execution_seq, 2);
+    assert.equal(receipts[0].event, 'done');
+    assert.deepEqual(loadState(repo).jobs[0].callback_receipts, receipts);
+    const stale = await dispatchJobCallbacks(job, { root: repo, config, fetchImpl: okFetch() });
+    assert.deepEqual(stale, []);
+  });
+});
+
+test('only a webhook with opt-in receiver deduplication retries a temporary failure', async () => {
+  const keys = [];
+  const receipts = await dispatchJobCallbacks(makeJob('workspace'), {
+    config: { callbacks: { webhookUrl: 'https://hooks.example.test', webhookIdempotent: true } },
+    fetchImpl: async (_url, init) => {
+      keys.push(init.headers['idempotency-key']);
+      return { ok: false, status: 503 };
+    },
+  });
+  assert.equal(keys.length, 2);
+  assert.ok(keys[0]);
+  assert.equal(keys[1], keys[0]);
+  assert.equal(receipts[0].attempts, 2);
+});
+
+test('manual redelivery claims only a failed channel with a known outcome', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const job = makeJob(repo);
+    updateState((state) => state.jobs.push(job), repo);
+    const callbacks = { webhookUrl: 'https://hooks.example.test', command: 'node --version' };
+    setupCallbacks(repo, callbacks);
+    const [webhook] = await dispatchJobCallbacks(job, {
+      root: repo,
+      config: { callbacks },
+      fetchImpl: okFetch(),
+      spawnImpl: () => {
+        throw new Error('spawn failed');
+      },
+    });
+    const retry = () =>
+      runBraidInHome(['callback', 'retry', job.id, 'command'], { cwd: repo, home });
+    const result = retry();
+    assert.equal(result.code, 0, result.stderr);
+    const saved = loadState(repo).jobs[0].callback_receipts;
+    assert.deepEqual(saved[0], webhook);
+    assert.equal(saved[1].status, 'delivered');
+    assert.equal(saved[1].attempts, 2);
+    assert.notEqual(retry().code, 0);
+    saved[1].status = 'unknown';
+    updateJob(job.id, { callback_receipts: saved }, repo);
+    assert.match(retry().stderr, /verify/iu);
+  });
+});
+
+test('an abrupt worker exit delivers crashed and preserves its CLI exit code', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    setupCallbacks(repo, { events: ['crashed'], command: 'node --version' });
+    const file = path.join(repo, 'crash.mjs');
+    fs.writeFileSync(file, 'export default async function () { process.exit(87); }');
+    const opts = { cwd: repo, home };
+    const result = runBraidInHome(['flow', file, '--prompt', 'test', '--json'], opts);
+    assert.equal(result.code, 0, result.stderr);
+    const id = loadState(repo).jobs[0].id;
+    const job = await waitForReceipt(repo, id);
+    assert.equal(job.status, 'crashed');
+    assert.equal(job.callback_receipts[0].event, 'crashed');
+    assert.equal(job.callback_receipts[0].status, 'delivered');
+    assert.equal(runBraidInHome(['wait', id], opts).code, 3);
+  });
+});
+
+test('cancellation supersedes a stale approval phase and respects the event filter', async () => {
+  const canceled = makeJob('repo', { status: 'canceled', workflow: { phase: 'waiting_approval' } });
+  const calls = [];
+  await dispatchJobCallbacks(canceled, {
+    config: { callbacks: { events: ['canceled'], webhookUrl: 'https://hooks.example.test' } },
+    fetchImpl: okFetch(calls),
+  });
+  const payload = JSON.parse(calls[0].init.body);
+  assert.equal(payload.event, 'canceled');
+  assert.equal(payload.exit_code, 4);
+});
+
+test('interrupted delivery preserves confirmed channels and rejects late replies', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const job = makeJob(repo, { pid: process.pid });
+    updateState((state) => state.jobs.push(job), repo);
+    const config = {
+      callbacks: { webhookUrl: 'https://hooks.example.test', command: 'node --version' },
+    };
+    let complete;
+    const sending = dispatchJobCallbacks(job, {
+      root: repo,
+      config,
+      fetchImpl: () =>
+        new Promise((resolve) => {
+          complete = resolve;
+        }),
+    });
+    const deadline = Date.now() + 5000;
+    while (
+      loadState(repo).jobs[0].callback_receipts?.[1]?.status !== 'delivered' &&
+      Date.now() < deadline
+    ) {
+      await delay(40);
+    }
+    assert.equal(recoverWorkerExit(job.id, repo, process.pid, 2), null);
+    assert.equal(recoverWorkerExit(job.id, repo, process.pid + 1, 1), null);
+    const interrupted = recoverWorkerExit(job.id, repo, process.pid, 1);
+    complete({ ok: true, status: 200 });
+    await sending;
+    const saved = loadState(repo).jobs[0];
+    assert.equal(interrupted.status, 'done');
+    assert.equal(interrupted.callback_receipts[0].status, 'unknown');
+    assert.equal(interrupted.callback_receipts[1].status, 'delivered');
+    assert.deepEqual(saved.callback_receipts, interrupted.callback_receipts);
   });
 });

@@ -1,7 +1,7 @@
 /* Board entry: per-instance state, DOM scaffold, event wiring and the public handle. */
 function mount(container, adapter) {
   if (!container) throw new Error('BraidBoard.mount requires a container element');
-  const host = adapter && adapter.host === 'dsh' ? 'dsh' : 'agy';
+  const host = adapter?.host || 'agy';
   const initial = (adapter && adapter.getInitialState && adapter.getInitialState()) || {};
 
   const state = {
@@ -68,6 +68,7 @@ function mount(container, adapter) {
   const root = el('div', 'braid-board');
   root.dataset.braidHost = host;
   applyBraidAppearance(readSavedPalette(), readSavedThemeMode(), root);
+  const stopTheme = watchBraidTheme(host);
   const scrollEl = el('div', 'braid-scroll');
   root.appendChild(scrollEl);
   container.appendChild(root);
@@ -341,6 +342,7 @@ function mount(container, adapter) {
       modelPicker.destroy();
       ctx.stopTimers();
       visibilityMonitor.destroy();
+      stopTheme();
       if (state.sseReleaseTimer) {
         clearTimeout(state.sseReleaseTimer);
         state.sseReleaseTimer = null;

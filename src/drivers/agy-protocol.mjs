@@ -1,6 +1,6 @@
 import { StringDecoder } from 'node:string_decoder';
 import { excerpt } from '../observation.mjs';
-import { BUILTIN_CONFIG, loadEffectiveConfig } from '../targets.mjs';
+import { BUILTIN_CONFIG, CONFIG_OVERRIDES_SYMBOL, loadEffectiveConfig } from '../config.mjs';
 
 const EFFORT_FAMILIES = new Set([
   'gemini-4-neon',
@@ -34,6 +34,13 @@ export function stripAgyEffortSuffix(model) {
   const match = EFFORT_SUFFIX_RE.exec(raw);
   if (match && isAgyEffortFamily(match[1])) return match[1];
   return raw;
+}
+
+export function extractAgyEffortSuffix(model) {
+  const raw = String(model || '').trim();
+  const match = EFFORT_SUFFIX_RE.exec(raw);
+  if (match && isAgyEffortFamily(match[1])) return match[2].toLowerCase();
+  return null;
 }
 
 function allowsAgyXhigh(family) {
@@ -79,8 +86,15 @@ function pickDefaultAgyBase(defaults, kind) {
   return defaults.model || defaults.sendModel || 'gemini-4-hydrogen-medium';
 }
 
-function resolveAgyFamilyAndEffort(mapped, effort, defaults) {
-  const fallbackEffort = defaults.effort || 'medium';
+function hasAgyOverride(config, group, key) {
+  const overrides = config[CONFIG_OVERRIDES_SYMBOL];
+  if (overrides) return Object.hasOwn(overrides, group + '.agy.' + key);
+  return config !== BUILTIN_CONFIG && Object.hasOwn(config[group]?.agy || {}, key);
+}
+
+function resolveAgyFamilyAndEffort(mapped, effort, defaults, kind = 'send') {
+  const defaultRaw = kind === 'ask' ? defaults.askEffort : defaults.effort;
+  const fallbackEffort = !defaultRaw || defaultRaw === 'inherit' ? 'medium' : defaultRaw;
   const suffixMatch = EFFORT_SUFFIX_RE.exec(mapped);
   if (suffixMatch) {
     const baseFamily = suffixMatch[1];
@@ -93,14 +107,27 @@ function resolveAgyFamilyAndEffort(mapped, effort, defaults) {
   return mapped;
 }
 
+function selectAgyEffort({ kind, model, effort, mapped, defaults, effective }) {
+  if (effort) return effort === 'inherit' ? null : effort;
+  // 命令行指定的完整 ID 和自定义映射保留后缀。内置映射的后缀仅提供默认值。
+  if (model && EFFORT_SUFFIX_RE.test(mapped)) {
+    if (EFFORT_SUFFIX_RE.test(model) || hasAgyOverride(effective, 'mappings', model)) return null;
+  }
+  const key = kind === 'ask' ? 'askEffort' : 'effort';
+  if (!hasAgyOverride(effective, 'defaults', key)) return null;
+  return defaults[key] === 'inherit' ? null : defaults[key];
+}
+
 export function resolveAgyModel({ kind = 'send', model, effort, config } = {}) {
   const effective = config || loadEffectiveConfig().config;
   const defaults = { ...BUILTIN_CONFIG.defaults.agy, ...(effective?.defaults?.agy || {}) };
   const mappings = { ...BUILTIN_CONFIG.mappings.agy, ...(effective?.mappings?.agy || {}) };
 
   const rawModel = model || pickDefaultAgyBase(defaults, kind);
+  if (rawModel === 'inherit') return null;
   const mapped = Object.hasOwn(mappings, rawModel) ? mappings[rawModel] : rawModel;
-  return resolveAgyFamilyAndEffort(mapped, effort, defaults);
+  const selected = selectAgyEffort({ kind, model, effort, mapped, defaults, effective });
+  return resolveAgyFamilyAndEffort(mapped, selected, defaults, kind);
 }
 
 function sanitizeAgyErrorRecord(value, warn) {

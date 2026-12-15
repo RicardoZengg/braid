@@ -15,6 +15,8 @@ import {
   registrationReceipt,
 } from '../../src/installer-hosts.mjs';
 import { BRAID_BIN, FAKE_FILES, MCP_SERVER } from '../helpers/paths.mjs';
+import { recoverCodexCache } from '../../src/installer-codex-cache.mjs';
+import { PACKAGE_VERSION } from '../../src/update-check.mjs';
 
 const HOSTS = ['agy', 'codex', 'dsh', 'claude', 'grok'];
 
@@ -104,6 +106,36 @@ test('receipts: agy registers, manifest hosts wait on next_command', async () =>
     const grok = installForGrokHost({ packageRoot: tmp });
     assert.equal(grok.registration_status, 'manual_step_required');
     assert.match(grok.next_command, /grok plugin install braid@braid --trust/);
+  });
+});
+
+test('Codex cache rolls back interrupted writes and retries cleanly', async (t) => {
+  await withIsolatedDirs(async (tmp) => {
+    const bundle = path.join(tmp, 'bundle');
+    const cache = path.join(tmp, 'plugins', 'cache', 'braid-local', 'braid', PACKAGE_VERSION);
+    for (const root of [cache, bundle]) {
+      fs.mkdirSync(path.join(root, '.codex-plugin'), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, '.codex-plugin', 'plugin.json'),
+        JSON.stringify({ name: 'braid', version: PACKAGE_VERSION })
+      );
+      for (const name of ['first', 'second']) fs.writeFileSync(path.join(root, name), root);
+    }
+    const rename = fs.renameSync;
+    const lock = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === path.join(cache, 'second')) throw new Error('occupied');
+      return rename(from, to);
+    });
+    try {
+      assert.throws(() => recoverCodexCache(bundle, tmp), /occupied/u);
+      assert.equal(fs.readFileSync(path.join(cache, 'first'), 'utf8'), cache);
+    } finally {
+      lock.mock.restore();
+    }
+    assert.deepEqual(recoverCodexCache(bundle, tmp), { verified: 3, updated: 2 });
+    assert.deepEqual(recoverCodexCache(bundle, tmp), { verified: 3, updated: 0 });
+    fs.writeFileSync(path.join(cache, 'unexpected'), '');
+    assert.equal(recoverCodexCache(bundle, tmp), null);
   });
 });
 

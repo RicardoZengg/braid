@@ -8,6 +8,7 @@ import {
   guardStaleBusy,
   normalizeWhitespacePreview,
   pickLiveStateFields,
+  readBoardPreferences,
   readJsonCached,
   resolveBoardLiveState,
   sanitizeProgressDetail,
@@ -16,7 +17,6 @@ import {
   summarizeCallbackReceipts,
 } from './board-cache.mjs';
 import { readAgySessionTelemetry } from './agy-session-db.mjs';
-import { enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
 import { applyJobUsageTelemetry, summarizeThreadUsage } from './context-window.mjs';
 import { describeUsageTelemetry } from './context-window.mjs';
 import { readCodexRolloutTelemetry } from './codex-rollout.mjs';
@@ -287,17 +287,9 @@ function collectFamilyJobs(workspace) {
   return { entries, primaryDir };
 }
 
-function readWorkspaceEnabledAgents(workspace) {
-  try {
-    return enabledAgentsMap(loadEffectiveConfig({ workspaceRoot: workspace }).config);
-  } catch {
-    return enabledAgentsMap(null);
-  }
-}
-
-function collectTrajectoryEntries(trajectoryDir, workspace) {
+function collectTrajectoryEntries(trajectoryDir, workspace, jobFilter) {
   return loadTrajectoryJobs(trajectoryDir)
-    .filter((job) => job?.id)
+    .filter((job) => job?.id && (!jobFilter || jobFilter(job)))
     .map((job) => ({
       job,
       entry: {
@@ -321,6 +313,7 @@ export function listWorkspaceBoard(
   {
     callerSessionId = null,
     currentHost = null,
+    jobFilter = null,
     trajectoryDir = null,
     liveTitles = {},
     staleBusyThresholdMs = undefined,
@@ -332,7 +325,10 @@ export function listWorkspaceBoard(
   const normalizedCaller =
     typeof callerSessionId === 'string' && callerSessionId.trim() ? callerSessionId.trim() : null;
   const { entries: allFamilyEntries, primaryDir } = trajectoryDir
-    ? { entries: collectTrajectoryEntries(trajectoryDir, workspace), primaryDir: trajectoryDir }
+    ? {
+        entries: collectTrajectoryEntries(trajectoryDir, workspace, jobFilter),
+        primaryDir: trajectoryDir,
+      }
     : collectFamilyJobs(workspace);
   const familyEntries = currentHost
     ? allFamilyEntries.filter((item) => isJobVisibleToHost(item.job, currentHost))
@@ -367,7 +363,7 @@ export function listWorkspaceBoard(
     trajectory_id: primaryDir ? path.basename(primaryDir) : null,
     project: deriveProjectKey(workspace),
     caller_session_id: normalizedCaller,
-    enabled_agents: readWorkspaceEnabledAgents(workspace),
+    ...readBoardPreferences(workspace),
     updated_at: new Date().toISOString(),
     session_titles: resolved.flat,
     host_sessions: resolved.byKey,
@@ -471,13 +467,13 @@ function extractReinjectFields(job) {
 export function readBoardJobDetail(
   workspaceInput,
   jobId,
-  { full = false, trajectoryDir = null, sinceOffset, timelineOnly } = {}
+  { full = false, trajectoryDir = null, sinceOffset, timelineOnly, jobFilter } = {}
 ) {
   const workspace = resolveBoardRoot(workspaceInput, trajectoryDir);
   const targetId = typeof jobId === 'string' ? jobId.trim() : '';
   if (!targetId) return { ok: false, workspace, job_id: null, error: 'Job ID is required.' };
   const { entries: familyEntries } = trajectoryDir
-    ? { entries: collectTrajectoryEntries(trajectoryDir, workspace) }
+    ? { entries: collectTrajectoryEntries(trajectoryDir, workspace, jobFilter) }
     : collectFamilyJobs(workspace);
   const found = familyEntries.find((item) => item.job.id === targetId);
   if (!found) {

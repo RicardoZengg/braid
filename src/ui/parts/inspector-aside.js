@@ -37,7 +37,11 @@ function buildJobMarkdownExport(job, detail) {
 function reinjectStatusLabel(receipt, tr) {
   if (!receipt || !receipt.status) return '';
   if (receipt.status === 'delivered') return tr.reinjectDelivered;
-  if (receipt.status === 'pending') return tr.reinjectPending;
+  if (receipt.status === 'unknown') return tr.callbackUnknown;
+  if (receipt.status === 'pending')
+    return receipt.reason === 'host_api_unavailable'
+      ? tr.reinjectPending + ' · wait / observe'
+      : tr.reinjectPending;
   if (receipt.status === 'dropped') return tr.reinjectDropped(receipt.reason || '—');
   return String(receipt.status);
 }
@@ -47,20 +51,34 @@ function summarizeCallbackStatus(raw) {
   if (!raw) return null;
   if (!Array.isArray(raw)) return raw.status ? raw : null;
   if (raw.length === 0) return null;
-  const delivered = raw.filter((item) => item && item.status === 'delivered').length;
-  const failed = raw.length - delivered;
-  const status = failed === 0 ? 'delivered' : delivered === 0 ? 'failed' : 'partial';
-  return { count: raw.length, delivered, failed, status };
+  const statuses = raw.map((item) => item?.status || 'unknown');
+  const delivered = statuses.filter((s) => s === 'delivered').length;
+  const status = statuses.includes('unknown')
+    ? 'unknown'
+    : statuses.includes('pending')
+      ? 'pending'
+      : delivered === raw.length
+        ? 'delivered'
+        : delivered
+          ? 'partial'
+          : 'failed';
+  return { count: raw.length, delivered, status };
+}
+
+function callbackLabel(status, tr) {
+  return (
+    {
+      delivered: tr.callbackDelivered,
+      failed: tr.callbackFailed,
+      pending: tr.callbackPending,
+      partial: tr.callbackPartial,
+    }[status] || tr.callbackUnknown
+  );
 }
 
 function callbackStatusLabel(summary, tr) {
   if (!summary) return '';
-  const base =
-    summary.status === 'failed'
-      ? tr.callbackFailed
-      : summary.status === 'partial'
-        ? tr.callbackPartial
-        : tr.callbackDelivered;
+  const base = callbackLabel(summary.status, tr);
   return `${base} · ${summary.delivered || 0}/${summary.count || 0}`;
 }
 
@@ -213,9 +231,8 @@ function createInspectorAside(ctx) {
         tone
       );
     }
-    const callbacks = summarizeCallbackStatus(
-      (st.detail && st.detail.callback_receipts) || st.job.callback_receipts
-    );
+    const receipts = st.detail?.callback_receipts || st.job.callback_receipts;
+    const callbacks = summarizeCallbackStatus(receipts);
     if (callbacks) {
       const tone =
         callbacks.status === 'delivered'
@@ -231,6 +248,26 @@ function createInspectorAside(ctx) {
         callbacks.status,
         tone
       );
+      if (Array.isArray(receipts)) {
+        for (const item of receipts) {
+          if (!item?.kind) continue;
+          const code =
+            item.status_code != null
+              ? 'HTTP ' + item.status_code
+              : item.exit_code != null
+                ? 'exit ' + item.exit_code
+                : '';
+          addKv(
+            item.kind,
+            [callbackLabel(item.status, tr), code, redactExportMarkdown(item.error || '')]
+              .filter(Boolean)
+              .join(' · '),
+            true
+          );
+        }
+      }
+    } else if (st.detail && !isLiveRunning(st.job.status)) {
+      addKv(tr.callbackTitle, tr.callbackMissing);
     }
     card.appendChild(table);
     if (

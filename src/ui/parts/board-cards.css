@@ -202,6 +202,17 @@
   background: var(--braid-surface-hover);
 }
 
+[data-braid-host] :is(button, input, textarea):focus-visible {
+  outline: 2px solid var(--braid-blue);
+  outline-offset: -2px;
+}
+
+@media (max-width: 420px) {
+  .braid-task-card:not(:focus-within):not(:hover) .braid-task-pills-row {
+    display: none;
+  }
+}
+
 .braid-task-summary {
   flex: 1;
   min-width: 0;

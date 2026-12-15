@@ -1,7 +1,7 @@
 /* Settings panel: mounts the shell, owns ctx, and renders the active tab. */
 function mountSettings(container, adapter, opts) {
   if (!container) throw new Error('BraidBoard.mountSettings requires a container element');
-  const host = adapter && adapter.host === 'dsh' ? 'dsh' : 'agy';
+  const host = adapter?.host || 'agy';
   const onClose = opts && opts.onClose;
   const onSettingsChanged = opts && opts.onSettingsChanged;
   const initialTab =
@@ -234,6 +234,9 @@ function mountSettings(container, adapter, opts) {
   }
 
   applyBraidAppearance(st.palette, st.themeMode, root);
+  const stopTheme = watchBraidTheme(host, () => {
+    if (!st.destroyed && st.activeTab === 'runtime') render();
+  });
   render();
   if (st.activeTab === 'sessions') void ctx.loadTrajectories();
   void ctx.loadSettings(false).then((res) => {
@@ -266,6 +269,7 @@ function mountSettings(container, adapter, opts) {
     destroy() {
       st.destroyed = true;
       mpState.destroyed = true;
+      stopTheme();
       ctx.clearDelConfirm();
       ctx.destroyModelPicker();
       container.textContent = '';
@@ -275,7 +279,7 @@ function mountSettings(container, adapter, opts) {
 
 function openSettingsModal(adapter, opts) {
   if (typeof document === 'undefined' || !document.body) return null;
-  const host = adapter && adapter.host === 'dsh' ? 'dsh' : 'agy';
+  const host = adapter?.host || 'agy';
   const overlay = el('div', 'braid-modal-overlay');
   overlay.setAttribute('data-braid-host', host);
   overlay.setAttribute('data-braid-palette', readSavedPalette());

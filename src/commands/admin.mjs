@@ -368,6 +368,12 @@ function printInstallHostResult(r, prefix) {
         `  skills: ${r.skills.join(', ')}\n` +
         `  codex plugin registration: ${formatRegistrationStatus(r)}\n`
     );
+    if (r.registration?.recovery) {
+      const { verified, updated } = r.registration.recovery;
+      process.stdout.write(
+        `  Existing Codex cache restored: ${updated} updated, ${verified} verified.\n`
+      );
+    }
   } else if (r.host === 'dsh') {
     process.stdout.write(
       `${prefix}DeepSeek Harness bundle -> ${r.packageRoot}\n` +

@@ -8,7 +8,7 @@ import { fileExistsRetry, readTextRetry, replaceFile, withStateLock } from './st
 import { atomicJSON } from './stream-worker.mjs';
 import { die, DEFAULT_MAX_RETAINED_DAYS, MAX_RETAINED_JOBS } from './cli-args.mjs';
 
-const TERMINAL_STATUSES = new Set(['done', 'canceled', 'error', 'attention']);
+const TERMINAL_STATUSES = new Set(['done', 'canceled', 'error', 'crashed', 'attention']);
 const repoRootCache = new Map();
 
 export function repoRoot(cwd = process.cwd()) {
@@ -71,14 +71,52 @@ export function pidAlive(pid) {
 function readFinalStatusMeta(job) {
   if (!job?.result_file) return null;
   try {
-    return JSON.parse(readTextRetry(job.result_file + '.status.json'));
+    const final = JSON.parse(readTextRetry(job.result_file + '.status.json'));
+    if (final.execution_seq && final.execution_seq !== job.workflow?.execution_seq) return null;
+    return final;
   } catch {
     return null;
   }
 }
 
+// 仅由本轮 worker 的退出监听调用。已发布的终态优先于进程退出推断。
+export function recoverWorkerExit(id, root, pid, executionSeq) {
+  return updateState((state) => {
+    const job = state.jobs.find((item) => item.id === id);
+    if (!job || job.pid !== pid || (job.workflow?.execution_seq ?? 1) !== executionSeq) return null;
+    if (job.status === 'running') {
+      const final = readFinalStatusMeta(job);
+      if (TERMINAL_STATUSES.has(final?.status)) {
+        const { status, reason, finished_at, failure_certainty, warnings, native, verification } =
+          final;
+        Object.assign(job, {
+          status,
+          reason,
+          finished_at,
+          failure_certainty,
+          warnings,
+          native,
+          verification,
+        });
+      } else {
+        job.status = job.cancel_requested_at ? 'canceled' : 'crashed';
+        job.reason = job.cancel_requested_at ? 'canceled' : 'worker_crashed';
+        job.finished_at = new Date().toISOString();
+      }
+    }
+    for (const receipt of job.callback_receipts || []) {
+      if (receipt.execution_seq !== executionSeq || receipt.status !== 'pending') continue;
+      receipt.status = 'unknown';
+      receipt.error = 'Delivery interrupted. Verify with the receiver.';
+    }
+    return job;
+  }, root);
+}
+
 export function liveJobStatus(job) {
   if (TERMINAL_STATUSES.has(job.status)) return job.status;
+  // 审批报告先于 state.json 发布。父进程仍在提交时，避免 wait 提前返回可审批状态。
+  if (job.workflow?.phase === 'waiting_approval' && pidAlive(job.pid)) return 'running';
   const final = readFinalStatusMeta(job);
   if (final && TERMINAL_STATUSES.has(final.status)) return final.status;
   if (pidAlive(job.pid)) return 'running';
@@ -501,6 +539,8 @@ export function finishJob(jobId, bodyOrBuilder, fieldsOrBuilder, root) {
 
   atomicJSON(current.result_file + '.status.json', {
     status: preview.status,
+    ...(preview.workflow ? { execution_seq: preview.workflow.execution_seq } : {}),
+    ...(preview.verification ? { verification: preview.verification } : {}),
     reason: preview.reason || null,
     ...(preview.failure_certainty ? { failure_certainty: preview.failure_certainty } : {}),
     finished_at: finishedAt,
@@ -511,6 +551,7 @@ export function finishJob(jobId, bodyOrBuilder, fieldsOrBuilder, root) {
   return updateState((state) => {
     const job = state.jobs.find((j) => j.id === jobId);
     if (!job) return null;
+    if (job.workflow?.execution_seq !== current.workflow?.execution_seq) return preview;
     const seq = (Number.isInteger(state.completed_seq) ? state.completed_seq : 0) + 1;
     state.completed_seq = seq;
     Object.assign(job, extra, { finished_at: finishedAt, completed_seq: seq });

@@ -348,12 +348,6 @@
 }
 
 /* Authentic Claude Dark Palette: warm carbon canvas (#262624), parchment ink, Ember accent. */
-body[data-ds-dark-theme] .braid-board,
-body[data-ds-dark-theme] .braid-model-popover,
-body[data-ds-dark-theme] .braid-settings-root,
-body[data-ds-dark-theme] .braid-wb,
-body[data-ds-dark-theme] .braid-modal-overlay,
-body[data-ds-dark-theme] .braid-toast-stack,
 :root[data-braid-theme='dark'] .braid-board,
 :root[data-braid-theme='dark'] .braid-model-popover,
 :root[data-braid-theme='dark'] .braid-settings-root,
@@ -478,7 +472,6 @@ body[data-ds-dark-theme] .braid-toast-stack,
     .braid-modal-overlay,
     .braid-toast-stack
   ),
-body[data-ds-dark-theme] [data-braid-palette='parchment'],
 [data-braid-theme='dark'][data-braid-palette='parchment'] {
   --braid-bg: #1d1a16;
   --braid-sidebar-bg: #24201b;
@@ -544,7 +537,6 @@ body[data-ds-dark-theme] [data-braid-palette='parchment'],
     .braid-modal-overlay,
     .braid-toast-stack
   ),
-body[data-ds-dark-theme] [data-braid-palette='deepseek'],
 [data-braid-theme='dark'][data-braid-palette='deepseek'] {
   --braid-bg: #13161d;
   --braid-sidebar-bg: #161a23;
@@ -610,7 +602,6 @@ body[data-ds-dark-theme] [data-braid-palette='deepseek'],
     .braid-modal-overlay,
     .braid-toast-stack
   ),
-body[data-ds-dark-theme] [data-braid-palette='forest'],
 [data-braid-theme='dark'][data-braid-palette='forest'] {
   --braid-bg: #151a17;
   --braid-sidebar-bg: #19201c;
@@ -676,7 +667,6 @@ body[data-ds-dark-theme] [data-braid-palette='forest'],
     .braid-modal-overlay,
     .braid-toast-stack
   ),
-body[data-ds-dark-theme] [data-braid-palette='dusk'],
 [data-braid-theme='dark'][data-braid-palette='dusk'] {
   --braid-bg: #18161f;
   --braid-sidebar-bg: #1f1c29;
@@ -742,7 +732,6 @@ body[data-ds-dark-theme] [data-braid-palette='dusk'],
     .braid-modal-overlay,
     .braid-toast-stack
   ),
-body[data-ds-dark-theme] [data-braid-palette='rose'],
 [data-braid-theme='dark'][data-braid-palette='rose'] {
   --braid-bg: #1d1618;
   --braid-sidebar-bg: #241b1e;
@@ -764,44 +753,4 @@ body[data-ds-dark-theme] [data-braid-palette='rose'],
   --braid-accent-tint: rgba(229, 115, 149, 0.2);
   --braid-accent-border: rgba(229, 115, 149, 0.44);
   --braid-link: #f29bb4;
-}
-
-/* System dark fallback when user hasn't forced light/dark */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-braid-theme='light']):not([data-braid-theme='dark'])
-    .braid-board[data-braid-host='agy'],
-  :root:not([data-braid-theme='light']):not([data-braid-theme='dark'])
-    .braid-model-popover[data-braid-host='agy'],
-  :root:not([data-braid-theme='light']):not([data-braid-theme='dark'])
-    .braid-settings-root[data-braid-host='agy'],
-  :root:not([data-braid-theme='light']):not([data-braid-theme='dark'])
-    .braid-wb[data-braid-host='agy'],
-  :root:not([data-braid-theme='light']):not([data-braid-theme='dark'])
-    .braid-modal-overlay[data-braid-host='agy'] {
-    color-scheme: dark;
-    --braid-bg: #262624;
-    --braid-sidebar-bg: #1f1e1d;
-    --braid-surface: #2e2d2b;
-    --braid-surface-subtle: #2b2a28;
-    --braid-surface-elevated: #343330;
-    --braid-surface-hover: rgba(255, 255, 255, 0.06);
-    --braid-prompt-bg: #30302e;
-    --braid-code-bg: #1c1b1a;
-    --braid-table-head: #2a2927;
-    --braid-code-inline-bg: rgba(236, 234, 228, 0.09);
-    --braid-code-inline-ink: #e6e4de;
-    --braid-popover-bg: #2e2d2b;
-    --braid-popover-border: rgba(236, 234, 228, 0.12);
-    --braid-popover-shadow: 0 12px 34px rgba(0, 0, 0, 0.62), 0 3px 10px rgba(0, 0, 0, 0.42);
-    --braid-option-selected-bg: rgba(236, 234, 228, 0.09);
-    --braid-ink: #eceae4;
-    --braid-secondary: #b5b3ab;
-    --braid-muted: #8a8880;
-    --braid-border: rgba(236, 234, 228, 0.11);
-    --braid-border-strong: rgba(236, 234, 228, 0.19);
-    --braid-divider: rgba(236, 234, 228, 0.08);
-    --braid-accent-ink: #eb9170;
-    --braid-accent-tint: rgba(217, 119, 87, 0.2);
-    --braid-link: #8ab4f8;
-  }
 }

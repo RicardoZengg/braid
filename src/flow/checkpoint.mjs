@@ -338,6 +338,11 @@ export function claimStagedFlowResume(
     job.pid = null;
     job.finished_at = null;
     job.reason = null;
+    delete job.callback_receipts;
+    delete job.callback_summary;
+    delete job.report_reinject;
+    delete job.warnings;
+    delete job.failure_certainty;
     // Drop the previous run's cancel request and identity so a quick cancel-after-resume
     // passes the new worker's PID/identity check.
     job.cancel_requested_at = null;

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { fork, spawn } from 'node:child_process';
 import { JOB_EXIT_CODES, setWorkerMode } from './cli-args.mjs';
 import { loadEffectiveConfig } from './config.mjs';
 import { queueDshReportReinject } from './dsh-report-reinject.mjs';
@@ -193,6 +193,33 @@ export async function runPostFinishHooks(
   return { report, callbacks };
 }
 
+// 仅为已启用的投递通道监听本轮 IPC 断开，覆盖进程被强制结束的情况。
+function watchWorkerDelivery(job, spec, root) {
+  try {
+    const explicitConfigPath = spec.explicit_config_path || '';
+    const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath });
+    const reinject = config.dshReportReinject && job.caller_host === 'dsh';
+    if (!reinject && !config.callbacks.webhookUrl && !config.callbacks.command) return;
+    const watcher = fork(
+      new URL('./worker-delivery-watch.mjs', import.meta.url),
+      [
+        job.id,
+        root,
+        String(process.pid),
+        String(job.workflow?.execution_seq ?? 1),
+        explicitConfigPath,
+      ],
+      { cwd: os.tmpdir(), windowsHide: true, detached: true, stdio: 'ignore', execArgv: [] }
+    );
+    watcher.on('error', () => {});
+    watcher.unref();
+    watcher.channel?.unref();
+    return () => {
+      if (watcher.connected) watcher.send('finished', () => {});
+    };
+  } catch {}
+}
+
 export async function waitForJobRecord(jobId, root, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs;
   const readRecord = () => (loadState(root).jobs || []).find((j) => j.id === jobId) || null;
@@ -269,6 +296,9 @@ export async function runWorkerLifecycle(
   const root = repoRoot();
   const job = await waitForJobRecord(jobId, root);
   const spec = JSON.parse(fs.readFileSync(job.spec_file, 'utf8'));
+  const explicit = spec.explicit_config_path || process.env.BRAID_CONFIG;
+  if (explicit) spec.explicit_config_path = path.resolve(explicit);
+  const finishWatch = watchWorkerDelivery(job, spec, root);
   const cancelGuard = wireWorkerCancelSignal(
     job.spec_file,
     onAbort ? () => onAbort({ job, spec, root }) : null,
@@ -283,6 +313,7 @@ export async function runWorkerLifecycle(
     }
     publishWorkerStartup(jobId, root);
     await run({ job, spec, root, signal: cancelGuard.controller.signal });
+    finishWatch?.();
   } catch (error) {
     if (onError) await onError({ error, job, spec, root });
     const failedJob = recordWorkerFailure(jobId, error, root);
@@ -291,6 +322,7 @@ export async function runWorkerLifecycle(
       explicitConfigPath: spec?.explicit_config_path || null,
       resultText: error?.message || '',
     });
+    finishWatch?.();
   } finally {
     if (onFinally) await onFinally({ job, spec, root });
     cancelGuard.dispose();

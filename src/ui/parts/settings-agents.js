@@ -98,6 +98,15 @@ function renderSettingsAgentsTab(ctx, tr) {
     savedSlot.setAttribute('data-saved-slot', meta.id);
     savedSlotMap[meta.id] = savedSlot;
     row.appendChild(savedSlot);
+    if (enabled && adapter?.listModels) {
+      const reload = el('button', 'braid-mini-btn', '↻');
+      reload.type = 'button';
+      reload.title = tr.setRefreshModelsBtn + ' · ' + meta.label;
+      reload.setAttribute('aria-label', reload.title);
+      reload.setAttribute('data-action', 'refresh-agent-models');
+      reload.addEventListener('click', () => ctx.refreshModel(meta.id));
+      row.appendChild(reload);
+    }
     row.appendChild(
       buildSettingsToggle(enabled, meta.label, (next) => {
         st.enabledAgents[meta.id] = next;

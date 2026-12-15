@@ -3,6 +3,7 @@ import { isUnlimitedTimeout } from '../cli-args.mjs';
 import { DRIVER_CAPABILITIES } from '../driver-capabilities.mjs';
 import {
   createAgyErrorCollector,
+  extractAgyEffortSuffix,
   formatAgyNativeResult,
   resolveAgyModel,
 } from './agy-protocol.mjs';
@@ -84,9 +85,10 @@ export const agyDriver = {
   },
 
   resolveConfig({ kind = 'send', model, effort, config } = {}) {
+    const resolvedModel = resolveAgyModel({ kind, model, effort, config });
     return {
-      model: resolveAgyModel({ kind, model, effort, config }),
-      effort: effort || null,
+      model: resolvedModel,
+      effort: extractAgyEffortSuffix(resolvedModel),
     };
   },
 
@@ -105,8 +107,7 @@ export const agyDriver = {
     const timeoutFlags =
       timeout && !isUnlimitedTimeout(timeout) ? ['--print-timeout', timeout] : [];
     const args = [
-      '--model',
-      model,
+      ...(model ? ['--model', model] : []),
       '--output-format',
       format,
       ...timeoutFlags,

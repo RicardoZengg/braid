@@ -59,12 +59,17 @@ function createBoardHeader(ctx) {
       btn.type = 'button';
       btn.dataset.target = id;
       btn.dataset.copied = String(copied);
-      btn.title = `${cmd} · ${canInsert ? tr.capHintInsert : tr.capHintCopy}`;
+      btn.title = adapter?.dispatch
+        ? id
+        : `${cmd} · ${canInsert ? tr.capHintInsert : tr.capHintCopy}`;
       const icon = el('span', 'braid-cap-pill-icon');
       icon.appendChild(svgNode(TARGET_PIXEL_SVGS[id]));
       const label = copied ? (canInsert ? tr.insertedInline : tr.copiedInline) : `+ ${id}`;
       btn.append(icon, el('span', '', label));
-      btn.addEventListener('click', () => void ctx.triggerDraftOrCopy(`${cmd} `, copyKey));
+      btn.addEventListener('click', () => {
+        if (adapter?.dispatch) adapter.dispatch(id);
+        else void ctx.triggerDraftOrCopy(`${cmd} `, copyKey);
+      });
       quickStrip.appendChild(btn);
     }
   }

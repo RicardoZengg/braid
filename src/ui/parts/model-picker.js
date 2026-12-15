@@ -1,3 +1,23 @@
+// 派发面板只持有本次的修改。关闭后销毁选择器，重新打开时再取有效配置。
+function mountDispatchPicker(root, adapter, target, draft, lang) {
+  const state = { lang, modelsRenderRev: 0, modelProbe: {}, lastSavedSeq: 0 };
+  const picker = createModelPicker({
+    state,
+    draft,
+    root,
+    host: adapter.host,
+    scrollEl: root,
+    slotMap: { [target]: root },
+    t: () => I18N[lang],
+    adapter: { listModels: (options) => adapter.listModels({ ...options, target }) },
+  });
+  picker.ensureLoaded(false);
+  return () => {
+    state.destroyed = true;
+    picker.destroy();
+  };
+}
+
 function createModelPicker({
   state,
   adapter,
@@ -11,6 +31,7 @@ function createModelPicker({
   isTargetEnabled,
   onMenuClosed,
   onRefreshStateChange,
+  draft,
 }) {
   // One shared ctx carries this instance's mutable state; the factories below close over it, so
   // they can call each other regardless of part order.
@@ -25,6 +46,7 @@ function createModelPicker({
     isTargetEnabled,
     onMenuClosed,
     onRefreshStateChange,
+    draft,
     activeSlots: slotMap || null,
     activeSavedSlots: savedSlotMap || null,
     modelSection: null,
@@ -56,6 +78,7 @@ function createModelPicker({
     exitingPopovers: new Set(),
     confirmedModelDefaults: new Map(),
     modelSaveSeq: new Map(),
+    inFlightSaves: new Set(),
   };
 
   Object.assign(
@@ -69,6 +92,7 @@ function createModelPicker({
   return {
     render: ctx.renderModels,
     ensureLoaded: ctx.ensureLoaded,
+    retryProbe: ctx.retryProbe,
     setSlots: ctx.setSlots,
     setSavedSlots: ctx.setSavedSlots,
     closeMenu: ctx.closeMenu,

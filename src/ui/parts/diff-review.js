@@ -67,7 +67,7 @@ function isEmptyDraftRecord(rec) {
   const hasComments = Array.isArray(rec.diffComments) && rec.diffComments.length > 0;
   const hasActive = Boolean(String(rec.activeCommentDraft || '').trim());
   const hasFollowup = Boolean(String(rec.followupDraft || '').trim());
-  return !hasComments && !hasActive && !hasFollowup;
+  return !hasComments && !hasActive && !hasFollowup && !rec.reading;
 }
 
 function loadJobDraft(jobId) {

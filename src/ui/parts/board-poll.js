@@ -93,6 +93,7 @@ function createBoardPoll(ctx) {
       const prevStatuses = new Map(state.jobs.map((j) => [j.id, j.status]));
       state.jobs = Array.isArray(board && board.jobs) ? board.jobs : [];
       state.sessionTree = resolveSessionTree(board, state.jobs);
+      applyBoardPrefs(state, board?.ui);
       if (board && typeof board.workspace === 'string') state.workspace = board.workspace;
       state.callerSessionId = (board && board.caller_session_id) || state.callerSessionId || null;
       if (board && board.enabled_agents && typeof board.enabled_agents === 'object') {

@@ -104,6 +104,9 @@ function createInspectorStage(ctx) {
     const hasLive = ctx.hasLiveStream() ? 1 : 0;
     return [
       d.result_text || '',
+      deliveryStamp(d),
+      d.verification?.ok,
+      d.verification_freshness,
       st.rawReply ? 1 : 0,
       hasLive,
       st.rawDiagOpen ? 1 : 0,
@@ -129,6 +132,7 @@ function createInspectorStage(ctx) {
   function asideSig() {
     const d = st.detail || {};
     return [
+      deliveryStamp(st.detail || st.job),
       st.job.id,
       st.job.status,
       st.job.elapsed_ms,

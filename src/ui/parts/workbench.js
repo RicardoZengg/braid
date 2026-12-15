@@ -1,6 +1,6 @@
 function mountWorkbench(container, adapter) {
   if (!container) throw new Error('BraidBoard.mountWorkbench requires a container element');
-  const host = adapter && adapter.host === 'dsh' ? 'dsh' : 'agy';
+  const host = adapter?.host || 'agy';
   const initial = (adapter && adapter.getInitialState && adapter.getInitialState()) || {};
 
   const st = {
@@ -15,10 +15,8 @@ function mountWorkbench(container, adapter) {
     projectName: '',
     jobs: [],
     workspaceBoards: [],
-    sessionTree: {
-      sessions: [],
-      stats: { total: 0, active: 0, archived: 0, running: 0, attention: 0 },
-    },
+    sessionTree: { sessions: [], stats: {}, byTurn: new Map() },
+    selectedTurns: new Map(),
     collapsedSessions: new Set(),
     collapsedWorkspaces: new Set(),
     enabledAgents: defaultEnabledAgents(),
@@ -46,6 +44,9 @@ function mountWorkbench(container, adapter) {
   const root = el('div', 'braid-wb');
   root.setAttribute('data-braid-host', host);
   applyBraidAppearance(st.palette, st.themeMode, root);
+  const stopTheme = watchBraidTheme(host, () => {
+    if (!st.destroyed) renderSidebar();
+  });
 
   const sidebar = el('aside', 'braid-wb-sidebar');
   const stage = el('main', 'braid-wb-stage');
@@ -58,6 +59,7 @@ function mountWorkbench(container, adapter) {
   let inspectorCtrl = null;
   let settingsCtrl = null;
   let sseReleaseTimer = null;
+  let missedEvents = false;
 
   const visibilityMonitor = createVisibilityMonitor(container, onVis);
 
@@ -126,24 +128,46 @@ function mountWorkbench(container, adapter) {
   }
 
   function toggleQuickTheme() {
-    const next = st.themeMode === 'dark' ? 'light' : 'dark';
+    const next = document.documentElement?.dataset?.braidTheme === 'dark' ? 'light' : 'dark';
     st.themeMode = next;
+    st.uiPrefs.theme = next;
     applyBraidAppearance(st.palette, st.themeMode, root);
     if (adapter && adapter.patchSettings) void adapter.patchSettings({ ui: { theme: next } });
     renderSidebar();
   }
 
-  function selectJob(jobId) {
-    st.selectedId = jobId || null;
-    if (st.nav === 'settings') {
-      switchNav('tasks');
-      return;
-    }
+  function selectJob(jobId, exactTurn = false) {
+    const entry = st.sessionTree.byTurn.get(jobId);
+    const head = entry?.thread.head_job_id;
+    if (head && exactTurn) st.selectedTurns.set(head, jobId);
+    const saved = st.selectedTurns.get(jobId);
+    st.selectedId = saved && st.sessionTree.byTurn.get(saved) === entry ? saved : jobId;
+    st.userPickedNav = true;
     renderSidebar();
-    if (inspectorCtrl) {
-      const job = st.jobs.find((j) => j.id === st.selectedId) || null;
-      inspectorCtrl.setJob(job);
+    inspectorCtrl?.setJob(st.jobs.find((j) => j.id === st.selectedId));
+  }
+
+  function chooseVisibleJob() {
+    const groups = workspaces.collectVisibleThreads();
+    const current = st.sessionTree.byTurn.get(st.selectedId)?.thread;
+    if (!current || !groups.some((g) => g.threads.includes(current))) {
+      const first = groups[0]?.threads[0].head_job_id;
+      const saved = st.selectedTurns.get(first);
+      st.selectedId = saved && st.sessionTree.byTurn.has(saved) ? saved : first || null;
     }
+  }
+
+  function locateTask() {
+    const selected = st.sessionTree.byTurn.get(st.selectedId);
+    if (!selected) return;
+    st.collapsedWorkspaces.delete(selected.sess.ws_key);
+    st.collapsedSessions.delete(selected.sess.key);
+    st.userPickedNav = true;
+    st.nav = selected.nav;
+    st.query = '';
+    st.filter = 'all';
+    renderSidebar();
+    sidebar.querySelector('.braid-wb-card.is-selected')?.scrollIntoView?.({ block: 'nearest' });
   }
 
   // Multi-workspace aggregation owns the visible-thread tree and the per-trajectory batch routing.
@@ -163,14 +187,13 @@ function mountWorkbench(container, adapter) {
     adapter,
     toggleSidebar,
     toggleQuickTheme,
+    locateTask,
     selectJob,
     switchNav,
     runBatchArchive: workspaces.runBatchArchive,
     runBatchDelete: workspaces.runBatchDelete,
     refreshBoard,
     collectVisibleThreads: workspaces.collectVisibleThreads,
-    collectBucketThreads: workspaces.collectBucketThreads,
-    collectNeedsYouThreads: workspaces.collectNeedsYouThreads,
     collectVisibleWorkspaces: workspaces.collectVisibleWorkspaces,
     renderSidebarExpandAffordance,
     onLangPicked: () => {
@@ -183,23 +206,12 @@ function mountWorkbench(container, adapter) {
     sidebarUi.render();
   }
 
-  // UI prefs (grouping / notifications / palette) load when Settings is first opened, so the
-  // workbench's first paint never fires a settings:get on its own.
   function switchNav(next) {
     st.selectMode = false;
     st.selectedThreadIds.clear();
     st.batchDeleteArmed = false;
     st.batchDeleteArmedFor = '';
-    st.nav =
-      next === 'settings'
-        ? 'settings'
-        : next === 'ledger'
-          ? 'ledger'
-          : next === 'needs_you'
-            ? 'needs_you'
-            : next === 'completed'
-              ? 'completed'
-              : 'tasks';
+    st.nav = ['settings', 'ledger', 'needs_you', 'completed'].includes(next) ? next : 'tasks';
     if (inspectorCtrl) {
       inspectorCtrl.destroy();
       inspectorCtrl = null;
@@ -211,7 +223,6 @@ function mountWorkbench(container, adapter) {
     stage.textContent = '';
     if (st.nav === 'settings') stage.classList.add('is-scroll');
     else stage.classList.remove('is-scroll');
-    renderSidebar();
     if (st.nav !== 'settings') {
       inspectorCtrl = createInspectorController(stage, {
         adapter,
@@ -219,7 +230,7 @@ function mountWorkbench(container, adapter) {
         getLang: () => st.lang,
         getEnabledAgents: () => st.enabledAgents,
         getParentTitle: (job) => findParentSessionTitleForJob(st.sessionTree, job, t()),
-        onSelectJobId: (id) => selectJob(id),
+        onSelectJobId: (id) => selectJob(id, true),
         onDeleted: () => {
           st.selectedId = null;
           void refreshBoard();
@@ -229,24 +240,11 @@ function mountWorkbench(container, adapter) {
           void refreshBoard();
         },
       });
-      const visible = workspaces.collectVisibleThreads();
-      const firstId =
-        visible[0] && visible[0].threads[0] ? visible[0].threads[0].head_job_id : null;
-      const visibleIds = new Set();
-      for (const g of visible) {
-        for (const th of g.threads) {
-          visibleIds.add(th.head_job_id);
-          for (const turnId of th.turn_ids || []) visibleIds.add(turnId);
-        }
-      }
-      const selectedJob =
-        (visibleIds.has(st.selectedId) ? st.jobs.find((j) => j.id === st.selectedId) : null) ||
-        (firstId ? st.jobs.find((j) => j.id === firstId) : null) ||
-        null;
-      st.selectedId = selectedJob ? selectedJob.id : null;
+      chooseVisibleJob();
       renderSidebar();
-      inspectorCtrl.setJob(selectedJob);
+      inspectorCtrl.setJob(st.jobs.find((j) => j.id === st.selectedId));
     } else {
+      renderSidebar();
       loadUiPrefsOnce(st, adapter, (ui) => {
         if (ui.palette) st.palette = ui.palette;
         if (ui.theme) st.themeMode = ui.theme;
@@ -271,62 +269,48 @@ function mountWorkbench(container, adapter) {
     renderSidebarExpandAffordance();
   }
 
+  function applyBoard(merged) {
+    const prev = new Map(st.jobs.map((j) => [j.id, j.status]));
+    Object.assign(st, merged);
+    // 全局入口可能在首个任务出现前打开，此时只有后续加载的工作区有名称。
+    if (st.workspaceBoards.length === 1) st.projectName = st.workspaceBoards[0].label;
+    st.lastRefreshAt = Date.now();
+    for (const job of st.jobs) {
+      if (prev.get(job.id) === 'running' && !isLiveRunning(job.status)) {
+        notifyBraidJobFinished(job, st.uiPrefs, t());
+      }
+    }
+    const { stats, byTurn } = st.sessionTree;
+    if (!st.userPickedNav && st.nav !== 'settings') {
+      st.nav = stats.tasks
+        ? 'tasks'
+        : stats.needs_you
+          ? 'needs_you'
+          : stats.completed
+            ? 'completed'
+            : 'tasks';
+    }
+    if (!byTurn.has(st.selectedId)) chooseVisibleJob();
+    renderSidebar();
+    inspectorCtrl?.setJob(st.jobs.find((j) => j.id === st.selectedId));
+  }
+
   async function refreshBoard(opts) {
-    if (st.destroyed || !adapter || !adapter.fetchBoard) return;
-    if (!(opts && opts.force) && !isVisible()) return;
+    if (st.destroyed || !adapter?.fetchBoard || (!opts?.force && !isVisible())) return;
     if (st.inFlight) {
       st.queuedRefresh = true;
       return;
     }
     st.inFlight = true;
     try {
-      const prevStatuses = new Map(st.jobs.map((j) => [j.id, j.status]));
       const board = await adapter.fetchBoard({ scope: 'workspace' });
-      if (st.destroyed) return;
-      // Every trajectory's isolated board joins the primary one, so the sidebar can show every
-      // workspace while the stage still talks to the pinned primary session.
-      const merged = await workspaces.loadBoard(board);
-      if (st.destroyed) return;
-      st.lastRefreshAt = Date.now();
-      st.projectName = (board && board.project && board.project.name) || '';
-      if (board && typeof board.workspace === 'string') st.workspace = board.workspace;
-      st.workspaceBoards = merged.workspaceBoards;
-      st.jobs = merged.jobs;
-      st.sessionTree = merged.sessionTree;
-      if (board && board.enabled_agents && typeof board.enabled_agents === 'object') {
+      if (st.destroyed || !board) return;
+      st.projectName = board.project?.name || '';
+      if (typeof board.workspace === 'string') st.workspace = board.workspace;
+      applyBoardPrefs(st, board.ui);
+      if (board.enabled_agents)
         st.enabledAgents = Object.assign(defaultEnabledAgents(), board.enabled_agents);
-      }
-      const trNow = t();
-      for (const job of st.jobs) {
-        if (prevStatuses.get(job.id) === 'running' && job.status !== 'running') {
-          notifyBraidJobFinished(job, st.uiPrefs, trNow);
-        }
-      }
-      // Smart initial landing: if the user hasn't picked a nav tab yet and nothing is running,
-      // land on the first non-empty bucket (needs_you -> completed) so the stage isn't blank.
-      if (!st.userPickedNav && st.nav !== 'settings') {
-        const runningCnt = workspaces.collectBucketThreads(isRunningThread).length;
-        const needsCnt = workspaces.collectNeedsYouThreads().length;
-        const completedCnt = workspaces.collectBucketThreads(isCompletedThread).length;
-        const autoNav =
-          runningCnt > 0
-            ? 'tasks'
-            : needsCnt > 0
-              ? 'needs_you'
-              : completedCnt > 0
-                ? 'completed'
-                : 'tasks';
-        if (autoNav !== st.nav) st.nav = autoNav;
-      }
-      if (!st.selectedId || !st.jobs.some((j) => j.id === st.selectedId)) {
-        const vis = workspaces.collectVisibleThreads();
-        st.selectedId = vis[0] && vis[0].threads[0] ? vis[0].threads[0].head_job_id : null;
-      }
-      renderSidebar();
-      if (st.nav !== 'settings' && inspectorCtrl) {
-        const cur = st.jobs.find((j) => j.id === st.selectedId) || null;
-        inspectorCtrl.setJob(cur);
-      }
+      await workspaces.loadBoard(board, applyBoard);
     } finally {
       st.inFlight = false;
       if (!st.destroyed && st.queuedRefresh) {
@@ -426,9 +410,13 @@ function mountWorkbench(container, adapter) {
     return adapter.subscribeEvents(
       (payload) => {
         if (st.destroyed || !isVisible()) return;
-        if (inspectorCtrl && typeof inspectorCtrl.notifyBoardEvent === 'function') {
-          inspectorCtrl.notifyBoardEvent(payload);
-        }
+        inspectorCtrl?.notifyBoardEvent(payload);
+        if (
+          payload?.timelineOnly &&
+          payload.jobIds?.length &&
+          payload.jobIds.every((id) => st.sessionTree.byTurn.has(id))
+        )
+          return;
         if (!st.sseRefreshTimer) {
           st.sseRefreshTimer = setTimeout(() => {
             st.sseRefreshTimer = null;
@@ -437,12 +425,16 @@ function mountWorkbench(container, adapter) {
         }
       },
       (connected) => {
+        if (!connected && st.sseConnected) missedEvents = true;
         st.sseConnected = Boolean(connected);
         if (!st.destroyed) {
           if (inspectorCtrl && typeof inspectorCtrl.setSseLive === 'function') {
             inspectorCtrl.setSseLive(st.sseConnected);
           }
-          schedulePoll();
+          if (connected && missedEvents) {
+            missedEvents = false;
+            void refreshBoard();
+          } else schedulePoll();
         }
       }
     );
@@ -463,6 +455,7 @@ function mountWorkbench(container, adapter) {
       st.destroyed = true;
       stopPoll();
       visibilityMonitor.destroy();
+      stopTheme();
       if (sseReleaseTimer) {
         clearTimeout(sseReleaseTimer);
         sseReleaseTimer = null;

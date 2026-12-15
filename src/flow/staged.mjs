@@ -278,7 +278,13 @@ export function taskSlotKey(stageKey, taskKey) {
 }
 
 function applySingleTaskObservation(taskDef, tState, obs) {
-  if ('verification' in obs) tState.verification = obs.verification || null;
+  if (obs.job_id && obs.job_id !== tState.job_id) return;
+  if (tState.phase === 'failed') return;
+  // 完成标记可能先于验证证据到达。只补读同一子任务的证据，避免重复处理产物。
+  if (obs.status === 'done' && 'verification' in obs) {
+    tState.verification = obs.verification || null;
+  }
+  if (tState.phase === 'done') return;
   if (obs.status === 'done') {
     if (taskDef.schema && !obs.result_ref && !tState.result_ref) {
       tState.phase = 'failed';
@@ -305,31 +311,63 @@ function applyTaskObservations(def, next, observations) {
       const tState = next.tasks[slot];
       const obs = observations?.[slot];
       if (!tState || !obs) continue;
-      if (tState.phase === 'done' || tState.phase === 'failed') continue;
       applySingleTaskObservation(taskDef, tState, obs);
     }
   }
 }
 
-// A gated stage may not start while an earlier task's mandatory verification failed.
-function findFailedVerification(def, wf, gateStageKey) {
+function findUnmetVerification(def, wf, gateStageKey) {
+  let missing = null;
   for (const stage of def.stages) {
     if (stage.key === gateStageKey) break;
     for (const task of stage.tasks) {
       if (!task.verify) continue;
       const tState = wf.tasks[taskSlotKey(stage.key, task.key)];
-      if (tState?.verification && tState.verification.ok !== true) {
-        return {
-          stage: stage.key,
-          task: task.key,
-          target: task.target,
-          job_id: tState.job_id || null,
-          command: tState.verification.command || task.verify,
-        };
+      const verification = tState?.verification;
+      const matching = verification?.command === task.verify;
+      if (matching && verification.ok === true) continue;
+      const issue = {
+        stage: stage.key,
+        task: task.key,
+        target: task.target,
+        job_id: tState?.job_id || null,
+        command: task.verify,
+      };
+      if (verification?.ok === false && (matching || !verification.command)) {
+        return { ...issue, reason: 'failed' };
       }
+      missing ??= { ...issue, reason: 'missing' };
     }
   }
-  return null;
+  return missing;
+}
+
+function checkVerificationGate(def, next, stage, expired) {
+  const issue = findUnmetVerification(def, next, stage.key);
+  if (next.gate_blocked?.gate_stage === stage.key) {
+    delete next.gate_blocked;
+    next.error = null;
+    stage.error = null;
+    stage.phase = 'pending';
+  }
+  if (!issue) return null;
+
+  next.waiting_stage = null;
+  if (issue.reason === 'missing' && !expired) {
+    next.phase = 'running';
+    return { next, toDispatch: [], enteredApproval: null, waitingForVerification: true };
+  }
+  const reason = issue.reason === 'missing' ? 'has no matching evidence' : 'failed';
+  stage.phase = 'attention';
+  stage.error =
+    `verify_gate_blocked: mandatory verification "${issue.command}" ${reason} ` +
+    `in ${issue.stage}/${issue.task}` +
+    (issue.job_id ? ` (job ${issue.job_id})` : '') +
+    `; stage "${stage.key}" not started`;
+  next.phase = 'attention';
+  next.error = stage.error;
+  next.gate_blocked = { code: 'verify_gate_blocked', ...issue, gate_stage: stage.key };
+  return { next, toDispatch: [], enteredApproval: null, gateBlocked: next.gate_blocked };
 }
 
 function selectPoolBoundedDispatches(stageDef, next) {
@@ -358,7 +396,7 @@ function selectPoolBoundedDispatches(stageDef, next) {
  * Pure reducer advancing a staged workflow snapshot against child task observations.
  * Stages execute strictly sequentially; tasks within a stage run concurrently up to pool limits.
  */
-export function reduceStagedWorkflow(def, snapshot, observations = {}) {
+export function reduceStagedWorkflow(def, snapshot, observations = {}, options = {}) {
   const next = JSON.parse(JSON.stringify(snapshot));
   applyTaskObservations(def, next, observations);
 
@@ -366,20 +404,9 @@ export function reduceStagedWorkflow(def, snapshot, observations = {}) {
     const sState = next.stages.find((s) => s.key === stageDef.key);
     if (!sState || sState.phase === 'done') continue;
 
-    const gateFailure =
-      stageDef.verifyGate === 'required' ? findFailedVerification(def, next, stageDef.key) : null;
-    if (gateFailure) {
-      sState.phase = 'attention';
-      sState.error =
-        `verify_gate_blocked: mandatory verification "${gateFailure.command}" failed ` +
-        `in ${gateFailure.stage}/${gateFailure.task}` +
-        (gateFailure.job_id ? ` (job ${gateFailure.job_id})` : '') +
-        `; stage "${stageDef.key}" not started`;
-      next.phase = 'attention';
-      next.waiting_stage = null;
-      next.error = sState.error;
-      next.gate_blocked = { code: 'verify_gate_blocked', ...gateFailure, gate_stage: stageDef.key };
-      return { next, toDispatch: [], enteredApproval: null, gateBlocked: next.gate_blocked };
+    if (stageDef.verifyGate === 'required') {
+      const gate = checkVerificationGate(def, next, sState, options.verificationExpired);
+      if (gate) return gate;
     }
 
     if (stageDef.requiresApproval && !sState.approved_at) {

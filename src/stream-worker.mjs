@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createParser, excerpt, boundSnapshot } from './observation.mjs';
+import { stallWarnThresholdMs } from './pending-decision.mjs';
 import { replaceFile } from './state-lock.mjs';
 import {
   isInspectionUnavailable,
@@ -241,11 +242,15 @@ function spawnTargetChild(binary, args, { cwd, env, stdinText, windowsVerbatimAr
 }
 
 function createStreamLifecycle({ job, driver, session, procTracker, state }) {
-  const publish = () => {
+  const publish = (checkOnly = false) => {
+    const snapshot = session.snapshot();
+    const changed = applyStallNotice(state, snapshot, session.warn);
+    if (checkOnly && !changed) return;
+    if (changed) snapshot.warnings = session.snapshot().warnings;
     state.lastPublish = Date.now();
     atomicJSON(
       job.progress_file,
-      boundSnapshot({ job_id: job.id, target: driver.id, ...session.snapshot() })
+      boundSnapshot({ job_id: job.id, target: driver.id, ...snapshot })
     );
   };
   const cleanup = async (initialRows = null) => {
@@ -283,13 +288,6 @@ function createStreamLifecycle({ job, driver, session, procTracker, state }) {
     }
   };
   return { publish, cleanup, stop, abort: () => stop('canceled'), safely };
-}
-
-function noteChildActivity(state, session) {
-  state.lastActivityAt = Date.now();
-  // A real chunk proves the stream is alive again: re-arm the stall notice and any stall flag.
-  state.stallWarned = false;
-  session.clearStalled?.();
 }
 
 function armPostCompletionGrace(ctx) {
@@ -381,7 +379,7 @@ function wireChildOutputPipes({
   );
   child.stdout.on('data', (chunk) =>
     safely(() => {
-      noteChildActivity(state, session);
+      state.lastActivityAt = Date.now();
       stampWriter.write(chunk);
       state.stdoutTail = excerpt(state.stdoutTail + chunk.toString('utf8'), 8192, true).text;
       parser.write(chunk);
@@ -389,7 +387,7 @@ function wireChildOutputPipes({
   );
   child.stderr.on('data', (chunk) =>
     safely(() => {
-      noteChildActivity(state, session);
+      state.lastActivityAt = Date.now();
       process.stderr.write(chunk);
       session.writeStderr(chunk);
       state.stderr = excerpt(state.stderr + chunk.toString('utf8'), 8192, true).text;
@@ -406,7 +404,9 @@ function createStreamState() {
     lastPublish: 0,
     startedAt: 0,
     lastActivityAt: Date.now(),
-    stallWarned: false,
+    stallAnchor: null,
+    stallMs: stallWarnThresholdMs(),
+    toolStallMs: Number(process.env.BRAID_TOOL_STALL_WARN_MS) || 600_000,
     child: null,
     deadline: null,
     postCompletionTimer: null,
@@ -458,22 +458,23 @@ export function stallAnchorMs(state, snapshot) {
   return stateName === 'reconnecting' ? anchor : Math.min(anchor, state.lastActivityAt);
 }
 
-function checkStall({ state, session, stallMs, toolStallMs, publish }) {
-  if (state.stallWarned) return;
-  const snapshot = session.snapshot();
-  const threshold = activeStallThreshold(snapshot, stallMs, toolStallMs);
-  if (!(threshold > 0) || Date.now() - stallAnchorMs(state, snapshot) < threshold) return;
-  state.stallWarned = true;
-  // `setStalled` intentionally keeps `last_event_at` untouched so Heartbeat Age stays truthful.
-  // The notice is advisory: the job keeps running, so nothing here stops or fails it.
-  session.setStalled?.();
-  session.warn(`No output received for ${Math.round(threshold / 1000)}s (advisory stall notice).`);
-  publish();
+// 只标记对外快照，保留驱动的原始状态和两条时钟。持续重连共用同一个进度锚点。
+export function applyStallNotice(state, snapshot, warn) {
+  const anchor = stallAnchorMs(state, snapshot);
+  const threshold = activeStallThreshold(snapshot, state.stallMs, state.toolStallMs);
+  const blocked = threshold > 0 && Date.now() - anchor >= threshold && !state.stopping;
+  const previous = state.stallAnchor;
+  state.stallAnchor = blocked ? anchor : null;
+  if (blocked) snapshot.live_state = 'stalled';
+  if (state.stallAnchor === previous) return false;
+  if (blocked)
+    warn(`No effective progress for ${Math.round(threshold / 1000)}s (advisory stall notice).`);
+  return true;
 }
 
 function startChildTracking(opts, ctx, rawFd, budget) {
   const { binary, args, stdinText = null, cwd, env = process.env, update, signal } = opts;
-  const { state, session, procTracker, abort, stop } = ctx;
+  const { state, procTracker, abort, stop } = ctx;
   state.child = spawnTargetChild(binary, args, {
     cwd,
     env,
@@ -483,13 +484,11 @@ function startChildTracking(opts, ctx, rawFd, budget) {
   const lifecycle = observeChildLifecycle(state.child, state);
   const { parser, stampWriter } = wireChildOutputPipes({ child: state.child, rawFd, ...ctx });
   procTracker.track();
-  const stallMs = Number(process.env.BRAID_STALL_WARN_MS) || 180_000;
-  const toolStallMs = Number(process.env.BRAID_TOOL_STALL_WARN_MS) || 600_000;
   state.trackingTimer = setInterval(
     () => {
       procTracker.track();
       ctx.safely(() => {
-        checkStall({ state, session, stallMs, toolStallMs, publish: ctx.publish });
+        ctx.publish(true);
         armPostCompletionGrace(ctx);
       });
     },

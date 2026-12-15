@@ -17,6 +17,7 @@ import { TARGET_MODEL_SHORTCUTS } from '../../src/config.mjs';
 import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
 import { apply as applyDshPlugin } from '../../dsh/index.mjs';
 import { FAKE_FILES, MCP_SERVER } from '../helpers/paths.mjs';
+import { openMcpSession, checkCodexViews } from '../helpers/mcp.mjs';
 
 const {
   agy: FAKE_AGY,
@@ -25,39 +26,6 @@ const {
   dsh: FAKE_DSH,
   grok: FAKE_GROK,
 } = FAKE_FILES;
-
-function openMcpSession(serverPath, env = process.env) {
-  const child = spawn(process.execPath, [serverPath], { env, stdio: ['pipe', 'pipe', 'pipe'] });
-  const closed = new Promise((resolve) => child.once('close', resolve));
-  const pending = new Map();
-  let buf = '';
-  child.stdout.on('data', (chunk) => {
-    buf += chunk.toString('utf8');
-    const lines = buf.split('\n');
-    buf = lines.pop() || '';
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      const msg = JSON.parse(line);
-      if (pending.has(msg.id)) {
-        pending.get(msg.id)(msg);
-        pending.delete(msg.id);
-      }
-    }
-  });
-  let nextId = 1;
-  return {
-    rpc: (method, params) =>
-      new Promise((resolve) => {
-        const id = nextId++;
-        pending.set(id, resolve);
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-      }),
-    async close() {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-      await Promise.race([closed, new Promise((r) => setTimeout(r, 3000))]);
-    },
-  };
-}
 
 function assertVerbatimSkillContract(skillText, targetId) {
   const frontmatterMatch = /^---\n([\s\S]*?)\n---\n/.exec(skillText);
@@ -347,14 +315,7 @@ test('host installer mounts all detected targets and adheres to host schemas', a
     assert.ok(fs.existsSync(path.join(marketPluginRoot, 'mcp', 'flow-tool.mjs')));
     assert.ok(fs.existsSync(path.join(marketPluginRoot, 'mcp', 'exec.mjs')));
     await assertMarketplaceMcpLaunch(marketPluginRoot, marketServer, path.join(tmp, 'mcp-cfg'));
-    const marketMcp = openMcpSession(marketMcpEntry);
-    try {
-      const mList = await marketMcp.rpc('tools/list', {});
-      assert.ok(mList.result.tools.some((t) => t.name === 'braid_send'));
-      assert.ok(mList.result.tools.some((t) => t.name === 'braid_flow'));
-    } finally {
-      await marketMcp.close();
-    }
+    await checkMarketplaceMcp(marketMcpEntry, path.join(tmp, 'mcp-cfg'));
     assert.equal(durationToMs('5m'), 300000);
     assert.equal(JOB_EXIT_CODES.done, 0);
     for (const fn of [parseCliArgs, repoRoot, workspaceStateDir, main]) {
@@ -366,6 +327,19 @@ test('host installer mounts all detected targets and adheres to host schemas', a
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+async function checkMarketplaceMcp(entry, dir) {
+  const mcp = openMcpSession(entry, { ...process.env, BRAID_HOME: dir, BRAID_CONFIG_DIR: dir });
+  try {
+    const mList = await mcp.rpc('tools/list', {});
+    assert.equal(mList.result.tools.length, 11);
+    assert.ok(mList.result.tools.some((t) => t.name === 'braid_send'));
+    assert.ok(mList.result.tools.some((t) => t.name === 'braid_flow'));
+    await checkCodexViews(mcp.rpc);
+  } finally {
+    await mcp.close();
+  }
+}
 
 test('dsh Cordis bundle registers braid-* skills and native braid_* tools', async () => {
   const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-dsh-skills-'));

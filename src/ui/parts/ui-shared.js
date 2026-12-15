@@ -1,4 +1,77 @@
 /* Shared board/workbench helpers: prefs, formatting, DOM utilities and thread filters. */
+function applyBraidAppearance(palette, themeMode, extraNode) {
+  const pal = BRAID_PALETTES.some((p) => p.id === palette) ? palette : 'claude';
+  const mode = themeMode === 'light' || themeMode === 'dark' ? themeMode : 'system';
+  try {
+    localStorage.setItem(PALETTE_STORAGE_KEY, pal);
+    localStorage.setItem(THEME_STORAGE_KEY, mode);
+  } catch {}
+  const node = document.documentElement || extraNode;
+  if (!node?.dataset) return;
+  node.dataset.braidPalette = pal;
+  node.dataset.braidMode = mode;
+  syncBraidTheme();
+}
+
+function syncBraidTheme() {
+  const data = document.documentElement?.dataset;
+  if (!data) return;
+  const system = globalThis.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  data.braidTheme = data.braidMode === 'system' ? data.braidHostTheme || system : data.braidMode;
+}
+
+function watchBraidTheme(host, onChange) {
+  const notify = () => {
+    if (typeof onChange === 'function') onChange();
+  };
+  const onMedia = () => {
+    syncBraidTheme();
+    notify();
+  };
+  const media = globalThis.matchMedia?.('(prefers-color-scheme: dark)');
+  media?.addEventListener?.('change', onMedia);
+  let bodyObs;
+  if (host === 'dsh' && globalThis.MutationObserver && document.body) {
+    const update = (silent) => {
+      document.documentElement.dataset.braidHostTheme = document.body.hasAttribute(
+        'data-ds-dark-theme'
+      )
+        ? 'dark'
+        : 'light';
+      syncBraidTheme();
+      if (!silent) notify();
+    };
+    bodyObs = new globalThis.MutationObserver(() => update(false));
+    bodyObs.observe(document.body, { attributeFilter: ['data-ds-dark-theme'] });
+    update(true);
+  }
+  let rootObs;
+  if (typeof onChange === 'function' && globalThis.MutationObserver && document.documentElement) {
+    rootObs = new globalThis.MutationObserver(notify);
+    rootObs.observe(document.documentElement, { attributeFilter: ['data-braid-theme'] });
+  }
+  return () => {
+    media?.removeEventListener?.('change', onMedia);
+    bodyObs?.disconnect();
+    rootObs?.disconnect();
+  };
+}
+
+function applyBoardPrefs(state, ui) {
+  if (!ui) return;
+  const themeChanged = Boolean(ui.theme && ui.theme !== state.uiPrefs.theme);
+  const paletteChanged = Boolean(ui.palette && ui.palette !== state.uiPrefs.palette);
+  if (themeChanged || paletteChanged) {
+    if (ui.theme) state.themeMode = ui.theme;
+    if (ui.palette) state.palette = ui.palette;
+    applyBraidAppearance(
+      state.palette || readSavedPalette(),
+      state.themeMode || readSavedThemeMode()
+    );
+  }
+  Object.assign(state.uiPrefs, ui);
+}
+
 function readSavedLang() {
   try {
     const saved = localStorage.getItem(LANG_STORAGE_KEY);
@@ -357,15 +430,10 @@ function isNeedsYouThread(thread) {
   );
 }
 
-function isRunningThread(thread) {
-  if (!thread || thread.archived || isNeedsYouThread(thread)) return false;
-  const s = String(thread.status || '');
-  return s === 'running' || s === 'queued';
-}
-
-function isCompletedThread(thread) {
-  if (!thread || thread.archived || isNeedsYouThread(thread)) return false;
-  return !isRunningThread(thread);
+function threadBucket(thread) {
+  if (thread.archived) return 'ledger';
+  if (isNeedsYouThread(thread)) return 'needs_you';
+  return isLiveRunning(thread.status) ? 'tasks' : 'completed';
 }
 
 function threadMatchesFilter(thread, filter, query, sessionTitle) {

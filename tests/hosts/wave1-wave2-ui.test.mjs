@@ -131,6 +131,15 @@ test('diff filter hides generated files, persists drafts, and flags stale drafts
     jobA.finished_at = '2026-12-06T01:05:00Z';
     container.querySelector('[data-job-id="codex-a"]').click();
     await flushMicrotasks();
+    assert.equal(container.querySelector('[data-diff-filter="path"]').value, 'app.mjs');
+    assert.equal(container.querySelectorAll('.braid-diff-comment-saved').length, 1);
+    assert.ok(
+      container.querySelector('[data-diff-draft-stale="true"]'),
+      'expected stale diff draft banner after diff changed'
+    );
+
+    container.querySelector('[data-ins-tab="conversation"]').click();
+    await flushMicrotasks();
     assert.equal(
       container.querySelector('.braid-followup-input').value,
       'Keep this draft across switch'
@@ -138,14 +147,6 @@ test('diff filter hides generated files, persists drafts, and flags stale drafts
     assert.ok(
       container.querySelector('[data-followup-draft-stale="true"]'),
       'expected stale follow-up draft banner after job update'
-    );
-
-    container.querySelector('[data-ins-tab="diff"]').click();
-    await flushMicrotasks();
-    assert.equal(container.querySelectorAll('.braid-diff-comment-saved').length, 1);
-    assert.ok(
-      container.querySelector('[data-diff-draft-stale="true"]'),
-      'expected stale diff draft banner after diff changed'
     );
 
     wb.destroy();

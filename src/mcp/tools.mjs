@@ -283,6 +283,7 @@ const TOOL_HANDLERS = {
   async braid_send(braidBin, args, cwd, env) {
     const cliArgs = ['send', '--to', String(args.to || ''), '--stdin', '--json'];
     if (args.readonly) cliArgs.push('--readonly');
+    else if (args.readonly === false) cliArgs.push('--writable');
     if (args.raw) cliArgs.push('--raw');
     if (args.worktree) {
       if (args.worktree === 'auto' || args.worktree === true) cliArgs.push('--worktree');

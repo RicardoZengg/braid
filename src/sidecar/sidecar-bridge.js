@@ -61,12 +61,7 @@
       // Remember the host's polarity so `theme=system` can fall back to it instead of erasing it.
       const hostTheme = lum < 0.5 ? 'dark' : 'light';
       document.documentElement.dataset.braidHostTheme = hostTheme;
-      let explicit = '';
-      try {
-        explicit = window.localStorage
-          ? window.localStorage.getItem('braid-board-theme') || ''
-          : '';
-      } catch {}
+      const explicit = document.documentElement.dataset.braidMode;
       if (explicit !== 'light' && explicit !== 'dark') {
         document.documentElement.dataset.braidTheme = hostTheme;
       }

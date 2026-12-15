@@ -24,7 +24,14 @@ export const UI_PREF_KEYS = new Set([
   'hideCostWarnings',
   'responseLanguage',
 ]);
-export const CALLBACK_EVENT_NAMES = ['done', 'error', 'canceled', 'attention', 'waiting_approval'];
+export const CALLBACK_EVENT_NAMES = [
+  'done',
+  'error',
+  'crashed',
+  'canceled',
+  'attention',
+  'waiting_approval',
+];
 
 const RESPONSE_LANGUAGES = new Set(['auto', 'zh', 'en', 'off']);
 const CALLBACK_EVENT_SET = new Set(CALLBACK_EVENT_NAMES);
@@ -56,6 +63,10 @@ export function isHttpUrl(value) {
 /** Validate one `callbacks.<key>` value: `{ ok: true, value }` or `{ ok: false, error }`. */
 export function parseCallbackSetting(key, value) {
   switch (key) {
+    case 'webhookIdempotent':
+      return typeof value === 'boolean'
+        ? { ok: true, value }
+        : { ok: false, error: 'invalid callbacks.webhookIdempotent (expected boolean)' };
     case 'webhookUrl': {
       if (value === null) return { ok: true, value: null };
       const url = String(value || '').trim();
@@ -229,6 +240,9 @@ export function applyCallbacksPatch(next, patch) {
     throw new Error('invalid callbacks patch (expected object)');
   }
   const groupObj = { ...(next.callbacks || {}) };
+  if (Object.hasOwn(src, 'webhookUrl') && src.webhookUrl !== groupObj.webhookUrl) {
+    delete groupObj.webhookIdempotent;
+  }
   for (const [key, value] of Object.entries(src)) {
     if (value === null) {
       delete groupObj[key];
@@ -254,6 +268,9 @@ function validateTimeout(k, v) {
 }
 
 function validateUiPref(k, v) {
+  if (k === 'theme' && !['system', 'light', 'dark'].includes(v)) {
+    throw new Error('invalid ui.theme (expected system|light|dark)');
+  }
   if (k === 'responseLanguage') {
     if (!RESPONSE_LANGUAGES.has(v)) {
       throw new Error(`invalid ui.responseLanguage "${v}" (expected auto|zh|en|off)`);

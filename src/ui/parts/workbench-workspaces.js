@@ -22,18 +22,10 @@ function createWorkbenchWorkspaces(ctx) {
   // job jump the queue: they are what the reader is looking at.
   const MAX_CONCURRENT_TRAJ_FETCH = 3;
 
-  function firstTrajectoryIds() {
-    const jobs = Array.isArray(st.jobs) ? st.jobs : [];
-    const selected = jobs.find((job) => job && job.id === st.selectedId);
-    const selectedTraj = selected && (selected._trajectory_id || selected.trajectory_id);
-    return selectedTraj ? [selectedTraj] : [];
-  }
-
   function orderForFetch(wanted) {
-    const first = new Set(firstTrajectoryIds());
-    const head = wanted.filter((traj) => traj.is_active || first.has(traj.id));
-    const tail = wanted.filter((traj) => !traj.is_active && !first.has(traj.id));
-    return head.concat(tail);
+    const selected = st.jobs.find((job) => job.id === st.selectedId)?._trajectory_id;
+    const priority = (traj) => traj.is_active || traj.id === selected;
+    return wanted.filter(priority).concat(wanted.filter((traj) => !priority(traj)));
   }
 
   // `limit` lanes each pull the next item when their previous one settles: never more in flight.
@@ -51,35 +43,31 @@ function createWorkbenchWorkspaces(ctx) {
 
   // `trajectory:jobs` returns only the jobs of that one trajectory, so nested repos never repeat
   // the jobs the primary board already aggregated for them.
-  async function fetchTrajectoryBoards() {
-    if (!supportsWorkspaces()) return [];
-    let res = null;
+  async function fetchTrajectoryBoards(primaryId) {
+    let res;
     try {
       res = await adapter.listTrajectories();
-    } catch {
-      /* a transient list failure keeps the previous workspace list below */
-    }
-    // A transient list failure keeps the previous workspace list instead of returning [].
-    if (!res || !res.ok || !Array.isArray(res.trajectories)) return lastGoodList;
-    const wanted = res.trajectories.filter((traj) => traj && traj.id && (traj.total || 0) > 0);
-    // A trajectory that really vanished (or emptied) drops out here, so deletions still land.
+    } catch {}
+    if (!res?.ok || !Array.isArray(res.trajectories)) return lastGoodList;
+    const wanted = res.trajectories.filter(
+      (traj) => traj?.id && traj.id !== primaryId && traj.total > 0
+    );
     const liveIds = new Set(wanted.map((traj) => traj.id));
     for (const id of lastGoodBoards.keys()) if (!liveIds.has(id)) lastGoodBoards.delete(id);
     await runBounded(
       orderForFetch(wanted),
       async (traj) => {
-        let board = null;
+        if (st.destroyed) return;
         try {
-          board = await adapter.fetchTrajectoryJobs(traj.id);
+          const board = await adapter.fetchTrajectoryJobs(traj.id);
+          if (board?.ok) lastGoodBoards.set(traj.id, { traj, board });
         } catch {
-          /* transient: fall back to the last good snapshot below */
+          // 短暂失败沿用该工作区上次成功的快照。
         }
-        if (board && board.ok) lastGoodBoards.set(traj.id, { traj, board });
       },
       MAX_CONCURRENT_TRAJ_FETCH
     );
-    // `wanted` order, not fetch order, keeps the workspace list stable across refreshes.
-    lastGoodList = wanted.map((traj) => lastGoodBoards.get(traj.id) || null).filter(Boolean);
+    lastGoodList = wanted.map((traj) => lastGoodBoards.get(traj.id)).filter(Boolean);
     return lastGoodList;
   }
 
@@ -92,181 +80,151 @@ function createWorkbenchWorkspaces(ctx) {
     return latest;
   }
 
-  function newGroup(key, init) {
-    const workspace = init.workspace || '';
-    return Object.assign({ key, jobs: [], latestAt: '' }, init, {
-      label: init.projectName || projectShortName(workspace || key, key),
-    });
-  }
-
   function buildGroups(primaryBoard, trajectoryBoards) {
-    const primaryJobs = Array.isArray(primaryBoard && primaryBoard.jobs) ? primaryBoard.jobs : [];
-    const primaryTrajId =
-      primaryBoard && primaryBoard.trajectory_id ? primaryBoard.trajectory_id : null;
-    const primaryKey = primaryTrajId || (primaryBoard && primaryBoard.workspace) || '__primary__';
     const groups = new Map();
-    const primary = newGroup(primaryKey, {
-      trajectoryId: primaryTrajId,
-      workspace: (primaryBoard && primaryBoard.workspace) || st.workspace || '',
-      projectName: (primaryBoard && primaryBoard.project && primaryBoard.project.name) || '',
-      isActive: true,
-    });
-    groups.set(primaryKey, primary);
-    const titles = Object.assign({}, (primaryBoard && primaryBoard.session_titles) || {});
-    for (const { traj, board } of trajectoryBoards) {
-      Object.assign(titles, (board && board.session_titles) || {});
-      if (groups.has(traj.id)) continue;
-      const workspace = traj.workspace_root || (board && board.workspace) || '';
-      groups.set(
-        traj.id,
-        newGroup(traj.id, {
-          trajectoryId: traj.id,
-          workspace,
-          projectName: (board && board.project && board.project.name) || '',
-          isActive: Boolean(traj.is_active),
-        })
-      );
+    function addGroup(board, traj) {
+      const trajectoryId = traj?.id || board.trajectory_id;
+      const workspace = traj?.workspace_root || board.workspace || '';
+      const key = trajectoryId || workspace || '__primary__';
+      const group = {
+        key,
+        board,
+        trajectoryId,
+        workspace,
+        jobs: [],
+        label: board.project?.name || projectShortName(workspace || key, key),
+        isActive: !traj || traj.is_active,
+      };
+      groups.set(key, group);
+      return group;
     }
+    const primary = addGroup(primaryBoard);
+    for (const { traj, board } of trajectoryBoards) {
+      if (!groups.has(traj.id)) addGroup(board, traj);
+    }
+    // 主工作区可能已经包含同仓 worktree 的任务，按实际轨迹归组并去重。
     const seen = new Set();
-    const place = (group, job) => {
-      if (!job || !job.id || seen.has(job.id)) return;
-      seen.add(job.id);
-      group.jobs.push(job);
-    };
-    // A family-aggregated primary board lists rows of other trajectories: keep each row in the
-    // workspace that owns it so its cards, counts and actions stay scoped.
-    for (const job of primaryJobs) place(groups.get(job.trajectory_id) || primary, job);
-    for (const { traj, board } of trajectoryBoards) {
-      const group = groups.get(traj.id) || primary;
-      for (const job of (board && board.jobs) || []) place(group, job);
-    }
-    return {
-      primary,
-      groups: [...groups.values()].filter((group) => group.jobs.length > 0),
-      titles,
-    };
-  }
-
-  function buildSessions(groups, primaryBoard, primary, titles) {
-    const callerSessionId = (primaryBoard && primaryBoard.caller_session_id) || null;
-    const multi = groups.length > 1;
-    const sessions = [];
-    let archived = 0;
-    for (const group of groups) {
-      const tree =
-        groups.length === 1 && group === primary
-          ? resolveSessionTree(primaryBoard, group.jobs)
-          : buildClientSessionTreeFallback(group.jobs, titles, callerSessionId);
-      for (const sess of tree.sessions || []) {
-        for (const th of sess.threads || []) if (th.archived) archived += 1;
-        sessions.push(
-          Object.assign({}, sess, {
-            key: multi ? `${group.key}::${sess.key}` : sess.key,
-            ws_key: group.key,
-            ws_label: group.label,
-          })
-        );
+    for (const source of groups.values()) {
+      for (const job of source.board.jobs || []) {
+        if (!job?.id || seen.has(job.id)) continue;
+        seen.add(job.id);
+        const owner = source === primary ? groups.get(job.trajectory_id) || primary : source;
+        owner.jobs.push(job);
       }
     }
-    return { sessions, stats: { archived } };
+    const active = [...groups.values()].filter((g) => g.jobs.length);
+    for (const group of active) group.latestAt = latestStamp(group.jobs);
+    return active.sort(
+      (a, b) => Number(b.isActive) - Number(a.isActive) || b.latestAt.localeCompare(a.latestAt)
+    );
   }
 
   function mergeBoard(primaryBoard, trajectoryBoards) {
-    const { primary, groups, titles } = buildGroups(primaryBoard, trajectoryBoards);
-    for (const group of groups) group.latestAt = latestStamp(group.jobs);
-    // The current workspace stays pinned on top; the rest follow the newest activity.
-    groups.sort((a, b) => {
-      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
-      return String(b.latestAt || '').localeCompare(String(a.latestAt || ''));
-    });
-    const sessionTree = buildSessions(groups, primaryBoard, primary, titles);
+    const workspaceBoards = buildGroups(primaryBoard, trajectoryBoards);
     const jobs = [];
-    for (const group of groups) {
+    const sessions = [];
+    const stats = { tasks: 0, needs_you: 0, completed: 0, ledger: 0 };
+    const byTurn = new Map();
+    const family = new Map();
+    if (workspaceBoards.length > 1) {
+      for (const sess of primaryBoard.session_tree?.sessions || []) {
+        for (const th of sess.threads) if (th.worktree_name) family.set(th.head_job_id, th);
+      }
+    }
+    for (const group of workspaceBoards) {
       for (const job of group.jobs) {
-        jobs.push(
-          Object.assign({}, job, {
-            _trajectory_id: job._trajectory_id || job.trajectory_id || group.trajectoryId || null,
-            _workspace_root: job.workspace_root || group.workspace || '',
-          })
-        );
+        jobs.push({
+          ...job,
+          _trajectory_id: job._trajectory_id || job.trajectory_id || group.trajectoryId || null,
+          _workspace_root: job.workspace_root || group.workspace,
+        });
+      }
+      const { board } = group;
+      // 跨工作区拆分后只在本组任务上重建，老客户端也走这条兼容路径。
+      const tree =
+        board.jobs.length === group.jobs.length
+          ? resolveSessionTree(board, group.jobs)
+          : buildClientSessionTreeFallback(
+              group.jobs,
+              board.session_titles,
+              primaryBoard.caller_session_id
+            );
+      for (const node of tree.sessions) {
+        const sess = {
+          ...node,
+          key: workspaceBoards.length > 1 ? group.key + '::' + node.key : node.key,
+          ws_key: group.key,
+          ws_label: group.label,
+          threads: family.size
+            ? node.threads.map((th) => family.get(th.head_job_id) || th)
+            : node.threads,
+        };
+        for (const thread of sess.threads) {
+          const nav = threadBucket(thread);
+          stats[nav]++;
+          const entry = { thread, sess, nav };
+          byTurn.set(thread.head_job_id, entry);
+          for (const id of thread.turn_ids || []) byTurn.set(id, entry);
+        }
+        sessions.push(sess);
       }
     }
-    return { workspaceBoards: groups, jobs, sessionTree };
+    return { workspaceBoards, jobs, sessionTree: { sessions, stats, byTurn } };
   }
 
-  async function loadBoard(primaryBoard) {
-    const boards = await fetchTrajectoryBoards();
-    return mergeBoard(primaryBoard, boards);
-  }
-
-  function collectBucketThreads(predicate) {
-    const out = [];
-    for (const sess of (st.sessionTree && st.sessionTree.sessions) || []) {
-      for (const th of sess.threads || []) {
-        if (predicate(th)) out.push(th);
-      }
-    }
-    out.sort((a, b) => String(b.latest_at || '').localeCompare(String(a.latest_at || '')));
-    return out;
+  async function loadBoard(primaryBoard, apply) {
+    const multi = supportsWorkspaces();
+    const early = !st.lastRefreshAt && primaryBoard.jobs?.length;
+    if (early || !multi) apply(mergeBoard(primaryBoard, []));
+    if (!multi) return;
+    const boards = await fetchTrajectoryBoards(primaryBoard.trajectory_id);
+    if (!st.destroyed && (!early || boards.length)) apply(mergeBoard(primaryBoard, boards));
   }
 
   function collectNeedsYouThreads() {
-    return collectBucketThreads(isNeedsYouThread);
+    const pending = st.sessionTree.sessions.flatMap((sess) =>
+      sess.threads.filter(isNeedsYouThread)
+    );
+    return pending.sort((a, b) =>
+      String(b.latest_at || '').localeCompare(String(a.latest_at || ''))
+    );
   }
 
   function collectVisibleThreads() {
-    const isLedger = st.nav === 'ledger';
-    const isNeedsYou = st.nav === 'needs_you';
-    const isCompleted = st.nav === 'completed';
     const tr = t();
     const groups = [];
-    for (const sess of (st.sessionTree && st.sessionTree.sessions) || []) {
-      const sTitle = formatParentSessionTitle(sess, tr);
-      const threads = (sess.threads || []).filter((th) => {
-        if (isLedger) {
-          if (!th.archived) return false;
-          return threadMatchesFilter(th, st.filter, st.query, sTitle);
-        }
-        if (isNeedsYou) {
-          if (!isNeedsYouThread(th)) return false;
-          return threadMatchesFilter(th, 'all', st.query, sTitle);
-        }
-        if (isCompleted) {
-          if (!isCompletedThread(th)) return false;
-          return threadMatchesFilter(th, 'all', st.query, sTitle);
-        }
-        if (!isRunningThread(th)) return false;
-        return threadMatchesFilter(th, 'all', st.query, sTitle);
-      });
-      if (threads.length > 0) groups.push({ sess, title: sTitle, threads });
+    const filter = st.nav === 'ledger' ? st.filter : 'all';
+    for (const sess of st.sessionTree.sessions) {
+      const title = formatParentSessionTitle(sess, tr);
+      const threads = sess.threads.filter(
+        (th) =>
+          st.sessionTree.byTurn.get(th.head_job_id).nav === st.nav &&
+          threadMatchesFilter(th, filter, st.query, title + ' ' + sess.ws_label)
+      );
+      if (threads.length) groups.push({ sess, title, threads });
     }
     return groups;
   }
 
-  // The two-level tree only earns its workspace header once a second workspace has visible work.
-  function collectVisibleWorkspaces() {
-    if (!Array.isArray(st.workspaceBoards) || st.workspaceBoards.length < 2) return [];
+  function collectVisibleWorkspaces(visible) {
+    if (st.workspaceBoards.length < 2) return [];
     const groups = new Map();
-    for (const visible of collectVisibleThreads()) {
-      const key = visible.sess.ws_key;
-      let group = groups.get(key);
-      if (!group) {
-        const meta = st.workspaceBoards.find((board) => board.key === key);
-        group = {
-          trajectoryId: (meta && meta.trajectoryId) || null,
-          key,
-          projectName: (meta && meta.label) || visible.sess.ws_label || key,
-          workspace: (meta && meta.workspace) || '',
-          isActive: Boolean(meta && meta.isActive),
-          totalThreads: 0,
-          sessions: [],
-        };
-        groups.set(key, group);
-      }
-      group.sessions.push(visible);
-      group.totalThreads += visible.threads.length;
+    for (const { key, label, workspace, isActive } of st.workspaceBoards) {
+      groups.set(key, {
+        key,
+        projectName: label,
+        workspace,
+        isActive,
+        totalThreads: 0,
+        sessions: [],
+      });
     }
-    return [...groups.values()];
+    for (const entry of visible) {
+      const group = groups.get(entry.sess.ws_key);
+      group.sessions.push(entry);
+      group.totalThreads += entry.threads.length;
+    }
+    return [...groups.values()].filter((group) => group.sessions.length);
   }
 
   function bucketByTrajectory(ids) {
@@ -382,7 +340,6 @@ function createWorkbenchWorkspaces(ctx) {
 
   return {
     loadBoard,
-    collectBucketThreads,
     collectNeedsYouThreads,
     collectVisibleThreads,
     collectVisibleWorkspaces,

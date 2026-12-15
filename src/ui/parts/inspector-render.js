@@ -21,6 +21,8 @@ function createInspectorRender(ctx) {
   const stageApi = createInspectorStage(ctx);
 
   function hasActiveInput() {
+    const selection = document.getSelection?.();
+    if (selection && !selection.isCollapsed && root.contains(selection.anchorNode)) return true;
     const active = typeof document !== 'undefined' ? document.activeElement : null;
     if (!active || !root.contains(active)) return false;
     const tag = String(active.tagName || '').toLowerCase();
@@ -29,14 +31,17 @@ function createInspectorRender(ctx) {
 
   // Rebuilding the stage wipes focus, selection and open <details>. While the user types in the
   // inspector, keep the DOM alive and flush the pending rebuild once focus leaves.
-  root.addEventListener('focusout', () => {
+  function resumeRender() {
     if (!st.renderDeferred) return;
     setTimeout(() => {
       if (st.destroyed || st.renderDeferred === false || hasActiveInput()) return;
       st.renderDeferred = false;
       renderNow();
     }, 0);
-  });
+  }
+  root.addEventListener('focusout', resumeRender);
+  document.addEventListener?.('selectionchange', resumeRender);
+  ctx.releaseSelection = () => document.removeEventListener?.('selectionchange', resumeRender);
 
   let stageRef = null;
 
@@ -137,6 +142,10 @@ function createInspectorRender(ctx) {
     st.renderDeferred = false;
     if ((opts && opts.force) || stageApi.needsRebuild()) renderNow();
     else stageApi.patchStage();
+    if (st.restoreScroll && st.mainScrollEl && (st.activeTab === 'diff' ? st.diff : st.detail)) {
+      st.mainScrollEl.scrollTop = st.restoreScroll;
+      st.restoreScroll = 0;
+    }
   }
 
   function renderNow() {

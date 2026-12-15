@@ -344,11 +344,14 @@
 
 .braid-wb-card-title {
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--braid-ink);
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   flex: 1;
   min-width: 0;
 }

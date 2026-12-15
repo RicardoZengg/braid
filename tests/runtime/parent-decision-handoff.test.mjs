@@ -226,6 +226,13 @@ test('findWaitEarlyExit reports decision, loop notice and sustained stall reason
   assert.equal(notice.decision, null);
 
   const stale = new Date(Date.now() - 400_000).toISOString();
+  const reconnect = {
+    live_state: 'stalled',
+    last_event_at: new Date().toISOString(),
+    last_progress_at: stale,
+  };
+  assert.equal(findWaitEarlyExit(job, reconnect, { stallMs: 180_000 })?.reason, 'stalled');
+  assert.equal(findWaitEarlyExit(job, { ...reconnect, active_tool: { name: 'bash' } }), null);
   assert.equal(
     findWaitEarlyExit(job, { live_state: 'stalled', last_event_at: stale }, { stallMs: 180_000 })
       .reason,

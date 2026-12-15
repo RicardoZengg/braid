@@ -181,6 +181,7 @@ function attachDirFsWatch({
 }) {
   let debounceTimer = null;
   let lastFile = '';
+  let timelineOnly = true;
   let firstEventAt = 0;
   const pendingJobIds = new Set();
   const MAX_WAIT_MS = 300;
@@ -194,10 +195,12 @@ function attachDirFsWatch({
     broadcastToDir(dirKey, {
       type: 'board_changed',
       file: lastFile || 'state',
+      ...(timelineOnly ? { timelineOnly: true } : {}),
       ...(jobId ? { jobId } : {}),
       ...(jobIds.length > 0 ? { jobIds } : {}),
       ts: Date.now(),
     });
+    timelineOnly = true;
   };
   try {
     const watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
@@ -207,6 +210,8 @@ function attachDirFsWatch({
       if (dir === dirKey) ensureWatcher(dirKey);
       if (name) lastFile = name;
       const jobId = dir === dirKey ? null : parseJobId(name);
+      // 同一批次含状态或未知来源的事件时，需要对账整个看板。
+      if (!jobId || !name.endsWith('.events.jsonl')) timelineOnly = false;
       if (jobId) pendingJobIds.add(jobId);
       const now = Date.now();
       if (!firstEventAt) firstEventAt = now;

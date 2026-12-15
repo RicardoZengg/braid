@@ -97,33 +97,6 @@ function readSavedThemeMode() {
   return 'system';
 }
 
-function applyBraidAppearance(palette, themeMode, extraNode) {
-  const pal = BRAID_PALETTES.some((p) => p.id === palette) ? palette : 'claude';
-  const mode = themeMode === 'light' || themeMode === 'dark' ? themeMode : 'system';
-  try {
-    localStorage.setItem(PALETTE_STORAGE_KEY, pal);
-    localStorage.setItem(THEME_STORAGE_KEY, mode);
-  } catch {}
-  const targets = [];
-  if (typeof document !== 'undefined' && document.documentElement) {
-    targets.push(document.documentElement);
-  }
-  if (extraNode) targets.push(extraNode);
-  for (const node of targets) {
-    if (typeof node.setAttribute !== 'function') continue;
-    node.setAttribute('data-braid-palette', pal);
-    if (mode === 'light' || mode === 'dark') {
-      node.setAttribute('data-braid-theme', mode);
-      continue;
-    }
-    // `system` must fall back to the host polarity, not erase it.
-    const hostTheme =
-      typeof node.getAttribute === 'function' ? node.getAttribute('data-braid-host-theme') : null;
-    if (hostTheme === 'light' || hostTheme === 'dark')
-      node.setAttribute('data-braid-theme', hostTheme);
-    else if (typeof node.removeAttribute === 'function') node.removeAttribute('data-braid-theme');
-  }
-}
 const AGENT_IDS = ['agy', 'codex', 'claude', 'dsh', 'grok', 'flow'];
 const MODEL_ORDER = ['agy', 'codex', 'dsh', 'claude', 'grok'];
 const POPOVER_MIN_WIDTH = 288;
@@ -232,7 +205,8 @@ const I18N = {
     openFullSettingsBtn: '打开完整插件设置 ↗',
     wbNavTasks: '委派任务',
     wbNavSettings: '插件设置',
-    wbSearchPlaceholder: '搜索提示词、Agent 或 Job ID…',
+    wbSearchPlaceholder: '搜索项目、会话、提示词或任务…',
+    wbLocateTask: '定位任务',
     wbFilterAll: '全部',
     wbFilterRunning: '运行中',
     wbFilterAttention: '需关注',
@@ -626,7 +600,8 @@ const I18N = {
     openFullSettingsBtn: 'Open full plugin settings ↗',
     wbNavTasks: 'Tasks',
     wbNavSettings: 'Settings',
-    wbSearchPlaceholder: 'Search prompt, agent, or job ID…',
+    wbSearchPlaceholder: 'Search projects, sessions, prompts or tasks…',
+    wbLocateTask: 'Locate task',
     wbFilterAll: 'All',
     wbFilterRunning: 'Running',
     wbFilterAttention: 'Attention',

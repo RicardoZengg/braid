@@ -77,7 +77,7 @@ function formatFlowRerunTarget(job) {
   return /\s/u.test(raw) ? JSON.stringify(raw) : raw;
 }
 
-function buildFlowRecoveryHint(job) {
+export function buildFlowRecoveryHint(job) {
   const flowTarget = formatFlowRerunTarget(job);
   if (isTimeoutReason(job.reason)) {
     const { suggested, atCeiling } = computeSuggestedTimeout(job);
@@ -100,12 +100,15 @@ function buildFlowRecoveryHint(job) {
     };
   }
   if (job.reason === 'blocked') {
+    const missing = job.workflow?.gate_blocked?.reason === 'missing';
     return {
       inspect: `braid result ${job.id}; braid flow trace ${job.id}`,
-      continue: null,
+      continue: missing ? `braid flow resume ${job.id}` : null,
       restart: null,
       rerun: `braid flow ${flowTarget} --prompt "..."`,
-      note: 'Inspect the blocker report and resolve the blocker before rerunning the flow.',
+      note: missing
+        ? 'Resume the flow after the missing verification evidence is recorded.'
+        : 'Inspect the blocker report and resolve the blocker before rerunning the flow.',
     };
   }
   return {
@@ -247,8 +250,10 @@ function defaultFailureReason(status) {
   return 'job_error';
 }
 
-function nonDoneSummary(status, reason) {
+function nonDoneSummary(status, reason, gate) {
   if (status === 'attention' && reason === 'blocked') {
+    if (gate?.reason === 'missing') return 'Required verification evidence is missing.';
+    if (gate?.reason === 'failed') return 'Required verification failed.';
     return 'Flow halted on a blocker; inspect the blocker report before rerunning.';
   }
   if (status === 'attention') {
@@ -262,7 +267,7 @@ function attachNonDoneObservationFields(snapshot, job, final, status) {
   const packet = diagnosticPacket({ ...job, ...final, reason });
   Object.assign(snapshot, {
     reason,
-    summary: nonDoneSummary(status, reason),
+    summary: nonDoneSummary(status, reason, job.workflow?.gate_blocked),
     conversation_id: job.conversation_id || null,
     model: job.model || null,
     effort: job.effort || null,

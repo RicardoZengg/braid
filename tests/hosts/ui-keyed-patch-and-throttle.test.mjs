@@ -308,6 +308,40 @@ test('live SSE refresh patches the stage in place and asks for sinceOffset delta
   });
 });
 
+test('timeline-only SSE avoids board scans and a reconnect reconciles once', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, timeouts }) => {
+    const job = runningJob();
+    const { adapter, state } = makeWorkbenchAdapter([job], {
+      detail: timelineDetail([], 100, job),
+    });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    state.status(true);
+    const emit = async (payload) => {
+      state.emit(payload);
+      for (const [id, entry] of [...timeouts]) {
+        if (entry.ms > 400) continue;
+        timeouts.delete(id);
+        entry.cb();
+      }
+      await flushMicrotasks();
+    };
+    await emit({ jobIds: [job.id], timelineOnly: true });
+    assert.equal(state.detailCalls.at(-1).opts.timelineOnly, true);
+    assert.equal(state.boardCalls, 1);
+    await emit({ jobIds: ['new-job'], timelineOnly: true });
+    assert.equal(state.boardCalls, 2, 'unrecognized jobs need a full reconciliation');
+    await emit({ jobId: job.id, file: job.id + '.events.jsonl' });
+    assert.equal(state.boardCalls, 3, 'mixed changes can end with a timeline append');
+    state.status(false);
+    state.status(true);
+    state.status(true);
+    await flushMicrotasks();
+    assert.equal(state.boardCalls, 4);
+    wb.destroy();
+  });
+});
+
 test('a delta asking for full_refresh_required triggers one full detail fetch', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container, timeouts }) => {
     const job = runningJob('flip-1');

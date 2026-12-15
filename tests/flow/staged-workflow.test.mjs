@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   approveStagedWorkflow,
+  buildInitialWorkflowState,
   claimStagedTaskIntent,
   ensureWorkflowCheckpoint,
   reconcileStagedWorkflow,
@@ -13,7 +14,14 @@ import {
   renderStageTaskPrompt,
   validateStagedWorkflowDefinition,
 } from '../../src/flow/staged.mjs';
-import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
+import {
+  liveJobStatus,
+  loadState,
+  updateJob,
+  updateState,
+  workspaceStateDir,
+} from '../../src/job-store.mjs';
+import { readTerminalObservation } from '../../src/job-diagnostics.mjs';
 import { resumeStagedFlowWorker, runStagedWorkflow } from '../../src/flow/staged-runner.mjs';
 import { recordWorkerFailure } from '../../src/worker-shared.mjs';
 import { traceFilePath } from '../../src/flow/trace.mjs';
@@ -199,6 +207,20 @@ test('checkpoint CAS claim, crash reconciliation, drift guard, and approval', as
       if (savedHome === undefined) delete process.env.BRAID_HOME;
       else process.env.BRAID_HOME = savedHome;
     }
+  });
+});
+
+test('approval waits for the live parent to commit and recovers a published exit', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const job = saveFlowJob(repo, 'flow-approval-commit', {
+      pid: process.pid,
+      workflow: { phase: 'waiting_approval', execution_seq: 1 },
+    });
+    const meta = { status: 'attention', reason: 'waiting_approval', execution_seq: 1 };
+    fs.writeFileSync(job.result_file + '.status.json', JSON.stringify(meta));
+    assert.equal(liveJobStatus(job), 'running');
+    assert.equal(liveJobStatus({ ...job, pid: null }), 'attention');
+    assert.equal(liveJobStatus({ ...job, ...meta }), 'attention');
   });
 });
 
@@ -422,6 +444,124 @@ test('resumeStagedFlowWorker rejects done flows and clears stale cancel state', 
   });
 });
 
+function gatedWorkflow(requiresApproval = false) {
+  return validateStagedWorkflowDefinition({
+    stages: [
+      {
+        key: 'fix',
+        tasks: [{ key: 'code', target: 'codex', prompt: 'Fix', verify: 'npm test' }],
+      },
+      {
+        key: 'review',
+        requiresApproval,
+        verifyGate: 'required',
+        tasks: [{ key: 'audit', target: 'agy', prompt: 'Review' }],
+      },
+    ],
+  });
+}
+
+test('a required gate waits for the current child to pass verification after done', () => {
+  const def = gatedWorkflow();
+  const wf = buildInitialWorkflowState(def);
+  Object.assign(wf.tasks['fix/code'], { phase: 'running', job_id: 'child' });
+  const waiting = reduceStagedWorkflow(def, wf, {
+    'fix/code': { status: 'done', verification: null },
+  });
+  assert.deepEqual(waiting.toDispatch, []);
+  assert.equal(waiting.next.phase, 'running');
+  assert.equal(waiting.next.tasks['review/audit'].job_id, null);
+
+  const verification = { ok: true, command: 'npm test' };
+  const stale = reduceStagedWorkflow(def, waiting.next, {
+    'fix/code': { status: 'done', job_id: 'other', verification },
+  });
+  assert.deepEqual(stale.toDispatch, []);
+  const mismatch = reduceStagedWorkflow(def, stale.next, {
+    'fix/code': { status: 'done', job_id: 'child', verification: { ok: true, command: 'lint' } },
+  });
+  assert.deepEqual(mismatch.toDispatch, []);
+  const passed = reduceStagedWorkflow(def, mismatch.next, {
+    'fix/code': { status: 'done', job_id: 'child', verification },
+  });
+  assert.deepEqual(
+    passed.toDispatch.map((item) => item.slot),
+    ['review/audit']
+  );
+});
+
+function prepareGate(repo) {
+  const def = gatedWorkflow(true);
+  const workflow = buildInitialWorkflowState(def);
+  Object.assign(workflow.tasks['fix/code'], { phase: 'running', job_id: 'child' });
+  const job = saveFlowJob(repo, 'flow-gate', { workflow });
+  const child = saveFlowJob(repo, 'child', { target: 'codex', workflow: null, pid: process.pid });
+  fs.writeFileSync(child.result_file, 'Fixed');
+  const publishStatus = () =>
+    fs.writeFileSync(child.result_file + '.status.json', JSON.stringify({ status: 'done' }));
+  const publishState = (ok) => {
+    updateJob(child.id, { status: 'done', verification: { ok, command: 'npm test' } }, repo);
+  };
+  const saved = () => loadState(repo).jobs.find((j) => j.id === job.id).workflow;
+  const run = () =>
+    runStagedWorkflow({
+      flowJobId: job.id,
+      job,
+      spec: {},
+      rawWorkflow: def,
+      root: repo,
+      signal: AbortSignal.timeout(5000),
+    });
+  return { publishStatus, publishState, saved, run };
+}
+
+test('a required gate blocks failure in either write order', async () => {
+  for (const statusFirst of [true, false]) {
+    await withTempWorkspace(async ({ repo }) => {
+      const { publishStatus, publishState, saved, run } = prepareGate(repo);
+      if (statusFirst) publishStatus();
+      else publishState(false);
+      const result = run();
+      await new Promise((resolve) => setImmediate(resolve));
+      const first = saved();
+      if (statusFirst) publishState(false);
+      else publishStatus();
+      const blocked = await result;
+      assert.equal(first.phase, statusFirst ? 'running' : 'attention');
+      assert.equal(first.tasks['review/audit'].job_id, null);
+      assert.equal(blocked.kind, 'staged_blocked');
+      assert.equal(blocked.evidence.reason, 'failed');
+      assert.equal(saved().tasks['review/audit'].job_id, null);
+    });
+  }
+});
+
+test('a required gate rechecks missing evidence on resume before approval', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { publishStatus, publishState, saved, run } = prepareGate(repo);
+    publishStatus();
+    const blocked = await run();
+    assert.equal(blocked.kind, 'staged_blocked');
+    assert.equal(blocked.evidence.reason, 'missing');
+    assert.match(blocked.text, /braid flow resume flow-gate/u);
+    assert.equal(saved().phase, 'attention');
+    assert.equal(saved().tasks['review/audit'].job_id, null);
+    const parent = updateJob('flow-gate', { status: 'attention', reason: 'blocked' }, repo);
+    const observation = readTerminalObservation(parent, 'attention');
+    assert.equal(observation.recovery.continue, 'braid flow resume flow-gate');
+    assert.match(observation.summary, /verification/iu);
+
+    publishState(true);
+    const resumed = await run();
+    assert.equal(resumed.kind, 'staged_waiting_approval');
+    const recovered = saved();
+    assert.equal(recovered.gate_blocked, undefined);
+    assert.equal(recovered.error, null);
+    assert.equal(recovered.stages[1].error, null);
+    assert.equal(recovered.tasks['fix/code'].verification.ok, true);
+  });
+});
+
 test('a required verify gate blocks the dependent stage with structured evidence', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
     fs.writeFileSync(path.join(repo, 'fail.mjs'), 'process.exit(1);\n');
@@ -469,6 +609,7 @@ test('a required verify gate blocks the dependent stage with structured evidence
     const blocked = runBraidInHome(['wait', flowId, '--timeout', '90s'], { cwd: repo, home });
     assert.equal(blocked.code, 5, blocked.stderr);
     assert.match(blocked.stdout, /verify_gate_blocked/u);
+    assert.match(blocked.stdout, /braid flow .*gated[.]mjs/u);
 
     // Two saves land attention (workflow first, status second), so poll briefly instead of
     // racing a loaded runner between them.
@@ -486,6 +627,8 @@ test('a required verify gate blocks the dependent stage with structured evidence
     assert.equal(flow.workflow.tasks['review/audit'].phase, 'pending');
     assert.equal(flow.workflow.tasks['review/audit'].job_id, null);
     assert.equal(flow.workflow.gate_blocked.code, 'verify_gate_blocked');
+    assert.equal(flow.workflow.gate_blocked.reason, 'failed');
+    assert.match(readTerminalObservation(flow, 'attention').summary, /verification failed/iu);
     assert.equal(flow.workflow.gate_blocked.stage, 'fix');
     assert.equal(flow.workflow.gate_blocked.task, 'implement');
     assert.equal(flow.workflow.gate_blocked.job_id, fix.job_id);

@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { apply as applyDshPlugin } from '../../dsh/index.mjs';
 import {
   buildDshCompletionReport,
   clearDshReportReinjectCache,
   computeReinjectKey,
   queueDshReportReinject,
   reconcileDshReportReinject,
+  watchDshReportReinject,
 } from '../../src/dsh-report-reinject.mjs';
 import { loadTrajectoryJobs, updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { clearRepoFamilyCaches } from '../../src/repo-family.mjs';
@@ -63,6 +66,12 @@ test('[braid-report] stays under 500 chars, redacts secrets, and drops machine f
   assert.match(report, /model=deepseek-flash status=done duration=2s files=2/u);
   assert.ok(!report.includes('[braid workspace delta]'));
   assert.ok(!report.includes('---'));
+  const failed = buildDshCompletionReport({
+    ...job,
+    verification: { ok: false, exit_code: 2 },
+    warnings: true,
+  });
+  assert.match(failed, /status=done .*verification=failed verify_exit=2 warnings=true/u);
   assert.match(report, /All good\./u);
 
   const huge = buildDshCompletionReport(job, { resultText: `${API_KEY}\n${'x'.repeat(4000)}` });
@@ -207,7 +216,122 @@ test('concurrent sweeps never double-deliver the same key', async () => {
   });
 });
 
-test('reconcile marks dropped receipts visibly with their reason', async () => {
+function connect(sessions, connection = { fetch: { register: () => () => {} } }) {
+  let disconnect;
+  applyDshPlugin({
+    inject(deps, fn) {
+      if (deps[0] !== 'connection') return;
+      fn({
+        connection,
+        get: (name) => (name === 'sessions' ? sessions : null),
+        effect(factory) {
+          disconnect = factory();
+        },
+      });
+    },
+  });
+  return disconnect;
+}
+
+async function waitForReceipt(repo, id, predicate) {
+  const deadline = Date.now() + 5000;
+  while (!predicate(readSavedJob(repo, id)?.report_reinject)) {
+    assert.ok(Date.now() < deadline, 'receipt expected for ' + id);
+    await delay(20);
+  }
+}
+
+test('DSH delivers without a board and reconciles on API recovery or reconnect', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const calls = [];
+    const session = { injectMessage: ({ jobId }) => calls.push(jobId) };
+    const sessions = new Map([
+      ['a', session],
+      ['b', {}],
+    ]);
+    const enqueue = (id, sid) => {
+      const job = makeDshJob(id, sid, repo);
+      seedJob(repo, job);
+      queueDshReportReinject(job, { root: repo, config: { dshReportReinject: true } });
+    };
+    let disconnect = connect(sessions);
+    const delivered = (receipt) => receipt?.status === 'delivered';
+    try {
+      await delay(50);
+      enqueue('online', 'a');
+      await waitForReceipt(repo, 'online', delivered);
+      enqueue('deferred', 'b');
+      await waitForReceipt(repo, 'deferred', (r) => r?.reason === 'host_api_unavailable');
+      assert.deepEqual(calls, ['online']);
+      sessions.set('b', session);
+      await waitForReceipt(repo, 'deferred', delivered);
+      disconnect();
+      enqueue('offline', 'a');
+      await delay(100);
+      assert.equal(readSavedJob(repo, 'offline').report_reinject.status, 'pending');
+      disconnect = connect(sessions, {});
+      await waitForReceipt(repo, 'offline', delivered);
+      assert.deepEqual(calls, ['online', 'deferred', 'offline']);
+    } finally {
+      disconnect();
+    }
+  });
+});
+
+test('old approvals and mismatched session receipts cannot affect a resumed flow', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const job = makeDshJob('resumed', 'origin', repo, {
+      status: 'attention',
+      reason: 'waiting_approval',
+      workflow: { waiting_stage: 'build', execution_seq: 1 },
+    });
+    const next = { ...job, workflow: { ...job.workflow, execution_seq: 2 } };
+    next.report_reinject = pendingReceipt(next, 'second');
+    seedJob(repo, next);
+    assert.notEqual(computeReinjectKey(job), computeReinjectKey(next));
+    queueDshReportReinject(job, { root: repo, config: { dshReportReinject: true } });
+    assert.equal(readSavedJob(repo, job.id).report_reinject.key, computeReinjectKey(next));
+    updateState((state) => {
+      state.jobs[0].report_reinject.target_session = 'other';
+    }, repo);
+    let calls = 0;
+    await reconcileDshReportReinject({
+      workspace: repo,
+      injectReport: () => {
+        calls += 1;
+      },
+    });
+    assert.equal(calls, 0);
+  });
+});
+
+test('a delayed acknowledgement cannot overwrite the next execution', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const job = makeDshJob('late', 'origin', repo, { workflow: { execution_seq: 1 } });
+    job.report_reinject = pendingReceipt(job, 'first');
+    seedJob(repo, job);
+    const renewed = { ...job, workflow: { execution_seq: 2 } };
+    renewed.report_reinject = pendingReceipt(renewed, 'second');
+    await reconcileDshReportReinject({
+      workspace: repo,
+      injectReport: () =>
+        updateState((state) => {
+          state.jobs[0] = renewed;
+        }, repo),
+    });
+    const current = readSavedJob(repo, job.id).report_reinject;
+    assert.equal(current.status, 'pending');
+    assert.equal(current.key, computeReinjectKey(renewed));
+    const sent = [];
+    await reconcileDshReportReinject({
+      workspace: repo,
+      injectReport: ({ text }) => sent.push(text),
+    });
+    assert.deepEqual(sent, [renewed.report_reinject.report]);
+  });
+});
+
+test('DSH keeps absent sessions pending and records ambiguous outcomes', async () => {
   await withTempWorkspace(async ({ repo }) => {
     clearDshReportReinjectCache();
     const closedJob = makeDshJob('dsh-closed', 'sess-gone', repo);
@@ -217,19 +341,17 @@ test('reconcile marks dropped receipts visibly with their reason', async () => {
       connCtx: { get: () => new Map() },
       workspace: repo,
     });
-    assert.equal(closed.dropped.length, 1);
-    assert.equal(closed.dropped[0].status, 'dropped');
-    assert.equal(closed.dropped[0].reason, 'session_closed');
-    assert.equal(readSavedJob(repo, 'dsh-closed').report_reinject.reason, 'session_closed');
+    assert.equal(closed.dropped.length, 0);
+    assert.equal(readSavedJob(repo, 'dsh-closed').report_reinject.status, 'pending');
 
     clearDshReportReinjectCache();
     const noHostJob = makeDshJob('dsh-nohost', 'sess-nohost', repo);
     noHostJob.report_reinject = pendingReceipt(noHostJob, 'no host body');
     seedJob(repo, noHostJob);
     const noHost = await reconcileDshReportReinject({ workspace: repo });
-    assert.equal(noHost.dropped.length, 1);
-    assert.equal(noHost.dropped[0].reason, 'host_api_unavailable');
-    assert.equal(readSavedJob(repo, 'dsh-nohost').report_reinject.status, 'dropped');
+    assert.equal(noHost.dropped.length, 0);
+    assert.equal(readSavedJob(repo, 'dsh-nohost').report_reinject.reason, 'host_api_unavailable');
+    assert.equal(readSavedJob(repo, 'dsh-nohost').report_reinject.status, 'pending');
 
     clearDshReportReinjectCache();
     const throwingJob = makeDshJob('dsh-throw', 'sess-throw', repo);
@@ -237,14 +359,15 @@ test('reconcile marks dropped receipts visibly with their reason', async () => {
     seedJob(repo, throwingJob);
     const thrown = await reconcileDshReportReinject({
       workspace: repo,
+      connCtx: { get: () => new Map([['sess-throw', {}]]) },
       injectReport: async () => {
         throw new Error(`inject exploded ${API_KEY}`);
       },
     });
-    assert.equal(thrown.dropped.length, 1);
-    assert.match(thrown.dropped[0].reason, /inject exploded/u);
-    assert.ok(!thrown.dropped[0].reason.includes(API_KEY));
-    assert.equal(readSavedJob(repo, 'dsh-throw').report_reinject.reason, thrown.dropped[0].reason);
+    assert.equal(thrown.unknown.length, 1);
+    assert.match(thrown.unknown[0].reason, /inject exploded/u);
+    assert.ok(!thrown.unknown[0].reason.includes(API_KEY));
+    assert.equal(readSavedJob(repo, 'dsh-throw').report_reinject.reason, thrown.unknown[0].reason);
 
     // A non-DSH job never enters the sweep.
     clearDshReportReinjectCache();
@@ -261,7 +384,12 @@ test('reconcile marks dropped receipts visibly with their reason', async () => {
         throw new Error('must not run');
       },
     });
-    assert.deepEqual(agy, { delivered: [], dropped: [] });
+    assert.deepEqual(agy.delivered, []);
+    assert.deepEqual(agy.dropped, []);
+    assert.deepEqual(agy.pending.map((receipt) => receipt.job_id).sort(), [
+      'dsh-closed',
+      'dsh-nohost',
+    ]);
   });
 });
 
@@ -299,7 +427,9 @@ test('board rows carry compact receipts while detail keeps the full report', asy
       delivered_at: at,
     });
     assert.equal(item.report_reinject.report, undefined);
-    assert.deepEqual(item.callback_receipts, {
+    const { revision, ...summary } = item.callback_receipts;
+    assert.ok(revision);
+    assert.deepEqual(summary, {
       count: 2,
       delivered: 1,
       failed: 1,
@@ -313,5 +443,48 @@ test('board rows carry compact receipts while detail keeps the full report', asy
     assert.equal(detail.callback_receipts.length, 2);
     assert.equal(detail.callback_receipts[1].kind, 'command');
     assert.equal(path.basename(detail.workspace), path.basename(repo));
+  });
+});
+
+test('watchDshReportReinject caps retries with backoff and resumes on a new signal', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    clearDshReportReinjectCache();
+    const job = makeDshJob('dsh-cap', 'sess-cap', repo);
+    seedJob(repo, job);
+    queueDshReportReinject(job, { root: repo, config: { dshReportReinject: true } });
+
+    let lookups = 0;
+    const delivered = [];
+    const sessions = new Map();
+    const connCtx = {
+      get: (name) => {
+        if (name !== 'sessions') return null;
+        lookups += 1;
+        return sessions;
+      },
+    };
+    const stop = watchDshReportReinject(connCtx, {
+      baseRetryMs: 25,
+      maxRetryMs: 60,
+      maxRetries: 2,
+    });
+    try {
+      await delay(220);
+      // 1 initial sweep + 2 capped retries; must stop polling an absent session.
+      assert.equal(lookups, 3);
+      await delay(120);
+      assert.equal(lookups, 3);
+
+      // A new completion signal resets backoff and reconciles once the session returns.
+      sessions.set('sess-cap', { injectMessage: ({ jobId }) => delivered.push(jobId) });
+      const second = makeDshJob('dsh-cap-2', 'sess-cap', repo);
+      seedJob(repo, second);
+      queueDshReportReinject(second, { root: repo, config: { dshReportReinject: true } });
+      await waitForReceipt(repo, 'dsh-cap', (r) => r?.status === 'delivered');
+      await waitForReceipt(repo, 'dsh-cap-2', (r) => r?.status === 'delivered');
+      assert.deepEqual(delivered.sort(), ['dsh-cap', 'dsh-cap-2']);
+    } finally {
+      stop();
+    }
   });
 });

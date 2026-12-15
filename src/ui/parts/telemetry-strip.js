@@ -94,24 +94,24 @@ function resolveElapsedMs(job, running, now) {
   return Number(job.elapsed_ms) || 0;
 }
 
-function resolveHeartbeatAgeSec(job, detail, now) {
-  const lastEventAt =
-    (job && job.last_event_at) || (detail && detail.progress && detail.progress.last_event_at);
-  const parsed = Date.parse(lastEventAt || '');
-  if (Number.isFinite(parsed)) return Math.max(0, Math.round((now - parsed) / 1000));
-  const fallback = Number(job && job.heartbeat_age_seconds);
-  return Number.isFinite(fallback) ? Math.max(0, Math.round(fallback)) : null;
-}
-
 function liveClockState(job, detail, tr, nowMs) {
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
-  const running = isLiveRunning(job && job.status);
+  const running = isLiveRunning(job?.status);
+  const age = (value) => Math.max(0, Math.round((now - Date.parse(value)) / 1000));
+  const progress = detail?.progress;
+  const heartbeat = age(job?.last_event_at || progress?.last_event_at);
+  const heartbeatAgeSec = Number.isFinite(heartbeat)
+    ? heartbeat
+    : (job?.heartbeat_age_seconds ?? null);
+  const elapsedMs = resolveElapsedMs(job, running, now);
+  const idle = age(job?.last_progress_at || progress?.last_progress_at);
   return {
     running,
     state: liveStateSource(job, detail),
     label: liveStateLabel(job, detail, tr),
-    elapsedMs: resolveElapsedMs(job, running, now),
-    heartbeatAgeSec: resolveHeartbeatAgeSec(job, detail, now),
+    elapsedMs,
+    heartbeatAgeSec,
+    idleSec: Number.isFinite(idle) ? idle : Math.round(elapsedMs / 1000) || heartbeatAgeSec || 0,
   };
 }
 
@@ -154,6 +154,8 @@ function tickInspectorLiveClock(rootEl, job, detail, tr) {
   }
   const beatEl = rootEl.querySelector('.braid-live-heartbeat-label');
   if (beatEl) paintHeartbeatChip(beatEl, view.heartbeatAgeSec, tr);
+  const idle = rootEl.querySelector('.braid-live-idle');
+  if (idle) idle.textContent = tr.liveStalledNotice(view.idleSec);
 }
 
 function resolveContextWindow(job, detail) {
@@ -241,10 +243,8 @@ function renderStalledStrip(job, d, tr, hs) {
   copy.appendChild(
     el(
       'span',
-      'braid-live-notice-text',
-      stalled
-        ? tr.liveStalledNotice(v.heartbeatAgeSec || 0)
-        : tr.liveStuckNotice(stuck.tool, stuck.count)
+      stalled ? 'braid-live-notice-text braid-live-idle' : 'braid-live-notice-text',
+      stalled ? tr.liveStalledNotice(v.idleSec) : tr.liveStuckNotice(stuck.tool, stuck.count)
     )
   );
   box.appendChild(copy);

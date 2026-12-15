@@ -9,8 +9,23 @@ function cloneModelDefaults(defaults) {
   return out;
 }
 
+const AGY_EFFORT_RE = /^(.*)-(low|medium|high|xhigh)$/iu;
+
 function stripAgyEffortSuffix(modelId) {
-  return String(modelId || '').replace(/-(low|medium|high|xhigh)$/iu, '');
+  return String(modelId || '').replace(AGY_EFFORT_RE, '$1');
+}
+
+function agyModelMeta(modelId, mappings) {
+  const raw = String(modelId || '').trim();
+  const suffix = AGY_EFFORT_RE.exec(raw);
+  const base = suffix ? suffix[1] : raw;
+  const mapped = mappings?.[base] || mappings?.[base.toLowerCase()];
+  const family = stripAgyEffortSuffix(typeof mapped === 'string' ? mapped : base);
+  const supportsEffort =
+    /^gemini-\d|^claude-(?:opus|sonnet|haiku)-|^(neon|hydrogen|carbon|opus|sonnet)$/iu.test(family);
+  const efforts = supportsEffort ? ['low', 'medium', 'high'] : [];
+  if (/^(?:gemini-4-)?(?:neon|hydrogen)$/iu.test(family)) efforts.push('xhigh');
+  return { family, effort: supportsEffort && suffix ? suffix[2].toLowerCase() : null, efforts };
 }
 
 function matchModelChoice(targetId, choices, rawModel, targetMappings) {
@@ -28,11 +43,11 @@ function matchModelChoice(targetId, choices, rawModel, targetMappings) {
     const exact = findExact(id);
     if (exact) return exact;
     if (targetId === 'agy') {
-      const stripped = stripAgyEffortSuffix(id);
-      if (stripped && stripped !== id) {
-        const hit = findExact(stripped);
-        if (hit) return hit;
-      }
+      const family = stripAgyEffortSuffix(id).toLowerCase();
+      const match = choices.find(
+        (choice) => !choice.isInherit && stripAgyEffortSuffix(choice.value).toLowerCase() === family
+      );
+      if (match) return match;
     }
     return findByBase(id);
   };
@@ -54,6 +69,7 @@ function writeAdapterModelsCache(adapter, payload) {
     targets: { ...(payload.targets || {}) },
     defaults: cloneModelDefaults(payload.defaults),
     mappings: payload.mappings ? { ...payload.mappings } : {},
+    effective: { ...payload.effective },
     ts: Date.now(),
   });
 }

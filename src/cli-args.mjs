@@ -380,6 +380,7 @@ export function printHelp() {
     '  braid observe [<job-id>]',
     '  braid result [<job-id>] [--markdown] [--redact]',
     '  braid cancel <job-id>',
+    '  braid callback retry <job-id> <webhook|command> [--config <path>]',
     '  braid restart <job-id> [--wait] [--wait-timeout <dur|none>] [--timeout <dur>]',
     '  braid handoff <job-id> --to <agy|codex|claude|dsh|grok> [--prompt <note>]',
     '    [--readonly|--writable] [--model <id>] [--effort <lvl>] [--timeout <dur>]',

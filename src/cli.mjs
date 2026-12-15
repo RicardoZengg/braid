@@ -18,6 +18,7 @@ const SUBCOMMAND_HANDLERS = {
   observe: async (opts) => (await import('./commands/lifecycle.mjs')).cmdObserve(opts),
   result: async (opts) => (await import('./commands/lifecycle.mjs')).cmdResult(opts),
   cancel: async (opts) => (await import('./commands/lifecycle.mjs')).cmdCancel(opts),
+  callback: async (opts) => (await import('./commands/lifecycle.mjs')).cmdCallback(opts),
   restart: async (opts) => (await import('./commands/dispatch.mjs')).cmdRestart(opts),
   handoff: async (opts) => (await import('./handoff.mjs')).cmdHandoff(opts),
   status: async (opts) => (await import('./commands/lifecycle.mjs')).cmdStatus(opts),

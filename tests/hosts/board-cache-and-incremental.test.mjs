@@ -9,6 +9,7 @@ import {
   computeBoardEtag,
   readJsonCached,
   STALE_BUSY_THRESHOLD_MS,
+  summarizeCallbackReceipts,
 } from '../../src/board-cache.mjs';
 import { workspaceTrajectoryDir } from '../../src/config.mjs';
 import { executeControlAction } from '../../src/control-actions.mjs';
@@ -438,6 +439,51 @@ test('a run crossing the stale threshold moves the etag so a 304 cannot hide the
   });
   const board = (staleBusy) => ({ workspace: '/repo', jobs: [busyJob(staleBusy)] });
   assert.notEqual(computeBoardEtag(board(false)), computeBoardEtag(board(true)));
+});
+
+test('board, incremental and full detail preserve progress during a reconnect storm', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const id = 'agy-reconnect';
+    const startedAt = new Date(Date.now() - 220_000).toISOString();
+    const files = writeJobFixture(repo, { id, status: 'running', pid: process.pid, startedAt });
+    const progress = {
+      live_state: 'stalled',
+      last_event_at: new Date(Date.now() - 2000).toISOString(),
+      last_progress_at: new Date(Date.now() - 210_000).toISOString(),
+    };
+    fs.writeFileSync(files.progress, JSON.stringify(progress));
+    const board = listWorkspaceBoard(repo);
+    const job = board.jobs.find((entry) => entry.id === id);
+    assert.equal(job.last_progress_at, progress.last_progress_at);
+    assert.ok(job.stale_silence_ms >= 210_000);
+    assert.ok(job.heartbeat_age_seconds < 10);
+    for (const sinceOffset of [0, 1]) {
+      const detail = readBoardJobDetail(repo, id, { sinceOffset });
+      assert.equal(detail.progress.last_progress_at, progress.last_progress_at);
+    }
+    const before = computeBoardEtag(board);
+    job.last_progress_at = progress.last_event_at;
+    assert.notEqual(computeBoardEtag(board), before);
+  });
+});
+
+test('board invalidates on preference, verification and receipt changes', () => {
+  const receipts = [{ status: 'delivered' }, { status: 'pending' }];
+  const job = { id: 'j', callback_receipts: summarizeCallbackReceipts(receipts) };
+  const etag = (ui = {}) => computeBoardEtag({ ui, jobs: [job] });
+  assert.equal(job.callback_receipts.status, 'pending');
+  assert.equal(job.callback_receipts.failed, 0);
+  assert.notEqual(etag(), etag({ notify: true }));
+  const initial = etag();
+  job.verification = { ok: false };
+  assert.notEqual(etag(), initial);
+  receipts[1].status = 'unknown';
+  job.callback_receipts = summarizeCallbackReceipts(receipts);
+  assert.equal(job.callback_receipts.status, 'unknown');
+  const old = etag();
+  receipts[1].error = 'interrupted';
+  job.callback_receipts = summarizeCallbackReceipts(receipts);
+  assert.notEqual(etag(), old);
 });
 
 test('board queries flag stale busy jobs and downgrade dead workers without writing', async () => {

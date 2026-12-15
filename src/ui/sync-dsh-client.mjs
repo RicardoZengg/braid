@@ -442,7 +442,8 @@ export function buildBoardJsBundle() {
   return (
     `${GENERATED_LINE}\n${BOARD_GLOBALS}\n// prettier-ignore\n` +
     `const BraidBoard = (function () {\n${body}\n` +
-    `return { mount, mountSettings, mountWorkbench, openInspector, renderFormattedMarkdown };\n` +
+    'return { mount, mountSettings, mountWorkbench, mountDispatchPicker, ' +
+    'openInspector, renderFormattedMarkdown };\n' +
     `})();\n\n${BOARD_FOOTER}`
   );
 }
@@ -477,7 +478,16 @@ export function buildDshClientBundle({ boardCss, boardJs } = {}) {
 
   const slotted = bridge.replace(jsMarkerRe, () => JS_SLOT_LITERAL);
   const slim = minifyJs(slotted);
-  const withCss = slim.replace(CSS_SLOT_RE, () => `\`\n${escapeTemplateLiteral(css)}\n\``);
+  // DSH 直接内嵌整份样式。交付时合并常见的变量前缀，注入前还原原文。
+  const prefix = 'var(--braid-';
+  const marker = '~b~';
+  const pack = css.includes(prefix) && !css.includes(marker);
+  const packed = pack ? css.replaceAll(prefix, marker) : css;
+  const unpack = pack ? `.replaceAll('${marker}', '${prefix}')` : '';
+  const withCss = slim.replace(
+    CSS_SLOT_RE,
+    () => `\`\n${escapeTemplateLiteral(packed)}\n\`${unpack}`
+  );
   const withJs = withCss.replace(JS_SLOT_RE, () => boardJsForClient(rawBoardJs));
   return `${GENERATED_LINE}\n${DSH_GLOBALS}\n${withJs}`;
 }

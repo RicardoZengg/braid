@@ -7,7 +7,7 @@ Single source of truth for Braid's offline test suite, shared fixtures, verifica
 [`tests/run.mjs`](run.mjs) discovers every `*.test.mjs` recursively across Node `>= 20.6` with zero runtime dependencies and zero token burn:
 
 ```bash
-npm test                                    # full offline suite
+npm test                                    # full offline suite (Windows defaults to 4 workers)
 npm test -- flow                            # programmable workflow suite
 npm test -- hosts                           # one domain directory
 npm test -- hosts/sidebar-ui.test.mjs       # one test file

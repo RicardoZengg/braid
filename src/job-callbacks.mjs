@@ -1,8 +1,11 @@
 import os from 'node:os';
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { JOB_EXIT_CODES } from './cli-args.mjs';
 import { isHttpUrl } from './config-patch.mjs';
+import { stripDeliverableFooter } from './envelope.mjs';
 import { redactSensitiveText } from './guardrails.mjs';
-import { updateJob } from './job-store.mjs';
+import { loadState, updateJob, updateState } from './job-store.mjs';
 import {
   buildDelegationShellEnv,
   resolveShellOption,
@@ -18,7 +21,10 @@ const MAX_STDERR_BYTES = 512;
 
 /** Terminal event name for a finished job; a staged approval wait is never a plain `attention`. */
 export function resolveCallbackEventName(job) {
-  if (job?.reason === 'waiting_approval' || job?.workflow?.phase === 'waiting_approval') {
+  if (
+    job?.status === 'attention' &&
+    (job.reason === 'waiting_approval' || job.workflow?.phase === 'waiting_approval')
+  ) {
     return 'waiting_approval';
   }
   return String(job?.status || 'error');
@@ -33,7 +39,7 @@ function elapsedSeconds(job) {
 }
 
 function buildCallbackSummary(resultText) {
-  const redacted = redactSensitiveText(String(resultText || '')).trim();
+  const redacted = redactSensitiveText(stripDeliverableFooter(resultText, { keepWarning: true }));
   if (!redacted) return '';
   const chars = Array.from(redacted);
   return chars.length > MAX_SUMMARY_CHARS ? chars.slice(0, MAX_SUMMARY_CHARS).join('') : redacted;
@@ -41,16 +47,36 @@ function buildCallbackSummary(resultText) {
 
 const pickNullable = (value) => value || null;
 
+function callbackIdentity(job) {
+  return {
+    event: resolveCallbackEventName(job),
+    job_id: pickNullable(job?.id),
+    execution_seq: job?.workflow?.execution_seq ?? 1,
+    parent_job_id: pickNullable(job?.parent_job_id),
+    flow_id: pickNullable(job?.flow_id),
+    flow_stage: pickNullable(job?.flow_stage),
+    waiting_stage: pickNullable(job?.workflow?.waiting_stage),
+  };
+}
+
+function verificationResult(verification) {
+  if (!verification) return null;
+  const { ok, exit_code, timed_out, duration_ms, verified_at } = verification;
+  return { ok, exit_code, timed_out, duration_ms, verified_at };
+}
+
 /** Concise, secret-free JSON body a webhook or local script receives for one finished job. */
 export function buildCallbackPayload(job, { resultText = '' } = {}) {
   const delta = Array.isArray(job?.workspace_delta) ? job.workspace_delta : [];
   return {
-    event: resolveCallbackEventName(job),
-    job_id: pickNullable(job?.id),
+    ...callbackIdentity(job),
     target: pickNullable(job?.target),
     model: pickNullable(job?.model),
     effort: pickNullable(job?.effort),
     status: pickNullable(job?.status),
+    exit_code: JOB_EXIT_CODES[job?.status] ?? null,
+    warnings: Boolean(job?.warnings),
+    verification: verificationResult(job?.verification),
     reason: pickNullable(job?.reason),
     failure_certainty: pickNullable(job?.failure_certainty),
     started_at: pickNullable(job?.started_at),
@@ -77,7 +103,7 @@ function resolveCallbackTargets(cfg) {
   return { events, webhookUrl: rawUrl && isHttpUrl(rawUrl) ? rawUrl : null, command };
 }
 
-async function deliverWebhook({ url, payload, event, timeoutMs, fetchImpl }) {
+async function deliverWebhook({ url, payload, event, timeoutMs, fetchImpl, idempotencyKey }) {
   const at = new Date().toISOString();
   // AbortSignal.timeout() unrefs its timer, so Node 22 can exit while this fetch is still pending.
   const controller = new AbortController();
@@ -88,7 +114,11 @@ async function deliverWebhook({ url, payload, event, timeoutMs, fetchImpl }) {
   try {
     const res = await fetchImpl(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'user-agent': 'braid-callback' },
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': 'braid-callback',
+        ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
+      },
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -108,7 +138,8 @@ async function deliverWebhook({ url, payload, event, timeoutMs, fetchImpl }) {
     return {
       kind: 'webhook',
       status: 'failed',
-      error: redactSensitiveText(err?.message || 'fetch_failed'),
+      error: boundedStderr(err?.message || 'fetch_failed'),
+      outcome_unknown: true,
       event,
       at,
     };
@@ -117,12 +148,31 @@ async function deliverWebhook({ url, payload, event, timeoutMs, fetchImpl }) {
   }
 }
 
+async function sendWebhook(options, idempotent, root) {
+  if (!idempotent) return deliverWebhook(options);
+  const { job_id, execution_seq, event } = options.payload;
+  const request = {
+    ...options,
+    idempotencyKey: [job_id, execution_seq, event, 'webhook'].join(':'),
+  };
+  const first = await deliverWebhook(request);
+  if (![408, 429, 500, 502, 503, 504].includes(first.status_code)) return first;
+  await delay(250);
+  if (root) {
+    const current = loadState(root).jobs.find((job) => job.id === job_id);
+    if (!sameExecution(current, options.payload)) return first;
+    const receipt = current.callback_receipts?.find((item) => item.kind === 'webhook');
+    if (receipt?.status !== 'pending') return first;
+  }
+  return { ...(await deliverWebhook(request)), attempts: 2 };
+}
+
 function boundedStderr(raw) {
-  const text = String(raw || '').trim();
+  const text = redactSensitiveText(String(raw || '').trim());
   if (!text) return '';
   const buf = Buffer.from(text, 'utf8');
   const clipped = buf.length > MAX_STDERR_BYTES ? buf.subarray(0, MAX_STDERR_BYTES) : buf;
-  return redactSensitiveText(clipped.toString('utf8')).trim();
+  return clipped.toString('utf8').trim();
 }
 
 const commandFailure = ({ at, event, error, exitCode = null }) => ({
@@ -183,7 +233,7 @@ function deliverCommand({ command, payload, job, event, timeoutMs, spawnImpl }) 
       try {
         child.kill('SIGKILL');
       } catch {}
-      finish(commandFailure({ at, event, error: 'timeout' }));
+      finish({ ...commandFailure({ at, event, error: 'timeout' }), outcome_unknown: true });
     }, timeoutMs);
     timer.unref?.();
     child.stderr?.on('data', (chunk) => {
@@ -200,7 +250,14 @@ function deliverCommand({ command, payload, job, event, timeoutMs, spawnImpl }) 
       }
       const detail = boundedStderr(stderr);
       const error = detail || (signal ? `signal ${signal}` : `exit ${code}`);
-      finish(commandFailure({ at, event, error, exitCode: Number.isInteger(code) ? code : null }));
+      const failed = commandFailure({
+        at,
+        event,
+        error,
+        exitCode: Number.isInteger(code) ? code : null,
+      });
+      if (signal) failed.outcome_unknown = true;
+      finish(failed);
     });
     writeCallbackStdin(child, payload);
   });
@@ -208,15 +265,63 @@ function deliverCommand({ command, payload, job, event, timeoutMs, spawnImpl }) 
 
 function logCallbackFailures(receipts) {
   for (const receipt of receipts) {
-    if (receipt.status !== 'failed') continue;
+    if (receipt.status === 'delivered') continue;
     process.stderr.write(`[braid] ${receipt.kind} callback failed: ${receipt.error}\n`);
   }
 }
 
-function persistCallbackReceipts(job, receipts, root) {
-  if (!root || receipts.length === 0) return;
+function sameExecution(job, identity) {
+  return (
+    job?.id === identity.job_id &&
+    (job.workflow?.execution_seq ?? 1) === identity.execution_seq &&
+    resolveCallbackEventName(job) === identity.event
+  );
+}
+
+// 在产生外部副作用之前占用渠道。并行补投只能有一个获准发送。
+function claimCallbacks(root, job, kinds, retryKind, summary) {
+  const identity = callbackIdentity(job);
+  const pending = kinds.map((kind) => ({
+    ...identity,
+    kind,
+    status: 'pending',
+    at: new Date().toISOString(),
+    attempts: 1,
+  }));
+  if (!root) return retryKind ? [] : pending;
+  return updateState((state) => {
+    const current = state.jobs.find((item) => item.id === job.id);
+    if (!current) return retryKind ? [] : pending;
+    if (!sameExecution(current, identity)) return [];
+    const existing = current.callback_receipts || [];
+    if (!retryKind) {
+      if (existing.length) return [];
+      current.callback_receipts = pending;
+      current.callback_summary = summary;
+      return pending;
+    }
+    const index = existing.findIndex((item) => item.kind === retryKind);
+    const prior = existing[index];
+    if (prior?.status !== 'failed' || prior.outcome_unknown || !sameExecution(current, prior))
+      return [];
+    pending[0].attempts += prior.attempts || 1;
+    existing[index] = pending[0];
+    return pending;
+  }, root);
+}
+
+function saveReceipt(root, receipt) {
+  if (!root) return;
   try {
-    updateJob(job.id, { callback_receipts: receipts }, root);
+    updateJob(
+      receipt.job_id,
+      (current) => {
+        if (!sameExecution(current, receipt)) return;
+        const pending = current.callback_receipts?.find((item) => item.kind === receipt.kind);
+        if (pending?.status === 'pending') Object.assign(pending, receipt);
+      },
+      root
+    );
   } catch {}
 }
 
@@ -230,6 +335,7 @@ export async function dispatchJobCallbacks(
     config = null,
     root = null,
     resultText = '',
+    retryKind = null,
     fetchImpl = globalThis.fetch,
     spawnImpl = spawn,
   } = {}
@@ -239,17 +345,34 @@ export async function dispatchJobCallbacks(
   const { events, webhookUrl, command } = resolveCallbackTargets(cfg);
   const event = resolveCallbackEventName(job);
   if (!events.includes(event)) return [];
-  if (!webhookUrl && !command) return [];
+  const channels = [];
+  if (webhookUrl) channels.push('webhook');
+  if (command) channels.push('command');
+  const kinds = channels.filter((kind) => !retryKind || kind === retryKind);
+  if (!kinds.length) return [];
   const timeoutMs = clampTimeoutMs(cfg.timeoutMs);
   const payload = buildCallbackPayload(job, { resultText });
-  const receipts = [];
-  if (webhookUrl) {
-    receipts.push(await deliverWebhook({ url: webhookUrl, payload, event, timeoutMs, fetchImpl }));
-  }
-  if (command) {
-    receipts.push(await deliverCommand({ command, payload, job, event, timeoutMs, spawnImpl }));
-  }
+  const pending = claimCallbacks(root, job, kinds, retryKind, payload.summary);
+  const receipts = await Promise.all(
+    pending.map(async (channel) => {
+      const result =
+        channel.kind === 'webhook'
+          ? await sendWebhook(
+              { url: webhookUrl, payload, event, timeoutMs, fetchImpl },
+              cfg.webhookIdempotent === true,
+              root
+            )
+          : await deliverCommand({ command, payload, job, event, timeoutMs, spawnImpl });
+      const receipt = {
+        ...channel,
+        ...result,
+        attempts: channel.attempts + (result.attempts || 1) - 1,
+      };
+      if (root && receipt.outcome_unknown) receipt.status = 'unknown';
+      saveReceipt(root, receipt);
+      return receipt;
+    })
+  );
   logCallbackFailures(receipts);
-  persistCallbackReceipts(job, receipts, root);
   return receipts;
 }

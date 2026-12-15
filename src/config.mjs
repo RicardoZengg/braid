@@ -23,6 +23,7 @@ import {
 import { replaceFile, withStateLock } from './state-lock.mjs';
 
 export { BUILTIN_CONFIG, CONFIGURABLE_AGENT_IDS, TARGET_MODEL_SHORTCUTS };
+export const CONFIG_OVERRIDES_SYMBOL = Symbol('braid.configOverrides');
 
 /** The fixed order in which config layers win: later layers override earlier ones. */
 export const CONFIG_PROVENANCE = Object.freeze({
@@ -166,8 +167,14 @@ function mergeGroupWithProvenance({
   if (!incomingGroup || typeof incomingGroup !== 'object') return;
   for (const [targetId, vals] of Object.entries(incomingGroup)) {
     if (!vals || typeof vals !== 'object' || Array.isArray(vals)) continue;
-    targetGroup[targetId] = { ...(targetGroup[targetId] || {}), ...vals };
-    for (const [k, v] of Object.entries(vals)) {
+    // 在当前层归一旧键，避免内置 model / effort 抢先于旧版的 send 配置。
+    const entry = { ...vals };
+    if (prefix === 'defaults') {
+      if (vals.sendModel && !Object.hasOwn(vals, 'model')) entry.model = vals.sendModel;
+      if (vals.sendEffort && !Object.hasOwn(vals, 'effort')) entry.effort = vals.sendEffort;
+    }
+    targetGroup[targetId] = { ...(targetGroup[targetId] || {}), ...entry };
+    for (const [k, v] of Object.entries(entry)) {
       const dotted = `${prefix}.${targetId}.${k}`;
       overrides[dotted] = { value: v, source: filePath, scope };
       keys.push(dotted);
@@ -190,6 +197,11 @@ function mergeCallbacksLayer(out, layer, common) {
   const incoming = layer.callbacks;
   if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return;
   const merged = { ...out.callbacks };
+  // 接收端变更时，上一层对原地址的幂等保证随之失效。
+  if (Object.hasOwn(incoming, 'webhookUrl') && incoming.webhookUrl !== merged.webhookUrl) {
+    delete merged.webhookIdempotent;
+    delete common.overrides['callbacks.webhookIdempotent'];
+  }
   for (const [key, value] of Object.entries(incoming)) {
     const parsed = parseCallbackSetting(key, value);
     if (!parsed.ok) continue;
@@ -313,6 +325,12 @@ export function loadEffectiveConfig({
     if (!data) throw new Error(`cannot read or parse config file: ${resolved}`);
     applyLayer('explicit', resolved, data);
   }
+
+  // 驱动需要区分用户显式保存的值和内置默认值，配置序列化时省略来源信息。
+  Object.defineProperty(merged, CONFIG_OVERRIDES_SYMBOL, {
+    value: overrides,
+    enumerable: false,
+  });
 
   return {
     config: merged,
@@ -465,10 +483,12 @@ export function resolveJobModelAndEffort({ driver, model, effort, config, prior 
     return { model: prior.model ?? null, effort: prior.effort ?? null };
   }
   if (hasModel) {
+    const agyExplicitSuffix =
+      driver.id === 'agy' && /-(low|medium|high|xhigh)$/iu.test(String(model || '').trim());
     return driver.resolveConfig({
       kind: 'send',
       model,
-      effort: resolvePriorEffortInput(driver, prior),
+      effort: agyExplicitSuffix ? undefined : resolvePriorEffortInput(driver, prior),
       config,
     });
   }

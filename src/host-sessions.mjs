@@ -21,6 +21,7 @@ const HOST_ID_ALIASES = {
   'deepseek-harness': 'dsh',
   'claude-code': 'claude',
   'codex-cli': 'codex',
+  'codex-mcp-client': 'codex',
   'grok-cli': 'grok',
 };
 
@@ -129,7 +130,7 @@ function readCachedFile(filePath, parser, fresh) {
   }
   if (!fresh) {
     const hit = fileTitleCache.get(filePath);
-    if (hit && hit.mtimeMs === stat.mtimeMs) return hit.value;
+    if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.value;
   }
   let value;
   try {
@@ -138,7 +139,7 @@ function readCachedFile(filePath, parser, fresh) {
     value = null;
   }
   if (fileTitleCache.size >= MAX_CACHE_ENTRIES) fileTitleCache.clear();
-  fileTitleCache.set(filePath, { mtimeMs: stat.mtimeMs, value });
+  fileTitleCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, value });
   return value;
 }
 
@@ -199,6 +200,20 @@ function readAgyAnnotationTitle(sessionId, agyDir, fresh) {
   return readCachedFile(file, decodePbtxtTitle, fresh);
 }
 
+function parseCodexSessionIndex(raw) {
+  const titles = new Map();
+  // Codex 重命名时追加记录，末行写入中也应保留之前的有效标题。
+  for (const line of raw.split('\n')) {
+    if (!line) continue;
+    try {
+      const row = JSON.parse(line);
+      const title = cleanTitle(row?.thread_name);
+      if (title && typeof row.id === 'string') titles.set(row.id, title);
+    } catch {}
+  }
+  return titles;
+}
+
 function pickLiveTitle(liveTitles, host, sessionId) {
   if (!liveTitles || typeof liveTitles !== 'object') return null;
   const namespaced = host ? cleanTitle(liveTitles[`${host}:${sessionId}`]) : null;
@@ -240,6 +255,11 @@ function resolveSingleSession(ref, ctx) {
   const live = pickLiveTitle(ctx.liveTitles, liveHost, sid);
   if (live) {
     return { title: live, source: 'live', host: liveHost, session_id: sid, has_title: true };
+  }
+
+  if (host === 'codex') {
+    const title = ctx.getCodexTitles().get(sid);
+    if (title) return { title, source: 'codex_index', host, session_id: sid, has_title: true };
   }
 
   if (!host || host === 'dsh') {
@@ -305,6 +325,7 @@ export function resolveHostSessions(
     liveTitles = {},
     dshHome = defaultDshHome(),
     agyDir = defaultAgyDir(),
+    codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
     fresh = false,
     currentHost = null,
   } = {}
@@ -312,12 +333,18 @@ export function resolveHostSessions(
   const byKey = {};
   const flat = {};
   let aggLoaded = null;
+  let codexTitles;
   const ctx = {
     liveTitles,
     dshHome,
     agyDir,
     fresh: Boolean(fresh),
     currentHost: normalizeHostId(currentHost),
+    getCodexTitles() {
+      const file = path.join(codexHome, 'session_index.jsonl');
+      codexTitles ??= readCachedFile(file, parseCodexSessionIndex, fresh) || new Map();
+      return codexTitles;
+    },
     getDshAgg() {
       if (!aggLoaded) aggLoaded = loadDshAggregateMap(dshHome, Boolean(fresh));
       return aggLoaded;

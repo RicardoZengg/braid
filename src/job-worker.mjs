@@ -107,7 +107,7 @@ export function launchDetachedJob(opts) {
     target,
     prompt,
     permissions = null,
-    explicitConfigPath = null,
+    explicitConfigPath: configPath = process.env.BRAID_CONFIG,
     model,
     effort,
     prior = null,
@@ -122,6 +122,7 @@ export function launchDetachedJob(opts) {
   } = opts;
   const driver = getDriver(target);
   const root = repoRoot(cwd);
+  const explicitConfigPath = configPath ? path.resolve(configPath) : null;
   const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath });
   assertAgentEnabled(config, driver.id);
   const binary = resolveRequiredTargetBinary(driver);

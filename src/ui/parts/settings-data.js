@@ -32,6 +32,7 @@ function createSettingsData(ctx) {
       mpInstance.setSavedSlots(savedSlotMap);
     }
     mpState.lang = st.lang;
+    ctx.refreshModel = mpInstance.retryProbe;
     mpInstance.render(true);
   }
 

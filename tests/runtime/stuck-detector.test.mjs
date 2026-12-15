@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { boundSnapshot, bytes, createActivityTracker } from '../../src/observation.mjs';
-import { stallAnchorMs } from '../../src/stream-worker.mjs';
+import { stallAnchorMs, applyStallNotice } from '../../src/stream-worker.mjs';
 import { createStuckDetector, normalizeSnippet } from '../../src/stuck-detector.mjs';
 
 // v1.3 Wave 3 Slice 3C: the advisory loop detector. Every case asserts the notice appears *and*
@@ -369,6 +369,45 @@ test('the stall clock follows effective progress, not transport liveness', () =>
     state.lastActivityAt,
     'a driver that never reports progress falls back to activity'
   );
+});
+
+test('heartbeat-only chunks keep one stall notice until actual progress resumes', () => {
+  const now = Date.now();
+  const state = {
+    startedAt: now - 240_000,
+    lastActivityAt: now - 2000,
+    stallMs: 180_000,
+    toolStallMs: 600_000,
+  };
+  const snapshot = {
+    live_state: 'reconnecting',
+    last_event_at: new Date(now - 2000).toISOString(),
+    last_progress_at: new Date(now - 210_000).toISOString(),
+  };
+  const warnings = [];
+  const read = (overrides = {}) => {
+    const current = { ...snapshot, ...overrides };
+    applyStallNotice(state, current, (message) => warnings.push(message));
+    return current;
+  };
+  assert.equal(read().live_state, 'stalled');
+  state.lastActivityAt = now;
+  const heartbeat = new Date(now).toISOString();
+  const next = read({ last_event_at: heartbeat });
+  assert.equal(next.live_state, 'stalled');
+  assert.equal(next.last_event_at, heartbeat);
+  assert.equal(warnings.length, 1);
+  assert.equal(
+    read({ live_state: 'thinking', last_progress_at: heartbeat }).live_state,
+    'thinking'
+  );
+  assert.equal(
+    read({ last_progress_at: new Date(now - 190_000).toISOString() }).live_state,
+    'stalled'
+  );
+  assert.equal(warnings.length, 2);
+  state.lastActivityAt = now - 210_000;
+  assert.equal(read({ live_state: 'tool_running' }).live_state, 'tool_running');
 });
 
 test('a reconnect storm before real progress still anchors on the execution start', () => {

@@ -10,10 +10,10 @@ Object.assign(I18N.zh, {
   liveStateWaitingApproval: '等待确认',
   liveStateResponding: '生成回复中',
   liveStateWithDuration: (label, dur) => (dur ? `${label} · ${dur}` : label),
-  liveHeartbeatAgo: (sec) => `心跳 ${sec}s 前`,
+  liveHeartbeatAgo: (sec) => `${sec} 秒前收到通信`,
   liveReconnectingNotice: (attempt) =>
     `重连恢复中（第 ${attempt} 次尝试）— 非真失败，流恢复后自动继续`,
-  liveStalledNotice: (sec) => `已 ${sec}s 没有新事件，任务可能停滞。`,
+  liveStalledNotice: (sec) => `${sec} 秒无有效进展`,
   liveStuckNotice: (tool, n) => `疑似陷入重复循环（${tool} 连续 ${n} 次相同结果），建议查看或停止`,
   liveStalledViewLog: '查看原始日志',
   liveStalledCancelRetry: '取消并重试',
@@ -32,6 +32,9 @@ Object.assign(I18N.zh, {
   callbackDelivered: '已投递',
   callbackFailed: '投递失败',
   callbackPartial: '部分投递',
+  callbackPending: '投递中',
+  callbackUnknown: '结果待核实',
+  callbackMissing: '无投递记录',
   setCallbacksGroup: '回调与回注',
   setCallbacksDesc: '任务结束时把回执发到 Webhook 或本地命令，并可把报告回注 DSH。',
   setCallbackWebhookLabel: 'Webhook URL',
@@ -68,10 +71,10 @@ Object.assign(I18N.en, {
   liveStateWaitingApproval: 'Waiting for approval',
   liveStateResponding: 'Responding',
   liveStateWithDuration: (label, dur) => (dur ? `${label} · ${dur}` : label),
-  liveHeartbeatAgo: (sec) => `${sec}s ago`,
+  liveHeartbeatAgo: (sec) => `Heartbeat ${sec}s ago`,
   liveReconnectingNotice: (attempt) =>
     `Reconnecting (attempt ${attempt}) — not a real failure; the stream resumes on its own.`,
-  liveStalledNotice: (sec) => `No new events for ${sec}s — the task may be stalled.`,
+  liveStalledNotice: (sec) => `No progress for ${sec}s`,
   liveStuckNotice: (tool, n) => `Possible loop (${tool} repeated ${n}×) — inspect or cancel`,
   liveStalledViewLog: 'View raw log',
   liveStalledCancelRetry: 'Cancel & retry',
@@ -91,6 +94,9 @@ Object.assign(I18N.en, {
   callbackDelivered: 'Delivered',
   callbackFailed: 'Delivery failed',
   callbackPartial: 'Partially delivered',
+  callbackPending: 'Delivering',
+  callbackUnknown: 'Check delivery',
+  callbackMissing: 'No delivery record',
   setCallbacksGroup: 'Callbacks & reinject',
   setCallbacksDesc:
     'Send a receipt to a webhook or local command when a task settles, and reinject the report into DSH.',
@@ -151,6 +157,17 @@ Object.assign(I18N.zh, {
   setProbeProbing: '探测模型中',
   setProbeError: '模型探测失败',
   setProbeRetry: '重试',
+  customModel: '自定义模型 ID',
+  modelScope: (key) =>
+    ({
+      builtin: '内置',
+      legacy_global: '旧版全局',
+      global: '全局',
+      trajectory: '轨迹',
+      workspace: '工作区',
+      explicit: '指定配置',
+      draft: '仅本次',
+    })[key] || key,
 });
 
 Object.assign(I18N.en, {
@@ -159,6 +176,17 @@ Object.assign(I18N.en, {
   setProbeProbing: 'Probing models',
   setProbeError: 'Model probe failed',
   setProbeRetry: 'Retry',
+  customModel: 'Custom model ID',
+  modelScope: (key) =>
+    ({
+      builtin: 'Built-in',
+      legacy_global: 'Legacy global',
+      global: 'Global',
+      trajectory: 'Trajectory',
+      workspace: 'Workspace',
+      explicit: 'Explicit config',
+      draft: 'This task',
+    })[key] || key,
 });
 
 /* v1.4 Wave 4: Powertools-clear metric popovers, the SVG sparkline and the multi-round roll-up. */

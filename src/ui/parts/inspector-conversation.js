@@ -292,6 +292,19 @@ function createInspectorConversation(ctx) {
       box.appendChild(bar);
     }
 
+    if (!isRunning) {
+      const d = st.detail || st.job;
+      const labels = [formatStatusWord(st.job.status, tr)];
+      if (d.verification) {
+        const passed =
+          d.verification_freshness === 'stale' ? tr.verifyStaleBadge : tr.verifyPassedBadge;
+        labels.push(d.verification.ok ? passed : tr.verifyFailedBadge);
+      }
+      labels.push(callbackStatusLabel(summarizeCallbackStatus(d.callback_receipts), tr));
+      labels.push(reinjectStatusLabel(d.report_reinject, tr));
+      box.appendChild(el('div', 'braid-ins-muted', labels.filter(Boolean).join(' · ')));
+    }
+
     // Quiet Claude-style bottom action & token footer
     const foot = el('div', 'braid-msg-foot');
     const acts = el('div', 'braid-msg-foot-actions');

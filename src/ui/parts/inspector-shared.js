@@ -146,6 +146,10 @@ function parseUnifiedDiffSections(diffText) {
   return sections;
 }
 
+function deliveryStamp(source) {
+  return JSON.stringify([source.report_reinject, source.callback_receipts]);
+}
+
 function jobContentStamp(job) {
   if (!job) return '';
   const wfPhase = (job.workflow && job.workflow.phase) || job.workflow_phase || '';
@@ -155,6 +159,9 @@ function jobContentStamp(job) {
     job.status || '',
     job.finished_at || '',
     job.last_event_at || '',
+    job.last_progress_at || '',
+    deliveryStamp(job),
+    JSON.stringify(job.verification),
     wfPhase,
     wfSeq,
     job.archived_at || '',
@@ -223,6 +230,16 @@ function mergeIncrementalTimeline(prev, delta, cap) {
 const SCROLL_STICKY_PX = 48;
 
 /** A container without layout metrics (a detached host) reads as stuck: `NaN > n` is false. */
+function inspectorReadingPosition(st) {
+  return {
+    tab: st.activeTab,
+    query: st.diffFilterQuery,
+    hideGenerated: st.hideGeneratedDiff,
+    scroll: st.restoreScroll || st.mainScrollEl?.scrollTop || 0,
+    stick: st.stickScroll,
+  };
+}
+
 function isScrollNearBottom(node) {
   return !node || !(node.scrollHeight - node.scrollTop - node.clientHeight > SCROLL_STICKY_PX);
 }

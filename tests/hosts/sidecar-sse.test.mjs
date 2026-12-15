@@ -138,6 +138,7 @@ test('sidecar SSE watches repo-family sibling worktree jobs and extracts jobId',
       }
       assert.equal(frame.event, 'board_changed');
       assert.equal(frame.data.file, 'codex-wt123.events.jsonl');
+      assert.equal(frame.data.timelineOnly, true);
       assert.equal(frame.data.type, 'board_changed');
       assert.equal(typeof frame.data.ts, 'number');
     } finally {
@@ -169,6 +170,7 @@ test('sidecar SSE coalesces concurrent job writes into one frame with jobIds', a
         stopWrite();
       }
       assert.deepEqual([...frame.data.jobIds].sort(), ['agy-a1', 'agy-b2']);
+      assert.equal(frame.data.timelineOnly, true);
       assert.equal(frame.data.jobId, undefined, 'multi-job frames must not fake a single jobId');
     } finally {
       hub.close();

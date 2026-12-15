@@ -4,6 +4,7 @@ import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
 import { loadEffectiveConfig } from '../config.mjs';
 import { stripDeliverableFooter } from '../envelope.mjs';
 import { redactSensitiveText } from '../guardrails.mjs';
+import { buildFlowRecoveryHint } from '../job-diagnostics.mjs';
 import { extractWorkspaceDeltaPaths, liveJobStatus, lookupJob } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { signalGroup } from '../process-tree.mjs';
@@ -49,6 +50,8 @@ import { recordTraceStep } from './trace.mjs';
 // fs.watch on the trajectory dir drives the loop; this is only the missed-event ceiling,
 // kept at the latency the old idle poll had.
 const STAGE_FALLBACK_MS = 250;
+// 子任务先发布 .status.json，再把验证结果写入 state.json。
+const VERIFICATION_GRACE_MS = 2000;
 
 // watchWait only wakes on a truthy check(): a bare fs event would spin on FSEvents replay.
 // Any child transition rewrites state.json, so its mtime/size is the cheap change signal.
@@ -229,6 +232,7 @@ async function finalizeCompletedTaskResults(flowId, def, wf, rawObs, root, trace
       const o = rawObs[slot];
       if (!o) continue;
       const entry = {
+        job_id: o.job.id,
         status: o.status,
         error: o.error,
         result_ref: o.result_ref,
@@ -436,6 +440,7 @@ export async function runStagedWorkflow({
   // The generation this worker owns; a resume that bumps it means this run is superseded.
   const expectedSeq = Number(wf.execution_seq) || 1;
   let savedWf = JSON.stringify(wf);
+  let verificationDeadline = Infinity;
 
   while (true) {
     if (signal?.aborted) {
@@ -451,7 +456,12 @@ export async function runStagedWorkflow({
       trace,
       { spec, signal, ctx }
     );
-    const reduced = reduceStagedWorkflow(def, wf, observations);
+    const reduced = reduceStagedWorkflow(def, wf, observations, {
+      verificationExpired: Date.now() >= verificationDeadline,
+    });
+    verificationDeadline = reduced.waitingForVerification
+      ? Math.min(verificationDeadline, Date.now() + VERIFICATION_GRACE_MS)
+      : Infinity;
     wf = reduced.next;
     // 等待期间工作流不变时不要再整文件写 state.json。
     if (JSON.stringify(wf) !== savedWf) {
@@ -464,6 +474,7 @@ export async function runStagedWorkflow({
 
     if (reduced.gateBlocked) {
       const g = reduced.gateBlocked;
+      const recovery = buildFlowRecoveryHint({ ...job, reason: 'blocked', workflow: wf });
       if (trace) {
         recordTraceStep(trace, {
           stage: g.stage,
@@ -479,8 +490,8 @@ export async function runStagedWorkflow({
         kind: 'staged_blocked',
         blocked: true,
         stageKey: g.gate_stage,
-        text: wf.error,
-        evidence: wf.gate_blocked || g,
+        text: `${wf.error}\n${recovery.note}\n${recovery.continue || recovery.rerun}`,
+        evidence: g,
       };
     }
 
@@ -501,6 +512,7 @@ export async function runStagedWorkflow({
     await watchWait({
       paths: jobWatchPaths(job),
       signal,
+      deadline: verificationDeadline,
       fallbackMs: STAGE_FALLBACK_MS,
       check: () => stateFileSignature(job) !== waitedFrom,
     });

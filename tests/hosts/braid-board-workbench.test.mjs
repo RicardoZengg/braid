@@ -236,10 +236,22 @@ test('BraidBoard mountSettings renders 3 dense tabs, sessions delete, and palett
     await flushMicrotasks();
     assert.deepEqual(state.deletedTrajectories, ['traj-ghost-empty']);
     assert.equal(container.querySelector('[data-project-id="traj-ghost-empty"]'), null);
+
+    container.querySelector('.braid-set-job-row').children.at(-1).click();
+    const confirmedRow = container.querySelector('.braid-set-job-row');
+    assert.match(collectText(confirmedRow), /确认删除/u);
+    confirmedRow.children.at(-1).click();
+    await flushMicrotasks();
+    assert.deepEqual(state.deletedBatches[0].ids, ['agy-p2-1']);
+
     container.querySelector('[data-delete-session="sess-alpha"]').click();
+    assert.match(
+      collectText(container.querySelector('[data-delete-session="sess-alpha"]')),
+      /确认删除/u
+    );
     container.querySelector('[data-delete-session="sess-alpha"]').click();
     await flushMicrotasks();
-    assert.deepEqual(state.deletedBatches[0].ids, ['agy-p2-1', 'agy-p2-0']);
+    assert.deepEqual(state.deletedBatches[1].ids, ['agy-p2-1', 'agy-p2-0']);
 
     container.querySelector('.braid-set-tab[data-settings-tab="runtime"]').click();
     container.querySelector('.braid-set-radio-card[data-security-mode="readonly"]').click();

@@ -52,6 +52,13 @@ function parseArgs(argv) {
 }
 
 const { flags, targets } = parseArgs(process.argv.slice(2));
+// Windows 上每个测试文件还会派生 CLI 和 Worker，按逻辑核数启动会耗尽等待预算。
+if (
+  process.platform === 'win32' &&
+  !flags.some((arg) => arg.split('=')[0] === '--test-concurrency')
+) {
+  flags.push('--test-concurrency=4');
+}
 const roots = targets.length > 0 ? targets : [TESTS_DIR];
 const files = [];
 for (const root of roots) collectTestFiles(root, files);

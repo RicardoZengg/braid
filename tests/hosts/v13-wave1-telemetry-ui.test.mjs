@@ -300,6 +300,27 @@ test('the context watermark pill opens its ratio popover and handoff', async () 
   });
 });
 
+test('a stalled stream shows separate transport and progress clocks', async (t) => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, timeouts }) => {
+    let now = Date.parse(NOW);
+    t.mock.method(Date, 'now', () => now);
+    const job = boardJob({
+      live_state: 'stalled',
+      last_event_at: new Date(now - 2000).toISOString(),
+      last_progress_at: new Date(now - 210_000).toISOString(),
+    });
+    const wb = BraidBoard.mountWorkbench(container, makeAdapter([job]).adapter);
+    await flushMicrotasks();
+    const notice = container.querySelector('[data-live-notice="stalled"]');
+    assert.match(collectText(notice), /210/);
+    assert.match(collectText(container.querySelector('.braid-live-heartbeat-label')), /2/);
+    now += 1000;
+    tickTimer(timeouts)[1].cb();
+    assert.match(collectText(notice), /211/);
+    wb.destroy();
+  });
+});
+
 test('reconnecting, stalled and definite/unknown recovery notices stay distinct', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const reconnecting = makeAdapter([boardJob()], {

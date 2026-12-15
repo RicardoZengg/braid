@@ -1,5 +1,5 @@
 function createModelPickerLine(ctx) {
-  const { state, host, root } = ctx;
+  const { state, host, root, draft } = ctx;
 
   function buildModelLine(tr, targetId, kind, models, targetDefaults, targetMappings) {
     const isAsk = kind === 'ask';
@@ -39,8 +39,16 @@ function createModelPickerLine(ctx) {
       }),
     ];
 
-    const currentModel = (isAsk ? targetDefaults.askModel : targetDefaults.model) || 'inherit';
-    const currentEffort = (isAsk ? targetDefaults.askEffort : targetDefaults.effort) || 'inherit';
+    const info = state.models?.effective?.[targetId];
+    const resolved = info?.[kind];
+    const currentModel =
+      draft?.model ||
+      (resolved ? resolved.model : isAsk ? targetDefaults.askModel : targetDefaults.model) ||
+      'inherit';
+    const rawSavedEffort = isAsk ? targetDefaults.askEffort : targetDefaults.effort;
+    const agy = targetId === 'agy' ? agyModelMeta(currentModel, targetMappings) : null;
+    const currentEffort =
+      draft?.effort || (resolved ? resolved.effort : rawSavedEffort) || agy?.effort || 'inherit';
     let chosen = matchModelChoice(targetId, choices, currentModel, targetMappings);
     if (!chosen && currentModel && currentModel !== 'inherit') {
       const syntheticLabel = formatPickerModelLabel({ id: currentModel, label: currentModel });
@@ -51,13 +59,14 @@ function createModelPickerLine(ctx) {
         primaryLabel: syntheticLabel,
         secondaryLabel: currentModel,
         fullTitle: currentModel,
-        efforts: [],
+        efforts: agy?.efforts || info?.efforts || [],
       };
       choices.splice(1, 0, chosen);
     }
     if (!chosen) chosen = choices[0];
     const effectiveModel = chosen.value;
-    const efforts = chosen.efforts || [];
+    const fallbackEfforts = chosen.isInherit ? info?.efforts || [] : chosen.efforts;
+    const efforts = agy && !chosen.efforts.length ? agy.efforts : fallbackEfforts;
     const hasEfforts = efforts.length > 0;
     const effectiveEffort =
       hasEfforts && currentEffort !== 'inherit' && efforts.includes(currentEffort)
@@ -170,15 +179,6 @@ function createModelPickerLine(ctx) {
     if (isOpen) {
       const popover = el('div', 'braid-model-popover');
       popover.dataset.braidHost = host;
-      const explicitTheme =
-        (root.dataset && root.dataset.braidTheme) ||
-        (typeof document !== 'undefined' &&
-          document.documentElement &&
-          document.documentElement.dataset &&
-          document.documentElement.dataset.braidTheme) ||
-        '';
-      if (explicitTheme) popover.dataset.braidTheme = explicitTheme;
-
       popover.appendChild(el('div', 'braid-model-menu-title', tr.modelsMenuTitle));
 
       const { listbox, selectedEffortEl } = buildModelListbox(
@@ -222,6 +222,33 @@ function createModelPickerLine(ctx) {
         }
       );
       popover.appendChild(listbox);
+      const custom = el('input', 'braid-model-select');
+      custom.placeholder = tr.customModel;
+      custom.setAttribute('aria-label', tr.customModel);
+      const apply = el('button', 'braid-mini-btn', '✓');
+      apply.type = 'button';
+      apply.setAttribute('aria-label', tr.customModel);
+      const accept = () => {
+        const value = custom.value.trim();
+        if (!value) return;
+        ctx.closeModelMenu(true);
+        const agy = targetId === 'agy' ? agyModelMeta(value, targetMappings) : null;
+        if (agy?.effort) {
+          void ctx.saveModelDefault(targetId, isAsk ? 'askModel' : 'model', agy.family);
+          void ctx.saveModelDefault(targetId, isAsk ? 'askEffort' : 'effort', agy.effort);
+          return;
+        }
+        void ctx.saveModelDefault(targetId, isAsk ? 'askModel' : 'model', value);
+      };
+      apply.addEventListener('click', accept);
+      custom.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Enter' || ev.isComposing) return;
+        ev.preventDefault();
+        accept();
+      });
+      const customRow = el('div', 'braid-model-line');
+      customRow.append(custom, apply);
+      popover.appendChild(customRow);
 
       if (hasEfforts) {
         popover.appendChild(
@@ -248,7 +275,7 @@ function createModelPickerLine(ctx) {
 
       if (ctx.canPortalPopover(trigger)) {
         popover.dataset.portal = 'true';
-        document.body.appendChild(popover);
+        (root.closest?.('dialog') || document.body).appendChild(popover);
       } else {
         popover.dataset.portal = 'false';
         modelWrap.appendChild(popover);
@@ -261,6 +288,14 @@ function createModelPickerLine(ctx) {
     line.dataset.open = String(isOpen);
     line.dataset.hasEfforts = String(hasEfforts);
     line.appendChild(modelWrap);
+    if (resolved) {
+      const sources = new Set([draft?.model ? 'draft' : resolved.modelSource]);
+      if (hasEfforts) sources.add(draft?.effort ? 'draft' : resolved.effortSource);
+      const label = [...sources].map(tr.modelScope).join(' / ');
+      const source = el('small', 'braid-ins-muted', label);
+      source.title = trigger.title + ' · ' + label;
+      line.appendChild(source);
+    }
 
     return line;
   }

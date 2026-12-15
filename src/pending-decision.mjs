@@ -136,10 +136,16 @@ export function derivePendingDecision(job, snapshot) {
   return boundPendingDecision(parseDecisionBlock(snapshot?.latest_text?.text), { resume });
 }
 
-function isSustainedStall(snapshot, stallMs) {
-  if (snapshot?.live_state !== 'stalled' || !(stallMs > 0)) return false;
-  const lastMs = Date.parse(snapshot.last_event_at || '');
-  return Number.isFinite(lastMs) && Date.now() - lastMs >= stallMs;
+function isSustainedStall(job, snapshot, stallMs) {
+  if (snapshot?.live_state !== 'stalled') return false;
+  const threshold = snapshot.active_tool
+    ? Number(process.env.BRAID_TOOL_STALL_WARN_MS) || 600_000
+    : stallMs;
+  const progress =
+    'last_progress_at' in snapshot &&
+    (snapshot.last_progress_at || job.execution_started_at || job.started_at);
+  const lastMs = Date.parse(progress || snapshot.last_event_at || '');
+  return threshold > 0 && Number.isFinite(lastMs) && Date.now() - lastMs >= threshold;
 }
 
 /**
@@ -151,7 +157,7 @@ export function findWaitEarlyExit(job, snapshot, { stallMs = stallWarnThresholdM
   const decision = derivePendingDecision(job, snapshot);
   if (decision) return { reason: 'pending_decision', exitCode: 5, decision };
   if (snapshot?.stuck_notice) return { reason: 'stuck_notice', exitCode: 5, decision: null };
-  if (isSustainedStall(snapshot, stallMs))
+  if (isSustainedStall(job, snapshot, stallMs))
     return { reason: 'stalled', exitCode: 5, decision: null };
   return null;
 }

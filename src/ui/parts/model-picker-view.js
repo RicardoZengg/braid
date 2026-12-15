@@ -126,30 +126,29 @@ function createModelPickerView(ctx) {
         continue;
       }
       const info = discovered[targetId];
+      if (!info && !defaults[targetId]) {
+        slot.appendChild(el('div', 'braid-model-hint is-inline', tr.modelsEmpty));
+        continue;
+      }
       const models = Array.isArray(info && info.models) ? info.models : [];
-      if (!models.length && probe) {
-        slot.appendChild(probeHint(tr, targetId, probe));
-        continue;
-      }
-      if (!models.length) {
-        const emptyHint = el(
-          'div',
-          'braid-model-hint is-inline',
-          (info && (info.warning || info.error)) || tr.modelsEmpty
-        );
-        emptyHint.dataset.state = info && info.error ? 'error' : 'empty';
-        slot.appendChild(emptyHint);
-        continue;
-      }
       const targetDefaults = defaults[targetId] || {};
       const targetMappings = mappings[targetId] || null;
       const lines = el('div', 'braid-model-lines is-inline-grid');
-      lines.append(
-        ctx.buildModelLine(tr, targetId, 'send', models, targetDefaults, targetMappings),
-        ctx.buildModelLine(tr, targetId, 'ask', models, targetDefaults, targetMappings)
+      lines.appendChild(
+        ctx.buildModelLine(tr, targetId, 'send', models, targetDefaults, targetMappings)
       );
+      if (!ctx.draft)
+        lines.appendChild(
+          ctx.buildModelLine(tr, targetId, 'ask', models, targetDefaults, targetMappings)
+        );
       slot.appendChild(lines);
-      if (probe && probe.status === 'error') slot.appendChild(probeHint(tr, targetId, probe));
+      if (probe && probe.status !== 'cached') slot.appendChild(probeHint(tr, targetId, probe));
+      if (
+        state.modelsNoticeTone === 'error' &&
+        (!state.lastSavedTarget || state.lastSavedTarget === targetId)
+      ) {
+        slot.appendChild(el('div', 'braid-model-hint is-inline', state.modelsNotice));
+      }
     }
     finalizeRenderedPopover(animateOpen);
   }

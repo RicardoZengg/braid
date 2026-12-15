@@ -1,10 +1,13 @@
 function openInspector(opts) {
   if (typeof document === 'undefined' || !document.body) return null;
-  const host = opts && opts.adapter && opts.adapter.host === 'dsh' ? 'dsh' : 'agy';
+  const host = opts?.adapter?.host || 'agy';
+  const trigger = document.activeElement;
   const overlay = el('div', 'braid-modal-overlay');
   overlay.setAttribute('data-braid-host', host);
   overlay.setAttribute('data-braid-palette', readSavedPalette());
   const dialog = el('div', 'braid-modal-dialog');
+  dialog.tabIndex = -1;
+  dialog.setAttribute('role', 'dialog');
   overlay.appendChild(dialog);
 
   let ctrl = null;
@@ -41,6 +44,7 @@ function openInspector(opts) {
     }
     if (ctrl) ctrl.destroy();
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    trigger?.focus?.();
   };
   const onKey = (ev) => {
     if (ev && ev.key === 'Escape') close();
@@ -66,6 +70,7 @@ function openInspector(opts) {
     onChanged: opts.onChanged,
     onClose: close,
   });
-  ctrl.setJob(opts.job, opts.initialTab || 'conversation');
+  ctrl.setJob(opts.job, opts.initialTab);
+  dialog.focus?.();
   return { close };
 }

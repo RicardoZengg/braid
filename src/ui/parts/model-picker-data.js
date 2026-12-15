@@ -8,6 +8,7 @@ function createModelPickerData(ctx) {
         targets: { ...(cached.targets || {}) },
         defaults: cloneModelDefaults(cached.defaults),
         mappings: cached.mappings ? { ...cached.mappings } : {},
+        effective: { ...cached.effective },
       };
       seedConfirmedDefaults(ctx.confirmedModelDefaults, state.models.defaults);
     }
@@ -26,8 +27,23 @@ function createModelPickerData(ctx) {
     if (!state.openMenuKey) ctx.renderModels();
   }
 
+  let saveSequence = 0;
+
+  // 刷新启动时仍在保存的字段也可能读到旧值。模型后缀和强度必须一起保留。
+  function captureModelChanges() {
+    const saved = new Map(ctx.modelSaveSeq);
+    for (const key of ctx.inFlightSaves) saved.delete(key);
+    return (targetId) => {
+      for (const [key, seq] of ctx.modelSaveSeq) {
+        if (key.startsWith(targetId + ':') && saved.get(key) !== seq) return true;
+      }
+      return false;
+    };
+  }
+
   async function refreshPendingTarget(targetId, mySeq) {
     if (!adapter || typeof adapter.listModels !== 'function') return;
+    const changed = captureModelChanges();
     settleProbe(targetId, 'probing', '');
     try {
       const res = await adapter.listModels({ target: targetId, refresh: true });
@@ -36,32 +52,23 @@ function createModelPickerData(ctx) {
         settleProbe(targetId, 'error', (res && (res.error || res.message)) || t().setProbeError);
         return;
       }
-      state.models.targets = {
-        ...state.models.targets,
-        [targetId]: res.targets[targetId],
-      };
-      if (res.defaults && res.defaults[targetId]) {
-        const curDef = {
-          ...((state.models.defaults && state.models.defaults[targetId]) || {}),
-        };
-        for (const [k, v] of Object.entries(res.defaults[targetId])) {
-          if (!ctx.modelSaveSeq.has(`${targetId}:${k}`)) {
-            curDef[k] = v;
-            ctx.confirmedModelDefaults.set(`${targetId}:${k}`, { has: true, value: v });
+      state.models.targets = { ...state.models.targets, [targetId]: res.targets[targetId] };
+      if (!changed(targetId)) {
+        if (res.defaults?.[targetId]) {
+          const entry = { ...state.models.defaults?.[targetId], ...res.defaults[targetId] };
+          state.models.defaults[targetId] = entry;
+          for (const [key, value] of Object.entries(entry)) {
+            ctx.confirmedModelDefaults.set(targetId + ':' + key, { has: true, value });
           }
         }
-        state.models.defaults = { ...(state.models.defaults || {}), [targetId]: curDef };
+        if (res.effective?.[targetId]) state.models.effective[targetId] = res.effective[targetId];
       }
       if (res.mappings && typeof res.mappings === 'object') {
         state.models.mappings = { ...(state.models.mappings || {}), ...res.mappings };
       }
-      writeAdapterModelsCache(adapter, state.models);
+      if (!ctx.inFlightSaves.size) writeAdapterModelsCache(adapter, state.models);
       const info = res.targets[targetId];
-      settleProbe(
-        targetId,
-        info && info.error ? 'error' : 'cached',
-        (info && (info.error || info.warning)) || ''
-      );
+      settleProbe(targetId, info?.error ? 'error' : 'cached', info?.error || info?.warning || '');
     } catch (err) {
       if (state.destroyed || mySeq !== ctx.loadSeq) return;
       settleProbe(targetId, 'error', (err && err.message) || t().setProbeError);
@@ -72,6 +79,7 @@ function createModelPickerData(ctx) {
     if (!adapter || typeof adapter.listModels !== 'function') return;
     ctx.hasFetchedThisMount = true;
     const mySeq = (ctx.loadSeq += 1);
+    const changed = captureModelChanges();
     const coldLoad = !state.models;
     if (coldLoad) state.modelsLoading = true;
     else state.modelsRefreshing = true;
@@ -80,16 +88,22 @@ function createModelPickerData(ctx) {
     ctx.bumpModelsRev();
     if (coldLoad) ctx.renderModels();
     try {
-      const reqOpts = refresh ? { refresh: true } : { refresh: false, fast: true };
-      const res = await adapter.listModels(reqOpts);
+      const res = await adapter.listModels(
+        refresh ? { refresh: true } : { refresh: false, fast: true }
+      );
       if (state.destroyed || mySeq !== ctx.loadSeq) return;
       if (!res || res.ok === false) {
         throw new Error((res && (res.error || res.message)) || 'request failed');
       }
-      const defaults = res.defaults || {};
+      const defaults = cloneModelDefaults(res.defaults);
+      const effective = { ...res.effective };
+      for (const targetId of Object.keys(state.models?.defaults || {})) {
+        if (!changed(targetId)) continue;
+        defaults[targetId] = state.models.defaults[targetId];
+        effective[targetId] = state.models.effective?.[targetId];
+      }
       const targets = res.targets || {};
-      const mappings = res.mappings || {};
-      state.models = { targets, defaults, mappings };
+      state.models = { targets, defaults, mappings: res.mappings || {}, effective };
       state.modelProbe = {};
       for (const targetId of Object.keys(targets)) {
         const info = targets[targetId] || {};
@@ -103,8 +117,10 @@ function createModelPickerData(ctx) {
         state.modelsNotice = '';
         state.modelsNoticeTone = '';
       }
-      seedConfirmedDefaults(ctx.confirmedModelDefaults, defaults);
-      writeAdapterModelsCache(adapter, state.models);
+      if (!ctx.inFlightSaves.size) {
+        seedConfirmedDefaults(ctx.confirmedModelDefaults, defaults);
+        writeAdapterModelsCache(adapter, state.models);
+      }
       if (!refresh) {
         for (const targetId of Object.keys(targets)) {
           if (targets[targetId] && targets[targetId].pending_probe) {
@@ -132,10 +148,17 @@ function createModelPickerData(ctx) {
   }
 
   async function saveModelDefault(targetId, key, value) {
+    if (ctx.draft) {
+      ctx.draft[key] = value;
+      ctx.bumpModelsRev();
+      ctx.renderModels();
+      return;
+    }
     if (!adapter || typeof adapter.saveConfig !== 'function') return;
     const fieldKey = `${targetId}:${key}`;
-    const seq = (ctx.modelSaveSeq.get(fieldKey) || 0) + 1;
+    const seq = ++saveSequence;
     ctx.modelSaveSeq.set(fieldKey, seq);
+    ctx.inFlightSaves.add(fieldKey);
 
     if (!ctx.confirmedModelDefaults.has(fieldKey)) {
       const existing =
@@ -147,12 +170,24 @@ function createModelPickerData(ctx) {
       });
     }
     const fallback = ctx.confirmedModelDefaults.get(fieldKey);
+    const effKind = key.startsWith('ask') ? 'ask' : 'send';
+    const rowKey = targetId + ':' + effKind;
+    ctx.modelSaveSeq.set(rowKey, seq);
+    const effField = key === 'model' || key === 'askModel' ? 'model' : 'effort';
+    const hasEffKind = Boolean(state.models?.effective?.[targetId]?.[effKind]);
+    const prevEffVal = hasEffKind ? state.models.effective[targetId][effKind][effField] : undefined;
 
     // Optimistic update before persisting
     if (state.models) {
       const defaults = state.models.defaults || {};
       defaults[targetId] = { ...(defaults[targetId] || {}), [key]: value };
       state.models.defaults = defaults;
+      if (hasEffKind) {
+        state.models.effective[targetId] = {
+          ...state.models.effective[targetId],
+          [effKind]: { ...state.models.effective[targetId][effKind], [effField]: value },
+        };
+      }
     }
     if (state.modelsNoticeTone === 'error') {
       state.modelsNotice = '';
@@ -167,18 +202,21 @@ function createModelPickerData(ctx) {
       if (!res || res.ok === false) {
         throw new Error((res && (res.error || res.message)) || 'request failed');
       }
-      const cached =
-        adapter && typeof adapter === 'object' ? ADAPTER_MODELS_CACHE.get(adapter) : null;
-      if (cached) {
-        cached.defaults = {
-          ...(cached.defaults || {}),
-          [targetId]: { ...((cached.defaults && cached.defaults[targetId]) || {}), [key]: value },
-        };
-        cached.ts = Date.now();
+      const saved = res.defaults?.[targetId]?.[key] ?? value;
+      const cached = ADAPTER_MODELS_CACHE.get(adapter);
+      const resolved = res.effective?.[targetId];
+      // 同一行可能连续保存模型和强度，只采用最新响应的组合值。
+      for (const models of [cached, state.models]) {
+        if (!models) continue;
+        models.defaults[targetId] = { ...models.defaults[targetId], [key]: saved };
+        if (resolved?.[effKind] && ctx.modelSaveSeq.get(rowKey) === seq) {
+          const current = models.effective?.[targetId];
+          models.effective[targetId] = { ...resolved, ...current, [effKind]: resolved[effKind] };
+        }
       }
+      if (cached) cached.ts = Date.now();
       if (state.destroyed) return;
-      ctx.confirmedModelDefaults.set(fieldKey, { has: true, value });
-      if (state.models) writeAdapterModelsCache(adapter, state.models);
+      ctx.confirmedModelDefaults.set(fieldKey, { has: true, value: saved });
       state.modelsNotice = t().modelSaved;
       state.modelsNoticeTone = 'ok';
       state.lastSavedTarget = targetId;
@@ -191,9 +229,17 @@ function createModelPickerData(ctx) {
         else delete rolled[key];
         state.models.defaults = { ...state.models.defaults, [targetId]: rolled };
       }
+      if (hasEffKind && state.models?.effective?.[targetId]?.[effKind]) {
+        state.models.effective[targetId] = {
+          ...state.models.effective[targetId],
+          [effKind]: { ...state.models.effective[targetId][effKind], [effField]: prevEffVal },
+        };
+      }
       state.modelsNotice = `${t().modelSaveFailed}: ${err.message}`;
       state.modelsNoticeTone = 'error';
-      state.lastSavedTarget = '';
+      state.lastSavedTarget = targetId;
+    } finally {
+      if (ctx.modelSaveSeq.get(fieldKey) === seq) ctx.inFlightSaves.delete(fieldKey);
     }
     ctx.bumpModelsRev();
     ctx.renderModels();
@@ -219,6 +265,13 @@ function createModelPickerData(ctx) {
 
   function retryProbe(targetId) {
     if (!adapter || typeof adapter.listModels !== 'function') return;
+    if (
+      state.modelsLoading ||
+      state.modelsRefreshing ||
+      state.modelProbe?.[targetId]?.status === 'probing'
+    )
+      return;
+    if (!state.models) return loadModels(true);
     void refreshPendingTarget(targetId, ctx.loadSeq);
   }
 

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
 import { readJobEventTimeline } from './job-events-stream.mjs';
 import { liveJobStatus, pidAlive } from './job-store.mjs';
 import { excerpt, heartbeatAgeSeconds } from './observation.mjs';
@@ -10,6 +11,19 @@ const LATEST_TEXT_PREVIEW_BYTES = 320;
 const DETAIL_ACTIVITIES_MAX = 40;
 export const STALE_BUSY_THRESHOLD_MS = 15 * 60 * 1000;
 const jsonCache = new Map();
+
+export function readBoardPreferences(workspace) {
+  try {
+    const { config } = loadEffectiveConfig({ workspaceRoot: workspace });
+    const { groupThreads, notifyOnFinish, soundOnFinish, palette, theme } = config.ui;
+    return {
+      enabled_agents: enabledAgentsMap(config),
+      ui: { groupThreads, notifyOnFinish, soundOnFinish, palette, theme },
+    };
+  } catch {
+    return { enabled_agents: enabledAgentsMap(null) };
+  }
+}
 
 /**
  * `(filePath, mtimeMs, size)` memo for the JSON files a board poll re-reads every refresh:
@@ -114,18 +128,20 @@ function readProgressToolCallTotal(progress) {
  * One shape, so a new state field never has to be threaded through three separate mappers.
  */
 export function pickLiveStateFields(source) {
+  source ??= {};
   return {
-    live_state: source?.live_state ?? 'initializing',
-    turn_seq: Number.isFinite(source?.turn_seq) ? source.turn_seq : 0,
-    active_tool: source?.active_tool ?? null,
-    reconnect_attempt: Number.isFinite(source?.reconnect_attempt) ? source.reconnect_attempt : 0,
-    usage: source?.usage ?? null,
-    context_window: source?.context_window ?? null,
-    failure_certainty: source?.failure_certainty ?? null,
+    live_state: source.live_state ?? 'initializing',
+    last_progress_at: source.last_progress_at || null,
+    turn_seq: Number.isFinite(source.turn_seq) ? source.turn_seq : 0,
+    active_tool: source.active_tool ?? null,
+    reconnect_attempt: Number.isFinite(source.reconnect_attempt) ? source.reconnect_attempt : 0,
+    usage: source.usage ?? null,
+    context_window: source.context_window ?? null,
+    failure_certainty: source.failure_certainty ?? null,
     // Advisory loop notice: board rows, the incremental detail and the UI all read the same shape.
-    stuck_notice: source?.stuck_notice ?? null,
+    stuck_notice: source.stuck_notice ?? null,
     heartbeat_age_seconds:
-      source?.heartbeat_age_seconds ?? heartbeatAgeSeconds(source?.last_event_at),
+      source.heartbeat_age_seconds ?? heartbeatAgeSeconds(source.last_event_at),
   };
 }
 
@@ -176,9 +192,12 @@ export function compactReportReinject(receipt) {
 export function summarizeCallbackReceipts(receipts) {
   if (!Array.isArray(receipts) || receipts.length === 0) return null;
   const delivered = receipts.filter((item) => item?.status === 'delivered').length;
-  const failed = receipts.length - delivered;
-  const status = failed === 0 ? 'delivered' : delivered === 0 ? 'failed' : 'partial';
-  return { count: receipts.length, delivered, failed, status };
+  const failed = receipts.filter((item) => item?.status === 'failed').length;
+  let status = failed === 0 ? 'delivered' : delivered === 0 ? 'failed' : 'partial';
+  if (receipts.some((item) => item?.status === 'unknown')) status = 'unknown';
+  else if (delivered + failed < receipts.length) status = 'pending';
+  const revision = createHash('sha256').update(JSON.stringify(receipts)).digest('hex').slice(0, 16);
+  return { count: receipts.length, delivered, failed, status, revision };
 }
 
 export function sanitizeProgressDetail(progress) {
@@ -214,6 +233,8 @@ const ETAG_JOB_KEYS = [
   // A silent run crossing the stale threshold flips this flag, so a 304 must not hide the hint.
   'stale_busy',
   'last_event_at',
+  'last_progress_at',
+  'verification',
   // An advisory loop notice appearing or clearing is board-visible, so it must move the etag.
   'stuck_notice',
   'thread_size',
@@ -231,6 +252,7 @@ export function computeBoardEtag(board) {
     board?.project || null,
     board?.trajectory_id || null,
     board?.enabled_agents || null,
+    board?.ui || null,
     board?.session_titles || null,
     jobs,
   ]);
@@ -256,9 +278,13 @@ export function guardStaleBusy(
   { thresholdMs = STALE_BUSY_THRESHOLD_MS, now = Date.now() } = {}
 ) {
   if (!item || !job || item.status !== 'running') return item;
-  const lastMs = Date.parse(item.last_event_at || job.started_at || '');
-  const silenceMs = Number.isFinite(lastMs) ? Math.max(0, now - lastMs) : null;
-  if (silenceMs !== null) item.heartbeat_age_seconds = Math.round(silenceMs / 1000);
+  const eventMs = Date.parse(item.last_event_at || job.started_at || '');
+  if (Number.isFinite(eventMs))
+    item.heartbeat_age_seconds = Math.max(0, Math.round((now - eventMs) / 1000));
+  const progressMs = Date.parse(item.last_progress_at || '');
+  const anchor =
+    item.live_state !== 'tool_running' && Number.isFinite(progressMs) ? progressMs : eventMs;
+  const silenceMs = Number.isFinite(anchor) ? Math.max(0, now - anchor) : null;
   // A worker that already flagged itself stalled is the most reliable staleness signal there is.
   if (item.live_state === 'stalled') {
     item.stale_busy = true;

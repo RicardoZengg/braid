@@ -176,9 +176,8 @@ function createInspectorController(container, opts) {
     }
     try {
       const res = await adapter.fetchDetail(jobId, reqOpts);
-      if (st.destroyed || !st.job || st.job.id !== jobId || activeTrajectoryId() !== trajId) {
-        return;
-      }
+      if (seq !== st.detailSeq || st.destroyed) return;
+      if (st.job?.id !== jobId || activeTrajectoryId() !== trajId) return;
       if (res && res.ok) {
         if (incremental && res.incremental) {
           mergeIncrementalDetail(res, jobId);
@@ -345,6 +344,12 @@ function createInspectorController(container, opts) {
 
   function hydrateJobDraft(jobId) {
     const saved = jobId ? loadJobDraft(jobId) : null;
+    const reading = saved?.reading;
+    st.activeTab = reading?.tab || 'conversation';
+    st.diffFilterQuery = reading?.query || '';
+    st.hideGeneratedDiff = reading?.hideGenerated !== false;
+    st.restoreScroll = reading?.scroll || 0;
+    st.stickScroll = reading?.stick !== false;
     st.diffComments =
       saved && Array.isArray(saved.diffComments) ? saved.diffComments.map((c) => ({ ...c })) : [];
     st.activeCommentKey = (saved && saved.activeCommentKey) || null;
@@ -360,6 +365,7 @@ function createInspectorController(container, opts) {
     saveJobDraft(
       jobId,
       {
+        reading: inspectorReadingPosition(st),
         diffComments: st.diffComments,
         activeCommentKey: st.activeCommentKey,
         activeCommentDraft: st.activeCommentDraft,
@@ -400,12 +406,11 @@ function createInspectorController(container, opts) {
       if (prevId && !sameJob) flushJobDraft(prevId);
       st.job = job || null;
       const nextStamp = jobContentStamp(st.job);
-      if (initialTab) st.activeTab = initialTab;
       if (!sameJob) {
         clearDelTimer();
         st.mainScrollEl = null;
-        st.stickScroll = true;
-        if (!initialTab) st.activeTab = 'conversation';
+        st.diffSeq += 1;
+        st.diffLoading = false;
         st.detail = null;
         st.detailJobId = null;
         st.detailStamp = '';
@@ -421,17 +426,20 @@ function createInspectorController(container, opts) {
         st.execExpanded = false;
         st.expandedBursts.clear();
         st.collapsedDiffFiles.clear();
-        st.diffFilterQuery = '';
         st.liveOpenKeys.clear();
         st.liveProcOpen = null;
         hydrateJobDraft(nextId);
+      }
+      if (initialTab && initialTab !== st.activeTab) {
+        st.activeTab = initialTab;
+        st.restoreScroll = 0;
       }
       // Board refreshes re-send the same job every few hundred ms; only rebuild when it changed.
       const changed = !sameJob || nextStamp !== prevStamp;
       if (changed || initialTab) render({ deferIfTyping: sameJob });
       if (st.job) {
         const silent = sameJob && Boolean(st.detail);
-        if (changed || !st.detail) {
+        if (changed || (!st.detail && !st.detailLoading)) {
           void ensureDetail(false, silent);
           if (st.activeTab === 'diff') void ensureDiff(sameJob && Boolean(st.diff));
         }
@@ -444,6 +452,7 @@ function createInspectorController(container, opts) {
     },
     notifyBoardEvent(payload) {
       if (!isDocVisible() || !st.job) return;
+      if (payload?.timelineOnly && st.activeTab === 'diff') return;
       const ids = Array.isArray(payload && payload.jobIds) ? payload.jobIds : [];
       const evJobId = payload && typeof payload.jobId === 'string' ? payload.jobId : '';
       if (ids.length > 0) {
@@ -477,6 +486,7 @@ function createInspectorController(container, opts) {
     destroy() {
       if (st.job && st.job.id) flushJobDraft(st.job.id);
       st.destroyed = true;
+      ctx.releaseSelection();
       stopLivePoll();
       stopTickTimer();
       clearDelTimer();

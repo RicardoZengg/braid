@@ -12,6 +12,14 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { callTool, TOOLS } from './tools.mjs';
+import {
+  appCaller,
+  appTools,
+  callAppTool,
+  readAppResource,
+  resources,
+  supportsApps,
+} from './codex-app.mjs';
 
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -40,6 +48,7 @@ const BRAID_VERSION = resolvePackageVersion();
 
 let framingMode = 'jsonl';
 let clientCallerHost = null;
+let appsEnabled = false;
 
 function triggerUpdateCheckOnce() {
   const disabled = ['1', 'true'].includes(
@@ -70,28 +79,41 @@ function sendMessage(msg) {
 
 const RPC_METHODS = {
   initialize(params) {
+    appsEnabled = supportsApps(params);
     const clientName = params?.clientInfo?.name;
     if (typeof clientName === 'string' && clientName.trim()) {
       clientCallerHost = clientName.trim();
     }
     triggerUpdateCheckOnce();
-    const negotiated = params?.protocolVersion === '2025-03-26' ? '2025-03-26' : '2024-11-05';
+    const negotiated = ['2025-03-26', '2025-06-18', '2025-11-25'].includes(params?.protocolVersion)
+      ? params.protocolVersion
+      : '2024-11-05';
     return {
       protocolVersion: negotiated,
-      capabilities: { tools: {} },
+      capabilities: appsEnabled ? { tools: {}, resources: {} } : { tools: {} },
       serverInfo: { name: 'braid', version: BRAID_VERSION },
       instructions:
         'Delegate with braid_send/braid_wait (or braid_flow/braid_wait) and always pass your ' +
-        'workspace `cwd`.',
+        'absolute workspace `cwd`.',
     };
   },
   ping() {
     return {};
   },
   'tools/list'() {
-    return { tools: TOOLS };
+    return { tools: appsEnabled ? appTools : TOOLS };
+  },
+  'resources/list'() {
+    return { resources: appsEnabled ? resources : [] };
+  },
+  'resources/read'(params) {
+    return readAppResource(appsEnabled && params?.uri);
   },
   'tools/call'(params) {
+    if (appsEnabled) {
+      const env = appCaller(params, clientCallerHost);
+      return callAppTool(BRAID_BIN, params, env);
+    }
     const env =
       !process.env.BRAID_CALLER_HOST && clientCallerHost
         ? { BRAID_CALLER_HOST: clientCallerHost }

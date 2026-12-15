@@ -6,7 +6,9 @@ import {
   isUnlimitedTimeout,
   JOB_EXIT_CODES,
 } from '../cli-args.mjs';
+import { loadEffectiveConfig } from '../config.mjs';
 import { buildRedactedMarkdownExport } from '../export-markdown.mjs';
+import { dispatchJobCallbacks } from '../job-callbacks.mjs';
 import { readObservation, renderJobResponse } from '../job-diagnostics.mjs';
 import { boundSnapshot } from '../observation.mjs';
 import { findWaitEarlyExit } from '../pending-decision.mjs';
@@ -240,6 +242,29 @@ export function cmdObserve(opts) {
   const id = opts._[0] || opts.id || null;
   const { job, root } = resolveJob(id);
   renderJobResponse(job, { observeOnly: true, root });
+}
+
+export async function cmdCallback(opts) {
+  const [action, id, kind] = opts._;
+  if (action !== 'retry' || opts._.length !== 3 || !['webhook', 'command'].includes(kind)) {
+    die('Usage: braid callback retry <job-id> <webhook|command> [--config <path>]');
+  }
+  const { job, root } = resolveJob(id);
+  const previous = job.callback_receipts?.find((item) => item.kind === kind);
+  if (!previous) die('No delivery record for the selected channel.');
+  if (previous.status === 'unknown' || previous.outcome_unknown) {
+    die('Delivery outcome unknown. Verify with the receiver before taking further action.');
+  }
+  const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath: opts.config });
+  const [receipt] = await dispatchJobCallbacks(job, {
+    config,
+    root,
+    retryKind: kind,
+    resultText: job.callback_summary,
+  });
+  if (!receipt) die('Only a failed channel configured for the current execution can be retried.');
+  process.stdout.write(JSON.stringify(receipt) + '\n');
+  if (receipt.status !== 'delivered') process.exitCode = 1;
 }
 
 export function cmdResult(opts) {

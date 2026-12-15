@@ -110,11 +110,11 @@ function formatProbeFailure(r) {
   return `${exitLabel}: ${excerpt(raw.replace(/\s+/g, ' '), 240).text}`;
 }
 
-function runHelpProbe(binary, probeArgs) {
+function runHelpProbe(binary, probeArgs, timeout) {
   const spawnCmd = buildSpawnCommand(binary, probeArgs);
   const r = spawnSync(spawnCmd.cmd, spawnCmd.args, {
     encoding: 'utf8',
-    timeout: 5000,
+    timeout,
     windowsHide: true,
     windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
   });
@@ -153,7 +153,8 @@ export function checkTargetCliContract(targetId, binary) {
   let verifiedFlags = 0;
 
   for (const probe of probes) {
-    const res = runHelpProbe(binary, probe.args);
+    // DSH 加载 headless 配置和插件后才输出帮助，Windows 冷启动可超过 5 秒。
+    const res = runHelpProbe(binary, probe.args, targetId === 'dsh' ? 15000 : 5000);
     if (!res.ok) {
       return {
         ok: false,

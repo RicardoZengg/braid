@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { withStateLock } from './state-lock.mjs';
+import { recoverCodexCache } from './installer-codex-cache.mjs';
 import {
   buildSpawnCommand,
   braidHomeDir,
@@ -316,6 +318,8 @@ function copyMarketplaceMcpFiles({ packageRoot, marketPluginRoot, braidBin, useL
     'flow-tool.mjs',
     'exec.mjs',
     'in-process.mjs',
+    'codex-app.mjs',
+    'codex-view.mjs',
     ...(fs.existsSync(fallbackMcpDir)
       ? fs.readdirSync(fallbackMcpDir).filter((f) => f.endsWith('.mjs'))
       : []),
@@ -327,6 +331,10 @@ function copyMarketplaceMcpFiles({ packageRoot, marketPluginRoot, braidBin, useL
     const primary = path.join(pkgMcpDir, name);
     const srcPath = fs.existsSync(primary) ? primary : path.join(fallbackMcpDir, name);
     writeCleanDirFile(path.join(marketPluginRoot, 'mcp', name), fs.readFileSync(srcPath, 'utf8'));
+  }
+  for (const asset of ['braid-board.js', 'braid-board.css']) {
+    const src = path.join(PACKAGE_ROOT, 'src', 'ui', asset);
+    writeCleanDirFile(path.join(marketPluginRoot, 'ui', asset), fs.readFileSync(src, 'utf8'));
   }
   writeCleanDirFile(
     path.join(marketPluginRoot, 'mcp', 'braid-runtime.json'),
@@ -354,16 +362,7 @@ function runCodexPluginCmd(codexBin, subArgs, timeout) {
 
 function registerCodexLocalMarketplace(codexBin, marketplaceRoot) {
   const registration = { attempted: true, ok: false, details: [] };
-  runCodexPluginCmd(
-    codexBin,
-    ['--enable', 'plugins', 'plugin', 'remove', 'braid@braid-local'],
-    10000
-  );
-  runCodexPluginCmd(
-    codexBin,
-    ['--enable', 'plugins', 'plugin', 'marketplace', 'remove', 'braid-local'],
-    10000
-  );
+  // 同源 marketplace add 可重复执行，更新前卸载会在缓存被占用时丢失可用版本。
   const mAdd = runCodexPluginCmd(
     codexBin,
     ['--enable', 'plugins', 'plugin', 'marketplace', 'add', marketplaceRoot],
@@ -373,8 +372,9 @@ function registerCodexLocalMarketplace(codexBin, marketplaceRoot) {
     step: 'marketplace_add',
     status: mAdd.status,
     stdout: (mAdd.stdout || '').trim(),
-    stderr: (mAdd.stderr || '').trim(),
+    stderr: (mAdd.stderr || mAdd.error?.message || '').trim(),
   });
+  if (mAdd.status !== 0) return registration;
   const pAdd = runCodexPluginCmd(
     codexBin,
     ['--enable', 'plugins', 'plugin', 'add', 'braid@braid-local'],
@@ -384,10 +384,62 @@ function registerCodexLocalMarketplace(codexBin, marketplaceRoot) {
     step: 'plugin_add',
     status: pAdd.status,
     stdout: (pAdd.stdout || '').trim(),
-    stderr: (pAdd.stderr || '').trim(),
+    stderr: (pAdd.stderr || pAdd.error?.message || '').trim(),
   });
-  registration.ok = mAdd.status === 0 && pAdd.status === 0;
+  registration.ok = pAdd.status === 0;
+  if (
+    process.platform === 'win32' &&
+    /failed to back up plugin cache entry:.*os error 5/iu.test(pAdd.stderr)
+  ) {
+    try {
+      registration.recovery = recoverCodexCache(path.join(marketplaceRoot, 'plugins', 'braid'));
+    } catch (error) {
+      registration.details.push({ step: 'cache_recovery', status: 1, stderr: error.message });
+    }
+  }
   return registration;
+}
+
+function publishCodexBundle(marketplaceRoot, prepare, codexBin) {
+  const plugins = path.join(marketplaceRoot, 'plugins');
+  const live = path.join(plugins, 'braid');
+  const previous = path.join(plugins, '.braid-previous');
+  fs.mkdirSync(plugins, { recursive: true });
+  return withStateLock(path.join(plugins, '.braid.lock'), () => {
+    const cleanup = { recursive: true, force: true, maxRetries: 5 };
+    if (fs.existsSync(previous)) {
+      if (!fs.existsSync(live)) fs.renameSync(previous, live);
+      else fs.rmSync(previous, cleanup);
+    }
+    const staging = fs.mkdtempSync(path.join(plugins, '.braid-install-'));
+    try {
+      const bundle = prepare(staging);
+      if (fs.existsSync(live)) fs.renameSync(live, previous);
+      try {
+        fs.renameSync(staging, live);
+      } catch (error) {
+        if (fs.existsSync(previous)) fs.renameSync(previous, live);
+        throw error;
+      }
+      const registration = codexBin
+        ? registerCodexLocalMarketplace(codexBin, marketplaceRoot)
+        : { attempted: false, ok: false, details: [] };
+      if (
+        registration.attempted &&
+        !registration.ok &&
+        !registration.recovery &&
+        fs.existsSync(previous)
+      ) {
+        // CLI 更新失败时保留新版市场包供重试，旧版仍可由其缓存或备份恢复。
+        registration.backup = previous;
+      } else {
+        fs.rmSync(previous, cleanup);
+      }
+      return { ...bundle, registration };
+    } finally {
+      fs.rmSync(staging, cleanup);
+    }
+  });
 }
 
 /**
@@ -439,36 +491,36 @@ export function installForCodexHost({
     'codex plugin bundle'
   );
 
-  const marketPluginRoot = path.join(marketplaceRoot, 'plugins', 'braid');
-  fs.rmSync(marketPluginRoot, { recursive: true, force: true });
-  fs.mkdirSync(marketPluginRoot, { recursive: true });
-  const useLauncher = process.platform !== 'win32';
-  const { mountedTargets, flowMounted } = writeCodexBundleAtRoot({
-    bundleRoot: marketPluginRoot,
-    discovered,
-    force,
-    config: effectiveConfig,
-    respectEnabled: true,
-    braidBin,
-    mcpCommand: useLauncher ? './mcp/run-mcp.sh' : 'node',
-    mcpArgs: useLauncher ? [] : ['mcp/braid-mcp.mjs'],
-  });
-  copyMarketplaceMcpFiles({ packageRoot, marketPluginRoot, braidBin, useLauncher });
+  const prepare = (marketPluginRoot) => {
+    const useLauncher = process.platform !== 'win32';
+    const bundle = writeCodexBundleAtRoot({
+      bundleRoot: marketPluginRoot,
+      discovered,
+      force,
+      config: effectiveConfig,
+      respectEnabled: true,
+      braidBin,
+      mcpCommand: useLauncher ? './mcp/run-mcp.sh' : 'node',
+      mcpArgs: useLauncher ? [] : ['mcp/braid-mcp.mjs'],
+    });
+    copyMarketplaceMcpFiles({ packageRoot, marketPluginRoot, braidBin, useLauncher });
 
-  const marketplaceManifest = {
-    name: 'braid-local',
-    plugins: [{ name: 'braid', source: { source: 'local', path: './plugins/braid' } }],
+    const marketplaceManifest = {
+      name: 'braid-local',
+      plugins: [{ name: 'braid', source: { source: 'local', path: './plugins/braid' } }],
+    };
+    writeCleanDirFile(
+      path.join(marketplaceRoot, '.agents', 'plugins', 'marketplace.json'),
+      JSON.stringify(marketplaceManifest, null, 2) + '\n'
+    );
+
+    return bundle;
   };
-  writeCleanDirFile(
-    path.join(marketplaceRoot, '.agents', 'plugins', 'marketplace.json'),
-    JSON.stringify(marketplaceManifest, null, 2) + '\n'
+  const { mountedTargets, flowMounted, registration } = publishCodexBundle(
+    marketplaceRoot,
+    prepare,
+    registerWithCodexCli && discovered.codex?.binary
   );
-
-  const codexBin = discovered.codex?.binary;
-  const registration =
-    registerWithCodexCli && codexBin
-      ? registerCodexLocalMarketplace(codexBin, marketplaceRoot)
-      : { attempted: false, ok: false, details: [] };
   const nextCommand =
     `codex --enable plugins plugin marketplace add "${marketplaceRoot}" && ` +
     'codex --enable plugins plugin add braid@braid-local';

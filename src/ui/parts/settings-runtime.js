@@ -16,7 +16,7 @@ function renderSettingsRuntimeTab(ctx, tr) {
   const appCard = el('div', 'braid-set-card braid-set-form');
   const themeRow = el('div', 'braid-set-form-row');
   themeRow.appendChild(el('span', 'braid-set-form-label', tr.setThemeModeLabel));
-  const curTheme = uiCfg.theme || st.themeMode || 'system';
+  const curTheme = st.themeMode || uiCfg.theme || 'system';
   const themeSeg = el('div', 'braid-set-seg');
   for (const opt of [
     { id: 'system', label: tr.setThemeSystem },
@@ -44,8 +44,10 @@ function renderSettingsRuntimeTab(ctx, tr) {
 
   const palLabel = el('div', 'braid-set-form-label', tr.setPaletteLabel);
   appCard.appendChild(palLabel);
-  const curPal = uiCfg.palette || st.palette || 'claude';
-  const isDarkPreview = curTheme === 'dark';
+  const curPal = st.palette || uiCfg.palette || 'claude';
+  const isDarkPreview =
+    curTheme === 'dark' ||
+    (curTheme === 'system' && document.documentElement?.dataset?.braidTheme === 'dark');
   const palGrid = el('div', 'braid-palette-grid');
   for (const pal of BRAID_PALETTES) {
     const active = curPal === pal.id;

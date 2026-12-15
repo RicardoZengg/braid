@@ -9,6 +9,9 @@ import {
   workspaceTrajectoryDir,
 } from './config.mjs';
 import { resumeStagedFlowWorker } from './flow/staged-runner.mjs';
+import { DRIVERS } from './drivers/index.mjs';
+import { extractAgyEffortSuffix } from './drivers/agy-protocol.mjs';
+import { effortsForDriver } from './driver-capabilities.mjs';
 import { buildRedactedMarkdownExport } from './export-markdown.mjs';
 import {
   archiveWorkspaceJobs,
@@ -75,16 +78,32 @@ function extractJobId(payload) {
 }
 
 function readEffectiveModelConfig(workspace) {
-  try {
-    const opts = { workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null };
-    const loaded = loadEffectiveConfig(opts);
-    return {
-      defaults: loaded.config.defaults || {},
-      mappings: loaded.config.mappings || {},
-    };
-  } catch {
-    return { defaults: {}, mappings: {} };
+  const { config, overrides } = loadEffectiveConfig({
+    workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null,
+  });
+  const effective = {};
+  for (const [id, driver] of Object.entries(DRIVERS)) {
+    const scope = (key) => overrides['defaults.' + id + '.' + key]?.scope || 'builtin';
+    const entry = { efforts: effortsForDriver(id) };
+    for (const kind of ['send', 'ask']) {
+      const { model, effort } = driver.resolveConfig({ kind, config });
+      const modelKey = kind === 'ask' ? 'askModel' : 'model';
+      const effortKey = kind === 'ask' ? 'askEffort' : 'effort';
+      const rawModelHasSuffix =
+        id === 'agy' && Boolean(extractAgyEffortSuffix(config.defaults?.agy?.[modelKey]));
+      entry[kind] = {
+        model,
+        effort,
+        modelSource: scope(modelKey),
+        effortSource:
+          rawModelHasSuffix && !overrides['defaults.agy.' + effortKey]
+            ? scope(modelKey)
+            : scope(effortKey),
+      };
+    }
+    effective[id] = entry;
   }
+  return { defaults: config.defaults, mappings: config.mappings, effective };
 }
 
 export function resolveControlWorkspace({
@@ -169,7 +188,7 @@ function handleSettingsPatch(workspace, payload) {
   }
 }
 
-function handleConfigSet(payload) {
+function handleConfigSet(workspace, payload) {
   const target = String(payload?.target || '').trim();
   const key = String(payload?.key || '').trim();
   const value = payload?.value;
@@ -192,7 +211,11 @@ function handleConfigSet(payload) {
     const applied = setGlobalConfigValue(
       `defaults.${target}.${key}=${value === null ? 'null' : value}`
     );
-    return { ok: true, status: 200, body: { ok: true, ...applied } };
+    return {
+      ok: true,
+      status: 200,
+      body: { ok: true, ...applied, ...readEffectiveModelConfig(workspace) },
+    };
   } catch (err) {
     return { ok: false, status: 400, body: { ok: false, error: err.message } };
   }
@@ -205,11 +228,10 @@ async function handleModels(workspace, payload) {
     refresh: Boolean(payload?.refresh),
     fast: Boolean(payload?.fast),
   });
-  const { defaults, mappings } = readEffectiveModelConfig(workspace);
   return {
     ok: true,
     status: 200,
-    body: { ok: true, ...result, defaults, mappings },
+    body: { ok: true, ...result, ...readEffectiveModelConfig(workspace) },
   };
 }
 
@@ -389,7 +411,7 @@ const CONTROL_ACTION_HANDLERS = {
   'workflow:approve': ({ workspace, payload, currentHost }) =>
     handleWorkflowApprove(workspace, payload, currentHost),
   models: ({ workspace, payload }) => handleModels(workspace, payload),
-  config: ({ payload }) => handleConfigSet(payload),
+  config: ({ workspace, payload }) => handleConfigSet(workspace, payload),
   'settings:get': ({ workspace, payload }) => handleSettingsGet(workspace, payload),
   'settings:patch': ({ workspace, payload }) => handleSettingsPatch(workspace, payload),
   'trajectories:list': handleTrajectoriesList,

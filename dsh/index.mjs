@@ -15,7 +15,7 @@ import {
   resolveTrajectoryWorkspaceById,
 } from '../src/job-manage.mjs';
 import { createDshDeletedProbe, reconcileDeletedHostSessions } from '../src/host-session-sync.mjs';
-import { reconcileDshReportReinject } from '../src/dsh-report-reinject.mjs';
+import { reconcileDshReportReinject, watchDshReportReinject } from '../src/dsh-report-reinject.mjs';
 import { createSidecarSseHub } from '../src/sidecar/sse.mjs';
 
 const DSH_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -543,7 +543,10 @@ async function handleBraidEventsFetch(connCtx, sseHub, req) {
 
 function registerBraidCtlApi(connCtx) {
   const fetchApi = connCtx.connection?.fetch;
-  if (typeof fetchApi?.register !== 'function') return;
+  if (typeof fetchApi?.register !== 'function') {
+    connCtx.effect?.(() => watchDshReportReinject(connCtx), 'braid: report reinjection');
+    return;
+  }
   const sseHub = createSidecarSseHub({ maxClients: 2, evictOldest: true });
   connCtx.effect(() => {
     const disposeCtl = fetchApi.register({
@@ -557,7 +560,9 @@ function registerBraidCtlApi(connCtx) {
       methods: ['GET'],
       fetch: (req) => handleBraidEventsFetch(connCtx, sseHub, req),
     });
+    const disposeReports = watchDshReportReinject(connCtx);
     return () => {
+      disposeReports();
       disposeCtl?.();
       disposeEvents?.();
       sseHub.close();
