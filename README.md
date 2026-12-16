@@ -49,7 +49,7 @@ Pure ESM (`Node >= 20.6`) with **zero runtime dependencies**, native host plugin
   - `--verify "<cmd>"` runs post-task verification commands, records pass/fail evidence, and detects live staleness after subsequent workspace edits; optional lightweight terminal **webhook / local-command callbacks** and idempotent DSH `[braid-report]` reinjection.
   - 30-day multi-workspace usage & cost ledger (`braid usage` + Settings UI) and one-click redacted Markdown debrief export (`braid result --markdown` + Workbench export button with Mermaid timeline).
   - Secret redaction guardrails (`braid result --redact`), zero-token diagnostics + safe previewable auto-fix (`braid doctor --check --offline`, `braid doctor --fix --dry-run`, DSH `desktop`/`headless` provider drift detection), `PATH`-first target binary discovery (`ENV > PATH > targets.json > fallback`), and archive-safe retention pruning (`braid prune --older-than 30d`).
-- **Programmable & Staged Persistent Workflows (`braid-flow`)** — Write zero-lock-in `.mjs` workflows using `agent`, `synthesize`, `orchestrate`, `refine`, and persistent `staged` pipelines with checkpoint/resume, rich stage-approval evidence cards, and starter templates (`braid flow init <pr-review|bugfix-tdd>`).
+- **Programmable & Staged Persistent Workflows (`braid flow` CLI & SDK)** — Write zero-lock-in `.mjs` workflows using `agent`, `synthesize`, `orchestrate`, `refine`, and persistent `staged` pipelines with checkpoint/resume, structured stage-approval evidence, and starter templates (`braid flow init <pr-review|bugfix-tdd>`).
 
 ![Braid connects Antigravity, Codex, Claude Code, DeepSeek Harness, and Grok Build](assets/design.svg)
 

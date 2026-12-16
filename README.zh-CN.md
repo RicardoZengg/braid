@@ -49,7 +49,7 @@
   - `--verify "<命令>"` 在任务完成后自动实跑校验并记录证据、检测过期（stale）；支持可选轻量 **Webhook / 本地脚本终态回调**与 DSH 幂等 `[braid-report]` 完成回注。
   - 30 天多工作区 Token 与费用账本（`braid usage` 及设置页卡片），以及一键导出脱敏 Markdown 复盘报告（`braid result --markdown` 及工作台导出按钮，内置 Mermaid 轮次/阶段图）。
   - 敏感凭据脱敏护栏（`braid result --redact`）、零 Token 体检与窄范围可预览自动修复（`braid doctor --check --offline`、`braid doctor --fix --dry-run`、DSH `desktop`/`headless` 供应商漂移提醒）、`ENV > PATH > targets.json > fallback` 的 `PATH` 优先二进制发现，及归档保护清理（`braid prune --older-than 30d`）。
-- **可编程与分段持久化工作流（`braid-flow`）** — 零宿主锁定的 `.mjs` 脚本编排，提供 `agent`、`synthesize`、`orchestrate`、`refine` 与支持断点恢复、阶段审批依据卡片的 `staged` 流水线，以及内置脚手架模板（`braid flow init <pr-review|bugfix-tdd>`）。
+- **可编程与分段持久化工作流（`braid flow` CLI 与 SDK）** — 零宿主锁定的 `.mjs` 脚本编排，提供 `agent`、`synthesize`、`orchestrate`、`refine` 与支持断点恢复、结构化阶段审批依据的 `staged` 流水线，以及内置脚手架模板（`braid flow init <pr-review|bugfix-tdd>`）。
 
 ![Braid 连接 Antigravity、Codex、Claude Code、DeepSeek Harness 与 Grok Build](assets/design.svg)
 
