@@ -5,7 +5,8 @@ import {
   trajectoryConfigFilePath,
   workspaceConfigCandidates,
 } from './config.mjs';
-import { isSafeSessionId, normalizeHostId } from './host-sessions.mjs';
+import { normalizeHostId } from './host-registry.mjs';
+import { isSafeSessionId } from './host-sessions.mjs';
 import { deleteWorkspaceJobs, listAllTrajectories } from './job-manage.mjs';
 import { liveJobStatus, loadTrajectoryJobs } from './job-store.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
@@ -99,6 +100,16 @@ export function createDshDeletedProbe(connCtx) {
       return false;
     }
   };
+}
+
+export const HOST_DELETED_PROBES = Object.freeze({
+  agy: createAgyDeletedProbe,
+  dsh: createDshDeletedProbe,
+});
+
+export function getHostDeletedProbeFactory(hostId) {
+  const id = normalizeHostId(hostId);
+  return id && Object.hasOwn(HOST_DELETED_PROBES, id) ? HOST_DELETED_PROBES[id] : null;
 }
 
 // `loadEffectiveConfig` silently skips a corrupt layer, so a broken file has to be caught here:

@@ -6,6 +6,7 @@ import { checkAllInstalledContracts } from '../contract-check.mjs';
 import { applyDoctorFixes, inspectLocalHygiene } from '../doctor-hygiene.mjs';
 import { detectDshConfigDrift, formatDshConfigDriftLines } from '../dsh-config-drift.mjs';
 import { getDriver, listActiveTargetIds } from '../drivers/index.mjs';
+import { getHostSpec } from '../host-registry.mjs';
 import { INSTALLABLE_HOSTS, runInstall, runUninstall } from '../installer.mjs';
 import { excerpt } from '../observation.mjs';
 import {
@@ -355,39 +356,42 @@ export function printNextStepCommands(results) {
   process.stdout.write(lines.join('\n') + '\n');
 }
 
-function printInstallHostResult(r, prefix) {
-  if (r.host === 'agy') {
-    process.stdout.write(
-      `${prefix}Antigravity host bundle -> ${r.pluginDir}\n` +
-        `  skills: ${r.skills.join(', ')}\n` +
-        `  registration: ${formatRegistrationStatus(r)}\n`
-    );
-  } else if (r.host === 'codex') {
-    process.stdout.write(
+export const HOST_RECEIPT_FORMATTERS = Object.freeze({
+  agy: (r, prefix) =>
+    `${prefix}Antigravity host bundle -> ${r.pluginDir}\n` +
+    `  skills: ${r.skills.join(', ')}\n` +
+    `  registration: ${formatRegistrationStatus(r)}\n`,
+  codex: (r, prefix) => {
+    let text =
       `${prefix}Codex host bundle -> ${r.packageRoot} (marketplace: ${r.marketplaceRoot})\n` +
-        `  skills: ${r.skills.join(', ')}\n` +
-        `  codex plugin registration: ${formatRegistrationStatus(r)}\n`
-    );
+      `  skills: ${r.skills.join(', ')}\n` +
+      `  codex plugin registration: ${formatRegistrationStatus(r)}\n`;
     if (r.registration?.recovery) {
       const { verified, updated, removed } = r.registration.recovery;
       const removedPart = removed ? `, ${removed} removed` : '';
-      process.stdout.write(
-        `  Existing Codex cache restored: ${updated} updated${removedPart}, ${verified} verified.\n`
-      );
+      text +=
+        `  Existing Codex cache restored: ${updated} updated${removedPart}, ` +
+        `${verified} verified.\n`;
     }
-  } else if (r.host === 'dsh') {
-    process.stdout.write(
-      `${prefix}DeepSeek Harness bundle -> ${r.packageRoot}\n` +
-        `  dsh plugin registration: ${formatRegistrationStatus(r)}\n` +
-        `  install command: ${r.installCommands[1]}\n`
-    );
-  } else if (r.host === 'claude' || r.host === 'grok') {
-    process.stdout.write(
-      `${prefix}${r.host} plugin manifests -> ${r.pluginRoot}\n` +
-        `  install: ${r.installCommands.join(' && ')}\n` +
-        `  registration: ${formatRegistrationStatus(r)}\n`
-    );
-  }
+    return text;
+  },
+  dsh: (r, prefix) =>
+    `${prefix}DeepSeek Harness bundle -> ${r.packageRoot}\n` +
+    `  dsh plugin registration: ${formatRegistrationStatus(r)}\n` +
+    `  install command: ${r.installCommands[1]}\n`,
+  manifest: (r, prefix) =>
+    `${prefix}${r.host} plugin manifests -> ${r.pluginRoot}\n` +
+    `  install: ${r.installCommands.join(' && ')}\n` +
+    `  registration: ${formatRegistrationStatus(r)}\n`,
+});
+
+export function printInstallResult(r, prefix = '') {
+  const receiptKind = getHostSpec(r?.host)?.receiptKind;
+  const formatter =
+    receiptKind && Object.hasOwn(HOST_RECEIPT_FORMATTERS, receiptKind)
+      ? HOST_RECEIPT_FORMATTERS[receiptKind]
+      : null;
+  if (formatter) process.stdout.write(formatter(r, prefix));
 }
 
 export function cmdInstall(opts) {
@@ -418,7 +422,7 @@ export function cmdInstall(opts) {
     `${dryRun ? '[dry-run] Would pin' : 'Pinned'} discovered target binaries -> ` +
       `${outcome.targetsPath}\n`
   );
-  for (const r of outcome.results) printInstallHostResult(r, prefix);
+  for (const r of outcome.results) printInstallResult(r, prefix);
   printNextStepCommands(outcome.results);
   if (!dryRun) {
     const { overrides } = loadEffectiveConfig({ workspaceRoot: repoRoot() });

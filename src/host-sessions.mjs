@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { normalizeHostId } from './host-registry.mjs';
+
+export { normalizeHostId };
 
 const MAX_CACHE_ENTRIES = 400;
 const AGGREGATE_TTL_MS = 15000;
@@ -14,21 +17,6 @@ export function isSafeSessionId(raw) {
   const s = raw.trim();
   if (!s || s === '.' || s === '..' || s.includes('..')) return false;
   return SAFE_ID_RE.test(s);
-}
-
-const HOST_ID_ALIASES = {
-  antigravity: 'agy',
-  'deepseek-harness': 'dsh',
-  'claude-code': 'claude',
-  'codex-cli': 'codex',
-  'codex-mcp-client': 'codex',
-  'grok-cli': 'grok',
-};
-
-export function normalizeHostId(raw) {
-  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  if (!s) return null;
-  return HOST_ID_ALIASES[s] || s;
 }
 
 export function isJobVisibleToHost(job, currentHost) {
@@ -245,6 +233,31 @@ function probeDshSessionTitle(host, sid, ctx) {
   return null;
 }
 
+function probeCodexSessionTitle(host, sid, ctx) {
+  const title = ctx.getCodexTitles().get(sid);
+  return title ? { title, source: 'codex_index', host, session_id: sid, has_title: true } : null;
+}
+
+function probeAgySessionTitle(host, sid, ctx) {
+  const ann = readAgyAnnotationTitle(sid, ctx.agyDir, ctx.fresh);
+  if (!ann) return null;
+  return {
+    title: ann,
+    source: 'agy_annotation',
+    host: host || 'agy',
+    session_id: sid,
+    has_title: true,
+  };
+}
+
+export const HOST_TITLE_RESOLVERS = Object.freeze({
+  agy: probeAgySessionTitle,
+  dsh: probeDshSessionTitle,
+  codex: probeCodexSessionTitle,
+});
+
+const HOSTLESS_TITLE_PROBE_ORDER = Object.freeze(['dsh', 'agy']);
+
 function resolveSingleSession(ref, ctx) {
   const host = normalizeHostId(ref.host);
   const sid = typeof ref.sessionId === 'string' ? ref.sessionId.trim() : '';
@@ -257,27 +270,14 @@ function resolveSingleSession(ref, ctx) {
     return { title: live, source: 'live', host: liveHost, session_id: sid, has_title: true };
   }
 
-  if (host === 'codex') {
-    const title = ctx.getCodexTitles().get(sid);
-    if (title) return { title, source: 'codex_index', host, session_id: sid, has_title: true };
-  }
-
-  if (!host || host === 'dsh') {
-    const dshHit = probeDshSessionTitle(host, sid, ctx);
-    if (dshHit) return dshHit;
-  }
-
-  if (!host || host === 'agy') {
-    const ann = readAgyAnnotationTitle(sid, ctx.agyDir, ctx.fresh);
-    if (ann) {
-      return {
-        title: ann,
-        source: 'agy_annotation',
-        host: host || 'agy',
-        session_id: sid,
-        has_title: true,
-      };
-    }
+  const probeHosts = host
+    ? Object.hasOwn(HOST_TITLE_RESOLVERS, host)
+      ? [host]
+      : []
+    : HOSTLESS_TITLE_PROBE_ORDER;
+  for (const probeHost of probeHosts) {
+    const hit = HOST_TITLE_RESOLVERS[probeHost](host, sid, ctx);
+    if (hit) return hit;
   }
 
   if (snap) return { title: snap, source: 'snapshot', host, session_id: sid, has_title: true };

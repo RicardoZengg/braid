@@ -16,6 +16,7 @@ import {
 } from './targets.mjs';
 import {
   guardPackageRootWrite,
+  INSTALLABLE_HOSTS,
   installForClaudeHost,
   installForDshHost,
   installForGrokHost,
@@ -42,6 +43,7 @@ import { PACKAGE_VERSION } from './update-check.mjs';
 
 export { BRAID_BIN_PATH, PACKAGE_ROOT } from './installer-templates.mjs';
 export {
+  HOST_UNINSTALLERS,
   INSTALLABLE_HOSTS,
   installForClaudeHost,
   installForDshHost,
@@ -527,6 +529,16 @@ function recordInstallManifest(results) {
   return writeInstallManifest(manifest, manifestPath);
 }
 
+export const HOST_INSTALLERS = Object.freeze({
+  agy: ({ discovered, force, dryRun }) => installForAgyHost({ discovered, force, dryRun }),
+  codex: ({ discovered, force, dryRun, registerWithCodexCli }) =>
+    installForCodexHost({ discovered, force, dryRun, registerWithCodexCli }),
+  dsh: ({ discovered, dryRun, registerWithDshCli }) =>
+    installForDshHost({ discovered, dryRun, registerWithDshCli }),
+  claude: ({ dryRun }) => installForClaudeHost({ dryRun }),
+  grok: ({ dryRun }) => installForGrokHost({ dryRun }),
+});
+
 export function runInstall({
   host = 'all',
   force = false,
@@ -553,18 +565,20 @@ export function runInstall({
     ? path.join(braidHomeDir(), 'targets.json')
     : savePinnedTargets(pinned);
 
-  const shouldRun = (name) => host === 'all' || host === name;
+  const targetHosts = host === 'all' ? INSTALLABLE_HOSTS : [host];
   const doDshReg = registerWithDshCli !== undefined ? registerWithDshCli : host === 'dsh';
+  const ctx = {
+    discovered,
+    force,
+    dryRun,
+    registerWithCodexCli,
+    registerWithDshCli: doDshReg,
+  };
   const results = [];
-  if (shouldRun('agy')) results.push(installForAgyHost({ discovered, force, dryRun }));
-  if (shouldRun('codex')) {
-    results.push(installForCodexHost({ discovered, force, dryRun, registerWithCodexCli }));
+  for (const h of targetHosts) {
+    const installer = Object.hasOwn(HOST_INSTALLERS, h) ? HOST_INSTALLERS[h] : null;
+    if (installer) results.push(installer(ctx));
   }
-  if (shouldRun('dsh')) {
-    results.push(installForDshHost({ discovered, dryRun, registerWithDshCli: doDshReg }));
-  }
-  if (shouldRun('claude')) results.push(installForClaudeHost({ dryRun }));
-  if (shouldRun('grok')) results.push(installForGrokHost({ dryRun }));
 
   const manifestPath = dryRun ? installManifestPath() : recordInstallManifest(results);
   return { dryRun, configFile, targetsPath, manifestPath, discovered, results };

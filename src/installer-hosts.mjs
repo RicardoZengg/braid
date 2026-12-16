@@ -2,12 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { HOST_IDS, HOST_SPECS } from './host-registry.mjs';
 import { buildSpawnCommand, braidHomeDir } from './targets.mjs';
 import { PACKAGE_ROOT } from './installer-templates.mjs';
 import { syncDshClient } from './ui/sync-dsh-client.mjs';
 import { PACKAGE_VERSION } from './update-check.mjs';
 
-export const INSTALLABLE_HOSTS = ['agy', 'codex', 'dsh', 'claude', 'grok'];
+export const INSTALLABLE_HOSTS = Object.freeze(HOST_IDS.filter((id) => HOST_SPECS[id].installable));
 const REPO_URL = 'https://github.com/RicardoZengg/braid';
 const AUTHOR_URL = 'https://github.com/RicardoZengg';
 const KEYWORDS = (
@@ -379,6 +380,23 @@ function uninstallDsh({ dryRun, discovered, registerWithCli }) {
   };
 }
 
+function uninstallManualHost(host, manualCommand) {
+  return ({ dryRun }) => ({
+    host,
+    dryRun,
+    removed: false,
+    manualCommand,
+  });
+}
+
+export const HOST_UNINSTALLERS = Object.freeze({
+  agy: uninstallAgy,
+  codex: uninstallCodex,
+  dsh: uninstallDsh,
+  claude: uninstallManualHost('claude', 'claude plugin uninstall braid@braid'),
+  grok: uninstallManualHost('grok', 'grok plugin remove braid'),
+});
+
 export function runUninstall({
   host = 'all',
   dryRun = false,
@@ -390,31 +408,19 @@ export function runUninstall({
   const targetHosts = host === 'all' ? INSTALLABLE_HOSTS : [host];
   const manifestPath = installManifestPath();
   const manifest = readInstallManifest(manifestPath);
+  const ctx = {
+    manifest,
+    dryRun,
+    registerWithCli,
+    discovered,
+    agyPluginsRoot,
+    codexMarketplaceRoot,
+  };
   const results = [];
 
   for (const h of targetHosts) {
-    if (h === 'agy') results.push(uninstallAgy({ manifest, dryRun, agyPluginsRoot }));
-    else if (h === 'codex') {
-      results.push(
-        uninstallCodex({ manifest, dryRun, codexMarketplaceRoot, discovered, registerWithCli })
-      );
-    } else if (h === 'dsh') {
-      results.push(uninstallDsh({ dryRun, discovered, registerWithCli }));
-    } else if (h === 'claude') {
-      results.push({
-        host: 'claude',
-        dryRun,
-        removed: false,
-        manualCommand: 'claude plugin uninstall braid@braid',
-      });
-    } else if (h === 'grok') {
-      results.push({
-        host: 'grok',
-        dryRun,
-        removed: false,
-        manualCommand: 'grok plugin remove braid',
-      });
-    }
+    const uninstaller = Object.hasOwn(HOST_UNINSTALLERS, h) ? HOST_UNINSTALLERS[h] : null;
+    if (uninstaller) results.push(uninstaller(ctx));
     if (!dryRun && manifest.hosts && manifest.hosts[h]) delete manifest.hosts[h];
   }
 

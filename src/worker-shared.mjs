@@ -5,6 +5,7 @@ import { fork, spawn } from 'node:child_process';
 import { JOB_EXIT_CODES, setWorkerMode } from './cli-args.mjs';
 import { loadEffectiveConfig } from './config.mjs';
 import { queueDshReportReinject } from './dsh-report-reinject.mjs';
+import { hostSupportsReinject } from './host-registry.mjs';
 import { resolveBraidBinPath } from './installer-templates.mjs';
 import { dispatchJobCallbacks } from './job-callbacks.mjs';
 import {
@@ -198,7 +199,7 @@ function watchWorkerDelivery(job, spec, root) {
   try {
     const explicitConfigPath = spec.explicit_config_path || '';
     const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath });
-    const reinject = config.dshReportReinject && job.caller_host === 'dsh';
+    const reinject = config.dshReportReinject && hostSupportsReinject(job.caller_host);
     if (!reinject && !config.callbacks.webhookUrl && !config.callbacks.command) return;
     const watcher = fork(
       new URL('./worker-delivery-watch.mjs', import.meta.url),
