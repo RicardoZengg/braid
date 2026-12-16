@@ -106,7 +106,7 @@ export function evaluateSidecarRequest(
   if (!expectedToken) return { ok: true };
   const method = String(req.method || 'GET').toUpperCase();
   const isApi = url.pathname.startsWith('/api/');
-  const mustAuth = method !== 'GET' || (strictReadAuth && isApi);
+  const mustAuth = (method !== 'GET' && method !== 'HEAD') || (strictReadAuth && isApi);
   if (!mustAuth) return { ok: true };
   const provided = extractRequestToken(req, url);
   if (!timingSafeTokenMatch(provided, expectedToken)) {

@@ -63,7 +63,7 @@
   opacity: 1;
 }
 
-/* Compact Top Bar + Quick Dispatch Pills + Quick Settings Drawer */
+/* Compact Top Bar + Quick Settings Drawer */
 .braid-cap-card {
   position: relative;
   flex: none;
@@ -194,50 +194,6 @@
   color: var(--braid-orange);
 }
 
-/* Compact Enabled-Agents Quick Dispatch Strip */
-.braid-quick-strip {
-  padding: 0 10px 8px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-}
-
-.braid-cap-pill {
-  height: 26px;
-  padding: 0 8px 0 6px;
-  border-radius: 7px;
-  border: 1px solid var(--braid-border);
-  background: var(--braid-surface-subtle);
-  color: var(--braid-ink);
-  font-size: 11px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  cursor: pointer;
-  transition:
-    background 0.14s ease,
-    border-color 0.14s ease,
-    transform 0.1s ease;
-}
-
-.braid-cap-pill:hover {
-  background: var(--braid-surface-hover);
-  border-color: var(--braid-border-strong);
-  transform: translateY(-0.5px);
-}
-
-.braid-cap-pill:active {
-  transform: scale(0.97);
-}
-
-.braid-cap-pill[data-copied='true'] {
-  border-color: var(--braid-green);
-  background: var(--braid-green-tint);
-  color: var(--braid-green-ink);
-}
-
 .braid-cap-pill-icon {
   width: 15px;
   height: 15px;
@@ -251,22 +207,6 @@
   width: 14px;
   height: 14px;
   display: block;
-}
-
-.braid-quick-tag {
-  font-size: 10.5px;
-  color: var(--braid-muted);
-  font-weight: 500;
-  flex: none;
-  margin-right: 1px;
-}
-
-.braid-quick-empty {
-  font-size: 11px;
-  color: var(--braid-muted);
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 
 /* Quick Settings Drawer (Agent Toggles + Extracted Model Picker) */

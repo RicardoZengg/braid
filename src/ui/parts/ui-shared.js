@@ -195,6 +195,10 @@ function createVisibilityMonitor(container, onChange) {
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', onDoc);
   }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', onDoc);
+    window.addEventListener('focus', onDoc);
+  }
   let observer = null;
   if (typeof IntersectionObserver === 'function' && container) {
     observer = new IntersectionObserver(
@@ -214,6 +218,10 @@ function createVisibilityMonitor(container, onChange) {
     destroy() {
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('visibilitychange', onDoc);
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('resize', onDoc);
+        window.removeEventListener('focus', onDoc);
       }
       if (observer) {
         try {

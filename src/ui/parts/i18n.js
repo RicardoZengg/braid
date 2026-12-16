@@ -96,10 +96,6 @@ const EFFORT_RAIL_HALF = EFFORT_RAIL_H / 2;
 const I18N = {
   zh: {
     capSub: '跨宿主异步编排',
-    capHintCopy: '点击任意工具复制指令',
-    capHintInsert: '点击任意工具填入输入框',
-    quickEmpty: '所有 Agent 均已停用',
-    quickEmptyOpen: '前往设置开启',
     settingsTip: '快捷设置（Agent 开关与默认模型）',
     settingsAgentsTitle: 'Agent 开关',
     settingsAgentsSub: '关闭后隐藏入口并拦截派发',
@@ -247,7 +243,6 @@ const I18N = {
     liveVerbDelete: '删除',
     liveVerbRun: '运行',
     insLogTailTitle: '原始输出日志尾部',
-    quickDispatchTag: '派发:',
     setStatusDisabledCliReady: (v) => `已停用 · 本地已装${v ? ` ${v}` : ''}`,
     setStatusDisabledCliMiss: '已停用 · 本地未检测到 CLI',
     setTimeoutHint: '如 none（不限）/ 60m / 2m，失焦自动保存',
@@ -450,10 +445,6 @@ const I18N = {
   },
   en: {
     capSub: 'Cross-harness delegation',
-    capHintCopy: 'Click any target to copy its command',
-    capHintInsert: 'Click any target to insert into input',
-    quickEmpty: 'All agents are disabled',
-    quickEmptyOpen: 'Enable in settings',
     settingsTip: 'Quick settings (agent toggles & default models)',
     settingsAgentsTitle: 'Agents',
     settingsAgentsSub: 'Disabled agents are hidden and blocked',
@@ -600,7 +591,6 @@ const I18N = {
     liveVerbDelete: 'Delete',
     liveVerbRun: 'Run',
     insLogTailTitle: 'Raw log tail',
-    quickDispatchTag: 'Dispatch:',
     setStatusDisabledCliReady: (v) => `Disabled · CLI ready${v ? ` ${v}` : ''}`,
     setStatusDisabledCliMiss: 'Disabled · CLI not found',
     setTimeoutHint: 'e.g. none (no limit) / 60m / 2m, auto-saves on blur',

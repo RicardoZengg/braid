@@ -316,6 +316,8 @@ function mountWorkbench(container, adapter) {
       if (board.enabled_agents)
         st.enabledAgents = Object.assign(defaultEnabledAgents(), board.enabled_agents);
       await workspaces.loadBoard(board, applyBoard);
+    } catch {
+      if (!st.destroyed) renderSidebar();
     } finally {
       st.inFlight = false;
       if (!st.destroyed && st.queuedRefresh) {

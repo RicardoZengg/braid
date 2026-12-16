@@ -56,7 +56,6 @@ function mount(container, adapter) {
     lastRefreshAt: 0,
     missedWhileHidden: false,
     tickTimer: null,
-    quickStripSig: '',
     agentTogglesSig: '',
     sseReleaseTimer: null,
     unsubscribeEvents: null,
@@ -106,8 +105,6 @@ function mount(container, adapter) {
   capActions.append(langBtn, gearBtn);
   capHeader.append(capBrand, capActions);
 
-  const quickStrip = el('div', 'braid-quick-strip');
-
   const drawerCollapse = el('div', 'braid-collapse');
   drawerCollapse.dataset.open = 'false';
   drawerCollapse.setAttribute('aria-hidden', 'true');
@@ -138,7 +135,7 @@ function mount(container, adapter) {
   drawerBody.append(agentsGroup, modelHost, fullSettingsBtn);
   drawerCollapseInner.appendChild(drawerBody);
   drawerCollapse.appendChild(drawerCollapseInner);
-  capCard.append(capHeader, quickStrip, drawerCollapse);
+  capCard.append(capHeader, drawerCollapse);
 
   // Lazy: the picker's DOM tree (and its `models` fetch) is born on first drawer open, so the
   // board's first paint never builds hidden model markup. The wrapper keeps the old call sites.
@@ -242,7 +239,6 @@ function mount(container, adapter) {
     zhOpt,
     enOpt,
     gearBtn,
-    quickStrip,
     drawerCollapse,
     agentsGroup,
     agentsTitle,

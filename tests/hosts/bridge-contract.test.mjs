@@ -262,7 +262,7 @@ test('BraidBoard.createUiStore patches, notifies on change only, and unsubscribe
   });
 });
 
-test('AGY sidecar-bridge exposes canonical adapter methods over POST /api/ctl', async () => {
+test('AGY sidecar-bridge routes GET reads, legacy POST writes, and /api/ctl send', async () => {
   await withFakeBoardEnv(async ({ BraidBoard }) => {
     const bridgeCode = fs.readFileSync(
       path.join(ROOT_DIR, 'src', 'sidecar', 'sidecar-bridge.js'),
@@ -274,7 +274,7 @@ test('AGY sidecar-bridge exposes canonical adapter methods over POST /api/ctl', 
     doc.readyState = 'complete';
     doc.getElementById = (id) => (id === 'braid-root' ? container : null);
     const fakeWin = {
-      location: { search: '?token=tok123&workspace=%2Frepo%2Fagy&view=sidebar', pathname: '/' },
+      location: { search: '?view=sidebar?token=tok123&workspace=%2Frepo%2Fagy', pathname: '/' },
       history: { replaceState() {} },
       addEventListener() {},
       removeEventListener() {},
@@ -289,7 +289,12 @@ test('AGY sidecar-bridge exposes canonical adapter methods over POST /api/ctl', 
       },
     };
     const fakeFetch = async (url, opts) => {
-      requests.push({ url, opts, body: JSON.parse(opts.body) });
+      requests.push({
+        url,
+        method: (opts && opts.method) || 'GET',
+        opts: opts || {},
+        body: opts && opts.body ? JSON.parse(opts.body) : null,
+      });
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     };
     vm.runInContext(
@@ -307,6 +312,7 @@ test('AGY sidecar-bridge exposes canonical adapter methods over POST /api/ctl', 
 
     assertCanonicalAdapter(captured, 'agy', 'sidecar-bridge');
     assert.equal(typeof captured.subscribeEvents, 'function');
+    await captured.fetchBoard({ scope: 'workspace' });
     await captured.sendJob({ to: 'codex', prompt: 'check', readonly: true });
     await captured.listModels({ target: 'codex', fast: true });
     await captured.getSettings({ includeTargets: true });
@@ -314,16 +320,26 @@ test('AGY sidecar-bridge exposes canonical adapter methods over POST /api/ctl', 
     await captured.patchSettings({ ui: { theme: 'dark' } });
     await captured.cleanupWorktree({ name: 'wt-1', force: false });
 
-    assert.equal(requests.length, 6);
+    assert.equal(requests.length, 7);
     for (const req of requests) {
-      assert.equal(req.url, '/api/ctl');
       assert.equal(req.opts.headers['X-Sidecar-Token'], 'tok123');
-      assert.equal(req.body.workspace, '/repo/agy');
     }
-    assert.deepEqual(
-      requests.map((r) => r.body.action),
-      ['send', 'models', 'settings:get', 'config', 'settings:patch', 'worktree:cleanup']
-    );
+    assert.equal(requests[0].method, 'GET');
+    assert.equal(requests[0].url, '/api/board?workspace=%2Frepo%2Fagy');
+    assert.equal(requests[1].method, 'POST');
+    assert.equal(requests[1].url, '/api/ctl');
+    assert.equal(requests[1].body.action, 'send');
+    assert.equal(requests[1].body.workspace, '/repo/agy');
+    assert.equal(requests[2].method, 'GET');
+    assert.match(requests[2].url, /^\/api\/models\?/u);
+    assert.equal(requests[3].method, 'GET');
+    assert.match(requests[3].url, /^\/api\/settings\?/u);
+    assert.equal(requests[4].method, 'POST');
+    assert.equal(requests[4].url, '/api/config');
+    assert.equal(requests[5].method, 'POST');
+    assert.equal(requests[5].url, '/api/settings');
+    assert.equal(requests[6].method, 'POST');
+    assert.equal(requests[6].url, '/api/worktree/cleanup');
   });
 });
 

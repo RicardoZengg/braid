@@ -210,19 +210,19 @@ test('checkpoint CAS claim, crash reconciliation, drift guard, and approval', as
   });
 });
 
-test('approval waits for the live parent to commit and recovers a published exit', async () => {
-  await withTempWorkspace(async ({ repo }) => {
-    const job = saveFlowJob(repo, 'flow-approval-commit', {
-      pid: process.pid,
-      workflow: { phase: 'waiting_approval', execution_seq: 1 },
-    });
-    const meta = { status: 'attention', reason: 'waiting_approval', execution_seq: 1 };
-    fs.writeFileSync(job.result_file + '.status.json', JSON.stringify(meta));
-    assert.equal(liveJobStatus(job), 'running');
-    assert.equal(liveJobStatus({ ...job, pid: null }), 'attention');
-    assert.equal(liveJobStatus({ ...job, ...meta }), 'attention');
-  });
-});
+test('approval waits for the live parent to commit and recovers a published exit', () =>
+  withTempWorkspace(({ repo }) => {
+    for (const [id, phase, status, reason] of [
+      ['flow-approval-commit', 'waiting_approval', 'attention', 'waiting_approval'],
+      ['flow-done-commit', 'done', 'done'],
+    ]) {
+      const j = saveFlowJob(repo, id, { pid: process.pid, workflow: { phase, execution_seq: 1 } });
+      const m = { status, execution_seq: 1, ...(reason && { reason }) };
+      fs.writeFileSync(`${j.result_file}.status.json`, JSON.stringify(m));
+      const got = [j, { ...j, pid: null }, { ...j, ...m }].map(liveJobStatus);
+      assert.deepEqual(got, ['running', status, status]);
+    }
+  }));
 
 test('staged workflow pauses for approval and resumes without rerunning stage 1', async () => {
   await withTempWorkspace(async ({ repo, home }) => {

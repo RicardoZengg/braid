@@ -1,4 +1,4 @@
-/* Board header: quick agent strip, settings drawer, agent toggles and section counters. */
+/* Board header: settings drawer, agent toggles and section counters. */
 function createBoardHeader(ctx) {
   const {
     state,
@@ -8,7 +8,6 @@ function createBoardHeader(ctx) {
     zhOpt,
     enOpt,
     gearBtn,
-    quickStrip,
     drawerCollapse,
     agentsGroup,
     agentsTitle,
@@ -22,57 +21,7 @@ function createBoardHeader(ctx) {
     workspaceStrip,
     errorBanner,
     modelPicker,
-    hasQuickSettings,
   } = ctx;
-
-  function renderQuickStrip(tr, canInsert) {
-    const enabledList = AGENT_IDS.filter((id) => state.enabledAgents[id] !== false);
-    const sig = JSON.stringify([
-      state.lang,
-      canInsert,
-      enabledList,
-      [...state.copiedKeys].filter((k) => k.startsWith('cap:')),
-    ]);
-    if (state.quickStripSig === sig) return;
-    state.quickStripSig = sig;
-    quickStrip.textContent = '';
-    if (enabledList.length === 0) {
-      const empty = el('div', 'braid-quick-empty');
-      empty.appendChild(el('span', '', tr.quickEmpty));
-      if (hasQuickSettings) {
-        const openBtn = el('button', 'braid-link-btn', tr.quickEmptyOpen);
-        openBtn.type = 'button';
-        openBtn.addEventListener('click', () => {
-          if (!state.settingsOpen) ctx.toggleSettingsDrawer();
-        });
-        empty.appendChild(openBtn);
-      }
-      quickStrip.appendChild(empty);
-      return;
-    }
-    quickStrip.appendChild(el('span', 'braid-quick-tag', tr.quickDispatchTag));
-    for (const id of enabledList) {
-      const cmd = `/braid-${id}`;
-      const copyKey = `cap:${id}`;
-      const copied = state.copiedKeys.has(copyKey);
-      const btn = el('button', 'braid-cap-pill braid-mono');
-      btn.type = 'button';
-      btn.dataset.target = id;
-      btn.dataset.copied = String(copied);
-      btn.title = adapter?.dispatch
-        ? id
-        : `${cmd} · ${canInsert ? tr.capHintInsert : tr.capHintCopy}`;
-      const icon = el('span', 'braid-cap-pill-icon');
-      icon.appendChild(svgNode(TARGET_PIXEL_SVGS[id]));
-      const label = copied ? (canInsert ? tr.insertedInline : tr.copiedInline) : `+ ${id}`;
-      btn.append(icon, el('span', '', label));
-      btn.addEventListener('click', () => {
-        if (adapter?.dispatch) adapter.dispatch(id);
-        else void ctx.triggerDraftOrCopy(`${cmd} `, copyKey);
-      });
-      quickStrip.appendChild(btn);
-    }
-  }
 
   function renderAgentToggles(tr) {
     const canPatch = Boolean(adapter && typeof adapter.patchSettings === 'function');
@@ -105,7 +54,6 @@ function createBoardHeader(ctx) {
 
   function renderHeaderAndCaps() {
     const tr = t();
-    const canInsert = Boolean(adapter && typeof adapter.prefillInput === 'function');
     capSub.textContent = tr.capSub;
     zhOpt.dataset.active = String(state.lang === 'zh');
     enOpt.dataset.active = String(state.lang === 'en');
@@ -116,7 +64,6 @@ function createBoardHeader(ctx) {
     drawerCollapse.setAttribute('aria-hidden', String(!state.settingsOpen));
 
     fullSettingsBtn.textContent = tr.openFullSettingsBtn;
-    renderQuickStrip(tr, canInsert);
     renderAgentToggles(tr);
     if (state.settingsOpen) {
       // First open is what pulls UI prefs; the board's first paint stays fetch-free.
@@ -143,5 +90,5 @@ function createBoardHeader(ctx) {
     errorBanner.textContent = state.error || '';
   }
 
-  return { renderQuickStrip, renderAgentToggles, renderHeaderAndCaps };
+  return { renderAgentToggles, renderHeaderAndCaps };
 }

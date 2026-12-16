@@ -396,19 +396,18 @@ test('BraidBoard handles agent toggles, raw mode, full load, and delete confirms
     const board = BraidBoard.mount(container, adapter);
     await flushMicrotasks();
 
-    assert.deepEqual(
-      container.querySelectorAll('.braid-cap-pill').map((p) => p.dataset.target),
-      ['agy', 'codex', 'dsh']
-    );
+    assert.equal(container.querySelector('.braid-quick-strip'), null);
+    assert.equal(container.querySelectorAll('.braid-cap-pill').length, 0);
     container.querySelector('.braid-gear-btn').click();
     const codexToggle = container.querySelector('.braid-agent-toggle[data-target="codex"]');
     assert.ok(codexToggle);
+    assert.equal(codexToggle.dataset.enabled, 'true');
     codexToggle.click();
     await flushMicrotasks();
     assert.deepEqual(patchCalls[0], { agents: { codex: { enabled: false } } });
-    assert.deepEqual(
-      container.querySelectorAll('.braid-cap-pill').map((p) => p.dataset.target),
-      ['agy', 'dsh']
+    assert.equal(
+      container.querySelector('.braid-agent-toggle[data-target="codex"]').dataset.enabled,
+      'false'
     );
 
     const cards = container.querySelectorAll('.braid-task-card');

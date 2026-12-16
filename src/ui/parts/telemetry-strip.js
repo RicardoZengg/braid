@@ -321,7 +321,7 @@ function syncTelemetryStrip(host, jobs, tr, opts) {
   host.hidden = false;
   const per = new Map();
   for (const job of busy) {
-    const target = job.target || 'agy';
+    const target = job.target || DEFAULT_TARGET_ID;
     per.set(target, (per.get(target) || 0) + 1);
   }
   const sig = [

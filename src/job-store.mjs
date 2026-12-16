@@ -115,8 +115,8 @@ export function recoverWorkerExit(id, root, pid, executionSeq) {
 
 export function liveJobStatus(job) {
   if (TERMINAL_STATUSES.has(job.status)) return job.status;
-  // 审批报告先于 state.json 发布。父进程仍在提交时，避免 wait 提前返回可审批状态。
-  if (job.workflow?.phase === 'waiting_approval' && pidAlive(job.pid)) return 'running';
+  // 分段流终态报告先于 state.json 发布。父进程仍在提交时，避免 wait 提前返回未落盘的终态。
+  if (job.workflow && pidAlive(job.pid)) return 'running';
   const final = readFinalStatusMeta(job);
   if (final && TERMINAL_STATUSES.has(final.status)) return final.status;
   if (pidAlive(job.pid)) return 'running';

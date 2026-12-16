@@ -100,12 +100,12 @@ function sendAsset(req, res, asset) {
     ...headers,
     ...(useGzip ? { 'Content-Encoding': 'gzip' } : {}),
   });
-  res.end(body);
+  res.end(req.method === 'HEAD' ? undefined : body);
 }
 
-/** Serve `/`, `/board.css`, `/board.js`, `/sidecar-bridge.js`; false = not a static route. */
+/** Serve `/`, `/sidebar`, `/board.css`, `/board.js`, `/sidecar-bridge.js`; false = not static. */
 export function serveStaticAsset(req, res, url) {
-  if (url.pathname === '/') {
+  if (url.pathname === '/' || url.pathname === '/sidebar') {
     sendAsset(req, res, { type: 'text/html; charset=utf-8', ...INDEX_ENTRY });
     return true;
   }

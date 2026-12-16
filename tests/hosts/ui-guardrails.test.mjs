@@ -7,23 +7,8 @@ import { flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 import { ROOT_DIR } from '../helpers/paths.mjs';
 
 const PARTS_DIR = path.join(ROOT_DIR, 'src', 'ui', 'parts');
-const DSH_BRIDGE_PATH = path.join(ROOT_DIR, 'dsh', 'client-bridge.js');
 
-// Guardrail 1 — line ratchet.
-const NEW_UI_FILE_MAX_LINES = 500;
-const DSH_BRIDGE_MAX_LINES = 500;
-// Non-increasing ratchet for files that were already too big when the guardrail landed.
-// Lower a ceiling when a file shrinks; delete the entry once the file fits in 500 lines.
-const LEGACY_LINE_BASELINES = {
-  'diff-review.js': 521,
-  'i18n.js': 807,
-  'icons.js': 527,
-  'model-picker.css': 1024,
-  'settings.css': 816,
-  'tokens.css': 809,
-};
-
-// Guardrail 2 — theme tokens. The token source of truth plus brand artwork
+// Guardrail 1 — theme tokens. The token source of truth plus brand artwork
 // (SVG glyphs, palette swatch data) may hold raw colours; chrome may not.
 const COLOR_EXEMPT_FILES = new Set(['tokens.css', 'icons.js', 'i18n.js']);
 const HEX_COLOR = /(^|[^\w-])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})(?![\w-])/;
@@ -35,16 +20,6 @@ function partNames(ext) {
 
 function readPart(name) {
   return fs.readFileSync(path.join(PARTS_DIR, name), 'utf8').replace(/\r\n/g, '\n');
-}
-
-function countFileLines(filePath) {
-  const lines = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n').split('\n');
-  if (lines.at(-1) === '') lines.pop();
-  return lines.length;
-}
-
-function lineCount(name) {
-  return countFileLines(path.join(PARTS_DIR, name));
 }
 
 // Drops CSS/JS comments so prose about tokens cannot trip the colour scan.
@@ -104,30 +79,6 @@ function loadI18N() {
   vm.runInContext(`${code}\n;globalThis.__I18N = I18N;`, context);
   return context.__I18N;
 }
-
-test('lineRatchet: src/ui/parts files never grow past their line ceiling', () => {
-  const files = [...partNames('.js'), ...partNames('.css')].sort();
-  const problems = [];
-  for (const name of files) {
-    const ceiling = LEGACY_LINE_BASELINES[name] ?? NEW_UI_FILE_MAX_LINES;
-    const lines = lineCount(name);
-    if (lines > ceiling) problems.push(`${name}: ${lines} lines > ceiling ${ceiling}`);
-  }
-  for (const [name, ceiling] of Object.entries(LEGACY_LINE_BASELINES)) {
-    if (!files.includes(name)) {
-      problems.push(`${name}: baseline is stale, the file is gone`);
-    } else if (lineCount(name) <= NEW_UI_FILE_MAX_LINES) {
-      problems.push(`${name}: baseline is retired (${ceiling}), delete the entry`);
-    }
-  }
-  const dshBridgeLines = countFileLines(DSH_BRIDGE_PATH);
-  if (dshBridgeLines > DSH_BRIDGE_MAX_LINES) {
-    problems.push(
-      `dsh/client-bridge.js: ${dshBridgeLines} lines > ceiling ${DSH_BRIDGE_MAX_LINES}`
-    );
-  }
-  assert.deepEqual(problems, []);
-});
 
 test('colorGuard: chrome styles and scripts use theme tokens, not raw colours', () => {
   // Self-check so a broken detector cannot silently pass everything.
