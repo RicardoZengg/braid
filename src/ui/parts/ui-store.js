@@ -82,19 +82,3 @@ function patchSharedUi(partial) {
 function subscribeSharedUi(listener) {
   return sharedUiStore.subscribe(listener);
 }
-
-function readSharedUiDraft(key) {
-  const drafts = sharedUiStore.get().drafts || {};
-  return key && typeof drafts[key] === 'string' ? drafts[key] : '';
-}
-
-function writeSharedUiDraft(key, value) {
-  if (!key) return;
-  const prev = sharedUiStore.get().drafts || {};
-  const nextVal = String(value == null ? '' : value);
-  if (prev[key] === nextVal) return;
-  const drafts = Object.assign({}, prev);
-  if (nextVal) drafts[key] = nextVal;
-  else delete drafts[key];
-  sharedUiStore.patch({ drafts });
-}

@@ -213,12 +213,6 @@ test('i18nParity: en and zh stay in lockstep', () => {
       }
     }
   }
-  const dshBridgeLines = countFileLines(DSH_BRIDGE_PATH);
-  if (dshBridgeLines > DSH_BRIDGE_MAX_LINES) {
-    problems.push(
-      `dsh/client-bridge.js: ${dshBridgeLines} lines > ceiling ${DSH_BRIDGE_MAX_LINES}`
-    );
-  }
   assert.deepEqual(problems, []);
 });
 

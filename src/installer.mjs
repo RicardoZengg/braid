@@ -26,7 +26,6 @@ import {
   registrationReceipt,
   writeInstallManifest,
 } from './installer-hosts.mjs';
-import { renderCodexDrawReference } from './codex-draw-reference.mjs';
 import {
   BRAID_BIN_PATH,
   MOUNTABLE_TARGET_IDS,
@@ -36,7 +35,7 @@ import {
   renderAgySidecarManifest,
   renderCodexHostJobsSkill,
   renderCodexHostTargetSkill,
-  renderGrokSearchReference,
+  renderTargetReferenceDocs,
 } from './installer-templates.mjs';
 import { syncDshClient } from './ui/sync-dsh-client.mjs';
 import { PACKAGE_VERSION } from './update-check.mjs';
@@ -76,20 +75,19 @@ function pruneStaleEntries(dirPath, keepNames) {
 
 function writeTargetReferences(skillDir, targetId, hostMode, braidBin, platform) {
   const refsDir = path.join(skillDir, 'references');
-  if (targetId === 'codex') {
-    writeCleanDirFile(
-      path.join(refsDir, 'draw.md'),
-      renderCodexDrawReference({ hostMode, braidBin, platform })
-    );
-    pruneStaleEntries(refsDir, new Set(['draw.md']));
-  } else if (targetId === 'grok') {
-    writeCleanDirFile(path.join(refsDir, 'live-search.md'), renderGrokSearchReference());
-    pruneStaleEntries(refsDir, new Set(['live-search.md']));
-  } else {
+  const docs = renderTargetReferenceDocs(targetId, hostMode, braidBin, platform);
+  if (docs.length === 0) {
     try {
       fs.rmSync(refsDir, { recursive: true, force: true });
     } catch {}
+    return;
   }
+  const keepNames = new Set();
+  for (const doc of docs) {
+    writeCleanDirFile(path.join(refsDir, doc.fileName), doc.content);
+    keepNames.add(doc.fileName);
+  }
+  pruneStaleEntries(refsDir, keepNames);
 }
 
 /**

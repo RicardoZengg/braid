@@ -1,7 +1,19 @@
-import { cliCommandPrefix } from './installer-templates.mjs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const DEFAULT_BRAID_BIN = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'bin',
+  'braid.mjs'
+);
+
+function formatCmdPrefix(braidBin = DEFAULT_BRAID_BIN) {
+  return `node "${String(braidBin).replaceAll('\\', '/').replaceAll('"', '\\"')}"`;
+}
 
 function renderAgyDispatchBlock(braidBin, platform = process.platform) {
-  const cmd = cliCommandPrefix(braidBin);
+  const cmd = formatCmdPrefix(braidBin);
   const useInlineWait = platform === 'win32';
   const launchBlock = useInlineWait
     ? `- **Launch & collect in one command without polling ` +
@@ -40,7 +52,7 @@ function renderAgyDispatchBlock(braidBin, platform = process.platform) {
 }
 
 function renderMcpDispatchBlock(braidBin) {
-  const cmd = cliCommandPrefix(braidBin);
+  const cmd = formatCmdPrefix(braidBin);
   return (
     `## 1. Dispatch & Collection (MCP Hosts: Claude Code / DeepSeek Harness)\n\n` +
     `- **Writable access required**: Set \`readonly: false\` (default) so Codex can copy the ` +

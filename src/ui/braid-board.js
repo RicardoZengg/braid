@@ -89,10 +89,6 @@ const sharedUiStore=createUiStore({lang:null,palette:null,themeMode:null,workspa
 sharedUiStore.patch({lang:next});return next;}
 function patchSharedUi(partial){return sharedUiStore.patch(partial);}
 function subscribeSharedUi(listener){return sharedUiStore.subscribe(listener);}
-function readSharedUiDraft(key){const drafts=sharedUiStore.get().drafts||{};return key&&typeof drafts[key]==='string'?drafts[key]:'';}
-function writeSharedUiDraft(key,value){if(!key)return;
-const prev=sharedUiStore.get().drafts||{};const nextVal=String(value==null?'':value);if(prev[key]===nextVal)return;
-const drafts=Object.assign({},prev);if(nextVal)drafts[key]=nextVal;else delete drafts[key];sharedUiStore.patch({drafts});}
 function withTraj(body,opts){if(opts&&opts.trajectoryId)body.trajectoryId=opts.trajectoryId;return body;}
 function createControlAdapter(config){const cfg=config||{};const inv=cfg.invoke;if(typeof inv!=='function'){throw new Error('createControlAdapter requires an invoke(action, payload, opts) function');}
 const wrInv=typeof cfg.writeInvoke==='function'?cfg.writeInvoke:inv;const gR={global:true};const gW={global:true,write:true};const wR={read:true};const wW={write:true};const rd=(a,p)=>inv(a,p,wR);const wr=(a,p)=>wrInv(a,p,wW);const gr=(a,p)=>inv(a,p,gR);const gw=(a,p)=>inv(a,p,gW);const ids=(p)=>p.ids||(p.id?[p.id]:[]);const jid=(p)=>p.id||p.jobId;const adapter={host:cfg.host||'agy',fetchBoard(opts){const p=opts||{};const b=withTraj({},p);if(p.scope)b.scope=p.scope;return rd('list',b);},fetchDetail(jobId,opts){const p=opts||{};const b=withTraj({id:jobId,full:Boolean(p.full)},p);if(p.timelineOnly||Number(p.sinceOffset)>0){b.sinceOffset=Math.max(0,Math.floor(Number(p.sinceOffset)||0));b.timelineOnly=p.timelineOnly!==false;}

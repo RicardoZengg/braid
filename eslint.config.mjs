@@ -190,7 +190,6 @@ const SHARED_UI_GLOBALS = Object.fromEntries(
     'readSavedLang',
     'readSavedPalette',
     'readSavedThemeMode',
-    'readSharedUiDraft',
     'redactExportMarkdown',
     'renderContextWatermarkBar',
     'renderFormattedMarkdown',
@@ -233,7 +232,6 @@ const SHARED_UI_GLOBALS = Object.fromEntries(
     'timelineItemSig',
     'writeAdapterModelsCache',
     'writeSavedLang',
-    'writeSharedUiDraft',
   ].map((name) => [name, 'readonly'])
 );
 
