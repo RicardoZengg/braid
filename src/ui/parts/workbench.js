@@ -305,6 +305,7 @@ function mountWorkbench(container, adapter) {
     }
     st.inFlight = true;
     try {
+      const prefetchedTraj = workspaces.prefetchTrajectories();
       const board = await adapter.fetchBoard({ scope: 'workspace' });
       if (st.destroyed || !board) return;
       st.projectName = board.project?.name || '';
@@ -315,7 +316,7 @@ function mountWorkbench(container, adapter) {
       applyBoardPrefs(st, board.ui);
       if (board.enabled_agents)
         st.enabledAgents = Object.assign(defaultEnabledAgents(), board.enabled_agents);
-      await workspaces.loadBoard(board, applyBoard);
+      await workspaces.loadBoard(board, applyBoard, prefetchedTraj);
     } catch {
       if (!st.destroyed) renderSidebar();
     } finally {

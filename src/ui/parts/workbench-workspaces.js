@@ -41,12 +41,19 @@ function createWorkbenchWorkspaces(ctx) {
     await Promise.all(lanes);
   }
 
+  function prefetchTrajectories() {
+    if (!supportsWorkspaces()) return null;
+    return Promise.resolve()
+      .then(() => adapter.listTrajectories())
+      .catch(() => null);
+  }
+
   // `trajectory:jobs` returns only the jobs of that one trajectory, so nested repos never repeat
   // the jobs the primary board already aggregated for them.
-  async function fetchTrajectoryBoards(primaryId) {
+  async function fetchTrajectoryBoards(primaryId, prefetched = null) {
     let res;
     try {
-      res = await adapter.listTrajectories();
+      res = prefetched ? await prefetched : await adapter.listTrajectories();
     } catch {}
     if (!res?.ok || !Array.isArray(res.trajectories)) return lastGoodList;
     const wanted = res.trajectories.filter(
@@ -172,12 +179,12 @@ function createWorkbenchWorkspaces(ctx) {
     return { workspaceBoards, jobs, sessionTree: { sessions, stats, byTurn } };
   }
 
-  async function loadBoard(primaryBoard, apply) {
+  async function loadBoard(primaryBoard, apply, prefetched = null) {
     const multi = supportsWorkspaces();
     const early = !st.lastRefreshAt && primaryBoard.jobs?.length;
     if (early || !multi) apply(mergeBoard(primaryBoard, []));
     if (!multi) return;
-    const boards = await fetchTrajectoryBoards(primaryBoard.trajectory_id);
+    const boards = await fetchTrajectoryBoards(primaryBoard.trajectory_id, prefetched);
     if (!st.destroyed && (!early || boards.length)) apply(mergeBoard(primaryBoard, boards));
   }
 
@@ -339,6 +346,7 @@ function createWorkbenchWorkspaces(ctx) {
   }
 
   return {
+    prefetchTrajectories,
     loadBoard,
     collectNeedsYouThreads,
     collectVisibleThreads,

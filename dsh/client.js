@@ -2183,7 +2183,10 @@ function createWorkbenchWorkspaces(ctx){const{st,t,adapter,onRerender,onRefresh}
 const lastGoodBoards=new Map();let lastGoodList=[];const MAX_CONCURRENT_TRAJ_FETCH=3;function orderForFetch(wanted){const selected=st.jobs.find((job)=>job.id===st.selectedId)?._trajectory_id;const priority=(traj)=>traj.is_active||traj.id===selected;return wanted.filter(priority).concat(wanted.filter((traj)=>!priority(traj)));}
 async function runBounded(items,work,limit){let next=0;const lanes=Array.from({length:Math.min(limit,items.length)},async()=>{while(next<items.length){const item=items[next];next+=1;await work(item);}
 });await Promise.all(lanes);}
-async function fetchTrajectoryBoards(primaryId){let res;try{res=await adapter.listTrajectories();}catch{;;}
+function prefetchTrajectories(){if(!supportsWorkspaces())return null;return Promise.resolve()
+.then(()=>adapter.listTrajectories())
+.catch(()=>null);}
+async function fetchTrajectoryBoards(primaryId,prefetched=null){let res;try{res=prefetched?await prefetched:await adapter.listTrajectories();}catch{;;}
 if(!res?.ok||!Array.isArray(res.trajectories))return lastGoodList;const wanted=res.trajectories.filter((traj)=>traj?.id&&traj.id!==primaryId&&traj.total>0
 );const liveIds=new Set(wanted.map((traj)=>traj.id));for(const id of lastGoodBoards.keys())if(!liveIds.has(id))lastGoodBoards.delete(id);await runBounded(orderForFetch(wanted),async(traj)=>{if(st.destroyed)return;
 try{const board=await adapter.fetchTrajectoryJobs(traj.id);if(board?.ok)lastGoodBoards.set(traj.id,{traj,board});}catch{;;}
@@ -2210,8 +2213,8 @@ const{board}=group;const tree=board.jobs.length===group.jobs.length
 sessions.push(sess);}
 }
 return{workspaceBoards,jobs,sessionTree:{sessions,stats,byTurn}};}
-async function loadBoard(primaryBoard,apply){const multi=supportsWorkspaces();const early=!st.lastRefreshAt&&primaryBoard.jobs?.length;if(early||!multi)apply(mergeBoard(primaryBoard,[]));if(!multi)return;
-const boards=await fetchTrajectoryBoards(primaryBoard.trajectory_id);if(!st.destroyed&&(!early||boards.length))apply(mergeBoard(primaryBoard,boards));}
+async function loadBoard(primaryBoard,apply,prefetched=null){const multi=supportsWorkspaces();const early=!st.lastRefreshAt&&primaryBoard.jobs?.length;if(early||!multi)apply(mergeBoard(primaryBoard,[]));if(!multi)return;
+const boards=await fetchTrajectoryBoards(primaryBoard.trajectory_id,prefetched);if(!st.destroyed&&(!early||boards.length))apply(mergeBoard(primaryBoard,boards));}
 function collectNeedsYouThreads(){const pending=st.sessionTree.sessions.flatMap((sess)=>sess.threads.filter(isNeedsYouThread)
 );return pending.sort((a,b)=>String(b.latest_at||'').localeCompare(String(a.latest_at||''))
 );}
@@ -2244,7 +2247,7 @@ const tr=t();st.batchDeleting=true;st.batchDeleteArmed=false;onRerender();try{co
 }finally{st.batchDeleting=false;if(!st.destroyed)onRerender();}
 }
 return{
-loadBoard,collectNeedsYouThreads,collectVisibleThreads,collectVisibleWorkspaces,runBatchArchive,runBatchDelete,};}
+prefetchTrajectories,loadBoard,collectNeedsYouThreads,collectVisibleThreads,collectVisibleWorkspaces,runBatchArchive,runBatchDelete,};}
 function createWorkbenchThreads(ctx){const{st,t,selectJob,onRerender}=ctx;const cardRefs=new Map();const groupSigs=new Map();const wsSigs=new Map();let jobsById=new Map();function headJobOf(thread){return jobsById.get(thread.head_job_id)||null;}
 function buildWorkspaceHeader(tr,ws,isOpen){const hdr=el('button','braid-tree-ws-hdr');hdr.type='button';hdr.appendChild(el('span','braid-tree-chev',isOpen?'▾':'▸'));const name=el('span','braid-tree-ws-title',ws.projectName);name.title=ws.workspace||ws.projectName;hdr.appendChild(name);if(ws.isActive)hdr.appendChild(el('span','braid-tree-ws-active',tr.setSessionsActiveBadge));hdr.appendChild(el('span','braid-tree-ws-count',String(ws.totalThreads)));hdr.addEventListener('click',()=>{if(st.collapsedWorkspaces.has(ws.key))st.collapsedWorkspaces.delete(ws.key);else st.collapsedWorkspaces.add(ws.key);onRerender();});return hdr;}
 function paintWorkspaceGroup(box,ws,tr){const isOpen=!st.collapsedWorkspaces.has(ws.key)||Boolean(st.query);const sig=[st.lang,ws.projectName,ws.isActive?1:0,ws.totalThreads,isOpen?1:0,].join('|');if(wsSigs.get(ws.key)!==sig){wsSigs.set(ws.key,sig);const next=buildWorkspaceHeader(tr,ws,isOpen);const prev=box.children[0];if(prev)prev.replaceWith(next);else box.appendChild(next);}
@@ -2406,10 +2409,10 @@ if(!byTurn.has(st.selectedId))chooseVisibleJob();renderSidebar();inspectorCtrl?.
 async function refreshBoard(opts){if(st.destroyed||!adapter?.fetchBoard||(!opts?.force&&!isVisible()))return;
 if(st.inFlight){st.queuedRefresh=true;return;
 }
-st.inFlight=true;try{const board=await adapter.fetchBoard({scope:'workspace'});if(st.destroyed||!board)return;
+st.inFlight=true;try{const prefetchedTraj=workspaces.prefetchTrajectories();const board=await adapter.fetchBoard({scope:'workspace'});if(st.destroyed||!board)return;
 st.projectName=board.project?.name||'';if(typeof board.workspace==='string'){st.workspace=board.workspace;patchSharedUi({workspace:st.workspace});}
 applyBoardPrefs(st,board.ui);if(board.enabled_agents)
-st.enabledAgents=Object.assign(defaultEnabledAgents(),board.enabled_agents);await workspaces.loadBoard(board,applyBoard);}catch{if(!st.destroyed)renderSidebar();}finally{st.inFlight=false;if(!st.destroyed&&st.queuedRefresh){st.queuedRefresh=false;void refreshBoard();}else{st.queuedRefresh=false;schedulePoll();}
+st.enabledAgents=Object.assign(defaultEnabledAgents(),board.enabled_agents);await workspaces.loadBoard(board,applyBoard,prefetchedTraj);}catch{if(!st.destroyed)renderSidebar();}finally{st.inFlight=false;if(!st.destroyed&&st.queuedRefresh){st.queuedRefresh=false;void refreshBoard();}else{st.queuedRefresh=false;schedulePoll();}
 }
 }
 function onKeyDown(ev){if(st.destroyed||!ev)return;

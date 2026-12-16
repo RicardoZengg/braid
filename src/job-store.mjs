@@ -11,10 +11,28 @@ import { die, DEFAULT_MAX_RETAINED_DAYS, MAX_RETAINED_JOBS } from './cli-args.mj
 const TERMINAL_STATUSES = new Set(['done', 'canceled', 'error', 'crashed', 'attention']);
 const repoRootCache = new Map();
 
+function findGitToplevelFast(cwd) {
+  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE) return null;
+  const abs = path.resolve(cwd);
+  if (!fs.existsSync(abs)) return path.normalize(abs);
+  let dir = abs;
+  for (;;) {
+    if (path.basename(dir) === '.git') return null;
+    if (fs.existsSync(path.join(dir, '.git'))) return path.normalize(dir);
+    const parent = path.dirname(dir);
+    if (parent === dir) return path.normalize(abs);
+    dir = parent;
+  }
+}
+
 export function repoRoot(cwd = process.cwd()) {
   if (repoRootCache.has(cwd)) return repoRootCache.get(cwd);
-  const r = sh('git', ['rev-parse', '--show-toplevel'], { cwd });
-  const root = r.code === 0 && r.out ? path.normalize(r.out) : path.resolve(cwd);
+  // Walking up for `.git` avoids ~70–90ms Windows `git.exe` spawns on every cold trajectory read.
+  let root = findGitToplevelFast(cwd);
+  if (!root) {
+    const r = sh('git', ['rev-parse', '--show-toplevel'], { cwd });
+    root = r.code === 0 && r.out ? path.normalize(r.out) : path.resolve(cwd);
+  }
   repoRootCache.set(cwd, root);
   return root;
 }

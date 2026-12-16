@@ -170,11 +170,17 @@ function adapterFor(run, overrides) {
 
 function mountGlobal(context) {
   let initial = context.trajectories;
+  let initialBoard = context.primaryBoard || null;
   const list = (trajectoryId) => invoke('list', { trajectoryId });
   instance = BraidBoard.mountWorkbench(
     board,
     adapterFor(invoke, {
-      fetchBoard: () => list(context.primary),
+      fetchBoard: () => {
+        if (!initialBoard) return list(context.primary);
+        const seeded = initialBoard;
+        initialBoard = null;
+        return Promise.resolve(seeded);
+      },
       listTrajectories: () => {
         if (!initial) return invoke('trajectories:list');
         const trajectories = initial;

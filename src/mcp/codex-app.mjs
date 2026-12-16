@@ -1,11 +1,42 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callTool, TOOLS } from './tools.mjs';
 
 const surfaces = ['global', 'thread'];
+const ASSET_URLS = [
+  new URL('../ui/braid-board.js', import.meta.url),
+  new URL('../ui/braid-board.css', import.meta.url),
+  new URL('./codex-view.mjs', import.meta.url),
+];
+const htmlCache = new Map();
+
+function readAssetsSnapshot() {
+  const sig = ASSET_URLS.map((u) => {
+    const st = fs.statSync(u);
+    return `${st.mtimeMs}:${st.size}`;
+  }).join('|');
+  const cached = htmlCache.get('__assets__');
+  if (cached && cached.sig === sig) return cached;
+  const [boardJs, boardCss, viewJs] = ASSET_URLS.map((u) => fs.readFileSync(u, 'utf8'));
+  const rev = createHash('sha256')
+    .update(boardJs)
+    .update(boardCss)
+    .update(viewJs)
+    .digest('hex')
+    .slice(0, 8);
+  const entry = { sig, rev, boardJs, boardCss, viewJs };
+  htmlCache.clear();
+  htmlCache.set('__assets__', entry);
+  return entry;
+}
+
+// Content-hashed query busts Codex Desktop's persistent MCP App cache across local in-place builds
+// without requiring a package.json version bump on every UI edit.
+const UI_REV = readAssetsSnapshot().rev;
 export const resources = surfaces.map((type) => ({
-  uri: `ui://braid/${type}`,
+  uri: `ui://braid/${type}?v=${UI_REV}`,
   name: `Braid ${type}`,
   mimeType: 'text/html;profile=mcp-app',
 }));
@@ -53,13 +84,19 @@ export const appTools = [
 ];
 
 export function readAppResource(uri) {
-  const resource = resources.find((item) => item.uri === uri);
-  if (!resource) throw Object.assign(new Error('Unknown Braid resource'), { code: -32002 });
-  const read = (file) => fs.readFileSync(new URL(file, import.meta.url), 'utf8');
-  const script = [read('../ui/braid-board.js'), read('./codex-view.mjs')].join('\n');
-  const text = `<!doctype html><html><head><meta charset="utf-8">
+  const baseUri = String(uri || '').split('?')[0];
+  const surfaceIndex = surfaces.findIndex((type) => `ui://braid/${type}` === baseUri);
+  if (surfaceIndex < 0) {
+    throw Object.assign(new Error('Unknown Braid resource'), { code: -32002 });
+  }
+  const surface = surfaces[surfaceIndex];
+  const assets = readAssetsSnapshot();
+  let text = htmlCache.get(surface);
+  if (!text) {
+    const script = `${assets.boardJs}\n${assets.viewJs}`;
+    text = `<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Braid</title>
-<style>${read('../ui/braid-board.css')}
+<style>${assets.boardCss}
 html,body,#board{height:100%;margin:0;min-height:0}
 body{display:flex;flex-direction:column;font:14px system-ui;
 background:var(--braid-bg,#faf9f5);color:var(--braid-ink,#141413)}
@@ -122,10 +159,12 @@ dialog form.braid-settings-root{display:grid;height:auto;
 background:var(--braid-bg);color:var(--braid-ink)}
 dialog .braid-model-lines.is-inline-grid{grid-template-columns:1fr}
 dialog textarea{resize:vertical;background:var(--braid-surface);color:inherit}
-</style></head><body data-surface="${surfaces[resources.indexOf(resource)]}">
+</style></head><body data-surface="${surface}">
 <div id="notice" role="status"></div><div id="board"></div>
 <script>${script.replace(/<\/script/giu, '<\\/script')}</script></body></html>`;
-  return { contents: [{ uri, mimeType: resource.mimeType, text }] };
+    htmlCache.set(surface, text);
+  }
+  return { contents: [{ uri, mimeType: resources[surfaceIndex].mimeType, text }] };
 }
 
 function validSession(value) {

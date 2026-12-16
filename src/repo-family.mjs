@@ -70,6 +70,70 @@ function canonicalizeExistingPath(targetPath) {
   }
 }
 
+const GIT_ENV_OVERRIDES = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_CEILING_DIRECTORIES'];
+
+function hasGitEnvOverride() {
+  return GIT_ENV_OVERRIDES.some((name) => Boolean(process.env[name]));
+}
+
+function readTrimmedFile(filePath) {
+  try {
+    return fs.readFileSync(filePath, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+function resolveGitDirCommon(gitDir) {
+  const relCommon = readTrimmedFile(path.join(gitDir, 'commondir'));
+  const target = relCommon ? path.resolve(gitDir, relCommon) : gitDir;
+  if (!fs.existsSync(path.join(target, 'HEAD'))) return undefined;
+  return canonicalizeExistingPath(target);
+}
+
+function resolveDotGitCommon(dir, dotGit) {
+  let stat;
+  try {
+    stat = fs.statSync(dotGit);
+  } catch {
+    return null;
+  }
+  if (stat.isDirectory()) return resolveGitDirCommon(dotGit);
+  if (!stat.isFile()) return undefined;
+  const raw = readTrimmedFile(dotGit);
+  const match = /^gitdir:\s*(.+)$/mu.exec(raw);
+  if (!match) return undefined;
+  return resolveGitDirCommon(path.resolve(dir, match[1].trim()));
+}
+
+// Pure-fs fast path avoids ~80-140ms Windows `git.exe` spawns per trajectory on cold loads.
+// Returns string (found), null (confirmed non-git), or undefined (ambiguous -> spawn `git`).
+function resolveGitCommonDirFast(startDir) {
+  if (hasGitEnvOverride()) return undefined;
+  try {
+    if (!fs.statSync(startDir).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  let cur = startDir;
+  for (let depth = 0; depth < 64; depth += 1) {
+    if (path.basename(cur) === '.git') return undefined;
+    const found = resolveDotGitCommon(cur, path.join(cur, '.git'));
+    if (found !== null) return found;
+    if (
+      fs.existsSync(path.join(cur, 'HEAD')) &&
+      fs.existsSync(path.join(cur, 'objects')) &&
+      fs.existsSync(path.join(cur, 'refs'))
+    ) {
+      return undefined;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+  return undefined;
+}
+
 export function gitCommonDir(cwd = process.cwd(), { fresh = false } = {}) {
   const key = path.resolve(cwd);
   if (!fresh) {
@@ -78,12 +142,15 @@ export function gitCommonDir(cwd = process.cwd(), { fresh = false } = {}) {
       return cached.value;
     }
   }
-  let r = sh('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: key });
-  if (r.code !== 0 || !r.out) {
-    r = sh('git', ['rev-parse', '--git-common-dir'], { cwd: key });
+  let value = resolveGitCommonDirFast(key);
+  if (value === undefined) {
+    let r = sh('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: key });
+    if (r.code !== 0 || !r.out) {
+      r = sh('git', ['rev-parse', '--git-common-dir'], { cwd: key });
+    }
+    const raw = r.code === 0 && r.out ? r.out.trim() : '';
+    value = raw ? canonicalizeExistingPath(path.resolve(key, raw)) : null;
   }
-  const raw = r.code === 0 && r.out ? r.out.trim() : '';
-  const value = raw ? canonicalizeExistingPath(path.resolve(key, raw)) : null;
   commonDirCache.set(key, { value, at: Date.now() });
   ensureFamilyWatchers(value);
   return value;
@@ -159,14 +226,32 @@ function parseWorktreePorcelain(stdout) {
   return roots;
 }
 
+function listRepoWorktreeRootsFast(commonDir) {
+  if (!commonDir || hasGitEnvOverride() || path.basename(commonDir) !== '.git') return null;
+  const worktreesDir = path.join(commonDir, 'worktrees');
+  try {
+    const entries = fs.readdirSync(worktreesDir);
+    if (entries.length > 0) return null;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return null;
+  }
+  const mainRoot = canonicalizeExistingPath(path.dirname(commonDir));
+  return fs.existsSync(mainRoot) ? [mainRoot] : null;
+}
+
 export function listRepoWorktreeRoots(cwd, commonDir) {
   const cacheKey = commonDir || path.resolve(cwd);
   const cached = worktreeListCache.get(cacheKey);
   if (cached && Date.now() - cached.at < WORKTREE_CACHE_TTL_MS) {
     return cached.roots;
   }
-  const r = sh('git', ['worktree', 'list', '--porcelain'], { cwd });
-  const roots = r.code === 0 ? parseWorktreePorcelain(r.out) : [];
+  const fastRoots = listRepoWorktreeRootsFast(commonDir);
+  const roots =
+    fastRoots ||
+    (() => {
+      const r = sh('git', ['worktree', 'list', '--porcelain'], { cwd });
+      return r.code === 0 ? parseWorktreePorcelain(r.out) : [];
+    })();
   worktreeListCache.set(cacheKey, { roots, at: Date.now() });
   // The first linked worktree creates `<commonDir>/worktrees`; watch it from here on.
   ensureFamilyWatchers(commonDir);

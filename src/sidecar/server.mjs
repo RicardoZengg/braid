@@ -106,7 +106,7 @@ export function startSidecarServer({
       }
       if (
         (req.method === 'GET' || req.method === 'HEAD') &&
-        (await serveGetRoute(req, res, url, workspaceFallback))
+        (await serveGetRoute(req, res, url, workspaceFallback, sseHub))
       ) {
         return;
       }

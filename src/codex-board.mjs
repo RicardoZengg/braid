@@ -168,11 +168,31 @@ function belongsToThread(job, sessionId) {
   );
 }
 
+function readGlobalPrimaryBoard(trajectoryId) {
+  if (!trajectoryId) return null;
+  try {
+    const scope = resolveGlobal({ trajectoryId });
+    const board = listWorkspaceBoard(scope.workspace, {
+      currentHost: 'codex',
+      callerSessionId: null,
+      trajectoryDir: scope.trajectoryDir,
+      jobFilter: scope.jobFilter,
+    });
+    board.ui = readBoardPreferences(null).ui;
+    return { ok: true, ...board };
+  } catch {
+    return null;
+  }
+}
+
 function contextFor(surface, sessionId) {
   const thread = surface === 'thread';
   if (thread && !sessionId) return { identified: false };
   const trajectories = listAllTrajectories({ currentHost: 'codex' });
-  if (!thread) return { trajectories, primary: trajectories.find((row) => row.total)?.id };
+  if (!thread) {
+    const primary = trajectories.find((row) => row.total)?.id;
+    return { trajectories, primary, primaryBoard: readGlobalPrimaryBoard(primary) };
+  }
   // 入口参数为空。优先按当前会话归属匹配；新会话读取 Codex 本地线程 cwd，缺失时再回退到已有工作区候选。
   const existing = trajectories.filter((row) => row.workspace_exists && row.workspace_root);
   const threadRoots = [

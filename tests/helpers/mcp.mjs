@@ -49,14 +49,18 @@ export async function checkCodexViews(rpc) {
     const tool = tools.find((t) => t._meta?.['openai/ui']?.entrypoints[0].type === type);
     assert.deepEqual(tool._meta.ui.visibility, ['app']);
     const uri = tool._meta.ui.resourceUri;
+    assert.match(uri, new RegExp(`^ui://braid/${type}\\?v=[0-9a-f]{8}$`));
     assert.ok(resources.some((r) => r.uri === uri));
     const [page] = (await rpc('resources/read', { uri })).result.contents;
+    const [barePage] = (await rpc('resources/read', { uri: `ui://braid/${type}` })).result.contents;
+    assert.equal(barePage.text, page.text);
     assert.equal(page.mimeType, 'text/html;profile=mcp-app');
     assert.match(page.text, /ui\/initialize/);
     assert.match(page.text, /BraidBoard\.mountWorkbench/);
     assert.match(page.text, /BraidBoard\.mount\(/);
     assert.match(page.text, /deleteJobs: \(payload\) => run\('delete', payload\)/);
     assert.ok(page.text.includes('委派任务'));
+    assert.equal(page.text.includes('Braid Flow'), false);
     const opened = await rpc('tools/call', { name: tool.name, arguments: {} });
     assert.equal(opened.result.structuredContent.surface, type);
   }

@@ -12,8 +12,11 @@ const MAX_JSON_BODY_BYTES = 64 * 1024;
 const SESSION_TITLES_TTL_MS = 30_000;
 // An unreachable language server would otherwise stall every board/trajectory poll by 800ms.
 const SESSION_TITLES_FAIL_COOLDOWN_MS = 20_000;
+// Cap cold-start title wait so opening the sidebar never blocks behind a slow language server.
+const SESSION_TITLES_COLD_WAIT_MS = 150;
 
 let agySessionsCache = { at: 0, map: {}, liveIds: new Set() };
+let agySessionsInFlight = null;
 
 function deferAgyTitlesRetry(now) {
   agySessionsCache = {
@@ -24,60 +27,93 @@ function deferAgyTitlesRetry(now) {
   return agySessionsCache;
 }
 
-// Titles plus the live conversation ids: archived conversations count as live, so a title-less
-// entry still pins its delegated jobs in place.
-async function fetchAgySessions() {
+function sameTitleMap(a, b) {
+  const keys = Object.keys(b);
+  if (keys.length !== Object.keys(a).length) return false;
+  return keys.every((k) => a[k] === b[k]);
+}
+
+function refreshAgySessionsInBackground(lsAddr, csrf, sseHub) {
+  if (agySessionsInFlight) return agySessionsInFlight;
+  const now = Date.now();
+  const prevMap = agySessionsCache.map;
+  agySessionsInFlight = (async () => {
+    try {
+      const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/ListConversations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrf,
+        },
+        body: JSON.stringify({ pageSize: 100, includeArchived: true }),
+        signal: AbortSignal.timeout(800),
+      });
+      if (!res.ok) return deferAgyTitlesRetry(now);
+      const data = await res.json();
+      const map = {};
+      const liveIds = new Set();
+      for (const c of Array.isArray(data?.conversations) ? data.conversations : []) {
+        if (!c?.id) continue;
+        liveIds.add(c.id);
+        const title = (c?.annotations?.title || c?.state?.summary || '').trim();
+        if (title) map[c.id] = title;
+      }
+      agySessionsCache = { at: Date.now(), map, liveIds };
+      if (sseHub && !sameTitleMap(prevMap, map)) {
+        sseHub.notifyTrajectoriesChanged('session_titles');
+      }
+      return agySessionsCache;
+    } catch {
+      return deferAgyTitlesRetry(now);
+    } finally {
+      agySessionsInFlight = null;
+    }
+  })();
+  return agySessionsInFlight;
+}
+
+// Stale-while-revalidate titles + live conversation ids: warm reads return in 0ms and cold reads
+// wait at most 150ms before letting the UI paint, pushing SSE if fresher titles arrive later.
+async function fetchAgySessions({ sseHub = null } = {}) {
   const lsAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const csrf = String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
   if (!lsAddr || !csrf) return { at: 0, map: {}, liveIds: new Set() };
   const now = Date.now();
   if (now - agySessionsCache.at < SESSION_TITLES_TTL_MS) return agySessionsCache;
-  try {
-    const res = await fetch(`http://${lsAddr}/product.v1.ConversationService/ListConversations`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': csrf,
-      },
-      body: JSON.stringify({ pageSize: 100, includeArchived: true }),
-      signal: AbortSignal.timeout(800),
-    });
-    if (!res.ok) return deferAgyTitlesRetry(now);
-    const data = await res.json();
-    const map = {};
-    const liveIds = new Set();
-    for (const c of Array.isArray(data?.conversations) ? data.conversations : []) {
-      if (!c?.id) continue;
-      liveIds.add(c.id);
-      const title = (c?.annotations?.title || c?.state?.summary || '').trim();
-      if (title) map[c.id] = title;
-    }
-    agySessionsCache = { at: now, map, liveIds };
-    return agySessionsCache;
-  } catch {
-    return deferAgyTitlesRetry(now);
-  }
+  const pending = refreshAgySessionsInBackground(lsAddr, csrf, sseHub);
+  if (agySessionsCache.at > 0) return agySessionsCache;
+  return Promise.race([
+    pending,
+    new Promise((resolve) =>
+      setTimeout(() => resolve(agySessionsCache), SESSION_TITLES_COLD_WAIT_MS)
+    ),
+  ]);
 }
 
-// A deleted Antigravity conversation takes its delegated history (archived turns included) with
-// it; any failure here must never break the board/trajectory read that triggered the sweep.
-async function syncDeletedAgySessions({
+// Deleted-session sweeping is background housekeeping: never block GET /api/board or
+// /api/trajectories behind up to 8x600ms GetConversation probes; push SSE only on real prunes.
+function scheduleDeletedAgySync({
   workspace,
   trajectoryDir = null,
   allWorkspaces = false,
   liveIds,
+  sseHub = null,
 }) {
-  try {
-    await reconcileDeletedHostSessions({
-      host: 'agy',
-      workspace,
-      trajectoryDir,
-      allWorkspaces,
-      liveSessionIds: liveIds,
-      probeDeleted: createAgyDeletedProbe(),
-    });
-  } catch {}
+  void reconcileDeletedHostSessions({
+    host: 'agy',
+    workspace,
+    trajectoryDir,
+    allWorkspaces,
+    liveSessionIds: liveIds,
+    probeDeleted: createAgyDeletedProbe(),
+  })
+    .then((res) => {
+      if (sseHub && Array.isArray(res?.deleted) && res.deleted.length > 0) {
+        sseHub.notifyTrajectoriesChanged('host_session_pruned');
+      }
+    })
+    .catch(() => {});
 }
 
 export function sendJson(res, status, payload, headers = {}) {
@@ -139,7 +175,7 @@ async function readPostJson(req, res) {
   }
 }
 
-async function loadAgyBoard({ wsParam, trajParam, workspaceFallback, conv, payload }) {
+async function loadAgyBoard({ wsParam, trajParam, workspaceFallback, conv, payload, sseHub }) {
   const action = trajParam ? 'trajectory:jobs' : 'list';
   const resolved = resolveControlWorkspace({
     workspace: wsParam,
@@ -152,11 +188,12 @@ async function loadAgyBoard({ wsParam, trajParam, workspaceFallback, conv, paylo
       ? { ok: true, status: 200, body: { ok: true, workspace: '', jobs: [], session_titles: {} } }
       : { ok: false, status: 404, body: { ok: false, error: resolved.error } };
   }
-  const agy = await fetchAgySessions();
-  await syncDeletedAgySessions({
+  const agy = await fetchAgySessions({ sseHub });
+  scheduleDeletedAgySync({
     workspace: resolved.workspace,
     trajectoryDir: resolved.trajectoryDir,
     liveIds: agy.liveIds,
+    sseHub,
   });
   return executeControlAction({
     action,
@@ -169,10 +206,10 @@ async function loadAgyBoard({ wsParam, trajParam, workspaceFallback, conv, paylo
   });
 }
 
-async function serveBoardGet(req, res, url, wsParam, trajParam, workspaceFallback) {
+async function serveBoardGet(req, res, url, wsParam, trajParam, workspaceFallback, sseHub) {
   const conv =
     url.searchParams.get('conversationId') || process.env.ANTIGRAVITY_CONVERSATION_ID || null;
-  const out = await loadAgyBoard({ wsParam, trajParam, workspaceFallback, conv });
+  const out = await loadAgyBoard({ wsParam, trajParam, workspaceFallback, conv, sseHub });
   const etag = out.body?.etag;
   const headers = etag ? { ETag: `"${etag}"` } : {};
   // Reads stay `no-store`; only the fingerprint is revalidated, so a 304 is never a cached body.
@@ -229,9 +266,9 @@ function resolveConvId(body, url) {
   );
 }
 
-async function listAgyTrajectories(ws) {
-  const agy = await fetchAgySessions();
-  await syncDeletedAgySessions({ workspace: ws, allWorkspaces: true, liveIds: agy.liveIds });
+async function listAgyTrajectories(ws, sseHub = null) {
+  const agy = await fetchAgySessions({ sseHub });
+  scheduleDeletedAgySync({ workspace: ws, allWorkspaces: true, liveIds: agy.liveIds, sseHub });
   const out = await executeControlAction({
     action: 'trajectories:list',
     workspace: ws,
@@ -287,13 +324,13 @@ function resolveSimpleWorkspace(wsParam, trajParam, workspaceFallback) {
   return ws;
 }
 
-export async function serveGetRoute(req, res, url, workspaceFallback) {
+export async function serveGetRoute(req, res, url, workspaceFallback, sseHub = null) {
   if (serveStaticAsset(req, res, url)) return true;
   if (req.method === 'HEAD') return false;
   const trajParam = String(url.searchParams.get('trajectoryId') || '').trim();
   const wsParam = url.searchParams.get('workspace') || '';
   if (url.pathname === '/api/board') {
-    return serveBoardGet(req, res, url, wsParam, trajParam, workspaceFallback);
+    return serveBoardGet(req, res, url, wsParam, trajParam, workspaceFallback, sseHub);
   }
   if (
     url.pathname === '/api/job' ||
@@ -306,7 +343,7 @@ export async function serveGetRoute(req, res, url, workspaceFallback) {
   // workspace the trajectory belongs to, not fall back to the daemon's process.cwd().
   const simpleWs = resolveSimpleWorkspace(wsParam, trajParam, workspaceFallback);
   if (url.pathname === '/api/trajectories') {
-    const out = await listAgyTrajectories(simpleWs);
+    const out = await listAgyTrajectories(simpleWs, sseHub);
     sendJson(res, out.status, out.body);
     return true;
   }
@@ -436,12 +473,16 @@ async function serveCtlPost(req, res, url, workspaceFallback, sseHub) {
       workspaceFallback,
       conv: resolveConvId(body, url),
       payload: body,
+      sseHub,
     });
     sendJson(res, out.status, out.body);
     return true;
   }
   if (action === 'trajectories:list') {
-    const out = await listAgyTrajectories(resolveSimpleWorkspace(wsParam, traj, workspaceFallback));
+    const out = await listAgyTrajectories(
+      resolveSimpleWorkspace(wsParam, traj, workspaceFallback),
+      sseHub
+    );
     sendJson(res, out.status, out.body);
     return true;
   }
