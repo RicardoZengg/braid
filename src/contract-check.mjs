@@ -1,7 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { mapAgentSpecs } from './agent-registry.mjs';
+import { getAgentSpec, mapAgentSpecs } from './agent-registry.mjs';
 import { excerpt } from './observation.mjs';
 import { buildSpawnCommand } from './targets.mjs';
+
+const DEFAULT_HELP_PROBE_TIMEOUT_MS = 5000;
 
 /**
  * Zero-token offline CLI flag contracts verified against `--help` output.
@@ -57,10 +59,10 @@ export function checkTargetCliContract(targetId, binary) {
 
   const missingFlags = [];
   let verifiedFlags = 0;
+  const timeoutMs = getAgentSpec(targetId)?.helpProbeTimeoutMs ?? DEFAULT_HELP_PROBE_TIMEOUT_MS;
 
   for (const probe of probes) {
-    // DSH 加载 headless 配置和插件后才输出帮助，Windows 冷启动可超过 5 秒。
-    const res = runHelpProbe(binary, probe.args, targetId === 'dsh' ? 15000 : 5000);
+    const res = runHelpProbe(binary, probe.args, timeoutMs);
     if (!res.ok) {
       return {
         ok: false,

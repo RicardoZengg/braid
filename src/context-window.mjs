@@ -1,5 +1,6 @@
 // Context-window watermark and provider-usage accounting. Pure and dependency-free so the
 // board, `observe`, drivers, and event streams share one normalization of provider usage shapes.
+import { getAgentSpec } from './agent-registry.mjs';
 import { estimateUsageCostUsd } from './pricing.mjs';
 
 const INPUT_KEYS = ['input_tokens', 'inputTokens', 'prompt_tokens'];
@@ -33,7 +34,6 @@ const CODEX_FALLBACK_LIMIT = 200_000;
 // DSH documents 128k; the DeepSeek V4/V4.1 line actually exposes a 1M (1_048_576) window.
 const DSH_LIMIT = 128_000;
 const DSH_V4_LIMIT = 1_048_576;
-const GROK_LIMIT = 256_000;
 const STEP_LIMIT = 60;
 const MAX_STEP_DURATION_MS = 15 * 60 * 1000;
 
@@ -84,28 +84,28 @@ function dshLimit(model) {
   return /deepseek-v4|flash/u.test(lower) ? DSH_V4_LIMIT : DSH_LIMIT;
 }
 
-const TARGET_LIMITS = {
-  claude: () => CLAUDE_LIMIT,
+const TARGET_LIMIT_OVERRIDES = {
   agy: agyLimit,
   codex: codexLimit,
   dsh: dshLimit,
-  grok: () => GROK_LIMIT,
 };
 
 /** Context window for `target`/`model`; an explicit `[1m]`/`[500k]` suffix always wins. */
 export function resolveContextWindowLimit(target, model) {
   const explicit = suffixLimit(model);
   if (explicit) return explicit;
-  const resolver = TARGET_LIMITS[String(target || '').toLowerCase()];
-  return resolver ? resolver(model) : null;
+  const kind = String(target || '').toLowerCase();
+  const resolver = TARGET_LIMIT_OVERRIDES[kind];
+  if (resolver) return resolver(model);
+  return getAgentSpec(kind)?.capabilities?.defaultContextLimit ?? null;
 }
 
 function sumOrTotal(sum, total) {
   return sum > 0 ? sum : (total ?? 0);
 }
 
-/** Anthropic reports `input_tokens` separately from cache read/write, so all three add up. */
-function claudeUsedTokens(input, usage, cached) {
+/** Harnesses with cache-write tokens report input separately from cache read/write, so all add. */
+function additiveCacheWriteTokens(input, usage, cached) {
   const cacheRead = firstFinite(usage, CACHE_READ_KEYS);
   const cacheWrite = firstFinite(usage, CACHE_WRITE_KEYS);
   const cacheSum =
@@ -116,17 +116,21 @@ function claudeUsedTokens(input, usage, cached) {
 }
 
 /**
- * Anthropic and DeepSeek/DSH report the uncached `input_tokens` next to the cached prefix.
- * OpenAI-style usage already folds cached input into `input_tokens`, so adding it would double
- * count — unless `cached > input`, which proves `input` cannot already contain the cached part.
+ * Additive harnesses report uncached `input_tokens` next to the cached prefix.
+ * Inclusive-cached usage already folds cached input into `input_tokens`, so adding it would
+ * double count — unless `cached > input`, which proves `input` cannot already contain the cache.
  */
 function resolveUsedTokens(target, usage) {
   const total = firstFinite(usage, TOTAL_KEYS);
   const input = firstFinite(usage, INPUT_KEYS);
   const cached = firstFinite(usage, CACHED_KEYS);
-  const kind = String(target || '').toLowerCase();
-  if (kind === 'claude') return sumOrTotal(claudeUsedTokens(input, usage, cached), total);
-  if (kind === 'dsh') return sumOrTotal((input || 0) + (cached || 0), total);
+  const accounting = getAgentSpec(target)?.usageAccounting;
+  if (accounting?.hasCacheWriteTokens && usage?.input_includes_cache !== true) {
+    return sumOrTotal(additiveCacheWriteTokens(input, usage, cached), total);
+  }
+  if (accounting?.mode === 'additive' && usage?.input_includes_cache !== true) {
+    return sumOrTotal((input || 0) + (cached || 0), total);
+  }
   if (input === undefined || input <= 0) return total ?? 0;
   if (cached !== undefined && cached > input) return input + cached;
   return input;
@@ -136,7 +140,9 @@ function tokensIncludeCachedInput(target, usage) {
   if (typeof usage?.input_includes_cache === 'boolean') return usage.input_includes_cache;
   if (INCLUDES_CACHE_KEYS.some((key) => typeof usage?.[key] === 'number')) return true;
   const kind = String(target || '').toLowerCase();
-  return kind === 'codex' || kind === 'openai';
+  const accounting = getAgentSpec(kind)?.usageAccounting;
+  if (accounting) return accounting.mode === 'inclusive_cached';
+  return kind === 'openai';
 }
 
 function readCacheTokens(target, usage) {
@@ -145,8 +151,9 @@ function readCacheTokens(target, usage) {
   const cacheWrite = firstFinite(usage, CACHE_WRITE_KEYS);
   const generic = firstFinite(usage, CACHED_KEYS);
   let cached = generic ?? 0;
-  // Anthropic's cache creation is part of the occupied context, but not a cache read.
-  if (cacheWrite !== undefined || String(target || '').toLowerCase() === 'claude') {
+  const hasCacheWrite = Boolean(getAgentSpec(target)?.usageAccounting?.hasCacheWriteTokens);
+  // Cache creation is part of the occupied context, but not a cache read.
+  if (cacheWrite !== undefined || hasCacheWrite) {
     if (cacheRead !== undefined || cacheWrite !== undefined) {
       cached = (cacheRead || 0) + (cacheWrite || 0);
     }
@@ -346,10 +353,11 @@ export function computeContextWatermark({ target, model, usage, officialContext 
   const limit = resolveContextWindowLimit(target, model);
   const used = resolveUsedTokens(target, usage);
   if (!Number.isFinite(used) || used <= 0 || !limit) return null;
-  // Codex `turn.completed` reports cumulative multi-request tokens: never divide that by the
-  // 400k window. A plain single-turn usage object keeps the legacy watermark for older callers.
-  const kind = String(target || '').toLowerCase();
-  if (kind === 'codex' && (usage?.is_cumulative === true || used > limit * 1.05)) return null;
+  // Harnesses whose terminal usage is cumulative multi-request tokens must never divide that by a
+  // single context window; a plain single-turn usage object keeps the legacy watermark.
+  const accounting = getAgentSpec(target)?.usageAccounting;
+  const looksCumulative = usage?.is_cumulative === true || used > limit * 1.05;
+  if (accounting?.rejectCumulativeContext && looksCumulative) return null;
   const ratio = used / limit;
   return {
     used_tokens: used,

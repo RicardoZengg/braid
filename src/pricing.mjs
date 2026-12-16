@@ -1,5 +1,6 @@
 // Approximate API reference cost for a job's token usage. Never a billed amount: a harness's
 // native cost always wins, and an unknown model yields `null` instead of a fabricated guess.
+import { getAgentSpec } from './agent-registry.mjs';
 
 const DEEPSEEK = { uncachedIn: 0.27, cacheRead: 0.07, out: 1.1 };
 const DEEPSEEK_PRO = { uncachedIn: 0.55, cacheRead: 0.14, out: 2.19 };
@@ -60,6 +61,19 @@ function deepSeekRates(name) {
   return /pro|r1|reasoner/u.test(name) ? DEEPSEEK_PRO : DEEPSEEK;
 }
 
+function xaiRates(name) {
+  if (!/grok|build|fast|mini/u.test(name)) return null;
+  return /fast|mini/u.test(name) ? GROK_SMALL : GROK;
+}
+
+const FAMILY_RATE_RESOLVERS = {
+  anthropic: claudeRates,
+  gemini: geminiRates,
+  openai: openAiRates,
+  deepseek: deepSeekRates,
+  xai: xaiRates,
+};
+
 function pickRates(target, model) {
   const name = String(model || '').toLowerCase();
   const kind = String(target || '').toLowerCase();
@@ -67,20 +81,22 @@ function pickRates(target, model) {
   if (name.includes('gemini')) return geminiRates(name);
   const openAi = openAiRates(name);
   if (openAi) return openAi;
-  if (name.includes('grok')) return /fast|mini/u.test(name) ? GROK_SMALL : GROK;
+  if (name.includes('grok')) return xaiRates(name);
   if (name.includes('deepseek') || /v4|v3|flash|chat|r1|reasoner/u.test(name)) {
     return deepSeekRates(name);
   }
-  // A short harness alias ("flash", "pro") carries no vendor name: only DSH is known to use those.
-  if (kind === 'dsh') return deepSeekRates(name);
-  return null;
+  const family = getAgentSpec(kind)?.pricingFamily || (kind === 'openai' ? 'openai' : null);
+  const resolver = family ? FAMILY_RATE_RESOLVERS[family] : null;
+  return resolver ? resolver(name) : null;
 }
 
 function includesCachedInput(target, usage) {
   if (typeof usage?.input_includes_cache === 'boolean') return usage.input_includes_cache;
   if (typeof usage?.cached_input_tokens === 'number') return true;
   const kind = String(target || '').toLowerCase();
-  return kind === 'codex' || kind === 'openai';
+  const accounting = getAgentSpec(kind)?.usageAccounting;
+  if (accounting) return accounting.mode === 'inclusive_cached';
+  return kind === 'openai';
 }
 
 function costFor(usage, rates, includes) {

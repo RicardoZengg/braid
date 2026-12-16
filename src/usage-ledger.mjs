@@ -1,3 +1,4 @@
+import { getAgentSpec } from './agent-registry.mjs';
 import { listAllTrajectories } from './job-manage.mjs';
 import { loadTrajectoryJobs, repoRoot } from './job-store.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
@@ -29,13 +30,13 @@ export function normalizeJobUsage(job) {
     u.total_cost_usd
   );
   const hasAny = Boolean((job && job.usage) || cost > 0);
-  const target = String((job && job.target) || '').toLowerCase();
-  // DSH/Claude/AGY report uncached input next to a separate cache count; Codex/OpenAI fold the
-  // cached prefix into `input_tokens`, so adding it there would double count.
+  const accounting = getAgentSpec(job?.target)?.usageAccounting;
+  // Additive harnesses report uncached input next to a separate cache count; inclusive-cached
+  // harnesses fold the cached prefix into `input_tokens`, so adding it would double count.
   const separateCache =
     typeof u.input_includes_cache === 'boolean'
       ? !u.input_includes_cache
-      : target === 'dsh' || target === 'claude' || target === 'agy';
+      : accounting?.mode === 'additive';
   return {
     has_usage: hasAny,
     input_tokens: input,

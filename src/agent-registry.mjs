@@ -21,6 +21,26 @@ export const AGENT_SPECS = Object.freeze({
       supportsContextSuffix: false,
       effortEncodedInModel: true,
     }),
+    usageAccounting: Object.freeze({
+      mode: 'additive',
+      rejectCumulativeContext: false,
+      hasCacheWriteTokens: false,
+    }),
+    pricingFamily: 'gemini',
+    helpProbeTimeoutMs: 5000,
+    iconFamily: 'google',
+    skill: Object.freeze({
+      title: 'Google Antigravity (`agy`)',
+      defaultNote: '`~/.braid/config.json` and `<workspace>/.braid/config.json` defaults',
+      effortsNote:
+        'supported `--effort`: `low`, `medium`, `high`, `xhigh` (`xhigh` on `neon`, `hydrogen`)',
+      strengths:
+        'Delegate repository-wide research, multimodal/large-context analysis, code review, ' +
+        'or implementation tasks to Google Antigravity CLI.',
+      agySelfNote:
+        'Use when you need explicit `--model` or `--effort` selection not exposed by ' +
+        'built-in subagents, or a detached braid session.',
+    }),
     binary: Object.freeze({
       envVar: 'AGY_BIN',
       binName: 'agy',
@@ -81,6 +101,44 @@ export const AGENT_SPECS = Object.freeze({
       defaultContextLimit: 400_000,
       supportsContextSuffix: false,
       effortEncodedInModel: false,
+    }),
+    usageAccounting: Object.freeze({
+      mode: 'inclusive_cached',
+      rejectCumulativeContext: true,
+      hasCacheWriteTokens: false,
+    }),
+    pricingFamily: 'openai',
+    helpProbeTimeoutMs: 5000,
+    iconFamily: 'openai',
+    skill: Object.freeze({
+      title: 'OpenAI Codex (`codex`)',
+      defaultNote:
+        '`~/.braid/config.json` and `<workspace>/.braid/config.json` defaults; ' +
+        'pass `inherit` to defer to Codex CLI settings',
+      effortsNote: 'supported `--effort`: `low`, `medium`, `high`, `xhigh`',
+      strengths:
+        'Delegate code review, second-opinion debugging, repository research, ' +
+        'scoped implementation tasks, or (only when explicitly requested via Codex) ' +
+        'raster image generation/editing to OpenAI Codex CLI.',
+      codexSelfNote:
+        'Use when you need explicit model/effort selection or an isolated detached braid session.',
+      agyExtraSection:
+        '\n## 4. Raster Image Generation & Editing (Explicit Opt-In)\n\n' +
+        '- **Only when the user explicitly asks to generate or edit an image via Codex / ' +
+        "`braid-codex`** (never hijack generic image requests meant for the host's default " +
+        "image tools): read `references/draw.md` (in this skill's directory) before " +
+        'dispatching.\n' +
+        '- Covers built-in `$imagegen` (`image_gen` on ChatGPT subscription, no ' +
+        '`OPENAI_API_KEY`), `--effort low` writable dispatch, transparent alpha output, ' +
+        'and multi-turn visual edits via `continue`.\n',
+      codexExtraSection:
+        '\n## 3. Raster Image Generation & Editing (Non-Codex Hosts, Explicit Opt-In)\n\n' +
+        '- **Only when running in a non-Codex host (such as Claude Code or DeepSeek Harness) ' +
+        'and the user explicitly asks to generate or edit an image via Codex**: read ' +
+        "`<skill-dir>/references/draw.md` (`references/draw.md` in this skill's directory) " +
+        'before dispatching. Inside Codex itself, use `$imagegen` directly instead of ' +
+        'delegating.\n',
+      referenceDocs: Object.freeze(['draw.md']),
     }),
     binary: Object.freeze({
       envVar: 'CODEX_BIN',
@@ -148,6 +206,24 @@ export const AGENT_SPECS = Object.freeze({
       supportsContextSuffix: true,
       effortEncodedInModel: false,
     }),
+    usageAccounting: Object.freeze({
+      mode: 'additive',
+      rejectCumulativeContext: false,
+      hasCacheWriteTokens: true,
+    }),
+    pricingFamily: 'anthropic',
+    helpProbeTimeoutMs: 5000,
+    iconFamily: 'claude',
+    skill: Object.freeze({
+      title: 'Anthropic Claude Code (`claude`)',
+      defaultNote:
+        '`~/.braid/config.json` and `<workspace>/.braid/config.json` defaults; ' +
+        'pass `inherit` to use Claude Code settings default',
+      effortsNote: 'supported `--effort`: `low`, `medium`, `high`, `xhigh`, `max`',
+      strengths:
+        'Delegate code review, architectural analysis, repository debugging, ' +
+        'or scoped implementation tasks to Anthropic Claude Code CLI.',
+    }),
     binary: Object.freeze({
       envVar: 'CLAUDE_BIN',
       binName: 'claude',
@@ -211,6 +287,24 @@ export const AGENT_SPECS = Object.freeze({
       defaultContextLimit: 1_048_576,
       supportsContextSuffix: false,
       effortEncodedInModel: false,
+    }),
+    usageAccounting: Object.freeze({
+      mode: 'additive',
+      rejectCumulativeContext: false,
+      hasCacheWriteTokens: false,
+    }),
+    pricingFamily: 'deepseek',
+    helpProbeTimeoutMs: 15000,
+    iconFamily: 'deepseek',
+    skill: Object.freeze({
+      title: 'DeepSeek Harness (`dsh`)',
+      defaultNote:
+        'defaults to `inherit` so `dsh --profile headless` uses your configured ' +
+        'DeepSeek Harness provider/model without overriding `~/.dsh`',
+      effortsNote: 'supported `--effort`: `off`, `low`, `high`, `max`',
+      strengths:
+        'Delegate repository research, verification, second-opinion debugging, ' +
+        'or implementation tasks to DeepSeek Harness CLI.',
     }),
     binary: Object.freeze({
       envVar: 'DSH_BIN',
@@ -276,6 +370,35 @@ export const AGENT_SPECS = Object.freeze({
       defaultContextLimit: 256_000,
       supportsContextSuffix: false,
       effortEncodedInModel: false,
+    }),
+    usageAccounting: Object.freeze({
+      mode: 'additive',
+      rejectCumulativeContext: false,
+      hasCacheWriteTokens: false,
+    }),
+    pricingFamily: 'xai',
+    helpProbeTimeoutMs: 5000,
+    iconFamily: 'grok',
+    skill: Object.freeze({
+      title: 'xAI Grok Build (`grok`)',
+      defaultNote:
+        'defaults to `inherit` so `grok -p` uses your configured ' +
+        'Grok Build model without overriding `~/.grok`',
+      effortsNote: 'supported `--effort`: `low`, `medium`, `high`, `xhigh`, `max`',
+      strengths:
+        'Delegate repository research, fast code review, real-time web/X research and ' +
+        'verification, second-opinion debugging, or scoped implementation tasks to ' +
+        'Grok Build CLI.',
+      agyExtraSection:
+        '\n## 4. Real-Time Web & X Research (Native Capability)\n\n' +
+        "- Read `references/live-search.md` (in this skill's directory) before dispatching " +
+        'live web/X research (`web_search`, `web_fetch`, `open_page`, ' +
+        '`x_keyword_search`, `x_semantic_search`, `x_user_search`, `x_thread_fetch`).\n',
+      codexExtraSection:
+        '\n## 3. Real-Time Web & X Research (Native Capability)\n\n' +
+        '- Read `<skill-dir>/references/live-search.md` (`references/live-search.md` in this ' +
+        "skill's directory) before dispatching live web/X research.\n",
+      referenceDocs: Object.freeze(['live-search.md']),
     }),
     binary: Object.freeze({
       envVar: 'GROK_BIN',
