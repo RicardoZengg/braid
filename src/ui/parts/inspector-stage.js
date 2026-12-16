@@ -86,13 +86,11 @@ function createInspectorStage(ctx) {
       st.job.stuck_notice?.count || '',
       ctxWin ? ctxWin.percent : '',
       d.verification ? JSON.stringify(d.verification) : '',
-      d.workflow ? JSON.stringify(d.workflow) : '',
       d.handed_off_from_meta ? 1 : 0,
       d.result_text ? 1 : 0,
       st.detailLoading ? 1 : 0,
       st.showRetryMenu ? 1 : 0,
       st.rawDiagOpen ? 1 : 0,
-      st.approving ? 1 : 0,
       st.dispatchingAction ? 1 : 0,
       st.asideOpen ? 1 : 0,
       resolvedFailure() ? 1 : 0,
@@ -166,9 +164,6 @@ function createInspectorStage(ctx) {
       st.asideOpen ? 1 : 0,
       st.canceling ? 1 : 0,
       st.deleteConfirm ? 1 : 0,
-      st.detail && st.detail.flow_trace ? 1 : 0,
-      st.detail && st.detail.workflow ? 1 : 0,
-      job.workflow ? 1 : 0,
     ].join('\u0006');
   }
 
@@ -207,8 +202,6 @@ function createInspectorStage(ctx) {
     const out = [];
     const verBox = ctx.renderVerificationBanner(tr);
     if (verBox) out.push(verBox);
-    const approval = ctx.renderApprovalBanner(tr);
-    if (approval) out.push(approval);
     for (const notice of ctx.renderLiveNotices(tr)) out.push(notice);
     const rec = ctx.renderRecoveryBanner(tr, failure);
     if (rec) out.push(rec);

@@ -127,22 +127,18 @@ function assertAgyReferences(agyPluginDir, platform = process.platform) {
     liveSearchRe,
     liveSearchForbid
   );
-  const agyFlow = fs.readFileSync(path.join(skillsRoot, 'braid-flow', 'SKILL.md'), 'utf8');
-  assert.match(agyFlow, /Orchestrate `agy`, `codex`, `claude`, `dsh`, and `grok`/);
-  assert.match(agyFlow, /`grok\//);
+  assert.equal(fs.existsSync(path.join(skillsRoot, 'braid-flow', 'SKILL.md')), false);
   const agyDraw = fs.readFileSync(path.join(skillsRoot, 'braid-codex/references/draw.md'), 'utf8');
   if (platform === 'win32') {
     assert.match(agyCodexSkill, /send --to codex --wait/);
     assert.match(agyCodexSkill, /continue --id <job-id> --wait/);
     assert.match(agyCodexSkill, /Never split `send` and `wait`/);
     assert.match(agyDraw, /send --to codex --wait --effort low/);
-    assert.match(agyFlow, /flow <name-or-path> --wait --prompt/);
   } else {
     assert.match(agyCodexSkill, /Batch vs\. separate `wait`/);
     assert.match(agyCodexSkill, /Single-command option \(`--wait`\)/);
     assert.doesNotMatch(agyCodexSkill, /send --to codex --wait/);
     assert.doesNotMatch(agyDraw, /send --to codex --wait/);
-    assert.doesNotMatch(agyFlow, /flow <name-or-path> --wait --prompt/);
   }
 }
 const MCP_CWD_SCHEMA_RE = /^(?:\.\/|\$\{PLUGIN_ROOT\}(?:\/|$)|\$\{PLUGIN_DATA\}(?:\/|$))/;
@@ -232,12 +228,8 @@ test('host installer mounts all detected targets and adheres to host schemas', a
     const agyPluginsRoot = path.join(tmp, 'agy-plugins');
     const agyRes = installForAgyHost({ discovered, pluginsRoot: agyPluginsRoot });
     const targets = ['agy', 'codex', 'claude', 'dsh', 'grok'];
-    assert.deepEqual(agyRes.skills, [
-      ...targets.map((t) => `braid-${t}`),
-      'braid-flow',
-      'braid-jobs',
-    ]);
-    assert.ok(fs.existsSync(path.join(agyRes.pluginDir, 'skills', 'braid-flow', 'SKILL.md')));
+    assert.deepEqual(agyRes.skills, [...targets.map((t) => `braid-${t}`), 'braid-jobs']);
+    assert.equal(fs.existsSync(path.join(agyRes.pluginDir, 'skills', 'braid-flow')), false);
     for (const id of targets) {
       const p = path.join(agyRes.pluginDir, 'skills', `braid-${id}`, 'SKILL.md');
       assertVerbatimSkillContract(fs.readFileSync(p, 'utf8'), id);
@@ -275,16 +267,12 @@ test('host installer mounts all detected targets and adheres to host schemas', a
       packageRoot: codexPkgRoot,
       marketplaceRoot: marketRoot,
     });
-    assert.deepEqual(codexRes.skills, [
-      ...targets.map((t) => `$braid:${t}`),
-      '$braid:flow',
-      'braid:jobs',
-    ]);
-    assert.ok(fs.existsSync(path.join(codexPkgRoot, 'skills', 'flow', 'SKILL.md')));
+    assert.deepEqual(codexRes.skills, [...targets.map((t) => `$braid:${t}`), 'braid:jobs']);
+    assert.equal(fs.existsSync(path.join(codexPkgRoot, 'skills', 'flow')), false);
     const codexPlugin = JSON.parse(
       fs.readFileSync(path.join(codexPkgRoot, '.codex-plugin', 'plugin.json'), 'utf8')
     );
-    assert.match(codexPlugin.description, /\$braid:flow/);
+    assert.doesNotMatch(codexPlugin.description, /\$braid:flow/);
     assert.match(codexPlugin.description, /\$braid:grok/);
     assertRenderedCodexSkills(codexPkgRoot);
 
@@ -312,7 +300,7 @@ test('host installer mounts all detected targets and adheres to host schemas', a
     const marketMcpEntry = path.join(marketPluginRoot, 'mcp', 'braid-mcp.mjs');
     assert.ok(fs.existsSync(marketMcpEntry));
     assert.ok(fs.existsSync(path.join(marketPluginRoot, 'mcp', 'tools.mjs')));
-    assert.ok(fs.existsSync(path.join(marketPluginRoot, 'mcp', 'flow-tool.mjs')));
+    assert.equal(fs.existsSync(path.join(marketPluginRoot, 'mcp', 'flow-tool.mjs')), false);
     assert.ok(fs.existsSync(path.join(marketPluginRoot, 'mcp', 'exec.mjs')));
     await assertMarketplaceMcpLaunch(marketPluginRoot, marketServer, path.join(tmp, 'mcp-cfg'));
     await checkMarketplaceMcp(marketMcpEntry, path.join(tmp, 'mcp-cfg'));
@@ -332,9 +320,12 @@ async function checkMarketplaceMcp(entry, dir) {
   const mcp = openMcpSession(entry, { ...process.env, BRAID_HOME: dir, BRAID_CONFIG_DIR: dir });
   try {
     const mList = await mcp.rpc('tools/list', {});
-    assert.equal(mList.result.tools.length, 11);
+    assert.equal(mList.result.tools.length, 10);
     assert.ok(mList.result.tools.some((t) => t.name === 'braid_send'));
-    assert.ok(mList.result.tools.some((t) => t.name === 'braid_flow'));
+    assert.equal(
+      mList.result.tools.some((t) => t.name === 'braid_flow'),
+      false
+    );
     await checkCodexViews(mcp.rpc);
   } finally {
     await mcp.close();
@@ -375,15 +366,19 @@ test('dsh Cordis bundle registers braid-* skills and native braid_* tools', asyn
     );
     const grokHydrated = await registeredSkillProvider.get(grokCandidate);
     assert.ok(grokHydrated.content.includes('/references/live-search.md'));
-    assert.ok(
-      dshSkills.some((s) => s.name === 'braid-flow' && s.invocation.userInvocable === true)
+    assert.equal(
+      dshSkills.some((s) => s.name === 'braid-flow'),
+      false
     );
     assert.ok(
       dshSkills.some((s) => s.name === 'braid-jobs' && s.invocation.userInvocable === false)
     );
     assert.ok(registeredDshTools.some((t) => t.name === 'braid_send'));
     assert.ok(registeredDshTools.some((t) => t.name === 'braid_wait'));
-    assert.ok(registeredDshTools.some((t) => t.name === 'braid_flow'));
+    assert.equal(
+      registeredDshTools.some((t) => t.name === 'braid_flow'),
+      false
+    );
   } finally {
     if (savedCfgDir === undefined) delete process.env.BRAID_CONFIG_DIR;
     else process.env.BRAID_CONFIG_DIR = savedCfgDir;
@@ -439,9 +434,10 @@ test('stdio MCP server handles initialize, tools/list, braid_send, and braid_wai
     const effortEnum = sendTool.inputSchema.properties.effort.enum;
     assert.ok(effortEnum.includes('off'), 'dsh effort "off" must pass the MCP schema');
     assert.ok(effortEnum.includes('minimal'), 'grok effort "minimal" must pass the MCP schema');
-    const flowTool = list.result.tools.find((t) => t.name === 'braid_flow');
-    assert.ok(flowTool);
-    assert.match(flowTool.description, /\.braid\/flows\/<name>\/flow\.mjs/);
+    assert.equal(
+      list.result.tools.some((t) => t.name === 'braid_flow'),
+      false
+    );
 
     const sendCall = await rpc('tools/call', {
       name: 'braid_send',

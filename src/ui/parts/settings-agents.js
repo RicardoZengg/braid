@@ -157,29 +157,5 @@ function renderSettingsAgentsTab(ctx, tr) {
   }
 
   if (Object.keys(slotMap).length > 0) ctx.ensureModelPicker(slotMap, savedSlotMap);
-
-  const fHdr = el('div', 'braid-set-group-hdr');
-  fHdr.appendChild(el('div', 'braid-set-group-title', tr.setFlowGroup));
-  fHdr.appendChild(el('div', 'braid-set-group-desc', tr.setFlowDesc));
-  frag.appendChild(fHdr);
-
-  const flowCard = el('div', 'braid-set-card');
-  const flowOn = st.enabledAgents.flow !== false;
-  const fRow = el('div', 'braid-set-agent-row');
-  const fLeft = el('div', 'braid-set-agent-left');
-  fLeft.appendChild(brandIcon('flow', 18));
-  const fInfo = el('div', 'braid-set-agent-info');
-  fInfo.appendChild(el('span', 'braid-set-agent-name', 'Braid Flow (/braid-flow)'));
-  fInfo.appendChild(el('div', 'braid-set-agent-sub', tr.setFlowQuickHint));
-  fLeft.appendChild(fInfo);
-  fRow.appendChild(fLeft);
-  fRow.appendChild(
-    buildSettingsToggle(flowOn, 'flow', (next) => {
-      st.enabledAgents.flow = next;
-      void ctx.applyPatch({ agents: { flow: { enabled: next } } });
-    })
-  );
-  flowCard.appendChild(fRow);
-  frag.appendChild(flowCard);
   return frag;
 }

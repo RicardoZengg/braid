@@ -88,11 +88,6 @@ const JS_PARTS = [
 const BOARD_GLOBALS =
   '/* global window, document, navigator, localStorage, IntersectionObserver, ' +
   'Notification, setTimeout, clearTimeout, setInterval, clearInterval */';
-// The board JS is minified, so operator spacing is gone and host suites that assert on it need a
-// literal copy. Only contracts the *minified* board contributes belong here — anything the
-// un-minified bridge already spells out must not be duplicated, or `String.replace` in the host
-// suites would rewrite this comment instead of the real call.
-const BUNDLE_CONTRACT = "// Bundle contract pinned by host suites: targetId === 'flow'";
 const DSH_GLOBALS =
   '/* global window, document, navigator, localStorage, fetch, IntersectionObserver, ' +
   'Notification, setTimeout, clearTimeout, setInterval, clearInterval */';
@@ -454,7 +449,7 @@ function boardJsForClient(rawJs) {
     .replace(/^\/\* global [^\n]*\*\/\n/u, '')
     .replace(/^\/\/ prettier-ignore\n/u, '')
     .replace(BOARD_FOOTER_RE, '');
-  return `${BUNDLE_CONTRACT}\n// prettier-ignore\n${minifyJs(stripped)}`;
+  return `// prettier-ignore\n${minifyJs(stripped)}`;
 }
 
 // Both injections land after slimming: a template literal and the board bundle are already at

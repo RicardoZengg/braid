@@ -153,12 +153,12 @@ test('W2-3 workspace-scoped control actions reject a missing workspace', async (
     payload: { name: 'wt' },
   });
   assert.equal(cleanup.status, 400);
-  const approve = await executeControlAction({
+  const removed = await executeControlAction({
     action: 'workflow:approve',
     workspace: null,
     payload: { flowId: 'flow-1' },
   });
-  assert.equal(approve.status, 400);
+  assert.equal(removed.status, 400);
 });
 
 test('W2-3 config:set rejects undefined and empty values', async () => {

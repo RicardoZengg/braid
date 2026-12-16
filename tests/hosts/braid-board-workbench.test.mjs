@@ -324,8 +324,7 @@ test('BraidBoard mountWorkbench renders session tree, diff, recovery & waterfall
     container.querySelector('[data-retry-agent="agy"]').click();
     assert.match(state.prefilled[0], /^braid handoff codex-p2-2 --to agy$/);
 
-    container.querySelector('[data-ins-tab="flow"]').click();
-    assert.equal(container.querySelectorAll('.braid-wf-row').length, 1);
+    assert.equal(container.querySelector('[data-ins-tab="flow"]'), null);
     container.querySelector('[data-ins-tab="diff"]').click();
     await flushMicrotasks();
     assert.equal(state.diffCalls, 2);

@@ -167,6 +167,8 @@ function mergeGroupWithProvenance({
   if (!incomingGroup || typeof incomingGroup !== 'object') return;
   for (const [targetId, vals] of Object.entries(incomingGroup)) {
     if (!vals || typeof vals !== 'object' || Array.isArray(vals)) continue;
+    // 忽略旧版配置残留的已移除开关（例如历史 `agents.flow`），避免升级后污染有效配置。
+    if (prefix === 'agents' && !CONFIG_AGENT_TARGETS.has(targetId)) continue;
     // 在当前层归一旧键，避免内置 model / effort 抢先于旧版的 send 配置。
     const entry = { ...vals };
     if (prefix === 'defaults') {
@@ -469,13 +471,17 @@ export function patchGlobalConfig(patch) {
 }
 
 function resolvePriorEffortInput(driver, prior) {
-  const priorEffortInherit = prior.effort_inherit ?? (driver.id !== 'agy' && prior.effort == null);
+  const priorEffortInherit =
+    prior.effort_inherit ?? (!driver.capabilities?.effortEncodedInModel && prior.effort == null);
   if (priorEffortInherit) return 'inherit';
   return prior.effort || undefined;
 }
 
 export function resolveJobModelAndEffort({ driver, model, effort, config, prior = null }) {
   if (!prior) return driver.resolveConfig({ kind: 'send', model, effort, config });
+  if (typeof driver.resolveFollowupConfig === 'function') {
+    return driver.resolveFollowupConfig({ prior, model, effort, config });
+  }
   const hasModel = model !== undefined;
   const hasEffort = effort !== undefined;
   if (hasModel && hasEffort) return driver.resolveConfig({ kind: 'send', model, effort, config });
@@ -483,22 +489,16 @@ export function resolveJobModelAndEffort({ driver, model, effort, config, prior 
     return { model: prior.model ?? null, effort: prior.effort ?? null };
   }
   if (hasModel) {
-    const agyExplicitSuffix =
-      driver.id === 'agy' && /-(low|medium|high|xhigh)$/iu.test(String(model || '').trim());
     return driver.resolveConfig({
       kind: 'send',
       model,
-      effort: agyExplicitSuffix ? undefined : resolvePriorEffortInput(driver, prior),
+      effort: resolvePriorEffortInput(driver, prior),
       config,
     });
   }
   const priorModelInherit = prior.model_inherit ?? prior.model == null;
   if (priorModelInherit) {
-    const modelInput = driver.id === 'agy' ? undefined : 'inherit';
-    return driver.resolveConfig({ kind: 'send', model: modelInput, effort, config });
-  }
-  if (driver.id === 'agy') {
-    return driver.resolveConfig({ kind: 'send', model: prior.model, effort, config });
+    return driver.resolveConfig({ kind: 'send', model: 'inherit', effort, config });
   }
   const effortOnly = driver.resolveConfig({ kind: 'send', model: 'inherit', effort, config });
   return { model: prior.model, effort: effortOnly.effort };

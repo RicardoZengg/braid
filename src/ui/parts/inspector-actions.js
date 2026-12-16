@@ -1,6 +1,6 @@
-/* Inspector user actions: archive, stage approval, handoff and the quick follow-up bar. */
+/* Inspector user actions: archive, handoff and the quick follow-up bar. */
 function createInspectorActions(ctx) {
-  const { st, t, adapter, activeTrajectoryId, render, emitCmd, ensureDetail, onChanged } = ctx;
+  const { st, t, adapter, activeTrajectoryId, render, emitCmd, onChanged } = ctx;
 
   async function handleArchiveToggle() {
     if (!st.job || !adapter || !adapter.archiveJobs || st.archiving) return;
@@ -30,33 +30,6 @@ function createInspectorActions(ctx) {
     } finally {
       st.archiving = false;
       if (!st.destroyed && st.job && st.job.id === targetJobId) render();
-    }
-  }
-
-  async function handleApproveStage(stageKey) {
-    if (!st.job || !adapter || !adapter.approveWorkflowStage || st.approving) return;
-    const tr = t();
-    st.approving = true;
-    render();
-    try {
-      const res = await adapter.approveWorkflowStage({
-        flowId: st.job.id,
-        stageKey,
-        trajectoryId: activeTrajectoryId(),
-      });
-      if (res && res.ok) {
-        showBraidToast(tr.approvedStageToast, 'ok');
-        st.detailJobId = null;
-        if (typeof onChanged === 'function') onChanged();
-        void ensureDetail(false);
-      } else {
-        showBraidToast((res && res.error) || 'Approval failed', 'error');
-      }
-    } catch (err) {
-      showBraidToast((err && err.message) || 'Approval failed', 'error');
-    } finally {
-      st.approving = false;
-      if (!st.destroyed) render();
     }
   }
 
@@ -92,12 +65,7 @@ function createInspectorActions(ctx) {
   }
 
   function renderQuickFollowupBar(tr) {
-    if (
-      !st.job ||
-      st.job.target === 'flow' ||
-      !adapter ||
-      typeof adapter.continueJob !== 'function'
-    ) {
+    if (!st.job || !adapter || typeof adapter.continueJob !== 'function') {
       return null;
     }
     const jobRunning = isLiveRunning(st.job.status);
@@ -196,5 +164,5 @@ function createInspectorActions(ctx) {
     return wrap;
   }
 
-  return { handleArchiveToggle, handleApproveStage, triggerHandoffTo, renderQuickFollowupBar };
+  return { handleArchiveToggle, triggerHandoffTo, renderQuickFollowupBar };
 }

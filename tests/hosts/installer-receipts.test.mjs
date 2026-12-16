@@ -139,6 +139,51 @@ test('Codex cache rolls back interrupted writes and retries cleanly', async (t) 
   });
 });
 
+test('Codex cache syncs added and removed managed files with rollback safety', async (t) => {
+  await withIsolatedDirs(async (tmp) => {
+    const bundle = path.join(tmp, 'bundle');
+    const cache = path.join(tmp, 'plugins', 'cache', 'braid-local', 'braid', PACKAGE_VERSION);
+    for (const root of [cache, bundle]) {
+      fs.mkdirSync(path.join(root, '.codex-plugin'), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, '.codex-plugin', 'plugin.json'),
+        JSON.stringify({ name: 'braid', version: PACKAGE_VERSION })
+      );
+      fs.mkdirSync(path.join(root, 'mcp'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'mcp', 'tools.mjs'), root);
+    }
+    fs.mkdirSync(path.join(cache, 'skills', 'flow'), { recursive: true });
+    fs.writeFileSync(path.join(cache, 'skills', 'flow', 'SKILL.md'), 'legacy-flow');
+    fs.writeFileSync(path.join(cache, 'mcp', 'flow-tool.mjs'), 'legacy-tool');
+    fs.mkdirSync(path.join(bundle, 'skills', 'claude'), { recursive: true });
+    fs.writeFileSync(path.join(bundle, 'skills', 'claude', 'SKILL.md'), 'new-claude');
+
+    // Simulate failure when pruning legacy file — new file and modified file must roll back.
+    const rmSync = fs.rmSync;
+    const failRm = t.mock.method(fs, 'rmSync', (target, opts) => {
+      if (target === path.join(cache, 'mcp', 'flow-tool.mjs')) throw new Error('rm-busy');
+      return rmSync(target, opts);
+    });
+    try {
+      assert.throws(() => recoverCodexCache(bundle, tmp), /rm-busy/u);
+      assert.equal(fs.readFileSync(path.join(cache, 'mcp', 'tools.mjs'), 'utf8'), cache);
+      assert.equal(fs.existsSync(path.join(cache, 'skills', 'claude', 'SKILL.md')), false);
+      assert.equal(fs.existsSync(path.join(cache, 'skills', 'flow', 'SKILL.md')), true);
+    } finally {
+      failRm.mock.restore();
+    }
+
+    assert.deepEqual(recoverCodexCache(bundle, tmp), { verified: 3, updated: 2, removed: 2 });
+    assert.equal(fs.existsSync(path.join(cache, 'skills', 'flow')), false);
+    assert.equal(fs.existsSync(path.join(cache, 'mcp', 'flow-tool.mjs')), false);
+    assert.equal(
+      fs.readFileSync(path.join(cache, 'skills', 'claude', 'SKILL.md'), 'utf8'),
+      'new-claude'
+    );
+    assert.deepEqual(recoverCodexCache(bundle, tmp), { verified: 3, updated: 0 });
+  });
+});
+
 test('install receipts: codex auto-registration failure is failed + error + fallback', async () => {
   await withIsolatedDirs(async (tmp) => {
     const discovered = discoveredAll();

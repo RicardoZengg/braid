@@ -29,6 +29,7 @@ const EXPECTED_CAPABILITIES = {
     supportsSandbox: true,
     defaultContextLimit: 1_000_000,
     supportsContextSuffix: false,
+    effortEncodedInModel: true,
   },
   codex: {
     efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
@@ -36,6 +37,7 @@ const EXPECTED_CAPABILITIES = {
     supportsSandbox: true,
     defaultContextLimit: 400_000,
     supportsContextSuffix: false,
+    effortEncodedInModel: false,
   },
   claude: {
     efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
@@ -43,6 +45,7 @@ const EXPECTED_CAPABILITIES = {
     supportsSandbox: true,
     defaultContextLimit: 200_000,
     supportsContextSuffix: true,
+    effortEncodedInModel: false,
   },
   dsh: {
     efforts: ['off', 'low', 'high', 'max'],
@@ -50,6 +53,7 @@ const EXPECTED_CAPABILITIES = {
     supportsSandbox: true,
     defaultContextLimit: 1_048_576,
     supportsContextSuffix: false,
+    effortEncodedInModel: false,
   },
   grok: {
     efforts: ['low', 'medium', 'high'],
@@ -57,6 +61,7 @@ const EXPECTED_CAPABILITIES = {
     supportsSandbox: true,
     defaultContextLimit: 256_000,
     supportsContextSuffix: false,
+    effortEncodedInModel: false,
   },
 };
 

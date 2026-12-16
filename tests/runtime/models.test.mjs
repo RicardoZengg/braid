@@ -601,12 +601,11 @@ test('patchGlobalConfig and setGlobalConfigValue handle grok, agents, and limits
   withTempHome((home) => {
     setGlobalConfigValue('defaults.grok.model=fast');
     setGlobalConfigValue('agents.grok.enabled=false');
-    setGlobalConfigValue('agents.flow.enabled=false');
+    assert.throws(() => setGlobalConfigValue('agents.flow.enabled=false'), /unknown target/u);
 
     const loaded1 = loadEffectiveConfig({ workspaceRoot: home });
     assert.equal(loaded1.config.defaults.grok.model, 'fast');
     assert.equal(isAgentEnabled(loaded1.config, 'grok'), false);
-    assert.equal(isAgentEnabled(loaded1.config, 'flow'), false);
     assert.equal(isAgentEnabled(loaded1.config, 'codex'), true);
 
     patchGlobalConfig({

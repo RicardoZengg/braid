@@ -117,8 +117,7 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'braid-dsh-header-btn braid-mono',
             onClick,
-            title:
-              'Braid · Cross-harness delegation & workflows (agy, codex, claude, dsh, grok, flow)',
+            title: 'Braid · Cross-harness delegation (agy, codex, claude, dsh, grok)',
           },
           h(BraidEmblem, { size: 15 }),
           h('span', null, 'braid')
@@ -175,7 +174,6 @@ window.__ModuleLoader__.load({
       'restart',
       'handoff',
       'worktree:cleanup',
-      'workflow:approve',
       'config',
       'settings:patch',
       'trajectory:delete',
@@ -565,16 +563,7 @@ window.__ModuleLoader__.load({
             action: 'archive',
             ids: p.ids || (p.id ? [p.id] : []),
             includeThread: p.includeThread !== false,
-            includeFlowChildren: Boolean(p.includeFlowChildren),
             archived: p.archived !== false,
-          });
-        },
-        async approveWorkflowStage(opts) {
-          const p = opts || {};
-          return postWrite(p, {
-            action: 'workflow:approve',
-            flowId: p.flowId,
-            stageKey: p.stageKey,
           });
         },
         async continueJob(opts) {
@@ -800,8 +789,7 @@ window.__ModuleLoader__.load({
                 id: 'braid',
                 order: 26,
                 title: () => 'braid',
-                description: () =>
-                  'Cross-harness delegation & workflows · agy, codex, claude, dsh, grok & flow',
+                description: () => 'Cross-harness delegation · agy, codex, claude, dsh & grok',
                 icon: BraidEmblem,
               },
             ],

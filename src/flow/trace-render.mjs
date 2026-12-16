@@ -1,6 +1,7 @@
+import { getDriverCapabilities } from '../driver-capabilities.mjs';
 import { excerpt } from '../observation.mjs';
 
-const AGY_EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/iu;
+const MODEL_EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/iu;
 
 const FIX_STAGE_RE = /:fix\d+$/u;
 const EVAL_STAGE_RE = /:eval\d+$/u;
@@ -49,8 +50,8 @@ export function formatDuration(rawMs) {
 export function shortModelLabel(model, target, effort = null) {
   const raw = String(model || '').trim();
   if (!raw) return String(target || 'agent');
-  if (target !== 'agy') return raw;
-  const stripped = raw.replace(AGY_EFFORT_SUFFIX_RE, '');
+  if (!getDriverCapabilities(target)?.effortEncodedInModel) return raw;
+  const stripped = raw.replace(MODEL_EFFORT_SUFFIX_RE, '');
   if (stripped && stripped !== raw) return stripped;
   if (effort) {
     const suffix = `-${String(effort).toLowerCase()}`;

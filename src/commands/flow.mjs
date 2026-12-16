@@ -24,7 +24,6 @@ import {
 } from '../flow/trace.mjs';
 import { renderJobResponse } from '../job-diagnostics.mjs';
 import { finishJob, makeJobId, repoRoot, updateState, workspaceStateDir } from '../job-store.mjs';
-import { assertAgentEnabled, loadEffectiveConfig } from '../targets.mjs';
 import { createActivityTracker } from '../observation.mjs';
 import { processIdentity } from '../process-tree.mjs';
 import {
@@ -343,8 +342,6 @@ async function dispatchFlow(opts) {
   );
   const permissions = pickExplicitPermission(opts, null);
   const explicitConfigPath = opts.config ? path.resolve(cwd, opts.config) : null;
-  const { config: flowConfig } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath });
-  assertAgentEnabled(flowConfig, 'flow');
   const created = createFlowJobRecord({
     resolved,
     task,

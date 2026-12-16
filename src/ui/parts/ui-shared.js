@@ -405,17 +405,13 @@ function statusTone(status, fallback = 'is-done') {
 }
 
 function formatJobModelTag(job) {
-  const targetId = (job && job.target) || 'agy';
-  if (targetId === 'flow') return String((job && job.model) || '').trim() || 'flow';
   return shortModelLabel(job && job.model, job && job.effort);
 }
 
 // The agents a failed job can be retried or handed off to, minus its own target.
 function enabledAgentAlternatives(targetId, enabledAgents) {
   const enabled = enabledAgents || {};
-  return ['agy', 'codex', 'claude', 'dsh', 'grok'].filter(
-    (id) => id !== targetId && enabled[id] !== false
-  );
+  return AGENT_IDS.filter((id) => id !== targetId && enabled[id] !== false);
 }
 
 function isNeedsYouThread(thread) {

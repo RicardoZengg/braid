@@ -355,7 +355,7 @@ function createToggleBoardFixture() {
       prompt_preview: 'Threaded prompt',
     },
   ];
-  const baseEnabled = { agy: true, codex: true, claude: false, dsh: true, grok: false, flow: true };
+  const baseEnabled = { agy: true, codex: true, claude: false, dsh: true, grok: false };
   const adapter = {
     host: 'dsh',
     getInitialState: () => ({ workspaceLabel: '/ws', sessionId: 's1' }),
@@ -398,7 +398,7 @@ test('BraidBoard handles agent toggles, raw mode, full load, and delete confirms
 
     assert.deepEqual(
       container.querySelectorAll('.braid-cap-pill').map((p) => p.dataset.target),
-      ['agy', 'codex', 'dsh', 'flow']
+      ['agy', 'codex', 'dsh']
     );
     container.querySelector('.braid-gear-btn').click();
     const codexToggle = container.querySelector('.braid-agent-toggle[data-target="codex"]');
@@ -408,7 +408,7 @@ test('BraidBoard handles agent toggles, raw mode, full load, and delete confirms
     assert.deepEqual(patchCalls[0], { agents: { codex: { enabled: false } } });
     assert.deepEqual(
       container.querySelectorAll('.braid-cap-pill').map((p) => p.dataset.target),
-      ['agy', 'dsh', 'flow']
+      ['agy', 'dsh']
     );
 
     const cards = container.querySelectorAll('.braid-task-card');

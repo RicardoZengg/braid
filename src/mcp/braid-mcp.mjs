@@ -93,8 +93,7 @@ const RPC_METHODS = {
       capabilities: appsEnabled ? { tools: {}, resources: {} } : { tools: {} },
       serverInfo: { name: 'braid', version: BRAID_VERSION },
       instructions:
-        'Delegate with braid_send/braid_wait (or braid_flow/braid_wait) and always pass your ' +
-        'absolute workspace `cwd`.',
+        'Delegate with braid_send/braid_wait and always pass your absolute workspace `cwd`.',
     };
   },
   ping() {

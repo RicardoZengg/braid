@@ -1,7 +1,8 @@
+import { AGENT_IDS } from './agent-registry.mjs';
 import { parseFiniteTimeout, parseValidSendTimeout } from './cli-args.mjs';
 import { CONFIGURABLE_AGENT_IDS } from './config-defaults.mjs';
 
-export const CONFIG_SET_TARGETS = new Set(['agy', 'codex', 'claude', 'dsh', 'grok']);
+export const CONFIG_SET_TARGETS = new Set(AGENT_IDS);
 export const CONFIG_AGENT_TARGETS = new Set(CONFIGURABLE_AGENT_IDS);
 export const CONFIG_SET_DEFAULT_KEYS = new Set([
   'model',

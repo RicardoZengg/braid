@@ -15,7 +15,6 @@ import { renderAgyFlowSkill, renderCodexFlowSkill } from '../../src/flow/skill-t
 import { createFlowTrace, saveFlowTrace, summarizeTrace } from '../../src/flow/trace.mjs';
 import { diagnosticPacket, readTerminalObservation } from '../../src/job-diagnostics.mjs';
 import { runCliAsync } from '../../src/mcp/exec.mjs';
-import { callTool } from '../../src/mcp/tools.mjs';
 import {
   BIN,
   FAKE_FLOW_CLI,
@@ -121,7 +120,7 @@ test('diagnostics & restart handle blocked flow jobs accurately without restart 
   }
 });
 
-test('MCP braid_flow uses explicit flow run so a flow named "list" executes cleanly', async () => {
+test('CLI braid flow run executes a flow named "list" cleanly', async () => {
   const repo = makeTempGitRepo('braid-flow-list-name-');
   const cfgDir = `${repo}-braid-cfg`;
   const env = {
@@ -138,24 +137,15 @@ test('MCP braid_flow uses explicit flow run so a flow named "list" executes clea
       path.join(flowDir, 'list.mjs'),
       'export default async ({ prompt }) => `RAN_LIST_FLOW:${prompt}`;\n'
     );
-    const startRes = await callTool(
-      BIN,
-      'braid_flow',
-      { cwd: repo, flow: 'list', prompt: 'hello-list' },
-      { env }
+    const startRes = runFlowBraid(
+      ['flow', 'run', '--json', '--prompt', 'hello-list', '--', 'list'],
+      { cwd: repo, env }
     );
-    assert.equal(startRes.isError, false, JSON.stringify(startRes));
-    const { flow_id: flowId } = JSON.parse(startRes.content[0].text);
-    const waitRes = await callTool(
-      BIN,
-      'braid_wait',
-      { cwd: repo, id: flowId, timeout: '45s' },
-      {
-        env,
-      }
-    );
-    assert.equal(waitRes.isError, false);
-    assert.match(waitRes.content[0].text, /RAN_LIST_FLOW:hello-list/);
+    assert.equal(startRes.code, 0, startRes.stderr);
+    const { flow_id: flowId } = JSON.parse(startRes.stdout);
+    const waitRes = runFlowBraid(['wait', flowId, '--timeout', '45s'], { cwd: repo, env });
+    assert.equal(waitRes.code, 0, waitRes.stderr);
+    assert.match(waitRes.stdout, /RAN_LIST_FLOW:hello-list/);
   } finally {
     fs.rmSync(repo, RM_OPTS);
     fs.rmSync(cfgDir, RM_OPTS);

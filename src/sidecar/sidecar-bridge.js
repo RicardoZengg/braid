@@ -274,21 +274,7 @@
             trajectoryId: p.trajectoryId || undefined,
             ids: p.ids || (p.id ? [p.id] : []),
             includeThread: p.includeThread !== false,
-            includeFlowChildren: Boolean(p.includeFlowChildren),
             archived: p.archived !== false,
-          }),
-        });
-      },
-      approveWorkflowStage(opts) {
-        const p = opts || {};
-        return fetchJson('/api/workflow/approve', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            workspace: p.trajectoryId ? undefined : currentWorkspace,
-            trajectoryId: p.trajectoryId || undefined,
-            flowId: p.flowId,
-            stageKey: p.stageKey,
           }),
         });
       },

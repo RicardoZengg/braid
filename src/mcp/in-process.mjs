@@ -162,26 +162,10 @@ async function modelsOutcome(core, args, cwd) {
   return { text: JSON.stringify(payload, null, 2), exitCode: 0 };
 }
 
-async function flowOutcome(core, args, cwd) {
-  const root = core.jobStore.repoRoot(cwd);
-  if (args.list) {
-    const loader = await importModule(core.srcDir, 'flow/loader.mjs');
-    const payload = { workspace: root, flows: loader.listFlows(root) };
-    return { text: JSON.stringify(payload, null, 2), exitCode: 0 };
-  }
-  // run/approve/resume mutate state and stay on the CLI.
-  if (!args.trace) return null;
-  const trace = await importModule(core.srcDir, 'flow/trace.mjs');
-  const data = trace.loadFlowTrace(String(args.trace), root);
-  const text = args.markdown ? trace.renderTraceMarkdown(data) : JSON.stringify(data, null, 2);
-  return { text, exitCode: 0 };
-}
-
 const FAST_RUNNERS = {
   braid_observe: observeOutcome,
   braid_status: statusOutcome,
   braid_models: modelsOutcome,
-  braid_flow: flowOutcome,
 };
 
 /**

@@ -178,30 +178,6 @@ const TARGET_PIXEL_SVGS = {
     '<rect x="12" y="13" width="3" height="1"/><rect x="4" y="14" width="2" height="1"/>' +
     '<rect x="8" y="14" width="6" height="1"/><rect x="3" y="15" width="2" height="1"/>' +
     '<rect x="8" y="15" width="4" height="1"/><rect x="3" y="16" width="1" height="1"/></g></svg>',
-  flow:
-    '<svg width="16" height="16" viewBox="0 0 20 20" shape-rendering="crispEdges" aria-hidden="true">' +
-    '<g fill="#3B35B5"><rect x="3" y="1" width="14" height="1"/><rect x="2" y="2" width="16" height="1"/>' +
-    '<rect x="0" y="3" width="20" height="14"/><rect x="1" y="17" width="18" height="1"/>' +
-    '<rect x="2" y="18" width="16" height="1"/><rect x="3" y="19" width="14" height="1"/></g>' +
-    '<g fill="#4C46CC"><rect x="3" y="0" width="14" height="1"/><rect x="2" y="1" width="1" height="1"/>' +
-    '<rect x="17" y="1" width="1" height="1"/><rect x="1" y="2" width="1" height="1"/>' +
-    '<rect x="18" y="2" width="1" height="1"/></g>' +
-    '<g fill="#9DB0FF"><rect x="4" y="8" width="1" height="1"/><rect x="5" y="7" width="1" height="1"/>' +
-    '<rect x="4" y="11" width="1" height="1"/><rect x="5" y="12" width="1" height="1"/>' +
-    '<rect x="9" y="4" width="1" height="1"/><rect x="10" y="3" width="1" height="1"/>' +
-    '<rect x="9" y="15" width="1" height="1"/><rect x="10" y="16" width="1" height="1"/>' +
-    '<rect x="9" y="7" width="1" height="1"/><rect x="10" y="8" width="1" height="1"/>' +
-    '<rect x="9" y="12" width="1" height="1"/><rect x="10" y="11" width="1" height="1"/>' +
-    '<rect x="14" y="5" width="1" height="2"/><rect x="15" y="7" width="1" height="1"/>' +
-    '<rect x="14" y="9" width="2" height="1"/><rect x="14" y="13" width="1" height="2"/>' +
-    '<rect x="15" y="12" width="1" height="1"/></g>' +
-    '<rect x="1" y="9" width="3" height="2" fill="#FFFFFF"/>' +
-    '<rect x="6" y="5" width="3" height="3" fill="#00C48C"/>' +
-    '<rect x="6" y="12" width="3" height="3" fill="#00B4FF"/>' +
-    '<rect x="11" y="2" width="3" height="3" fill="#00C48C"/>' +
-    '<rect x="11" y="9" width="3" height="2" fill="#FFFFFF"/>' +
-    '<rect x="11" y="15" width="3" height="3" fill="#00B4FF"/>' +
-    '<rect x="16" y="8" width="3" height="4" fill="#FFE03D"/></svg>',
 };
 
 const QUERY_GLYPH_SVG = pixelRowsSvg(

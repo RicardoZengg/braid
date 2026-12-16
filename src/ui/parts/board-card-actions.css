@@ -81,15 +81,6 @@
   text-overflow: ellipsis;
 }
 
-.braid-pill.is-flow {
-  border-color: transparent;
-  background: var(--braid-orange-tint);
-  color: var(--braid-orange);
-  max-width: 110px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .braid-pill.is-thread {
   border-color: transparent;
   background: var(--braid-blue-tint);

@@ -25,7 +25,52 @@ function publish(file, bytes) {
   }
 }
 
-// 只修复已安装、同版本且文件清单一致的本地插件。新装与跨版本升级交给 Codex。
+const MANAGED_SUBDIRS = new Set(['.codex-plugin', 'assets', 'mcp', 'skills', 'ui']);
+
+function isManagedRelPath(rel) {
+  if (rel === '.mcp.json') return true;
+  const parts = rel.split(/[/\\]/u);
+  return parts.length >= 2 && MANAGED_SUBDIRS.has(parts[0]);
+}
+
+function pruneEmptyParents(dir, stopRoot) {
+  const root = path.resolve(stopRoot);
+  let cur = path.resolve(dir);
+  while (cur !== root && cur.startsWith(root + path.sep)) {
+    try {
+      if (fs.readdirSync(cur).length > 0) break;
+      fs.rmdirSync(cur);
+    } catch {
+      break;
+    }
+    cur = path.dirname(cur);
+  }
+}
+
+function rollbackCacheChanges(cache, previous, removed, created) {
+  for (const [file, bytes] of previous) publish(file, bytes);
+  for (const [file, bytes] of removed) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    publish(file, bytes);
+  }
+  for (const file of created) {
+    fs.rmSync(file, { force: true });
+    pruneEmptyParents(path.dirname(file), cache);
+  }
+}
+
+function verifyCacheSynced(bundle, cache, files) {
+  if (JSON.stringify(listFiles(cache)) !== JSON.stringify(files)) {
+    throw new Error('Codex cache verification failed: file list mismatch');
+  }
+  for (const name of files) {
+    if (!fs.readFileSync(path.join(cache, name)).equals(fs.readFileSync(path.join(bundle, name)))) {
+      throw new Error('Codex cache verification failed: ' + name);
+    }
+  }
+}
+
+// 修复已安装、同版本的本地插件缓存；仅允许托管子目录内增删文件，存在未知文件或跨版本时交回 Codex。
 export function recoverCodexCache(
   bundle,
   codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
@@ -33,32 +78,53 @@ export function recoverCodexCache(
   const cache = path.join(codexHome, 'plugins', 'cache', 'braid-local', 'braid', PACKAGE_VERSION);
   if (!fs.existsSync(cache) || fs.lstatSync(cache).isSymbolicLink()) return null;
   const files = listFiles(bundle);
-  if (JSON.stringify(files) !== JSON.stringify(listFiles(cache))) return null;
+  const cacheFiles = listFiles(cache);
+  const bundleSet = new Set(files);
+  const cacheSet = new Set(cacheFiles);
+  const extraInCache = cacheFiles.filter((name) => !bundleSet.has(name));
+  const extraInBundle = files.filter((name) => !cacheSet.has(name));
+  if (
+    extraInCache.some((name) => !isManagedRelPath(name)) ||
+    extraInBundle.some((name) => !isManagedRelPath(name))
+  ) {
+    return null;
+  }
   const manifest = path.join('.codex-plugin', 'plugin.json');
   for (const root of [bundle, cache]) {
     const plugin = JSON.parse(fs.readFileSync(path.join(root, manifest), 'utf8'));
     if (plugin.name !== 'braid' || plugin.version !== PACKAGE_VERSION) return null;
   }
   const previous = new Map();
+  const removed = new Map();
+  const created = [];
   try {
     for (const name of files) {
       const dest = path.join(cache, name);
-      const before = fs.readFileSync(dest);
       const after = fs.readFileSync(path.join(bundle, name));
+      if (!cacheSet.has(name)) {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        publish(dest, after);
+        created.push(dest);
+        continue;
+      }
+      const before = fs.readFileSync(dest);
       if (before.equals(after)) continue;
       publish(dest, after);
       previous.set(dest, before);
     }
-    for (const name of files) {
-      if (
-        !fs.readFileSync(path.join(cache, name)).equals(fs.readFileSync(path.join(bundle, name)))
-      ) {
-        throw new Error('Codex cache verification failed: ' + name);
-      }
+    for (const name of extraInCache) {
+      const dest = path.join(cache, name);
+      const bytes = fs.readFileSync(dest);
+      fs.rmSync(dest);
+      removed.set(dest, bytes);
+      pruneEmptyParents(path.dirname(dest), cache);
     }
-    return { verified: files.length, updated: previous.size };
+    verifyCacheSynced(bundle, cache, files);
+    const result = { verified: files.length, updated: previous.size + created.length };
+    if (removed.size > 0) result.removed = removed.size;
+    return result;
   } catch (error) {
-    for (const [file, bytes] of previous) publish(file, bytes);
+    rollbackCacheChanges(cache, previous, removed, created);
     throw error;
   }
 }

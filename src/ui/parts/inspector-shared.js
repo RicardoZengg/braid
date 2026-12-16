@@ -19,7 +19,6 @@ function statusIcon(status) {
 
 function buildContinueCmd(job) {
   if (!job || !job.id) return '';
-  if (job.target === 'flow') return `braid flow trace ${job.id} --markdown`;
   if (!job.conversation_id) return `braid restart ${job.id}`;
   return `braid continue --id ${job.id} --prompt "..."`;
 }
@@ -252,9 +251,9 @@ function scrollNodeToBottom(node, smooth) {
   else node.scrollTop = node.scrollHeight;
 }
 
-/** A live run and a flow job have nowhere to hand off yet: omit the action, never a dead button. */
+/** A live run has nowhere to hand off yet: omit the action, never a dead button. */
 function handoffAction(job, fn) {
-  return job && !isLiveRunning(job.status) && job.target !== 'flow' ? fn : undefined;
+  return job && !isLiveRunning(job.status) ? fn : undefined;
 }
 
 // --- lifecycle stepper, usage summary and status words (shared by banners, conversation, aside, metrics) ---

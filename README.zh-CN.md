@@ -221,21 +221,21 @@ export default async ({ prompt }) => {
 
 ## CLI 与 MCP 速查
 
-| CLI 子命令                           | MCP 工具 (`braid_*`) | 用途                                                                                                     |
-| :----------------------------------- | :------------------- | :------------------------------------------------------------------------------------------------------- |
-| `braid send`                         | `braid_send`         | 启动后台委派（默认 `--timeout none` 不硬杀，支持 `--readonly`、`--worktree`、`--verify`、`--wait`）      |
-| `braid ask`                          | `braid_ask`          | 秒级零工具前台问答（默认有限 `2m`）                                                                      |
-| `braid continue`                     | `braid_continue`     | 续接同一目标原生会话（`--id` 或 `--last`）                                                               |
-| `braid handoff`                      | `braid_handoff`      | 跨 Harness 结构化交接，保留父会话与线程血缘                                                              |
-| `braid wait`                         | `braid_wait`         | 事件驱动等待 / 批量 `WaitAll`（`--fail-fast`；`0` 完成 / `2` 运行中 / `3` 异常 / `4` 取消 / `5` 待处理） |
-| `braid observe`                      | `braid_observe`      | 限长 `<= 8 KiB` 活动快照（`live_state`、`context_window`、`stuck_notice`、`touched_files`）              |
-| `braid result`                       | `braid_result`       | 读取已完成输出（`--redact` 敏感脱敏、`--markdown` 脱敏复盘报告导出）                                     |
-| `braid cancel` / `restart`           | `braid_cancel`       | 递归终止子进程树或重启任务                                                                               |
-| `braid flow`                         | `braid_flow`         | 初始化模板（`pr-review`/`bugfix-tdd`）、运行、列出、追踪、审批或恢复跨端工作流                           |
-| `braid worktree`                     | —                    | 列出或安全清理受管 Git worktree                                                                          |
-| `braid usage` / `prune`              | —                    | 30 天用量与费用账本、归档保护旧轨迹清理与安全空工作区清理                                                |
-| `braid doctor` / `config` / `models` | `braid_models`       | 零 Token `--help` 校验、窄范围 `--fix [--dry-run]`、DSH 配置漂移检测、分层配置与模型发现                 |
-| `braid install` / `uninstall` / `ui` | —                    | 五端宿主安装（含 `--dry-run`）、安全卸载与独立浏览器工作台                                               |
+| CLI 子命令                           | MCP 工具 (`braid_*`) | 用途                                                                                                      |
+| :----------------------------------- | :------------------- | :-------------------------------------------------------------------------------------------------------- |
+| `braid send`                         | `braid_send`         | 启动后台委派（默认 `--timeout none` 不硬杀，支持 `--readonly`、`--worktree`、`--verify`、`--wait`）       |
+| `braid ask`                          | `braid_ask`          | 秒级零工具前台问答（默认有限 `2m`）                                                                       |
+| `braid continue`                     | `braid_continue`     | 续接同一目标原生会话（`--id` 或 `--last`）                                                                |
+| `braid handoff`                      | `braid_handoff`      | 跨 Harness 结构化交接，保留父会话与线程血缘                                                               |
+| `braid wait`                         | `braid_wait`         | 事件驱动等待 / 批量 `WaitAll`（`--fail-fast`；`0` 完成 / `2` 运行中 / `3` 异常 / `4` 取消 / `5` 待处理）  |
+| `braid observe`                      | `braid_observe`      | 限长 `<= 8 KiB` 活动快照（`live_state`、`context_window`、`stuck_notice`、`touched_files`）               |
+| `braid result`                       | `braid_result`       | 读取已完成输出（`--redact` 敏感脱敏、`--markdown` 脱敏复盘报告导出）                                      |
+| `braid cancel` / `restart`           | `braid_cancel`       | 递归终止子进程树或重启任务                                                                                |
+| `braid flow`                         | —                    | 初始化模板（`pr-review`/`bugfix-tdd`）、运行、列出、追踪、审批或恢复跨端工作流（CLI 与 `braid/flow` SDK） |
+| `braid worktree`                     | —                    | 列出或安全清理受管 Git worktree                                                                           |
+| `braid usage` / `prune`              | —                    | 30 天用量与费用账本、归档保护旧轨迹清理与安全空工作区清理                                                 |
+| `braid doctor` / `config` / `models` | `braid_models`       | 零 Token `--help` 校验、窄范围 `--fix [--dry-run]`、DSH 配置漂移检测、分层配置与模型发现                  |
+| `braid install` / `uninstall` / `ui` | —                    | 五端宿主安装（含 `--dry-run`）、安全卸载与独立浏览器工作台                                                |
 
 ---
 

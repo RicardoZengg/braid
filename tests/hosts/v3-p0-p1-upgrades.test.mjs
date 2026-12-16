@@ -6,7 +6,6 @@ import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { patchGlobalConfig } from '../../src/config.mjs';
 import { readJobWorkspaceDiff } from '../../src/job-manage.mjs';
-import { FLOW_MCP_TOOL } from '../../src/mcp/flow-tool.mjs';
 import { buildFlowChildCountIndex, buildThreadSizeIndex } from '../../src/session-tree.mjs';
 import { startSidecarServer } from '../../src/sidecar/server.mjs';
 import {
@@ -128,10 +127,7 @@ test('P0.2: sidecar security guards DNS rebinding, CSRF origin, and strict read 
   });
 });
 
-test('P0.1 & P0.3: timeouts.send, base_head diff, MCP flow schema, O(N) index', async () => {
-  assert.ok(FLOW_MCP_TOOL.inputSchema.properties.approve);
-  assert.ok(FLOW_MCP_TOOL.inputSchema.properties.resume);
-
+test('P0.1 & P0.3: timeouts.send, base_head diff, and O(N) index', async () => {
   const synthetic = [
     { id: 'j1', conversation_id: 'c1', target: 'codex' },
     { id: 'j2', conversation_id: 'c1', continued_from: 'j1', target: 'codex' },

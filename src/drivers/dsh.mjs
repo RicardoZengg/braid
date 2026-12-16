@@ -1,7 +1,8 @@
-import { createActivityTracker, createParser, excerpt } from '../observation.mjs';
-import { DRIVER_CAPABILITIES } from '../driver-capabilities.mjs';
+import { AGENT_SPECS } from '../agent-registry.mjs';
+import { createParser, excerpt } from '../observation.mjs';
 import { resolveDshModelAndEffort, writeDshModelPatchFile } from './dsh-protocol.mjs';
-import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
+import { isTransientReconnectEvent } from './reconnect-utils.mjs';
+import { createBaseStreamSession } from './stream-session.mjs';
 
 export { resolveDshModelAndEffort, writeDshModelPatchFile } from './dsh-protocol.mjs';
 
@@ -236,13 +237,32 @@ function applyDshTerminalEvent(event, state) {
   });
 }
 
+function handleDshErrorOrRetry(event, state, base) {
+  if (event?.type === 'error') {
+    const message = pickDshErrorText(
+      [event.message, event.error, event.error?.message],
+      'DeepSeek Harness stream error.'
+    );
+    if (isTransientReconnectEvent(event)) {
+      base.noteReconnect(event, message);
+      return { handled: true, done: false };
+    }
+    state.streamError = message;
+    return { handled: true, done: true };
+  }
+  if (isTransientReconnectEvent(event)) {
+    // `status`/`system` retry notices arrive before `final`: reconnecting, not failing.
+    base.noteReconnect(event, event.message || 'DeepSeek Harness stream retry.');
+    return { handled: true, done: false };
+  }
+  return { handled: false, done: false };
+}
+
 export const dshDriver = {
   id: 'dsh',
-  capabilities: DRIVER_CAPABILITIES.dsh,
-  displayName: 'DeepSeek Harness CLI',
-  installHint:
-    'DeepSeek Harness CLI (`dsh`) was not found. ' +
-    'Install DeepSeek Harness and verify with `dsh --version`.',
+  capabilities: AGENT_SPECS.dsh.capabilities,
+  displayName: AGENT_SPECS.dsh.displayName,
+  installHint: AGENT_SPECS.dsh.installHint,
 
   humanResumeCommand(conversationId) {
     return conversationId ? `dsh tui --resume ${conversationId}` : null;
@@ -314,11 +334,10 @@ export const dshDriver = {
   },
 
   createStreamSession({ onConversation = () => {} } = {}) {
-    const tracker = createActivityTracker();
     const toolNames = new Map();
     const toolInputs = new Map();
     const state = {
-      tracker,
+      tracker: null,
       sessionId: null,
       accumulatedText: '',
       finalResponse: null,
@@ -328,77 +347,43 @@ export const dshDriver = {
       latestContextUsage: null,
       stepUsages: 0,
       streamError: null,
-      transientErrorMessage: null,
-      reconnectAttempt: 0,
       thinkingPhaseSet: false,
-    };
-
-    const captureSession = (ev) => {
-      const candidate = ev?.sessionId || ev?.session_id || ev?.session?.id;
-      if (
-        typeof candidate === 'string' &&
-        candidate &&
-        candidate.length <= 256 &&
-        candidate !== state.sessionId
-      ) {
-        state.sessionId = candidate;
-        onConversation(candidate);
-      }
     };
 
     const applyTextEvent = (event) => {
       const key = `${state.sessionId || 'dsh'}:text`;
       if (typeof event.delta === 'string') {
         state.accumulatedText += event.delta;
-        tracker.updateText({ key, text: event.delta, delta: true });
+        state.tracker.updateText({ key, text: event.delta, delta: true });
         return;
       }
       const full = extractDshTextPayload(event);
       if (full !== null) {
         state.accumulatedText = full;
-        tracker.updateText({ key, text: full, delta: false });
+        state.tracker.updateText({ key, text: full, delta: false });
       }
     };
 
-    return {
-      warn: tracker.warn,
-      snapshot: tracker.snapshot,
-      setStalled: tracker.setStalled,
-      clearStalled: tracker.clearStalled,
-      isTurnCompleted() {
-        // The turn is over (clean `final` or a terminal error): teardown may now be bounded.
-        return state.turnCompleted || Boolean(state.streamError);
-      },
-      writeStderr() {},
-      acceptEvent(event) {
-        tracker.touch();
+    return createBaseStreamSession({
+      onConversation,
+      // The turn is over (clean `final` or a terminal error): teardown may now be bounded.
+      isTurnCompleted: () => state.turnCompleted || Boolean(state.streamError),
+      onEvent(event, base) {
+        state.tracker = base.tracker;
         const type = event?.type;
         const stepTracked =
           type === 'status' && event.phase === 'step_end'
             ? trackDshStepUsage(state, event.usage)
             : false;
-        if (!stepTracked && event?.usage) tracker.setUsage(event.usage);
-        captureSession(event);
-        if (type === 'error') {
-          const message = pickDshErrorText(
-            [event.message, event.error, event.error?.message],
-            'DeepSeek Harness stream error.'
-          );
-          if (isTransientReconnectEvent(event)) {
-            state.transientErrorMessage = message;
-            state.reconnectAttempt = extractReconnectAttempt(event, state.reconnectAttempt);
-            tracker.setReconnecting(state.reconnectAttempt, message);
-            return false;
-          }
-          state.streamError = message;
-          return true;
-        }
+        if (!stepTracked && event?.usage) base.tracker.setUsage(event.usage);
+        base.captureConversation(event?.sessionId || event?.session_id || event?.session?.id);
+        state.sessionId = base.conversationId;
         if (type === 'thinking') {
           // Keep last_event_at fresh during long reasoning turns without touching the
           // <= 8 KiB progress.json budget (thinking text lives in events.jsonl).
           if (!state.thinkingPhaseSet) {
             state.thinkingPhaseSet = true;
-            tracker.setPhase('thinking');
+            base.tracker.setPhase('thinking');
           }
           return false;
         }
@@ -406,30 +391,33 @@ export const dshDriver = {
           applyDshTerminalEvent(event, state);
           return true;
         }
-        if (isTransientReconnectEvent(event)) {
-          // `status`/`system` retry notices arrive before `final`: reconnecting, not failing.
-          state.transientErrorMessage = event.message || 'DeepSeek Harness stream retry.';
-          state.reconnectAttempt = extractReconnectAttempt(event, state.reconnectAttempt);
-          tracker.setReconnecting(state.reconnectAttempt, state.transientErrorMessage);
-          return false;
-        }
+        const errCheck = handleDshErrorOrRetry(event, state, base);
+        if (errCheck.handled) return errCheck.done;
         if (TEXT_DSH_TYPES.has(type)) {
           applyTextEvent(event);
           return false;
         }
-        if (TOOL_CALL_DSH_TYPES.has(type))
-          projectDshToolCall(event, { tracker, toolNames, toolInputs });
-        else if (TOOL_RESULT_DSH_TYPES.has(type))
-          projectDshToolResult(event, { tracker, toolNames, toolInputs });
+        if (TOOL_CALL_DSH_TYPES.has(type)) {
+          projectDshToolCall(event, { tracker: base.tracker, toolNames, toolInputs });
+        } else if (TOOL_RESULT_DSH_TYPES.has(type)) {
+          projectDshToolResult(event, { tracker: base.tracker, toolNames, toolInputs });
+        }
         return false;
       },
-      finalize(exitCode, meta = {}) {
+      onFinalize(exitCode, meta, base) {
         const usage =
           state.stepUsages > 0
             ? { ...state.cumulativeUsage, context_usage: state.latestContextUsage }
             : state.usage;
-        return finalizeDshStreamState({ exitCode, ...state, usage, meta });
+        return finalizeDshStreamState({
+          exitCode,
+          ...state,
+          sessionId: base.conversationId,
+          transientErrorMessage: base.transientErrorMessage,
+          usage,
+          meta,
+        });
       },
-    };
+    });
   },
 };

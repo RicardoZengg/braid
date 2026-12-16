@@ -322,7 +322,6 @@ const POST_ROUTE_ACTIONS = {
   '/api/restart': 'restart',
   '/api/handoff': 'handoff',
   '/api/worktree/cleanup': 'worktree:cleanup',
-  '/api/workflow/approve': 'workflow:approve',
   '/api/config': 'config',
   '/api/settings': 'settings:patch',
   '/api/open-config': 'open-config',

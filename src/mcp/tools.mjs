@@ -1,5 +1,4 @@
 import { formatTextOutcome, runCliAsync, validateToolCwd } from './exec.mjs';
-import { FLOW_MCP_TOOL, runFlowMcpTool } from './flow-tool.mjs';
 import { runInProcess } from './in-process.mjs';
 
 // Standalone copy (installer.mjs copies src/mcp/ verbatim into Codex plugins); revisit if bundled.
@@ -236,7 +235,6 @@ export const TOOLS = [
       required: ['cwd'],
     },
   },
-  FLOW_MCP_TOOL,
 ];
 
 const EXIT_STATUS_LABELS = {
@@ -392,12 +390,6 @@ const TOOL_HANDLERS = {
       env,
     });
     return formatTextOutcome(res, res.exitCode !== 0);
-  },
-
-  async braid_flow(braidBin, args, cwd, env) {
-    const fast = await runInProcess(braidBin, 'braid_flow', args, cwd, env);
-    if (fast) return formatTextOutcome(fast, fast.exitCode !== 0);
-    return runFlowMcpTool(runCliAsync, formatTextOutcome, braidBin, args, cwd, env);
   },
 };
 

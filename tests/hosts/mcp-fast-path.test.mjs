@@ -51,33 +51,6 @@ function seedJob(repo, id, overrides = {}) {
   return job;
 }
 
-function seedFlowTrace(repo, id) {
-  const jobsDir = path.join(workspaceStateDir(repo), 'jobs');
-  fs.writeFileSync(
-    path.join(jobsDir, `${id}.trace.json`),
-    JSON.stringify({
-      version: 1,
-      flowId: id,
-      flowName: 'demo-flow',
-      startedAt: STARTED_AT,
-      finishedAt: FINISHED_AT,
-      steps: [
-        {
-          stage: 'implement',
-          role: 'implement',
-          target: 'codex',
-          model: 'sol',
-          status: 'done',
-          summary: 'Applied the fix',
-          startedAt: STARTED_AT,
-          finishedAt: FINISHED_AT,
-        },
-      ],
-    })
-  );
-  return seedJob(repo, id, { target: 'flow', model: 'demo-flow' });
-}
-
 // A fresh cache entry keeps `braid_models` off the (slow, networked) agy probe.
 function seedModelsCache(home) {
   const now = Date.now();
@@ -129,15 +102,12 @@ function stripVolatile(value) {
 test('read-only MCP tools answer in-process well under 15ms', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
     seedJob(repo, 'codex-fast');
-    seedFlowTrace(repo, 'flow-fast');
     seedModelsCache(home);
     const cases = [
       ['braid_observe', { cwd: repo, id: 'codex-fast' }],
       ['braid_status', { cwd: repo, id: 'codex-fast' }],
       ['braid_status', { cwd: repo }],
       ['braid_models', { cwd: repo, fast: true }],
-      ['braid_flow', { cwd: repo, list: true }],
-      ['braid_flow', { cwd: repo, trace: 'flow-fast' }],
     ];
     for (const [name, args] of cases) {
       const res = await callTool(BRAID_BIN, name, args);
@@ -153,7 +123,7 @@ test('read-only MCP tools answer in-process well under 15ms', async () => {
   });
 });
 
-test('in-process observe and flow list match the CLI output', async () => {
+test('in-process observe matches the CLI output', async () => {
   await withTempWorkspace(async ({ repo }) => {
     seedJob(repo, 'codex-parity');
     const cliObserve = spawnSync(process.execPath, [BRAID_BIN, 'observe', 'codex-parity'], {
@@ -170,15 +140,6 @@ test('in-process observe and flow list match the CLI output', async () => {
       stripVolatile(JSON.parse(textOf(mcpObserve))),
       stripVolatile(JSON.parse(cliObserve.stdout))
     );
-
-    const cliList = spawnSync(process.execPath, [BRAID_BIN, 'flow', 'list', '--json'], {
-      cwd: repo,
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-    assert.equal(cliList.status, 0, cliList.stderr);
-    const mcpList = await callTool(BRAID_BIN, 'braid_flow', { cwd: repo, list: true });
-    assert.deepEqual(JSON.parse(textOf(mcpList)), JSON.parse(cliList.stdout));
   });
 });
 

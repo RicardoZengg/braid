@@ -1,4 +1,7 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { readBoardPreferences } from './board-cache.mjs';
 import { workspaceTrajectoryDir } from './config.mjs';
 import { CONFIG_SET_TARGETS } from './config-patch.mjs';
@@ -8,6 +11,153 @@ import { listAllTrajectories } from './job-manage.mjs';
 import { loadTrajectoryJobs, repoRoot } from './job-store.mjs';
 import { validateToolCwd } from './mcp/exec.mjs';
 import { listWorkspaceBoard, readBoardJobDetail } from './sidebar-state.mjs';
+
+const ROLLOUT_HEAD_CHUNK = 64 * 1024;
+const ROLLOUT_HEAD_LIMIT = 1024 * 1024;
+let DatabaseSyncCtor;
+
+function loadDatabaseSync() {
+  if (DatabaseSyncCtor !== undefined) return DatabaseSyncCtor;
+  DatabaseSyncCtor = null;
+  try {
+    DatabaseSyncCtor = process.getBuiltinModule?.('node:sqlite')?.DatabaseSync || null;
+  } catch {}
+  if (!DatabaseSyncCtor) {
+    try {
+      DatabaseSyncCtor = createRequire(import.meta.url)('node:sqlite').DatabaseSync;
+    } catch {}
+  }
+  return DatabaseSyncCtor;
+}
+
+function isSafeCodexThreadId(sessionId) {
+  return (
+    typeof sessionId === 'string' &&
+    sessionId.length > 0 &&
+    sessionId.length <= 256 &&
+    !/[/\\\0]/u.test(sessionId) &&
+    !sessionId.includes('..')
+  );
+}
+
+function normalizeCodexCwd(raw) {
+  if (typeof raw !== 'string') return null;
+  let value = raw.trim();
+  if (!value || value.includes('\0')) return null;
+  if (/^\\\\\?\\UNC\\/iu.test(value)) value = `\\\\${value.slice(8)}`;
+  else if (value.startsWith('\\\\?\\')) value = value.slice(4);
+  if (!path.isAbsolute(value)) return null;
+  const checked = validateToolCwd(value);
+  return checked.ok ? repoRoot(checked.cwd) : null;
+}
+
+function listCodexStateDbs(home) {
+  let entries;
+  try {
+    entries = fs.readdirSync(home, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const dbs = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const match = /^state(?:_(\d+))?\.sqlite$/u.exec(entry.name);
+    if (!match) continue;
+    const full = path.join(home, entry.name);
+    let mtimeMs = 0;
+    try {
+      mtimeMs = fs.statSync(full).mtimeMs;
+    } catch {}
+    dbs.push({ path: full, version: match[1] ? Number(match[1]) : 0, mtimeMs });
+  }
+  dbs.sort((a, b) => b.version - a.version || b.mtimeMs - a.mtimeMs);
+  return dbs.map((item) => item.path);
+}
+
+function readCodexStateCwd(sessionId, home) {
+  const DatabaseSync = loadDatabaseSync();
+  if (!DatabaseSync) return null;
+  for (const dbPath of listCodexStateDbs(home)) {
+    let db;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      db.exec('PRAGMA busy_timeout=1000;');
+      const row = db.prepare('SELECT cwd FROM threads WHERE id = ?').get(sessionId);
+      const workspace = normalizeCodexCwd(row?.cwd);
+      if (workspace) return workspace;
+    } catch {
+      // 忽略正在迁移或被锁定的状态库，回退到旧库或 rollout 首行。
+    } finally {
+      try {
+        db?.close();
+      } catch {}
+    }
+  }
+  return null;
+}
+
+function readFirstJsonLine(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const chunks = [];
+    let total = 0;
+    while (total < ROLLOUT_HEAD_LIMIT) {
+      const size = Math.min(ROLLOUT_HEAD_CHUNK, ROLLOUT_HEAD_LIMIT - total);
+      const buf = Buffer.allocUnsafe(size);
+      const bytesRead = fs.readSync(fd, buf, 0, size, total);
+      if (bytesRead <= 0) break;
+      const slice = buf.subarray(0, bytesRead);
+      const nl = slice.indexOf(0x0a);
+      chunks.push(nl === -1 ? slice : slice.subarray(0, nl));
+      if (nl !== -1) break;
+      total += bytesRead;
+    }
+    const line = Buffer.concat(chunks)
+      .toString('utf8')
+      .replace(/^\uFEFF/u, '')
+      .replace(/\r$/u, '')
+      .trim();
+    return line ? JSON.parse(line) : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function readCodexRolloutCwd(sessionId, home) {
+  const suffix = `-${sessionId}.jsonl`;
+  for (const dir of ['sessions', 'archived_sessions']) {
+    const root = path.join(home, dir);
+    let entries;
+    try {
+      entries = fs.readdirSync(root, { recursive: true, encoding: 'utf8' });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const base = path.basename(entry);
+      if (!base.startsWith('rollout-') || !base.endsWith(suffix)) continue;
+      const meta = readFirstJsonLine(path.join(root, entry));
+      const metaId = meta?.payload?.id ?? meta?.id;
+      if (metaId && metaId !== sessionId) continue;
+      const workspace = normalizeCodexCwd(meta?.payload?.cwd ?? meta?.cwd);
+      if (workspace) return workspace;
+    }
+  }
+  return null;
+}
+
+export function resolveCodexThreadWorkspace(sessionId, { codexHome = null } = {}) {
+  if (!isSafeCodexThreadId(sessionId)) return null;
+  const home = codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  return readCodexStateCwd(sessionId, home) || readCodexRolloutCwd(sessionId, home);
+}
 
 function belongsToThread(job, sessionId) {
   const caller = job.root_caller;
@@ -23,7 +173,7 @@ function contextFor(surface, sessionId) {
   if (thread && !sessionId) return { identified: false };
   const trajectories = listAllTrajectories({ currentHost: 'codex' });
   if (!thread) return { trajectories, primary: trajectories.find((row) => row.total)?.id };
-  // 入口参数为空。优先按当前会话归属匹配；新会话回退到已有工作区候选，避免误用插件目录。
+  // 入口参数为空。优先按当前会话归属匹配；新会话读取 Codex 本地线程 cwd，缺失时再回退到已有工作区候选。
   const existing = trajectories.filter((row) => row.workspace_exists && row.workspace_root);
   const threadRoots = [
     ...new Set(
@@ -34,16 +184,20 @@ function contextFor(surface, sessionId) {
         .map((row) => row.workspace_root)
     ),
   ];
+  const codexWorkspace = threadRoots.length === 0 ? resolveCodexThreadWorkspace(sessionId) : null;
+  const workspace = threadRoots.length === 1 ? threadRoots[0] : codexWorkspace;
   const roots = threadRoots.length
     ? threadRoots
-    : [...new Set(existing.map((row) => row.workspace_root))];
+    : workspace
+      ? [workspace]
+      : [...new Set(existing.map((row) => row.workspace_root))];
   const resolved = resolveHostSessions([{ host: 'codex', sessionId }], { currentHost: 'codex' });
   const sessionTitle = resolved.flat[`codex:${sessionId}`] || resolved.flat[sessionId] || null;
   return {
     identified: true,
     sessionId,
     sessionTitle,
-    workspace: threadRoots.length === 1 ? threadRoots[0] : null,
+    workspace,
     roots,
   };
 }

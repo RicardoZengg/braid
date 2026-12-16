@@ -1,7 +1,8 @@
-import { createActivityTracker, excerpt } from '../observation.mjs';
-import { DRIVER_CAPABILITIES } from '../driver-capabilities.mjs';
+import { AGENT_SPECS } from '../agent-registry.mjs';
+import { excerpt } from '../observation.mjs';
 import { BUILTIN_CONFIG, loadEffectiveConfig } from '../targets.mjs';
-import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
+import { isTransientReconnectEvent } from './reconnect-utils.mjs';
+import { createBaseStreamSession } from './stream-session.mjs';
 
 const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const FILE_MUTATION_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit']);
@@ -287,11 +288,9 @@ function finalizeClaudeStream({
 
 export const claudeDriver = {
   id: 'claude',
-  capabilities: DRIVER_CAPABILITIES.claude,
-  displayName: 'Anthropic Claude Code CLI',
-  installHint:
-    'Claude Code CLI was not found. Install `@anthropic-ai/claude-code` or `brew install claude`' +
-    ' and verify with `claude --version`.',
+  capabilities: AGENT_SPECS.claude.capabilities,
+  displayName: AGENT_SPECS.claude.displayName,
+  installHint: AGENT_SPECS.claude.installHint,
 
   humanResumeCommand(conversationId) {
     return conversationId ? `claude --resume ${conversationId}` : null;
@@ -359,55 +358,31 @@ export const claudeDriver = {
   },
 
   createStreamSession({ onConversation = () => {} } = {}) {
-    const tracker = createActivityTracker();
     const toolNames = new Map();
     const toolInputs = new Map();
-    let sessionId = null;
     let lastAssistantText = null;
     let resultEvent = null;
     let latestContextUsage = null;
     let contextWindowLimit = null;
     let streamError = null;
-    let transientErrorMessage = null;
-    let reconnectAttempt = 0;
-
-    const captureSession = (candidate) => {
-      if (
-        typeof candidate === 'string' &&
-        candidate &&
-        candidate.length <= 256 &&
-        candidate !== sessionId
-      ) {
-        sessionId = candidate;
-        onConversation(candidate);
-      }
+    const setLastText = (txt) => {
+      lastAssistantText = txt;
     };
 
-    const projCtx = {
-      tracker,
-      toolNames,
-      toolInputs,
-      getSessionId: () => sessionId,
-      setLastText: (txt) => {
-        lastAssistantText = txt;
-      },
-    };
-
-    return {
-      warn: tracker.warn,
-      snapshot: tracker.snapshot,
-      setStalled: tracker.setStalled,
-      clearStalled: tracker.clearStalled,
-      isTurnCompleted() {
-        // The turn is over (a `result` event, error or not): teardown may now be bounded.
-        return Boolean(resultEvent) || Boolean(streamError);
-      },
-      writeStderr() {},
-      acceptEvent(event) {
-        tracker.touch();
-        const liveUsage = event?.message?.usage || event?.usage;
-        tracker.setUsage(liveUsage);
-        captureSession(event?.session_id);
+    return createBaseStreamSession({
+      onConversation,
+      // The turn is over (a `result` event, error or not): teardown may now be bounded.
+      isTurnCompleted: () => Boolean(resultEvent) || Boolean(streamError),
+      onEvent(event, base) {
+        const projCtx = {
+          tracker: base.tracker,
+          toolNames,
+          toolInputs,
+          getSessionId: () => base.conversationId,
+          setLastText,
+        };
+        base.tracker.setUsage(event?.message?.usage || event?.usage);
+        base.captureConversation(event?.session_id);
         const type = event?.type;
         if (type === 'assistant') {
           latestContextUsage = claudeContextUsage(event.message?.usage) || latestContextUsage;
@@ -425,8 +400,8 @@ export const claudeDriver = {
             streamError = extractClaudeErrorMessage(event);
           } else if (typeof event.result === 'string') {
             lastAssistantText = event.result;
-            tracker.updateText({
-              key: `${sessionId || 'claude'}:final`,
+            base.tracker.updateText({
+              key: `${base.conversationId || 'claude'}:final`,
               text: event.result,
               status: 'done',
             });
@@ -437,28 +412,26 @@ export const claudeDriver = {
           const message = extractClaudeErrorMessage(event, 'Claude stream error.');
           if (isTransientReconnectEvent(event)) {
             // Retryable: the harness is reconnecting, not failing. Only a missing result fails.
-            transientErrorMessage = message;
-            reconnectAttempt = extractReconnectAttempt(event, reconnectAttempt);
-            tracker.setReconnecting(reconnectAttempt, message);
+            base.noteReconnect(event, message);
             return false;
           }
           streamError = message;
         }
         return false;
       },
-      finalize(exitCode, meta = {}) {
+      onFinalize(exitCode, meta, base) {
         return finalizeClaudeStream({
           resultEvent,
           exitCode,
           streamError,
-          transientErrorMessage,
+          transientErrorMessage: base.transientErrorMessage,
           lastAssistantText,
-          sessionId,
+          sessionId: base.conversationId,
           latestContextUsage,
           contextWindowLimit,
           meta,
         });
       },
-    };
+    });
   },
 };

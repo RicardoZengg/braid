@@ -118,6 +118,67 @@ function selectAgyEffort({ kind, model, effort, mapped, defaults, effective }) {
   return defaults[key] === 'inherit' ? null : defaults[key];
 }
 
+export function effortsForAgyModel(modelId, config = null) {
+  const raw = String(modelId || '').trim();
+  if (!raw) return [...SUPPORTED_FAMILY_EFFORTS];
+  const mappings = { ...BUILTIN_CONFIG.mappings.agy, ...(config?.mappings?.agy || {}) };
+  const mapped = mappings[raw] || mappings[raw.toLowerCase()] || raw;
+  const family = stripAgyEffortSuffix(mapped);
+  if (!isAgyEffortFamily(family)) return [];
+  return allowsAgyXhigh(family)
+    ? [...SUPPORTED_FAMILY_EFFORTS, 'xhigh']
+    : [...SUPPORTED_FAMILY_EFFORTS];
+}
+
+function packAgyResolved(resolved) {
+  return { model: resolved, effort: extractAgyEffortSuffix(resolved) };
+}
+
+function resolveAgyFollowupModelOnly({ prior, model, config }) {
+  const explicitSuffix = EFFORT_SUFFIX_RE.test(String(model || '').trim());
+  const priorEffort =
+    prior && prior.effort_inherit ? 'inherit' : (prior && prior.effort) || undefined;
+  const effort = explicitSuffix ? undefined : priorEffort;
+  return packAgyResolved(resolveAgyModel({ kind: 'send', model, effort, config }));
+}
+
+export function resolveAgyFollowupConfig({ prior, model, effort, config } = {}) {
+  if (model !== undefined && effort !== undefined) {
+    return packAgyResolved(resolveAgyModel({ kind: 'send', model, effort, config }));
+  }
+  if (model === undefined && effort === undefined) {
+    return {
+      model: prior ? (prior.model ?? null) : null,
+      effort: prior ? (prior.effort ?? null) : null,
+    };
+  }
+  if (model !== undefined) {
+    return resolveAgyFollowupModelOnly({ prior, model, config });
+  }
+  const priorInherit = prior ? (prior.model_inherit ?? prior.model == null) : true;
+  const nextModel = priorInherit ? undefined : prior.model;
+  return packAgyResolved(resolveAgyModel({ kind: 'send', model: nextModel, effort, config }));
+}
+
+export function describeAgyEffectiveModel({ kind = 'send', config, overrides, scope } = {}) {
+  const resolved = resolveAgyModel({ kind, config });
+  const effort = extractAgyEffortSuffix(resolved);
+  const modelKey = kind === 'ask' ? 'askModel' : 'model';
+  const effortKey = kind === 'ask' ? 'askEffort' : 'effort';
+  const rawModelHasSuffix = Boolean(extractAgyEffortSuffix(config?.defaults?.agy?.[modelKey]));
+  return {
+    model: resolved,
+    baseModel: resolved ? stripAgyEffortSuffix(resolved) : null,
+    effort,
+    efforts: resolved ? effortsForAgyModel(resolved, config) : [],
+    modelSource: scope(modelKey),
+    effortSource:
+      rawModelHasSuffix && !overrides?.['defaults.agy.' + effortKey]
+        ? scope(modelKey)
+        : scope(effortKey),
+  };
+}
+
 export function resolveAgyModel({ kind = 'send', model, effort, config } = {}) {
   const effective = config || loadEffectiveConfig().config;
   const defaults = { ...BUILTIN_CONFIG.defaults.agy, ...(effective?.defaults?.agy || {}) };

@@ -7,13 +7,6 @@ function describeRecoveryCopy({ job, rec, failure, tr }) {
   const isTimeout = /timeout/iu.test(reason);
   const suggested = rec && rec.suggested_timeout ? String(rec.suggested_timeout) : '';
   const atCeiling = Boolean(rec && rec.at_timeout_ceiling);
-  if (job && job.target === 'flow') {
-    return {
-      isAttention,
-      title: isAttention ? tr.recFlowTitle : tr.recErrorTitle,
-      desc: isAttention ? tr.recFlowDesc : (failure && failure.headline) || tr.recErrorDesc,
-    };
-  }
   if (isAttention && isTimeout) {
     return {
       isAttention: true,
@@ -62,111 +55,7 @@ function renderRecoveryDiagnosticsFoot(failure, tr, rawOpen, onToggleRaw) {
 }
 
 function createInspectorBanners(ctx) {
-  const {
-    st,
-    adapter,
-    activeTrajectoryId,
-    render,
-    emitCmd,
-    getEnabledAgents,
-    onSelectJobId,
-    onChanged,
-  } = ctx;
-
-  function renderApprovalBanner(tr) {
-    const wf = (st.detail && st.detail.workflow) || (st.job && st.job.workflow) || null;
-    if (!wf || wf.phase !== 'waiting_approval') return null;
-    const waitingStage = (Array.isArray(wf.stages) ? wf.stages : []).find(
-      (s) => s.phase === 'waiting_approval'
-    );
-    const stageKey = (waitingStage && waitingStage.key) || wf.waiting_stage || 'next';
-    const bar = el('div', 'braid-approval-bar');
-    const head = el('div', 'braid-approval-head');
-    const copy = el('div', 'braid-approval-copy');
-    copy.appendChild(el('div', 'braid-approval-title', tr.approvalWaitingTitle(stageKey)));
-    copy.appendChild(el('div', 'braid-ins-muted', tr.approvalWaitingSub));
-    head.appendChild(copy);
-    if (adapter && adapter.approveWorkflowStage) {
-      const btn = el(
-        'button',
-        'braid-ins-btn is-primary',
-        st.approving ? tr.approvingStageBtn : tr.approveStageBtn
-      );
-      btn.type = 'button';
-      btn.disabled = st.approving;
-      btn.setAttribute('data-approve-stage', stageKey);
-      btn.addEventListener('click', () => void ctx.handleApproveStage(stageKey));
-      head.appendChild(btn);
-    }
-    bar.appendChild(head);
-
-    const ev = st.detail && st.detail.workflow_approval_evidence;
-    if (ev) {
-      const evBox = el('div', 'braid-approval-evidence');
-      evBox.setAttribute('data-approval-evidence', 'true');
-      const prev = ev.previous_stage;
-      if (prev) {
-        evBox.appendChild(
-          el('div', 'braid-approval-ev-title', tr.approvalPrevStageLabel(prev.title || prev.key))
-        );
-        if (Array.isArray(prev.tasks) && prev.tasks.length > 0) {
-          const tList = el('div', 'braid-approval-ev-tasks');
-          for (const tk of prev.tasks) {
-            const tRow = el('div', 'braid-approval-ev-task');
-            const tTop = el('div', 'braid-approval-ev-task-top');
-            if (tk.target) tTop.appendChild(brandIcon(tk.target, 13));
-            const labelBtn = el(
-              tk.job_id && typeof onSelectJobId === 'function' ? 'button' : 'span',
-              'braid-approval-ev-task-name braid-mono',
-              `${tk.task_key}${tk.model ? ` · ${shortModelLabel(tk.model)}` : ''}`
-            );
-            if (tk.job_id && typeof onSelectJobId === 'function') {
-              labelBtn.type = 'button';
-              labelBtn.addEventListener('click', () => onSelectJobId(tk.job_id));
-            }
-            tTop.appendChild(labelBtn);
-            tTop.appendChild(el('span', 'braid-pill-tag braid-mono', tk.status || 'done'));
-            if (tk.verification) {
-              const v = tk.verification;
-              const isStale = v.freshness === 'stale';
-              const tone = !v.ok ? 'is-fail' : isStale ? 'is-stale' : 'is-pass';
-              const vTxt = !v.ok
-                ? tr.verifyFailedBadge
-                : isStale
-                  ? tr.verifyStaleBadge
-                  : tr.verifyPassedBadge;
-              const vPill = el('span', `braid-verify-badge ${tone}`, vTxt);
-              vPill.title = v.command || '';
-              tTop.appendChild(vPill);
-            }
-            tRow.appendChild(tTop);
-            if (tk.summary_excerpt) {
-              tRow.appendChild(el('div', 'braid-approval-ev-excerpt', tk.summary_excerpt));
-            }
-            tList.appendChild(tRow);
-          }
-          evBox.appendChild(tList);
-        }
-        const files = Array.isArray(ev.changed_files) ? ev.changed_files : [];
-        if (files.length > 0) {
-          const totalFiles = Number(ev.changed_files_total) || files.length;
-          const fRow = el('div', 'braid-approval-ev-files');
-          fRow.appendChild(el('span', 'braid-ins-muted', tr.approvalChangedFilesLabel(totalFiles)));
-          for (const fp of files.slice(0, 8)) {
-            fRow.appendChild(el('span', 'braid-pill-tag braid-mono', fp));
-          }
-          if (totalFiles > 8) {
-            fRow.appendChild(el('span', 'braid-ins-muted', `+${totalFiles - 8}`));
-          }
-          evBox.appendChild(fRow);
-        }
-      } else {
-        evBox.appendChild(el('div', 'braid-ins-muted', tr.approvalNoPriorStage));
-      }
-      bar.appendChild(evBox);
-    }
-    return bar;
-  }
+  const { st, adapter, activeTrajectoryId, render, emitCmd, getEnabledAgents, onChanged } = ctx;
 
   function renderVerificationBanner(tr) {
     const v = (st.detail && st.detail.verification) || (st.job && st.job.verification) || null;
@@ -203,7 +92,6 @@ function createInspectorBanners(ctx) {
     if (!isErr) return null;
     const diag = st.detail && st.detail.diagnostics;
     const rec = (diag && diag.recovery) || (failure && failure.recovery) || null;
-    const isFlow = st.job.target === 'flow';
     const certainty = st.job.failure_certainty || (diag && diag.failure_certainty) || null;
     const copy = describeRecoveryCopy({ job: st.job, rec, failure, tr });
     const box = el(
@@ -221,32 +109,6 @@ function createInspectorBanners(ctx) {
     attachCertaintyNote(box, certainty, tr, { onViewDiff: () => openTab('diff') });
     const actions = el('div', 'braid-rec-actions');
     const suggested = rec && rec.suggested_timeout ? String(rec.suggested_timeout) : '';
-    if (isFlow) {
-      const wf = (st.detail && st.detail.workflow) || st.job.workflow || null;
-      if (wf && wf.phase !== 'done') {
-        const resBtn = el('button', 'braid-ins-btn is-primary', tr.recContinue);
-        resBtn.type = 'button';
-        resBtn.addEventListener('click', () => emitCmd(`braid flow resume ${st.job.id}`));
-        actions.appendChild(resBtn);
-      }
-      const rerunCmd =
-        (rec && rec.rerun) ||
-        `braid flow ${st.job.flow_specifier || st.job.model || '<flow>'} --prompt "..."`;
-      const rerunBtn = el('button', 'braid-ins-btn', tr.recRetrySame);
-      rerunBtn.type = 'button';
-      rerunBtn.addEventListener('click', () => emitCmd(rerunCmd));
-      actions.appendChild(rerunBtn);
-      box.appendChild(actions);
-      if (failure && !st.rawReply) {
-        box.appendChild(
-          renderRecoveryDiagnosticsFoot(failure, tr, Boolean(st.rawDiagOpen), () => {
-            st.rawDiagOpen = !st.rawDiagOpen;
-            render();
-          })
-        );
-      }
-      return box;
-    }
     if (st.job.conversation_id) {
       const canDirect = Boolean(adapter && typeof adapter.continueJob === 'function');
       const contLabel = suggested ? tr.recContinueWithTimeout(suggested) : tr.recContinue;
@@ -417,7 +279,6 @@ function createInspectorBanners(ctx) {
   }
 
   return {
-    renderApprovalBanner,
     renderVerificationBanner,
     renderRecoveryBanner,
     renderLiveNotices,

@@ -212,18 +212,11 @@ function createInspectorRender(ctx) {
 
     const topRight = el('div', 'braid-ins-top-right');
     const tabs = el('nav', 'braid-ins-tabs');
-    const hasFlow = Boolean(
-      st.job.target === 'flow' ||
-      (st.detail && st.detail.flow_trace) ||
-      (st.detail && st.detail.workflow) ||
-      st.job.workflow
-    );
     const tabDefs = [
       { id: 'conversation', label: tr.insTabConversation },
       { id: 'diff', label: tr.insTabDiff },
       { id: 'trace', label: tr.insTabTrace },
     ];
-    if (hasFlow) tabDefs.push({ id: 'flow', label: tr.flowTabWaterfall });
     for (const def of tabDefs) {
       const btn = el(
         'button',
@@ -368,8 +361,6 @@ function createInspectorRender(ctx) {
       stream.appendChild(ctx.renderSplitView(tr));
     } else if (st.activeTab === 'diff') {
       stream.appendChild(renderDiffTab(tr));
-    } else if (st.activeTab === 'flow') {
-      stream.appendChild(ctx.renderFlowWaterfallTab(tr));
     } else {
       stream.appendChild(ctx.renderTraceTab(tr));
     }

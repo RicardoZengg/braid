@@ -211,8 +211,7 @@ function createBoardData(ctx) {
     if (!adapter || typeof adapter.deleteJobs !== 'function' || state.deletingIds.has(job.id)) {
       return;
     }
-    const needsCascade =
-      job.status === 'running' || (job.thread_size || 1) > 1 || (job.flow_child_count || 0) > 0;
+    const needsCascade = job.status === 'running' || (job.thread_size || 1) > 1;
     if (needsCascade) {
       clearInlineDeleteConfirm();
       state.cascadeDeleteId = state.cascadeDeleteId === job.id ? null : job.id;

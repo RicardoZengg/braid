@@ -1,7 +1,8 @@
-import { createActivityTracker, excerpt } from '../observation.mjs';
-import { DRIVER_CAPABILITIES } from '../driver-capabilities.mjs';
+import { AGENT_SPECS } from '../agent-registry.mjs';
+import { excerpt } from '../observation.mjs';
 import { BUILTIN_CONFIG, loadEffectiveConfig } from '../targets.mjs';
-import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
+import { isTransientReconnectEvent } from './reconnect-utils.mjs';
+import { createBaseStreamSession } from './stream-session.mjs';
 
 const VALID_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const FILE_MUTATION_TOOL_RE =
@@ -290,27 +291,21 @@ function dispatchGrokStreamEvent(event, state) {
   } else if (type === 'error') {
     const message = extractGrokErrorMessage(event, 'Grok stream error.');
     if (isTransientReconnectEvent(event)) {
-      applyGrokReconnect(event, state, message);
+      state.base.noteReconnect(event, message);
       return false;
     }
     state.streamError ||= message;
     return true;
   } else if (isTransientReconnectEvent(event)) {
-    applyGrokReconnect(event, state, extractGrokErrorMessage(event, 'Grok stream retry.'));
+    state.base.noteReconnect(event, extractGrokErrorMessage(event, 'Grok stream retry.'));
   }
   return false;
 }
 
-function applyGrokReconnect(event, state, message) {
-  state.transientErrorMessage = message;
-  state.reconnectAttempt = extractReconnectAttempt(event, state.reconnectAttempt);
-  state.tracker.setReconnecting(state.reconnectAttempt, message);
-}
-
 function grokRecoveredError(state, exitCode) {
-  if (state.streamError || !state.transientErrorMessage || !state.turnCompleted) return null;
+  if (state.streamError || !state.base.transientErrorMessage || !state.turnCompleted) return null;
   if (exitCode !== 0) return null;
-  return state.endEvent?.stopReason === 'end_turn' ? state.transientErrorMessage : null;
+  return state.endEvent?.stopReason === 'end_turn' ? state.base.transientErrorMessage : null;
 }
 
 function finalizeGrokStream(state, exitCode, meta = {}) {
@@ -318,11 +313,11 @@ function finalizeGrokStream(state, exitCode, meta = {}) {
   const native = formatGrokNative(state.endEvent, exitCode, state.streamError, recovered);
   if (state.streamError) return { payload: null, streamFailure: state.streamError, native };
   // An unrecovered retry notice is still a real failure: report it instead of "no result".
-  if (state.transientErrorMessage && !state.turnCompleted) {
-    return { payload: null, streamFailure: state.transientErrorMessage, native };
+  if (state.base.transientErrorMessage && !state.turnCompleted) {
+    return { payload: null, streamFailure: state.base.transientErrorMessage, native };
   }
   const nonZero = exitCode !== null && exitCode !== undefined && exitCode !== 0;
-  const stderrDetail = state.stderr.trim();
+  const stderrDetail = state.base.stderr.trim();
   if (!state.turnCompleted) {
     if (!nonZero) return { payload: null, streamFailure: null, native };
     const msg = stderrDetail
@@ -377,11 +372,9 @@ function validateGrokForegroundParsed(parsed, { stderr, exitCode }) {
 
 export const grokDriver = {
   id: 'grok',
-  capabilities: DRIVER_CAPABILITIES.grok,
-  displayName: 'xAI Grok Build CLI',
-  installHint:
-    'Grok Build CLI (`grok`) was not found. Install from https://x.ai/cli and verify with ' +
-    '`grok --version`.',
+  capabilities: AGENT_SPECS.grok.capabilities,
+  displayName: AGENT_SPECS.grok.displayName,
+  installHint: AGENT_SPECS.grok.installHint,
 
   humanResumeCommand(conversationId) {
     return conversationId ? `grok --resume ${conversationId}` : null;
@@ -444,9 +437,9 @@ export const grokDriver = {
   },
 
   createStreamSession({ onConversation = () => {} } = {}) {
-    const tracker = createActivityTracker();
     const state = {
-      tracker,
+      base: null,
+      tracker: null,
       toolNames: new Map(),
       toolInputs: new Map(),
       toolKinds: new Map(),
@@ -458,45 +451,26 @@ export const grokDriver = {
       turnCompleted: false,
       usage: null,
       streamError: null,
-      transientErrorMessage: null,
-      reconnectAttempt: 0,
-      stderr: '',
     };
 
-    const captureSession = (ev) => {
-      const candidate = ev?.sessionId || ev?.session_id;
-      if (
-        typeof candidate === 'string' &&
-        candidate &&
-        candidate.length <= 256 &&
-        candidate !== state.sessionId
-      ) {
-        state.sessionId = candidate;
-        onConversation(candidate);
-      }
-    };
-
-    return {
-      warn: tracker.warn,
-      snapshot: tracker.snapshot,
-      setStalled: tracker.setStalled,
-      clearStalled: tracker.clearStalled,
-      isTurnCompleted() {
-        // The turn is over (an `end` event, error or not): teardown may now be bounded.
-        return Boolean(state.endEvent) || Boolean(state.streamError);
-      },
-      writeStderr(chunk) {
-        const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
-        state.stderr = excerpt(state.stderr + text, 4096, true).text;
-      },
-      acceptEvent(event) {
-        tracker.touch();
-        captureSession(event);
+    return createBaseStreamSession({
+      onConversation,
+      captureStderrBytes: 4096,
+      // The turn is over (an `end` event, error or not): teardown may now be bounded.
+      isTurnCompleted: () => Boolean(state.endEvent) || Boolean(state.streamError),
+      onEvent(event, base) {
+        state.base = base;
+        state.tracker = base.tracker;
+        base.captureConversation(event?.sessionId || event?.session_id);
+        state.sessionId = base.conversationId;
         return dispatchGrokStreamEvent(event, state);
       },
-      finalize(exitCode, meta = {}) {
+      onFinalize(exitCode, meta, base) {
+        state.base = base;
+        state.tracker = base.tracker;
+        state.sessionId = base.conversationId;
         return finalizeGrokStream(state, exitCode, meta);
       },
-    };
+    });
   },
 };

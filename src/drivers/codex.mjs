@@ -1,7 +1,9 @@
-import { createActivityTracker, createParser, excerpt } from '../observation.mjs';
-import { DRIVER_CAPABILITIES } from '../driver-capabilities.mjs';
+import { AGENT_SPECS } from '../agent-registry.mjs';
+import { readCodexRolloutTelemetry } from '../codex-rollout.mjs';
+import { createParser, excerpt } from '../observation.mjs';
 import { BUILTIN_CONFIG, loadEffectiveConfig } from '../targets.mjs';
-import { extractReconnectAttempt, isTransientReconnectEvent } from './reconnect-utils.mjs';
+import { isTransientReconnectEvent } from './reconnect-utils.mjs';
+import { createBaseStreamSession } from './stream-session.mjs';
 
 const VALID_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
 
@@ -186,14 +188,18 @@ function finalizeCodexStream({
 
 export const codexDriver = {
   id: 'codex',
-  capabilities: DRIVER_CAPABILITIES.codex,
-  displayName: 'OpenAI Codex CLI',
-  installHint:
-    'Codex CLI was not found. Install `@openai/codex` or Codex.app ' +
-    'and verify with `codex --version`.',
+  capabilities: AGENT_SPECS.codex.capabilities,
+  displayName: AGENT_SPECS.codex.displayName,
+  installHint: AGENT_SPECS.codex.installHint,
 
   humanResumeCommand(conversationId) {
     return conversationId ? `codex resume ${conversationId}` : null;
+  },
+
+  readNativeTelemetry(job) {
+    return job?.conversation_id
+      ? readCodexRolloutTelemetry(job.conversation_id, { model: job.model })
+      : null;
   },
 
   resolveConfig({ kind = 'send', model, effort, config } = {}) {
@@ -296,55 +302,37 @@ export const codexDriver = {
   },
 
   createStreamSession({ onConversation = () => {} } = {}) {
-    const tracker = createActivityTracker();
-    let threadId = null;
     let lastAgentMessage = null;
     let turnCompleted = false;
     let usage = null;
     let turnFailedMessage = null;
-    let transientErrorMessage = null;
-    let reconnectAttempt = 0;
     const itemErrors = [];
-    const projCtx = {
-      tracker,
-      itemErrors,
-      setLastAgentMessage: (txt) => {
-        lastAgentMessage = txt;
-      },
+    const setLastAgentMessage = (txt) => {
+      lastAgentMessage = txt;
     };
 
-    const dispatchItemEvent = (type, item) => {
+    const dispatchItemEvent = (type, item, base) => {
       if (type !== 'item.started' && type !== 'item.updated' && type !== 'item.completed') return;
       const projector = item && typeof item === 'object' ? ITEM_PROJECTORS[item.type] : null;
       if (projector) {
         projector(
           item,
-          `${threadId || 'thread'}:${item.id || 'item'}`,
+          `${base.conversationId || 'thread'}:${item.id || 'item'}`,
           mapItemStatus(item.status, type),
-          projCtx
+          { tracker: base.tracker, itemErrors, setLastAgentMessage }
         );
       }
     };
 
-    return {
-      warn: tracker.warn,
-      snapshot: tracker.snapshot,
-      setStalled: tracker.setStalled,
-      clearStalled: tracker.clearStalled,
-      isTurnCompleted() {
-        // The turn is over (clean `turn.completed` or a terminal `turn.failed`).
-        return turnCompleted || Boolean(turnFailedMessage);
-      },
-      writeStderr() {},
-      acceptEvent(event) {
-        tracker.touch();
-        if (event?.usage) tracker.setUsage(event.usage);
+    return createBaseStreamSession({
+      onConversation,
+      // The turn is over (clean `turn.completed` or a terminal `turn.failed`).
+      isTurnCompleted: () => turnCompleted || Boolean(turnFailedMessage),
+      onEvent(event, base) {
+        if (event?.usage) base.tracker.setUsage(event.usage);
         const type = event?.type;
-        if (type === 'thread.started' && typeof event.thread_id === 'string' && event.thread_id) {
-          if (event.thread_id !== threadId) {
-            threadId = event.thread_id;
-            onConversation(threadId);
-          }
+        if (type === 'thread.started') {
+          base.captureConversation(event.thread_id);
           return false;
         }
         if (type === 'turn.completed') {
@@ -357,35 +345,32 @@ export const codexDriver = {
           return true;
         }
         if (type === 'error') {
-          transientErrorMessage = event.message || 'Codex stream error.';
-          tracker.warn(excerpt(transientErrorMessage, 256).text);
-          if (isTransientReconnectEvent(event)) {
-            reconnectAttempt = extractReconnectAttempt(event, reconnectAttempt);
-            tracker.setReconnecting(reconnectAttempt, transientErrorMessage);
-          }
+          const message = event.message || 'Codex stream error.';
+          base.transientErrorMessage = message;
+          base.tracker.warn(excerpt(message, 256).text);
+          if (isTransientReconnectEvent(event)) base.noteReconnect(event, message);
           return false;
         }
         if (isTransientReconnectEvent(event)) {
-          reconnectAttempt = extractReconnectAttempt(event, reconnectAttempt);
-          tracker.setReconnecting(reconnectAttempt, event.message || 'Codex stream retry.');
+          base.noteReconnect(event, event.message || 'Codex stream retry.');
           return false;
         }
-        dispatchItemEvent(type, event?.item);
+        dispatchItemEvent(type, event?.item, base);
         return false;
       },
-      finalize(exitCode, meta = {}) {
+      onFinalize(exitCode, meta, base) {
         return finalizeCodexStream({
           exitCode,
           turnFailedMessage,
-          transientErrorMessage,
+          transientErrorMessage: base.transientErrorMessage,
           itemErrors,
           turnCompleted,
           lastAgentMessage,
-          threadId,
+          threadId: base.conversationId,
           usage,
           meta,
         });
       },
-    };
+    });
   },
 };

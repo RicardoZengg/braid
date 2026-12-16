@@ -344,7 +344,6 @@ const PUSH_CONTROL_ACTIONS = new Set([
   'restart',
   'handoff',
   'worktree:cleanup',
-  'workflow:approve',
   'settings:patch',
   'config',
 ]);
@@ -359,7 +358,6 @@ const WORKSPACE_WRITE_ACTIONS = new Set([
   'restart',
   'handoff',
   'worktree:cleanup',
-  'workflow:approve',
 ]);
 
 // DSH UI refreshes instantly from `/api/braid/events` instead of polling after each mutation.

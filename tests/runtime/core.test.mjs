@@ -355,7 +355,7 @@ test('sparse config --init writes {} and config --json exposes override provenan
   }
 });
 
-test('disabled agents block send/ask/flow fast and maxRetainedJobs prunes excess', () => {
+test('disabled agents block send/ask fast and maxRetainedJobs prunes excess', () => {
   const repo = makeTempGitRepo();
   try {
     const wsCfgDir = path.join(repo, '.braid');
@@ -364,7 +364,7 @@ test('disabled agents block send/ask/flow fast and maxRetainedJobs prunes excess
       path.join(wsCfgDir, 'config.json'),
       JSON.stringify({
         maxRetainedJobs: 2,
-        agents: { codex: { enabled: false }, flow: { enabled: false } },
+        agents: { codex: { enabled: false } },
       })
     );
 
@@ -375,13 +375,6 @@ test('disabled agents block send/ask/flow fast and maxRetainedJobs prunes excess
     const blockedAsk = runBraid(['ask', '--to', 'codex', '--prompt', 'hello'], { cwd: repo });
     assert.notEqual(blockedAsk.code, 0);
     assert.match(blockedAsk.stderr, /target "codex" is disabled in Braid settings/u);
-
-    const flowFile = path.join(wsCfgDir, 'flows', 'dummy.mjs');
-    fs.mkdirSync(path.dirname(flowFile), { recursive: true });
-    fs.writeFileSync(flowFile, 'export default async function () { return "ok"; }\n');
-    const blockedFlow = runBraid(['flow', 'dummy', '--prompt', 'run'], { cwd: repo });
-    assert.notEqual(blockedFlow.code, 0);
-    assert.match(blockedFlow.stderr, /target "flow" is disabled in Braid settings/u);
 
     // Enabled target (agy) succeeds and respects maxRetainedJobs = 2
     for (let i = 1; i <= 3; i += 1) {

@@ -8,7 +8,6 @@ import { settleFlowDescendants } from '../../src/commands/lifecycle.mjs';
 import { agent } from '../../src/flow/primitives.mjs';
 import { validateJsonSchema } from '../../src/flow/schema.mjs';
 import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
-import { FLOW_MCP_TOOL, runFlowMcpTool } from '../../src/mcp/flow-tool.mjs';
 import { callTool } from '../../src/mcp/tools.mjs';
 import { clearRepoFamilyCaches, gitCommonDir, repoIndexFilePath } from '../../src/repo-family.mjs';
 import { wireWorkerCancelSignal } from '../../src/worker-shared.mjs';
@@ -79,12 +78,11 @@ test('finishJob keeps launch order and ID-less wait stays pinned to latest job',
   }
 });
 
-test('upfront schema validation, schema: false, cwd worktree override, and MCP restricted', () => {
+test('upfront schema validation, schema: false, and cwd worktree override', () => {
   assert.throws(
     () => agent('codex/gpt-6.2-sol', { schema: { anyOf: [{ type: 'string' }] } }),
     /Invalid schema definition.*unsupported schema keyword "anyOf"/
   );
-  assert.equal(FLOW_MCP_TOOL.inputSchema.properties.restricted?.type, 'boolean');
 
   const repo = makeTempGitRepo('braid-upfront-');
   const wtDir = path.join(os.tmpdir(), `braid-wt-cwd-${Date.now()}`);
@@ -324,28 +322,13 @@ test('schema boolean & object additionalProperties, upfront checks, MCP guards',
   assert.equal(check.ok, false);
   assert.match(check.errors[0], /unsupported schema keyword "oneOf"/);
 
-  // MCP braid_flow rejects flag-like flow names and non-launch stdout
+  // MCP braid_flow is no longer registered.
   const repo = makeTempGitRepo('braid-mcp-guard-');
   try {
-    const flagRes = await callTool(BIN, 'braid_flow', {
-      cwd: repo,
-      flow: '--help',
-      prompt: 'hi',
-    });
-    assert.equal(flagRes.isError, true);
-    assert.match(flagRes.content[0].text, /invalid flow specifier/);
-
-    const fakeRun = async () => ({ exitCode: 0, stdout: 'Usage: help text', stderr: '' });
-    const fakeFmt = (r, isError) => ({ isError, content: [{ type: 'text', text: r.stdout }] });
-    const spoofRes = await runFlowMcpTool(
-      fakeRun,
-      fakeFmt,
-      BIN,
-      { flow: 'demo', prompt: 'hi' },
-      repo,
-      null
+    await assert.rejects(
+      () => callTool(BIN, 'braid_flow', { cwd: repo, flow: '--help', prompt: 'hi' }),
+      /Unknown tool: braid_flow/
     );
-    assert.equal(spoofRes.isError, true, 'exit 0 without JSON job_id/flow_id must be isError');
   } finally {
     fs.rmSync(repo, RM_OPTS);
   }

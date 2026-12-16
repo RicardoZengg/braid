@@ -46,10 +46,22 @@ function createModelPickerLine(ctx) {
       (resolved ? resolved.model : isAsk ? targetDefaults.askModel : targetDefaults.model) ||
       'inherit';
     const rawSavedEffort = isAsk ? targetDefaults.askEffort : targetDefaults.effort;
-    const agy = targetId === 'agy' ? agyModelMeta(currentModel, targetMappings) : null;
+    const suffixedModel = splitChoiceEffortSuffix(
+      choices,
+      currentModel,
+      info?.effortEncodedInModel ? info?.efforts : []
+    );
     const currentEffort =
-      draft?.effort || (resolved ? resolved.effort : rawSavedEffort) || agy?.effort || 'inherit';
-    let chosen = matchModelChoice(targetId, choices, currentModel, targetMappings);
+      draft?.effort ||
+      (resolved ? resolved.effort : rawSavedEffort) ||
+      suffixedModel?.effort ||
+      'inherit';
+    const resolvedBase = draft?.model ? null : resolved?.baseModel || null;
+    let chosen = matchModelChoice(targetId, choices, currentModel, targetMappings, resolvedBase);
+    const resolvedEfforts =
+      !draft?.model && Array.isArray(resolved?.efforts) && resolved.efforts.length
+        ? resolved.efforts
+        : info?.efforts || [];
     if (!chosen && currentModel && currentModel !== 'inherit') {
       const syntheticLabel = formatPickerModelLabel({ id: currentModel, label: currentModel });
       chosen = {
@@ -59,14 +71,17 @@ function createModelPickerLine(ctx) {
         primaryLabel: syntheticLabel,
         secondaryLabel: currentModel,
         fullTitle: currentModel,
-        efforts: agy?.efforts || info?.efforts || [],
+        efforts: resolvedEfforts,
       };
       choices.splice(1, 0, chosen);
     }
     if (!chosen) chosen = choices[0];
     const effectiveModel = chosen.value;
-    const fallbackEfforts = chosen.isInherit ? info?.efforts || [] : chosen.efforts;
-    const efforts = agy && !chosen.efforts.length ? agy.efforts : fallbackEfforts;
+    const efforts = chosen.isInherit
+      ? info?.efforts || []
+      : chosen.efforts.length
+        ? chosen.efforts
+        : resolvedEfforts;
     const hasEfforts = efforts.length > 0;
     const effectiveEffort =
       hasEfforts && currentEffort !== 'inherit' && efforts.includes(currentEffort)
@@ -232,10 +247,14 @@ function createModelPickerLine(ctx) {
         const value = custom.value.trim();
         if (!value) return;
         ctx.closeModelMenu(true);
-        const agy = targetId === 'agy' ? agyModelMeta(value, targetMappings) : null;
-        if (agy?.effort) {
-          void ctx.saveModelDefault(targetId, isAsk ? 'askModel' : 'model', agy.family);
-          void ctx.saveModelDefault(targetId, isAsk ? 'askEffort' : 'effort', agy.effort);
+        const split = splitChoiceEffortSuffix(
+          choices,
+          value,
+          info?.effortEncodedInModel ? info?.efforts : []
+        );
+        if (split?.effort) {
+          void ctx.saveModelDefault(targetId, isAsk ? 'askModel' : 'model', split.base);
+          void ctx.saveModelDefault(targetId, isAsk ? 'askEffort' : 'effort', split.effort);
           return;
         }
         void ctx.saveModelDefault(targetId, isAsk ? 'askModel' : 'model', value);

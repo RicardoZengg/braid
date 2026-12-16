@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { mapAgentSpecs } from './agent-registry.mjs';
 import { excerpt } from './observation.mjs';
 import { buildSpawnCommand } from './targets.mjs';
 
@@ -6,102 +7,7 @@ import { buildSpawnCommand } from './targets.mjs';
  * Zero-token offline CLI flag contracts verified against `--help` output.
  * Detects upstream CLI breaking flag changes immediately without accounts or API calls.
  */
-export const CLI_CONTRACT_SPECS = {
-  agy: [
-    {
-      args: ['--help'],
-      requiredFlags: [
-        '--print',
-        '--model',
-        '--output-format',
-        '--print-timeout',
-        '--add-dir',
-        '--conversation',
-        '--mode',
-        '--dangerously-skip-permissions',
-        '--sandbox',
-      ],
-    },
-  ],
-  codex: [
-    {
-      args: ['exec', '--help'],
-      requiredFlags: [
-        '--json',
-        '--ephemeral',
-        '--skip-git-repo-check',
-        '--dangerously-bypass-approvals-and-sandbox',
-        '--sandbox',
-        '--config',
-        '--model',
-      ],
-    },
-    {
-      args: ['exec', 'resume', '--help'],
-      requiredFlags: [
-        '--json',
-        '--skip-git-repo-check',
-        '--dangerously-bypass-approvals-and-sandbox',
-        '--config',
-        '--model',
-      ],
-    },
-  ],
-  claude: [
-    {
-      args: ['--help'],
-      requiredFlags: [
-        '--print',
-        '--output-format',
-        '--verbose',
-        '--add-dir',
-        '--resume',
-        '--model',
-        '--effort',
-        '--permission-mode',
-        '--permission-prompts',
-        '--dangerously-skip-permissions',
-        '--restricted',
-        '--disallowed-tools',
-        '--no-session-persistence',
-      ],
-    },
-  ],
-  dsh: [
-    {
-      args: ['--help'],
-      requiredFlags: ['--profile', '--patch'],
-    },
-    {
-      args: ['--profile', 'headless', '--help'],
-      requiredFlags: [
-        '--json',
-        '--session-id',
-        '--permission-mode',
-        '--approval-policy',
-        '--add-dir',
-      ],
-    },
-  ],
-  grok: [
-    {
-      args: ['--help'],
-      requiredFlags: [
-        '--single',
-        '--output-format',
-        '--cwd',
-        '--resume',
-        '--model',
-        '--reasoning-effort',
-        '--permission-mode',
-        '--always-approve',
-        '--disallowed-tools',
-        '--deny',
-        '--sandbox',
-      ],
-    },
-  ],
-};
+export const CLI_CONTRACT_SPECS = mapAgentSpecs((spec) => spec.contract);
 
 function formatProbeFailure(r) {
   const exitLabel = r.signal ? `signal ${r.signal}` : `exit ${r.status}`;

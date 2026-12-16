@@ -358,18 +358,16 @@ function createInspectorConversation(ctx) {
       contBtn.addEventListener('click', () => emitCmd(buildContinueCmd(st.job)));
       acts.appendChild(contBtn);
 
-      if (st.job.target !== 'flow') {
-        const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents());
-        if (alts.length > 0) {
-          const hoBtn = el('button', 'braid-ghost-btn', `${tr.handoffBtn} ▾`);
-          hoBtn.type = 'button';
-          hoBtn.setAttribute('data-action', 'toggle-handoff');
-          hoBtn.addEventListener('click', () => {
-            st.showHandoffMenu = !st.showHandoffMenu;
-            render();
-          });
-          acts.appendChild(hoBtn);
-        }
+      const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents());
+      if (alts.length > 0) {
+        const hoBtn = el('button', 'braid-ghost-btn', `${tr.handoffBtn} ▾`);
+        hoBtn.type = 'button';
+        hoBtn.setAttribute('data-action', 'toggle-handoff');
+        hoBtn.addEventListener('click', () => {
+          st.showHandoffMenu = !st.showHandoffMenu;
+          render();
+        });
+        acts.appendChild(hoBtn);
       }
     }
     const jobData = (st.detail && st.detail.job) || st.job;
@@ -404,7 +402,7 @@ function createInspectorConversation(ctx) {
     foot.appendChild(meta);
     box.appendChild(foot);
 
-    if (st.showHandoffMenu && st.job.status !== 'running' && st.job.target !== 'flow') {
+    if (st.showHandoffMenu && st.job.status !== 'running') {
       const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents());
       if (alts.length > 0) {
         const hoRow = el('div', 'braid-rec-alts');

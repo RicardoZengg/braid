@@ -193,7 +193,6 @@ function renderInteractiveDiffTab({
 
   const canDirectContinue = Boolean(
     st.job &&
-    st.job.target !== 'flow' &&
     st.job.status !== 'running' &&
     st.job.conversation_id &&
     adapter &&

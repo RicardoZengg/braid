@@ -279,7 +279,7 @@ test('braid cancel <flow-id> cascades cancellation to running child harness jobs
   }
 });
 
-test('braid_flow MCP tool lists flows and passes prompt cleanly to flow runner', async () => {
+test('braid_flow MCP tool is removed while CLI flow list and run remain available', async () => {
   const repo = makeTempGitRepo();
   const cfgDir = `${repo}-braid-cfg`;
   const env = {
@@ -298,24 +298,31 @@ test('braid_flow MCP tool lists flows and passes prompt cleanly to flow runner',
         "import { agent } from 'braid/flow';",
         "const fastAgent = agent('agy/gemini-4-hydrogen', { readonly: true });",
         'export default async ({ prompt }) => {',
-        "  assert.equal(prompt, 'Hello from MCP flow');",
+        "  assert.equal(prompt, 'Hello from CLI flow');",
         '  return fastAgent.run(prompt);',
         '};',
       ].join('\n')
     );
 
-    const listRes = await callTool(BIN, 'braid_flow', { cwd: repo, list: true }, { env });
-    assert.equal(JSON.parse(listRes.content[0].text).flows[0].name, 'quick');
+    await assert.rejects(
+      () => callTool(BIN, 'braid_flow', { cwd: repo, list: true }, { env }),
+      /Unknown tool: braid_flow/
+    );
 
-    const startArgs = { cwd: repo, flow: 'quick', prompt: 'Hello from MCP flow' };
-    const startRes = await callTool(BIN, 'braid_flow', startArgs, { env });
-    const { flow_id: flowId } = JSON.parse(startRes.content[0].text);
+    const listRes = runFlowBraid(['flow', 'list', '--json'], { cwd: repo, env });
+    assert.equal(listRes.code, 0, listRes.stderr);
+    assert.equal(JSON.parse(listRes.stdout).flows[0].name, 'quick');
 
-    const waitArgs = { cwd: repo, id: flowId, timeout: '45s' };
-    const waitRes = await callTool(BIN, 'braid_wait', waitArgs, { env });
-    assert.equal(waitRes.isError, false);
-    assert.match(waitRes.content[0].text, /exit_code=0 status=done/);
-    assert.match(waitRes.content[0].text, /ro_flag=true/);
+    const startRes = runFlowBraid(
+      ['flow', 'run', 'quick', '--json', '--prompt', 'Hello from CLI flow'],
+      { cwd: repo, env }
+    );
+    assert.equal(startRes.code, 0, startRes.stderr);
+    const { flow_id: flowId } = JSON.parse(startRes.stdout);
+
+    const waitRes = runFlowBraid(['wait', flowId, '--timeout', '45s'], { cwd: repo, env });
+    assert.equal(waitRes.code, 0, waitRes.stderr);
+    assert.match(waitRes.stdout, /ro_flag=true/);
   } finally {
     rmFlowDir(repo);
     rmFlowDir(cfgDir);

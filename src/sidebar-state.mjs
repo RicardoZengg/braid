@@ -16,10 +16,9 @@ import {
   summarizeBoardProgress,
   summarizeCallbackReceipts,
 } from './board-cache.mjs';
-import { readAgySessionTelemetry } from './agy-session-db.mjs';
 import { applyJobUsageTelemetry, summarizeThreadUsage } from './context-window.mjs';
 import { describeUsageTelemetry } from './context-window.mjs';
-import { readCodexRolloutTelemetry } from './codex-rollout.mjs';
+import { DRIVERS } from './drivers/index.mjs';
 import {
   cancelFlowDescendants,
   cancelJobTree,
@@ -135,13 +134,7 @@ function enrichTerminalFields(job, status) {
 }
 
 function readNativeTelemetry(job) {
-  if (job.target === 'codex' && job.conversation_id) {
-    return readCodexRolloutTelemetry(job.conversation_id, { model: job.model });
-  }
-  if (job.target === 'agy' && job.conversation_id) {
-    return readAgySessionTelemetry(job.conversation_id);
-  }
-  return null;
+  return DRIVERS[job?.target]?.readNativeTelemetry?.(job) ?? null;
 }
 
 function readCachedSpecMeta(specFile) {
@@ -330,9 +323,10 @@ export function listWorkspaceBoard(
         primaryDir: trajectoryDir,
       }
     : collectFamilyJobs(workspace);
-  const familyEntries = currentHost
-    ? allFamilyEntries.filter((item) => isJobVisibleToHost(item.job, currentHost))
-    : allFamilyEntries;
+  const familyEntries = allFamilyEntries.filter(
+    (item) =>
+      item.job?.target !== 'flow' && (!currentHost || isJobVisibleToHost(item.job, currentHost))
+  );
   const rawJobs = familyEntries.map((item) => item.job);
   const threadSizes = buildThreadSizeIndex(rawJobs);
   const flowCounts = buildFlowChildCountIndex(rawJobs);

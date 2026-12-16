@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
+import { mapAgentSpecs } from './agent-registry.mjs';
 import { braidHomeDir, targetsFilePath } from './config.mjs';
 import { replaceFile, withStateLock } from './state-lock.mjs';
 
@@ -54,66 +55,7 @@ export function savePinnedTargets(targets) {
   return file;
 }
 
-const CANDIDATE_SPECS = {
-  agy: {
-    envVar: 'AGY_BIN',
-    binName: 'agy',
-    phase: 1,
-    winProgramSubpath: ['Antigravity', 'bin', 'agy'],
-    posixFallbacks: (home) => [
-      path.join(home, '.local', 'bin', 'agy'),
-      '/opt/homebrew/bin/agy',
-      '/usr/local/bin/agy',
-    ],
-  },
-  codex: {
-    envVar: 'CODEX_BIN',
-    binName: 'codex',
-    phase: 1,
-    winProgramSubpath: ['Codex', 'bin', 'codex'],
-    posixFallbacks: (home) => [
-      '/opt/homebrew/bin/codex',
-      path.join(home, '.local', 'bin', 'codex'),
-      '/usr/local/bin/codex',
-      '/Applications/Codex.app/Contents/Resources/codex',
-    ],
-  },
-  claude: {
-    envVar: 'CLAUDE_BIN',
-    binName: 'claude',
-    phase: 1,
-    winProgramSubpath: ['claude', 'bin', 'claude'],
-    posixFallbacks: (home) => [
-      '/opt/homebrew/bin/claude',
-      path.join(home, '.local', 'bin', 'claude'),
-      '/usr/local/bin/claude',
-    ],
-  },
-  dsh: {
-    envVar: 'DSH_BIN',
-    binName: 'dsh',
-    phase: 1,
-    winProgramSubpath: ['DeepSeek Harness', 'resources', 'runtime', 'cli', 'bin', 'dsh'],
-    posixFallbacks: (home) => [
-      '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
-      path.join(home, '.local', 'bin', 'dsh'),
-      '/opt/homebrew/bin/dsh',
-    ],
-  },
-  grok: {
-    envVar: 'GROK_BIN',
-    binName: 'grok',
-    phase: 1,
-    winProgramSubpath: ['Grok', 'bin', 'grok'],
-    winFallbacks: (home) => [path.join(home, '.grok', 'bin', 'grok')],
-    posixFallbacks: (home) => [
-      path.join(home, '.grok', 'bin', 'grok'),
-      path.join(home, '.local', 'bin', 'grok'),
-      '/opt/homebrew/bin/grok',
-      '/usr/local/bin/grok',
-    ],
-  },
-};
+export const CANDIDATE_SPECS = mapAgentSpecs((spec) => spec.binary);
 
 function isExecutableFile(filePath, { allowNodeScript = true } = {}) {
   if (!filePath) return false;

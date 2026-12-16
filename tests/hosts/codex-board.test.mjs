@@ -473,7 +473,7 @@ test('Codex thread auto-enters when only one workspace root candidate exists', a
       ok: true,
       workspace,
       jobs: [{ id: 'j1', status: 'done' }],
-      enabled_agents: { codex: true, flow: true },
+      enabled_agents: { codex: true },
     }),
   });
   try {
@@ -488,7 +488,7 @@ test('Codex thread auto-enters when only one workspace root candidate exists', a
     const listCallsBefore = harness.calls.filter((c) => c.action === 'list').length;
     assert.equal(listCallsBefore, 1);
     const firstBoard = await harness.mounted[0].adapter.fetchBoard();
-    assert.equal(firstBoard.enabled_agents.flow, false);
+    assert.equal(firstBoard.enabled_agents.codex, true);
     assert.equal(harness.calls.filter((c) => c.action === 'list').length, 1);
   } finally {
     harness.teardown();

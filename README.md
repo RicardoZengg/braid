@@ -231,7 +231,7 @@ export default async ({ prompt }) => {
 | `braid observe`                      | `braid_observe`      | Bounded `<= 8 KiB` JSON snapshot (`live_state`, `context_window`, `stuck_notice`, `touched_files`)                 |
 | `braid result`                       | `braid_result`       | Read stored output (`--redact` secret masking, `--markdown` redacted debrief export)                               |
 | `braid cancel` / `restart`           | `braid_cancel`       | Transitive process-tree cancellation or restart                                                                    |
-| `braid flow`                         | `braid_flow`         | Init (`pr-review`/`bugfix-tdd`), run, list, trace, approve, or resume workflows                                    |
+| `braid flow`                         | —                    | Init (`pr-review`/`bugfix-tdd`), run, list, trace, approve, or resume workflows (CLI & `braid/flow` SDK)           |
 | `braid worktree`                     | —                    | List or safely clean up managed Git worktrees                                                                      |
 | `braid usage` / `prune`              | —                    | 30-day usage/cost ledger, archive-safe retention pruning, and safe empty-workspace cleanup                         |
 | `braid doctor` / `config` / `models` | `braid_models`       | Zero-token `--help` checks, narrow `--fix [--dry-run]`, DSH config drift, layered config & models                  |

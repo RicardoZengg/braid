@@ -431,7 +431,7 @@ test('approval evidence card, redacted MD export, sidecar API, and CLI glue', as
     assert.match(cliMd.stdout, /\[REDACTED:GITHUB_TOKEN\]/);
     assert.doesNotMatch(cliMd.stdout, /ghp_1234567890/);
 
-    // 4. Verify UI renders approval evidence card & calls adapter.exportMarkdown
+    // 4. Verify UI omits workflow approval card and calls adapter.exportMarkdown
     await withFakeBoardEnv(async ({ BraidBoard, container }) => {
       let exportedId = null;
       const adapter = {
@@ -440,10 +440,9 @@ test('approval evidence card, redacted MD export, sidecar API, and CLI glue', as
         fetchBoard: async () => ({
           workspace: repo,
           enabled_agents: ALL_ENABLED,
-          jobs: [wfDetail.job],
+          jobs: [hoDetail.job],
         }),
-        fetchDetail: async () => ({ ...wfDetail, result_text: 'Paused awaiting approval.' }),
-        approveWorkflowStage: async () => ({ ok: true }),
+        fetchDetail: async () => ({ ...hoDetail, result_text: 'Handed off reply.' }),
         exportMarkdown: async (id) => {
           exportedId = id;
           return { ok: true, markdown: '# Redacted debrief' };
@@ -452,17 +451,13 @@ test('approval evidence card, redacted MD export, sidecar API, and CLI glue', as
       const wb = BraidBoard.mountWorkbench(container, adapter);
       await flushMicrotasks();
 
-      const evBox = container.querySelector('[data-approval-evidence="true"]');
-      assert.ok(evBox, 'expected approval evidence card in UI');
-      assert.match(collectText(evBox), /Plan & Diagnose/);
-      assert.match(collectText(evBox), /src\/foo\.mjs/);
-      assert.match(collectText(evBox), /npm test|Verified|已验证/i);
+      assert.equal(container.querySelector('[data-approval-evidence="true"]'), null);
 
       const mdBtn = container.querySelector('[data-action="export-markdown"]');
       assert.ok(mdBtn, 'expected export-markdown button');
       mdBtn.click();
       await flushMicrotasks();
-      assert.equal(exportedId, 'flow-wf-1');
+      assert.equal(exportedId, 'codex-2');
 
       wb.destroy();
     });

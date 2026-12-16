@@ -39,7 +39,7 @@ Follow the section matching the host harness you are currently running inside (o
   node "$HOME\.braid\repo\bin\braid.mjs" install --host agy
   ```
 
-`install --host agy` detects installed peer CLIs (`agy`, `codex`, `claude`, `dsh`, `grok`), writes `~/.gemini/config/plugins/braid/` (skills `braid-<target>` + `braid-flow` + `braid-jobs` + sidecar `braid_board`), and initializes `~/.braid/config.json` and `~/.braid/targets.json`. Pass `--force` if the user wants skills mounted even for targets not yet installed.
+`install --host agy` detects installed peer CLIs (`agy`, `codex`, `claude`, `dsh`, `grok`), writes `~/.gemini/config/plugins/braid/` (skills `braid-<target>` + `braid-jobs` + sidecar `braid_board`), and initializes `~/.braid/config.json` and `~/.braid/targets.json`. Pass `--force` if the user wants skills mounted even for targets not yet installed.
 
 **Upgrade** an existing `~/.braid/repo` install:
 
@@ -98,7 +98,7 @@ codex plugin add braid@braid
 **Restart Codex** afterwards — Codex caches plugins per version directory.
 
 > [!NOTE]
-> Once loaded, always prefer the bundled **`braid_*` MCP tools** (`braid_send`, `braid_wait`, `braid_continue`, `braid_observe`, `braid_ask`, `braid_cancel`, `braid_flow`) over raw shell fallback calls, because the MCP server runs outside Codex's command sandbox where peer CLIs need network/keychain/local socket access.
+> Once loaded, always prefer the bundled **`braid_*` MCP tools** (`braid_send`, `braid_wait`, `braid_continue`, `braid_observe`, `braid_ask`, `braid_cancel`) over raw shell fallback calls, because the MCP server runs outside Codex's command sandbox where peer CLIs need network/keychain/local socket access.
 
 ## 2d. DeepSeek Harness (`dsh`) — Install / Upgrade
 
@@ -128,7 +128,7 @@ Requires `pnpm` on `PATH` when installing via CLI.
 dsh plugin --profile desktop add 'github:RicardoZengg/braid#<tag-or-commit>'
 ```
 
-Once enabled, the Cordis bundle (`dsh/index.mjs` + `dsh/client.js`) registers `/braid-*` skills (including `/braid-flow`), native `braid_*` tools (including `braid_flow`), `/braid-ctl`, and the right-sidebar task panel.
+Once enabled, the Cordis bundle (`dsh/index.mjs` + `dsh/client.js`) registers `/braid-*` skills, native `braid_*` tools, `/braid-ctl`, and the right-sidebar task panel.
 
 ## 2e. Grok Build (`grok`) — Install / Upgrade
 
@@ -192,7 +192,7 @@ This puts the `braid` binary on `PATH`. Workflow scripts may import either `brai
 - **Windows Shell**: On Windows, delegated workers, `--verify`, and local callbacks auto-probe and default to Git Bash (POSIX syntax) rather than PowerShell; set `BRAID_GIT_BASH` to override or `BRAID_WINDOWS_SHELL=default` to opt out.
 - **Layered config**: Effective settings merge built-ins → `~/.braid/config.json` → `~/.braid/trajectories/<repo-hash>/config.json` → `<workspace>/.braid/config.json`. Run `braid config` to inspect active defaults and override provenance, or `braid config --init --global` to create a starter override file.
 - **Out-of-tree state**: Job logs, diffs, and trajectories live under `~/.braid/trajectories/` so the target repository's `git status` stays clean.
-- **Programmable workflows (`braid-flow`)**: Store multi-step `.mjs` workflows in `<workspace>/.braid/flows/<name>/flow.mjs` (or `<name>.mjs`) or `~/.braid/flows/`; invoke via `/braid-flow` / `/braid:flow` / `$braid:flow` (`braid_flow` MCP or `braid flow` CLI) and inspect stage profiles with `braid flow trace`. Imports work as either `braid/flow` or `@ricardozengg/braid/flow`.
+- **Programmable workflows (`braid flow` CLI & SDK)**: Store multi-step `.mjs` workflows in `<workspace>/.braid/flows/<name>/flow.mjs` (or `<name>.mjs`) or `~/.braid/flows/`; invoke via the `braid flow` CLI and inspect stage profiles with `braid flow trace` (host plugins focus on point-to-point delegation and no longer bundle `braid-flow` skills or `braid_flow` MCP tools). Imports work as either `braid/flow` or `@ricardozengg/braid/flow`.
 
 ## 5. Report Back
 

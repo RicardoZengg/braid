@@ -188,7 +188,7 @@ function mountThread({ sessionId, workspace }, initialBoard = null) {
     async fetchBoard() {
       const result = seed || (await run('list'));
       seed = null;
-      return { ...result, enabled_agents: { ...result?.enabled_agents, flow: false } };
+      return result;
     },
     dispatch: (to) => dispatch(to, run),
   });

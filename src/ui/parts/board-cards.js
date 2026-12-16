@@ -9,16 +9,14 @@ function createBoardCards(ctx) {
     const tr = t();
     const isRunning = job.status === 'running';
     const threadSize = job.thread_size || 1;
-    const flowChildren = job.flow_child_count || 0;
     const busy = state.deletingIds.has(job.id);
-    const sig = JSON.stringify([isRunning, threadSize, flowChildren, busy, state.lang]);
+    const sig = JSON.stringify([isRunning, threadSize, busy, state.lang]);
     if (rec.confirmSig === sig) return;
     rec.confirmSig = sig;
     rec.confirmBar.textContent = '';
 
     let msgText = tr.deleteRunningMsg;
-    if (!isRunning && flowChildren > 0) msgText = tr.deleteFlowMsg(flowChildren);
-    else if (!isRunning && threadSize > 1) msgText = tr.deleteThreadMsg(threadSize);
+    if (!isRunning && threadSize > 1) msgText = tr.deleteThreadMsg(threadSize);
 
     rec.confirmBar.appendChild(el('div', 'braid-del-confirm-msg', msgText));
     rec.confirmBar.appendChild(el('div', 'braid-del-confirm-note', tr.deleteScopeNote));
@@ -47,16 +45,7 @@ function createBoardCards(ctx) {
       });
       btns.appendChild(onlyBtn);
 
-      if (flowChildren > 0) {
-        const allFlowBtn = el('button', 'braid-del-btn-danger', tr.deleteFlowAll(flowChildren));
-        allFlowBtn.type = 'button';
-        allFlowBtn.disabled = busy;
-        allFlowBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          void ctx.executeDelete(job.id, { includeFlowChildren: true });
-        });
-        btns.appendChild(allFlowBtn);
-      } else if (threadSize > 1) {
+      if (threadSize > 1) {
         const allThreadBtn = el('button', 'braid-del-btn-danger', tr.deleteWholeThread(threadSize));
         allThreadBtn.type = 'button';
         allThreadBtn.disabled = busy;
@@ -254,11 +243,7 @@ function createBoardCards(ctx) {
       job.worktree_name || '',
       job.workspace_root || '',
       job.target || '',
-      job.flow_stage || '',
-      job.flow_id || '',
-      job.flow_role || '',
       job.thread_size || 1,
-      job.flow_child_count || 0,
       Boolean(job.readonly),
       state.lang,
     ]);
@@ -270,20 +255,10 @@ function createBoardCards(ctx) {
           el('span', 'braid-pill is-thread', tr.threadBadge(job.thread_size))
         );
       }
-      if ((job.flow_child_count || 0) > 0) {
-        rec.pillsWrap.appendChild(
-          el('span', 'braid-pill is-flow', tr.flowBadge(job.flow_child_count))
-        );
-      }
       if (job.worktree_name) {
         const wtPill = el('span', 'braid-pill is-worktree braid-mono', `wt:${job.worktree_name}`);
         wtPill.title = job.workspace_root || job.worktree_name;
         rec.pillsWrap.appendChild(wtPill);
-      }
-      if (job.target !== 'flow' && job.flow_stage) {
-        const stagePill = el('span', 'braid-pill is-flow braid-mono', job.flow_stage);
-        stagePill.title = `${job.flow_id || 'flow'}${job.flow_role ? ` · ${job.flow_role}` : ''}`;
-        rec.pillsWrap.appendChild(stagePill);
       }
       if (job.readonly) {
         rec.pillsWrap.appendChild(el('span', 'braid-pill', tr.readOnly));

@@ -1,13 +1,17 @@
-import { createActivityTracker, excerpt } from '../observation.mjs';
+import { AGENT_SPECS } from '../agent-registry.mjs';
+import { readAgySessionTelemetry } from '../agy-session-db.mjs';
+import { excerpt } from '../observation.mjs';
 import { isUnlimitedTimeout } from '../cli-args.mjs';
-import { DRIVER_CAPABILITIES } from '../driver-capabilities.mjs';
 import {
   createAgyErrorCollector,
+  describeAgyEffectiveModel,
+  effortsForAgyModel,
   extractAgyEffortSuffix,
   formatAgyNativeResult,
+  resolveAgyFollowupConfig,
   resolveAgyModel,
 } from './agy-protocol.mjs';
-import { extractReconnectAttempt } from './reconnect-utils.mjs';
+import { createBaseStreamSession } from './stream-session.mjs';
 
 export { createAgyErrorCollector, isAgyEffortFamily, resolveAgyModel } from './agy-protocol.mjs';
 
@@ -75,13 +79,16 @@ function projectAgyStepUpdate(step, conversationId, tracker) {
 
 export const agyDriver = {
   id: 'agy',
-  capabilities: DRIVER_CAPABILITIES.agy,
-  displayName: 'Google Antigravity CLI',
-  installHint:
-    'AGY CLI was not found. Install it from https://antigravity.google/docs/cli/install and verify with `agy --version`.',
+  capabilities: AGENT_SPECS.agy.capabilities,
+  displayName: AGENT_SPECS.agy.displayName,
+  installHint: AGENT_SPECS.agy.installHint,
 
   humanResumeCommand(conversationId) {
     return conversationId ? `agy --conversation ${conversationId}` : null;
+  },
+
+  readNativeTelemetry(job) {
+    return job?.conversation_id ? readAgySessionTelemetry(job.conversation_id) : null;
   },
 
   resolveConfig({ kind = 'send', model, effort, config } = {}) {
@@ -90,6 +97,18 @@ export const agyDriver = {
       model: resolvedModel,
       effort: extractAgyEffortSuffix(resolvedModel),
     };
+  },
+
+  resolveFollowupConfig({ prior, model, effort, config } = {}) {
+    return resolveAgyFollowupConfig({ prior, model, effort, config });
+  },
+
+  effortsForModel(modelId, config = null) {
+    return effortsForAgyModel(modelId, config);
+  },
+
+  describeEffectiveModel({ kind = 'send', config, overrides, scope } = {}) {
+    return describeAgyEffectiveModel({ kind, config, overrides, scope });
   },
 
   buildInvocation({
@@ -148,54 +167,42 @@ export const agyDriver = {
   },
 
   createStreamSession({ onConversation = () => {} } = {}) {
-    const tracker = createActivityTracker();
-    let conversationId = null;
     let resultPayload = null;
-    let reconnectAttempt = 0;
-    let retryableMessage = null;
+    let baseRef = null;
     const errorCollector = createAgyErrorCollector({
       onError(err) {
         if (err.retryable !== true) return;
-        retryableMessage = `agy reported a retryable ${err.status || 'stream'} error`;
-        reconnectAttempt = extractReconnectAttempt(err, reconnectAttempt);
-        tracker.setReconnecting(reconnectAttempt, retryableMessage);
+        baseRef?.noteReconnect(err, `agy reported a retryable ${err.status || 'stream'} error`);
       },
     });
 
-    return {
-      warn: tracker.warn,
-      snapshot: tracker.snapshot,
-      setStalled: tracker.setStalled,
-      clearStalled: tracker.clearStalled,
-      isTurnCompleted() {
-        // A native terminal error still ends the turn: `finalize` keeps it as streamFailure.
-        return Boolean(resultPayload);
-      },
-      writeStderr(chunk) {
+    return createBaseStreamSession({
+      onConversation,
+      // A native terminal error still ends the turn: `finalize` keeps it as streamFailure.
+      isTurnCompleted: () => Boolean(resultPayload),
+      onStderr(chunk, base) {
+        baseRef = base;
         errorCollector.write(chunk);
       },
-      acceptEvent(event) {
-        tracker.touch();
+      onEvent(event, base) {
+        baseRef = base;
         const body = event?.[event.event] || event;
-        const cid = body?.conversation_id;
-        if (typeof cid === 'string' && cid.length <= 256 && cid !== conversationId) {
-          conversationId = cid;
-          onConversation(cid);
-        }
+        base.captureConversation(body?.conversation_id);
         if (event.event === 'init') return false;
         if (event.event === 'result' && event.result && typeof event.result === 'object') {
           resultPayload = event.result;
-          tracker.setUsage(resultPayload.stats || resultPayload.usage);
+          base.tracker.setUsage(resultPayload.stats || resultPayload.usage);
           return true;
         }
         if (event.event !== 'step_update') {
-          tracker.warn('Unknown event retained in raw output.');
+          base.tracker.warn('Unknown event retained in raw output.');
           return false;
         }
-        projectAgyStepUpdate(event.step_update, conversationId, tracker);
+        projectAgyStepUpdate(event.step_update, base.conversationId, base.tracker);
         return false;
       },
-      finalize(exitCode) {
+      onFinalize(exitCode, _meta, base) {
+        baseRef = base;
         errorCollector.end();
         const native = formatAgyNativeResult(resultPayload, errorCollector.snapshot(), exitCode);
         if (resultPayload && (resultPayload.status === 'ERROR' || resultPayload.error)) {
@@ -205,18 +212,18 @@ export const agyDriver = {
             native,
           };
         }
-        if (retryableMessage && resultPayload) {
-          native.recovered_stream_error = excerpt(retryableMessage, 512).text;
+        if (base.transientErrorMessage && resultPayload) {
+          native.recovered_stream_error = excerpt(base.transientErrorMessage, 512).text;
         }
         const payload = resultPayload
           ? {
               response: typeof resultPayload.response === 'string' ? resultPayload.response : '',
-              conversation_id: resultPayload.conversation_id || conversationId,
+              conversation_id: resultPayload.conversation_id || base.conversationId,
               usage: resultPayload.stats || resultPayload.usage || null,
             }
           : null;
         return { payload, completed: Boolean(resultPayload), streamFailure: null, native };
       },
-    };
+    });
   },
 };

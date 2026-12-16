@@ -3,12 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { stripVTControlCharacters } from 'node:util';
+import { AGENT_IDS } from './agent-registry.mjs';
 import { BUILTIN_CONFIG, braidHomeDir } from './config.mjs';
-import { DRIVER_CAPABILITIES } from './driver-capabilities.mjs';
-import { isAgyEffortFamily } from './drivers/agy-protocol.mjs';
+import { DRIVER_CAPABILITIES, effortsForDriver } from './driver-capabilities.mjs';
+import { effortsForAgyModel, isAgyEffortFamily } from './drivers/agy-protocol.mjs';
 import { buildSpawnCommand, resolveTargetBinary, runSpawnCommandAsync } from './targets.mjs';
 
-export const MODEL_TARGETS = ['agy', 'codex', 'dsh', 'claude', 'grok'];
+export const MODEL_TARGETS = [...AGENT_IDS];
 export const MODELS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 export const MODELS_DEGRADED_CACHE_TTL_MS = 60 * 1000;
 export const MODELS_PROBE_TIMEOUT_MS = 20 * 1000;
@@ -16,12 +17,11 @@ export const MODELS_CACHE_VERSION = 2;
 
 const EFFORT_SUFFIX_RE = /^(.*)-(low|medium|high|xhigh)$/i;
 const EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-const AGY_EFFORTS = DRIVER_CAPABILITIES.agy.efforts;
-const AGY_STANDARD_EFFORTS = AGY_EFFORTS.filter((effort) => effort !== 'xhigh');
 const CODEX_EFFORTS = DRIVER_CAPABILITIES.codex.efforts;
 const CLAUDE_EFFORTS = DRIVER_CAPABILITIES.claude.efforts;
 const DSH_FALLBACK_EFFORTS = DRIVER_CAPABILITIES.dsh.efforts;
 const GROK_EFFORTS = DRIVER_CAPABILITIES.grok.efforts;
+const TARGET_EFFORT_RESOLVERS = { agy: effortsForAgyModel };
 // Where a target's model list comes from decides whether it may be cached: a network probe
 // costs seconds, while local config is cheap to re-read and the owning app can rewrite it
 // under us (magpie regenerates the codex catalog in place), so those are always read live.
@@ -211,21 +211,8 @@ export function parseDshProfileModels(yamlText) {
 }
 
 export function effortsForTarget(target, modelId) {
-  if (target === 'agy') {
-    const raw = String(modelId || '').trim();
-    const agyMap = BUILTIN_CONFIG.mappings?.agy || {};
-    const mapped = agyMap[raw] || agyMap[raw.toLowerCase()] || raw;
-    const match = EFFORT_SUFFIX_RE.exec(mapped);
-    const family = match ? match[1] : mapped;
-    return /^gemini-4-(neon|hydrogen)$/iu.test(family)
-      ? [...AGY_EFFORTS]
-      : [...AGY_STANDARD_EFFORTS];
-  }
-  if (target === 'codex') return [...CODEX_EFFORTS];
-  if (target === 'claude') return [...CLAUDE_EFFORTS];
-  if (target === 'dsh') return [...DSH_FALLBACK_EFFORTS];
-  if (target === 'grok') return [...GROK_EFFORTS];
-  return [];
+  const resolver = TARGET_EFFORT_RESOLVERS[target];
+  return resolver ? resolver(modelId) : effortsForDriver(target);
 }
 
 function defaultRun(bin, args) {
@@ -462,35 +449,53 @@ function probeCodexModels(home, readFile) {
   return { source: 'missing', models: current, warning: 'no codex model catalog found' };
 }
 
+export const TARGET_MODEL_PROBES = {
+  agy: {
+    probeSync(deps) {
+      const binary = deps.resolveBinary('agy');
+      if (!binary) {
+        return {
+          source: 'agy aliases',
+          models: builtinAgyModels(),
+          warning: 'agy binary not found',
+        };
+      }
+      return parseAgyProbeResult(deps.run(binary, ['models']));
+    },
+    async probeAsync(deps) {
+      const binary = deps.resolveBinary('agy');
+      if (!binary) {
+        return {
+          source: 'agy aliases',
+          models: builtinAgyModels(),
+          warning: 'agy binary not found',
+        };
+      }
+      let res;
+      try {
+        res = await deps.runAsync(binary, ['models']);
+      } catch {
+        res = { status: 1, stdout: '', stderr: '' };
+      }
+      return parseAgyProbeResult(res);
+    },
+  },
+  codex: { probeSync: (deps) => probeCodexModels(deps.home, deps.readFile) },
+  dsh: { probeSync: (deps) => probeDshModels(deps, deps.readFile) },
+  claude: { probeSync: (deps) => probeClaudeModels(deps, deps.readFile) },
+  grok: { probeSync: (deps) => probeGrokModels(deps, deps.readFile) },
+};
+
 function probeTarget(target, deps) {
-  const { home, resolveBinary, run, readFile } = deps;
-  if (target === 'agy') {
-    const binary = resolveBinary(target);
-    if (!binary) {
-      return { source: 'agy aliases', models: builtinAgyModels(), warning: 'agy binary not found' };
-    }
-    return parseAgyProbeResult(run(binary, ['models']));
-  }
-  if (target === 'codex') return probeCodexModels(home, readFile);
-  if (target === 'dsh') return probeDshModels(deps, readFile);
-  if (target === 'claude') return probeClaudeModels(deps, readFile);
-  if (target === 'grok') return probeGrokModels(deps, readFile);
-  return { source: 'unknown', models: [], warning: `unknown target "${target}"` };
+  const probe = TARGET_MODEL_PROBES[target];
+  if (!probe) return { source: 'unknown', models: [], warning: `unknown target "${target}"` };
+  return probe.probeSync(deps);
 }
 
 async function probeTargetAsync(target, deps) {
-  if (target !== 'agy') return probeTarget(target, deps);
-  const binary = deps.resolveBinary(target);
-  if (!binary) {
-    return { source: 'agy aliases', models: builtinAgyModels(), warning: 'agy binary not found' };
-  }
-  let res;
-  try {
-    res = await deps.runAsync(binary, ['models']);
-  } catch {
-    res = { status: 1, stdout: '', stderr: '' };
-  }
-  return parseAgyProbeResult(res);
+  const probe = TARGET_MODEL_PROBES[target];
+  if (!probe) return { source: 'unknown', models: [], warning: `unknown target "${target}"` };
+  return probe.probeAsync ? probe.probeAsync(deps) : probe.probeSync(deps);
 }
 
 function readCacheFile(cachePath, readFile) {

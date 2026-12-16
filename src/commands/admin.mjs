@@ -369,9 +369,10 @@ function printInstallHostResult(r, prefix) {
         `  codex plugin registration: ${formatRegistrationStatus(r)}\n`
     );
     if (r.registration?.recovery) {
-      const { verified, updated } = r.registration.recovery;
+      const { verified, updated, removed } = r.registration.recovery;
+      const removedPart = removed ? `, ${removed} removed` : '';
       process.stdout.write(
-        `  Existing Codex cache restored: ${updated} updated, ${verified} verified.\n`
+        `  Existing Codex cache restored: ${updated} updated${removedPart}, ${verified} verified.\n`
       );
     }
   } else if (r.host === 'dsh') {

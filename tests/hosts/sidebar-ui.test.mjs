@@ -120,9 +120,8 @@ test('dsh client bundle has zero drift, exposes ./client, and runs /braid-ctl', 
     assert.equal(diskClient, buildDshClientBundle());
     assert.equal(syncCheck.changed, false);
     assert.doesNotMatch(diskClient, /^\s*(?:import|export)\s/m);
-    assert.match(diskClient, /\/braid-flow/);
-    assert.match(diskClient, /braid flow trace/);
-    assert.match(diskClient, /targetId === 'flow'/);
+    assert.doesNotMatch(diskClient, /\/braid-flow/);
+    assert.doesNotMatch(diskClient, /braid flow trace/);
 
     // 2. Verify dsh/package.json manifest
     const dshPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'dsh', 'package.json'), 'utf8'));

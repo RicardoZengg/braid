@@ -11,7 +11,7 @@ export const INSTALLABLE_HOSTS = ['agy', 'codex', 'dsh', 'claude', 'grok'];
 const REPO_URL = 'https://github.com/RicardoZengg/braid';
 const AUTHOR_URL = 'https://github.com/RicardoZengg';
 const KEYWORDS = (
-  'braid braid-flow workflows orchestration multi-agent coding-agent subagents code-review ' +
+  'braid orchestration multi-agent coding-agent subagents code-review ' +
   'mcp mcp-server agent-skills antigravity codex claude-code deepseek-harness grok ' +
   'grok-build delegation'
 ).split(' ');
@@ -200,8 +200,7 @@ export function installForClaudeHost({ dryRun = false, packageRoot = PACKAGE_ROO
   const marketPath = path.join(dir, 'marketplace.json');
   const desc =
     'Unified orchestration across coding agents — connect Antigravity, OpenAI Codex, ' +
-    'Claude Code, DeepSeek Harness, and Grok Build via async delegation and programmable ' +
-    'cross-harness workflows (braid-flow).';
+    'Claude Code, DeepSeek Harness, and Grok Build via async delegation.';
   const plugin = {
     name: 'braid',
     version: PACKAGE_VERSION,
@@ -224,9 +223,8 @@ export function installForClaudeHost({ dryRun = false, packageRoot = PACKAGE_ROO
         name: 'braid',
         source: './',
         description:
-          'Cross-harness async delegation and programmable workflows (braid-flow) connecting ' +
-          'Antigravity (agy), OpenAI Codex (codex), Claude Code (claude), DeepSeek Harness ' +
-          '(dsh), and Grok Build (grok).',
+          'Cross-harness async delegation connecting Antigravity (agy), OpenAI Codex (codex), ' +
+          'Claude Code (claude), DeepSeek Harness (dsh), and Grok Build (grok).',
         tags: KEYWORDS,
       },
     ],
@@ -260,8 +258,7 @@ export function installForGrokHost({ dryRun = false, packageRoot = PACKAGE_ROOT 
   const marketPath = path.join(dir, 'marketplace.json');
   const desc =
     'Unified orchestration across coding agents — connect Antigravity, OpenAI Codex, ' +
-    'Claude Code, DeepSeek Harness, and Grok Build via async delegation and programmable ' +
-    'cross-harness workflows (braid-flow).';
+    'Claude Code, DeepSeek Harness, and Grok Build via async delegation.';
   const plugin = {
     name: 'braid',
     version: PACKAGE_VERSION,
@@ -285,9 +282,8 @@ export function installForGrokHost({ dryRun = false, packageRoot = PACKAGE_ROOT 
         source: { source: 'url', url: `${REPO_URL}.git` },
         category: 'development',
         description:
-          'Cross-harness async delegation and programmable workflows (braid-flow) connecting ' +
-          'Antigravity (agy), OpenAI Codex (codex), Claude Code (claude), DeepSeek Harness ' +
-          '(dsh), and Grok Build (grok).',
+          'Cross-harness async delegation connecting Antigravity (agy), OpenAI Codex (codex), ' +
+          'Claude Code (claude), DeepSeek Harness (dsh), and Grok Build (grok).',
         homepage: REPO_URL,
         keywords: KEYWORDS,
       },

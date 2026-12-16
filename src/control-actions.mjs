@@ -8,9 +8,7 @@ import {
   setGlobalConfigValue,
   workspaceTrajectoryDir,
 } from './config.mjs';
-import { resumeStagedFlowWorker } from './flow/staged-runner.mjs';
 import { DRIVERS } from './drivers/index.mjs';
-import { extractAgyEffortSuffix } from './drivers/agy-protocol.mjs';
 import { effortsForDriver } from './driver-capabilities.mjs';
 import { buildRedactedMarkdownExport } from './export-markdown.mjs';
 import {
@@ -77,6 +75,24 @@ function extractJobId(payload) {
   return String(payload?.id || payload?.jobId || '').trim();
 }
 
+function describeDefaultEffectiveModel(driver, { kind, config, scope }) {
+  const { model, effort } = driver.resolveConfig({ kind, config });
+  const modelKey = kind === 'ask' ? 'askModel' : 'model';
+  const effortKey = kind === 'ask' ? 'askEffort' : 'effort';
+  const efforts =
+    typeof driver.effortsForModel === 'function'
+      ? driver.effortsForModel(model, config)
+      : effortsForDriver(driver.id);
+  return {
+    model,
+    baseModel: model,
+    effort,
+    efforts,
+    modelSource: scope(modelKey),
+    effortSource: scope(effortKey),
+  };
+}
+
 function readEffectiveModelConfig(workspace) {
   const { config, overrides } = loadEffectiveConfig({
     workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null,
@@ -84,22 +100,15 @@ function readEffectiveModelConfig(workspace) {
   const effective = {};
   for (const [id, driver] of Object.entries(DRIVERS)) {
     const scope = (key) => overrides['defaults.' + id + '.' + key]?.scope || 'builtin';
-    const entry = { efforts: effortsForDriver(id) };
+    const entry = {
+      efforts: effortsForDriver(id),
+      effortEncodedInModel: Boolean(driver.capabilities?.effortEncodedInModel),
+    };
     for (const kind of ['send', 'ask']) {
-      const { model, effort } = driver.resolveConfig({ kind, config });
-      const modelKey = kind === 'ask' ? 'askModel' : 'model';
-      const effortKey = kind === 'ask' ? 'askEffort' : 'effort';
-      const rawModelHasSuffix =
-        id === 'agy' && Boolean(extractAgyEffortSuffix(config.defaults?.agy?.[modelKey]));
-      entry[kind] = {
-        model,
-        effort,
-        modelSource: scope(modelKey),
-        effortSource:
-          rawModelHasSuffix && !overrides['defaults.agy.' + effortKey]
-            ? scope(modelKey)
-            : scope(effortKey),
-      };
+      entry[kind] =
+        typeof driver.describeEffectiveModel === 'function'
+          ? driver.describeEffectiveModel({ kind, config, overrides, scope })
+          : describeDefaultEffectiveModel(driver, { kind, config, scope });
     }
     effective[id] = entry;
   }
@@ -260,21 +269,6 @@ function handleArchive(workspace, payload, trajectoryDir) {
   return { ok: res.ok, status: res.ok ? 200 : 400, body: res };
 }
 
-function handleWorkflowApprove(workspace, payload, host) {
-  const flowId = String(payload?.flowId || payload?.id || '').trim();
-  if (!flowId) {
-    return { ok: false, status: 400, body: { ok: false, error: 'Missing flowId.' } };
-  }
-  if (!workspace) {
-    return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };
-  }
-  const res = resumeStagedFlowWorker(flowId, resolveBoardWorkspace(workspace), {
-    approveStageKey: payload?.stageKey || null,
-    approvedVia: host === 'dsh' ? 'dsh' : 'ui',
-  });
-  return { ok: res.ok, status: res.ok ? 200 : 400, body: res };
-}
-
 function handleListAction({
   workspace,
   trajectoryDir,
@@ -408,8 +402,6 @@ const CONTROL_ACTION_HANDLERS = {
     return { ok: res.ok, status: 200, body: res };
   },
   'worktree:cleanup': handleWorktreeCleanup,
-  'workflow:approve': ({ workspace, payload, currentHost }) =>
-    handleWorkflowApprove(workspace, payload, currentHost),
   models: ({ workspace, payload }) => handleModels(workspace, payload),
   config: ({ workspace, payload }) => handleConfigSet(workspace, payload),
   'settings:get': ({ workspace, payload }) => handleSettingsGet(workspace, payload),

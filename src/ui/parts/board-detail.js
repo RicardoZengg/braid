@@ -283,22 +283,11 @@ function createBoardDetail(ctx) {
       }
     }
 
-    const nextMetaSig = JSON.stringify([
-      job.id,
-      job.flow_id || '',
-      job.flow_stage || '',
-      job.target || '',
-      job.conversation_id || '',
-    ]);
+    const nextMetaSig = JSON.stringify([job.id, job.target || '', job.conversation_id || '']);
     if (detailRec.metaSig !== nextMetaSig) {
       detailRec.metaSig = nextMetaSig;
       detailRec.meta.textContent = '';
       detailRec.meta.appendChild(el('span', 'braid-meta-chip braid-mono', job.id));
-      if (job.flow_id && job.target !== 'flow') {
-        const flowChip = el('span', 'braid-meta-chip braid-mono', job.flow_id);
-        flowChip.title = `Flow: ${job.flow_id}${job.flow_stage ? ` · ${job.flow_stage}` : ''}`;
-        detailRec.meta.appendChild(flowChip);
-      }
       if (job.conversation_id) {
         const convChip = el('span', 'braid-meta-chip braid-mono', job.conversation_id);
         convChip.title = `Session: ${job.conversation_id}`;
@@ -335,25 +324,14 @@ function createBoardDetail(ctx) {
     }
 
     const canInsert = Boolean(adapter && typeof adapter.prefillInput === 'function');
-    const isFlowJob = job.target === 'flow';
-    const contKey = `${isFlowJob ? 'trace' : 'cont'}:${job.id}`;
+    const contKey = `cont:${job.id}`;
     const contCopied = state.copiedKeys.has(contKey);
-    const contDraft = isFlowJob
-      ? canInsert
-        ? `/braid-flow Inspect trace for ${job.id} `
-        : `braid flow trace ${job.id} --markdown`
-      : canInsert
-        ? `/braid-${job.target || 'agy'} Continue task ${job.id}: `
-        : `braid continue --id ${job.id} --prompt "..."`;
+    const contDraft = canInsert
+      ? `/braid-${job.target || 'agy'} Continue task ${job.id}: `
+      : `braid continue --id ${job.id} --prompt "..."`;
     detailRec.inspectBtn.textContent = `⤢ ${tr.inspectBtn}`;
     detailRec.inspectBtn.title = tr.inspectTip;
-    const contLabel = isFlowJob
-      ? canInsert
-        ? tr.traceInsert
-        : tr.traceCopy
-      : canInsert
-        ? tr.continueInsert
-        : tr.continueCopy;
+    const contLabel = canInsert ? tr.continueInsert : tr.continueCopy;
     const doneLabel = canInsert ? tr.insertedInline : tr.copiedInline;
     detailRec.contKey = contKey;
     detailRec.contDraft = contDraft;
