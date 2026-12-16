@@ -1,6 +1,6 @@
 # Braid 后续演进路线图（Roadmap）
 
-> 2026-12-16 更新 · 当前发布基线为 [`v1.4.4`](releases/v1.4.4.md)（`b89170f`），已合并 `v1.4.2` 和 `v1.4.3` 的变更。
+> 2026-12-16 更新 · 当前发布基线为 [`v1.4.5`](releases/v1.4.5.md)（在 `v1.4.4` `b89170f` 之上整合 Codex 双入口工作台、5 项可扩展性架构重构、低延迟快路径与 P0 实机验收）。
 
 **下一步先补齐 Codex 工作台的模型选择、推理强度和配置保存。** Antigravity（AGY）和 DSH 已支持模型选择。三端将共用选择器，并在全局工作台与会话右栏提供轻量任务派发面板。[P0-01 模型选择](#p0-01-补齐-codex-工作台模型选择) · [P1-08 轻量任务派发面板](#p1-08-轻量任务派发面板)
 
@@ -228,6 +228,12 @@
 
 - **macOS SSE 首任务目录监听加固**：`src/sidecar/sse.mjs` 新增基于 `dev:ino:birthtimeNs` 目录身份的 `createReleasedDirSet()`（保证 Windows `releaseDirWatcher` 期间不误重挂句柄，同时目录删除重建后自动解除屏蔽）及 `250ms` 轻量 unref `pendingDirs` 对账轮询（仅在存在未挂监听目录时运行），彻底消除 macOS FSEvents 启动阶段丢弃 `<1ms` 建目录事件导致的 SSE 失聪与 CI 超时，并补齐回归测试。
 - **消除 5 天自动清理测试时间炸弹**：将 `tests/hosts/v2-sessions-and-palettes.test.mjs` 与 `tests/runtime/official-telemetry.test.mjs` 中进入 `updateState()` 的固定历史时间戳改为相对当前的动态近期时间戳，避免跨过 `maxRetainedDays = 5` 窗口后被自动清理导致三端测试失败。
+
+### `v1.4.5` 功能与架构增强版本（✅ 2026-12-16 发布）
+
+- **Codex 双入口工作台与缓存失效**：注册 `braid_global` / `braid_thread` MCP Apps 双入口、`resolveCodexThreadWorkspace()` 自动识别线程工作区（支持 `state_*.sqlite` + rollout `cwd` + Windows `\\?\` 清洗）、内容哈希 `ui://braid/{global,thread}?v=<sha8>` 根治 Codex 同版本号静态缓存、`installer-codex-cache.mjs` 托管子目录事务性增删与回滚。
+- **Target / Host 双侧对称架构重构**：`src/agent-registry.mjs` 单源收口、`src/host-registry.mjs` 表驱动宿主派发、`src/drivers/stream-session.mjs` 共享流会话、`src/dispatch-service.mjs` 结构化派发、6 个热点核心模块拆分、三端统一 UI 桥接契约与共享 Store（`ui-bridge-contract.js` / `ui-store.js`）、下线插件侧 `flow` 入口与右侧冗余派发条、退休静态 `lineRatchet` 门禁（`dsh/client.js` 由 `594,557 B` 降至 `574,194 B`）。
+- **双端冷启动低延迟快路径与 P0 实机验收**：`repoRoot` / `gitCommonDir` / `listRepoWorktreeRoots` 纯 `fs` 快路径、Sidecar `fetchAgySessions` SWR 与 `syncDeletedAgySessions` 异步后台、Codex `context global` 预载 `primaryBoard` 与工作台并发预拉轨迹（Codex `context global` `378.1 → 44.8 ms`、Sidecar `/api/trajectories` `348–371 → 34.9 ms`）；完成三端跨宿主模型配置持久化、亮暗主题对比度与 DSH `desktop`/`headless` 漂移实测。
 
 ---
 
