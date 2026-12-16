@@ -9,7 +9,7 @@ function brandIcon(targetId, size) {
     wrap.style.width = `${size}px`;
     wrap.style.height = `${size}px`;
   }
-  wrap.appendChild(svgNode(TARGET_PIXEL_SVGS[targetId] || TARGET_PIXEL_SVGS.agy));
+  wrap.appendChild(svgNode(TARGET_PIXEL_SVGS[targetId] || TARGET_PIXEL_SVGS[DEFAULT_TARGET_ID]));
   return wrap;
 }
 

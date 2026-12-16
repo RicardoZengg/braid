@@ -28,7 +28,7 @@ function openInspector(opts) {
           })
         : {
             id: jobId,
-            target: (currentJob && currentJob.target) || 'agy',
+            target: (currentJob && currentJob.target) || DEFAULT_TARGET_ID,
             status: 'done',
             _trajectory_id: (currentJob && currentJob._trajectory_id) || opts.trajectoryId || null,
           });

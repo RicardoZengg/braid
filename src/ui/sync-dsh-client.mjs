@@ -36,6 +36,8 @@ const JS_PARTS = [
   'i18n.js',
   'i18n-v13.js',
   'icons.js',
+  'ui-store.js',
+  'ui-bridge-contract.js',
   'ui-shared.js',
   'dom-patch.js',
   'ui-failure.js',
@@ -438,7 +440,8 @@ export function buildBoardJsBundle() {
     `${GENERATED_LINE}\n${BOARD_GLOBALS}\n// prettier-ignore\n` +
     `const BraidBoard = (function () {\n${body}\n` +
     'return { mount, mountSettings, mountWorkbench, mountDispatchPicker, ' +
-    'openInspector, renderFormattedMarkdown };\n' +
+    'openInspector, renderFormattedMarkdown, ' +
+    'createControlAdapter, createSseSubscriber, createUiStore };\n' +
     `})();\n\n${BOARD_FOOTER}`
   );
 }

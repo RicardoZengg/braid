@@ -143,6 +143,7 @@ function mountWorkbench(container, adapter) {
     const saved = st.selectedTurns.get(jobId);
     st.selectedId = saved && st.sessionTree.byTurn.get(saved) === entry ? saved : jobId;
     st.userPickedNav = true;
+    patchSharedUi({ selectedJobId: st.selectedId });
     renderSidebar();
     inspectorCtrl?.setJob(st.jobs.find((j) => j.id === st.selectedId));
   }
@@ -197,6 +198,7 @@ function mountWorkbench(container, adapter) {
     collectVisibleWorkspaces: workspaces.collectVisibleWorkspaces,
     renderSidebarExpandAffordance,
     onLangPicked: () => {
+      writeSavedLang(st.lang);
       if (inspectorCtrl) inspectorCtrl.refresh();
       if (settingsCtrl) switchNav('settings');
     },
@@ -306,7 +308,10 @@ function mountWorkbench(container, adapter) {
       const board = await adapter.fetchBoard({ scope: 'workspace' });
       if (st.destroyed || !board) return;
       st.projectName = board.project?.name || '';
-      if (typeof board.workspace === 'string') st.workspace = board.workspace;
+      if (typeof board.workspace === 'string') {
+        st.workspace = board.workspace;
+        patchSharedUi({ workspace: st.workspace });
+      }
       applyBoardPrefs(st, board.ui);
       if (board.enabled_agents)
         st.enabledAgents = Object.assign(defaultEnabledAgents(), board.enabled_agents);
@@ -439,6 +444,15 @@ function mountWorkbench(container, adapter) {
       }
     );
   }
+  const unsubSharedUi = subscribeSharedUi((next, prev) => {
+    if (st.destroyed) return;
+    if (next.lang && next.lang !== prev.lang && next.lang !== st.lang) {
+      st.lang = next.lang;
+      renderSidebar();
+      if (inspectorCtrl) inspectorCtrl.refresh();
+    }
+  });
+
   let unsubEvents = isVisible() ? attachEvents() : null;
 
   switchNav('tasks');
@@ -461,6 +475,7 @@ function mountWorkbench(container, adapter) {
         sseReleaseTimer = null;
       }
       if (unsub) unsub();
+      if (unsubSharedUi) unsubSharedUi();
       if (unsubEvents) unsubEvents();
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('keydown', onKeyDown);

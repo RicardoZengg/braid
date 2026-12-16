@@ -1,4 +1,4 @@
-/* global window, document, fetch, URLSearchParams, AbortSignal, setTimeout, clearTimeout */
+/* global window, document, fetch, URLSearchParams, AbortSignal */
 (function () {
   const params = new URLSearchParams(window.location.search);
   const token = params.get('token') || '';
@@ -138,6 +138,26 @@
     return data || {};
   }
 
+  function invokeCtl(action, payload, opts) {
+    const body = Object.assign({ action }, payload || {});
+    const isGlobal = Boolean(opts && opts.global);
+    if (currentWorkspace) {
+      if (action === 'trajectory:delete' || (isGlobal && action !== 'trajectory:jobs')) {
+        body.workspace = currentWorkspace;
+      } else if (!body.trajectoryId && action !== 'trajectory:jobs') {
+        body.workspace = currentWorkspace;
+      }
+    }
+    if (currentConversationId && (action === 'list' || action === 'send')) {
+      body.conversationId = currentConversationId;
+    }
+    return fetchJson('/api/ctl', {
+      method: 'POST',
+      headers: buildHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body),
+    });
+  }
+
   function boot() {
     if (document.body) {
       document.body.style.margin = '0';
@@ -150,353 +170,48 @@
     if (!container || !window.BraidBoard) return;
     const viewMode = params.get('view') || 'pane';
 
-    const adapter = {
+    const adapter = window.BraidBoard.createControlAdapter({
       host: 'agy',
-      getInitialState() {
-        return {
-          workspaceLabel: currentWorkspace,
-          sessionId: currentConversationId,
-        };
-      },
-      subscribe(onUpdate) {
-        listeners.add(onUpdate);
-        return () => listeners.delete(onUpdate);
-      },
-      fetchBoard({ scope, trajectoryId } = {}) {
-        const q = new URLSearchParams();
-        if (trajectoryId) q.set('trajectoryId', trajectoryId);
-        else if (currentWorkspace) q.set('workspace', currentWorkspace);
-        if (currentConversationId) q.set('conversationId', currentConversationId);
-        if (scope) q.set('scope', scope);
-        return fetchJson(`/api/board?${q.toString()}`, { headers: buildHeaders() });
-      },
-      fetchDetail(jobId, opts) {
-        const p = opts || {};
-        const q = new URLSearchParams({ id: jobId });
-        if (p.trajectoryId) q.set('trajectoryId', p.trajectoryId);
-        else if (currentWorkspace) q.set('workspace', currentWorkspace);
-        if (p.full) q.set('full', '1');
-        // Incremental detail: only the events appended since the client's last snapshot.
-        if (p.timelineOnly || Number(p.sinceOffset) > 0) {
-          q.set('sinceOffset', String(Math.max(0, Math.floor(Number(p.sinceOffset) || 0))));
-          q.set('timelineOnly', p.timelineOnly === false ? '0' : '1');
-        }
-        return fetchJson(`/api/job?${q.toString()}`, { headers: buildHeaders() });
-      },
-      fetchDiff(jobId, opts) {
-        const q = new URLSearchParams({ id: jobId });
-        if (opts && opts.trajectoryId) q.set('trajectoryId', opts.trajectoryId);
-        else if (currentWorkspace) q.set('workspace', currentWorkspace);
-        return fetchJson(`/api/diff?${q.toString()}`, { headers: buildHeaders() });
-      },
-      exportMarkdown(jobId, opts) {
-        const q = new URLSearchParams({ id: jobId });
-        if (opts && opts.trajectoryId) q.set('trajectoryId', opts.trajectoryId);
-        else if (currentWorkspace) q.set('workspace', currentWorkspace);
-        if (opts && opts.includeThread === false) q.set('includeThread', '0');
-        return fetchJson(`/api/export-markdown?${q.toString()}`, { headers: buildHeaders() });
-      },
-      runDoctor() {
-        const q = new URLSearchParams();
-        if (currentWorkspace) q.set('workspace', currentWorkspace);
-        return fetchJson(`/api/doctor?${q.toString()}`, { headers: buildHeaders() });
-      },
-      fetchUsage(opts) {
-        const q = new URLSearchParams();
-        if (currentWorkspace) q.set('workspace', currentWorkspace);
-        if (opts && opts.all) q.set('all', '1');
-        if (opts && opts.days !== undefined) q.set('days', String(opts.days));
-        return fetchJson(`/api/usage?${q.toString()}`, { headers: buildHeaders() });
-      },
-      listTrajectories() {
-        const q = new URLSearchParams();
-        if (currentWorkspace) q.set('workspace', currentWorkspace);
-        return fetchJson(`/api/trajectories?${q.toString()}`, { headers: buildHeaders() });
-      },
-      fetchTrajectoryJobs(trajectoryId) {
-        const q = new URLSearchParams({ trajectoryId });
-        return fetchJson(`/api/board?${q.toString()}`, { headers: buildHeaders() });
-      },
-      deleteTrajectory(opts) {
-        const p = opts || {};
-        return fetchJson('/api/trajectory/delete', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            trajectoryId: p.trajectoryId || p.id || '',
-            workspace: currentWorkspace || undefined,
-            includeExtras: Boolean(p.includeExtras),
-            dryRun: Boolean(p.dryRun),
-          }),
-        });
-      },
-      openConfig() {
-        return fetchJson('/api/open-config', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({}),
-        });
-      },
-      cancelJob(jobId, opts) {
-        const p = opts || {};
-        return fetchJson('/api/cancel', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            workspace: p.trajectoryId ? undefined : currentWorkspace,
-            trajectoryId: p.trajectoryId || undefined,
-            id: jobId,
-          }),
-        });
-      },
-      deleteJobs(opts) {
-        const p = opts || {};
-        return fetchJson('/api/delete', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            workspace: p.trajectoryId ? undefined : currentWorkspace,
-            trajectoryId: p.trajectoryId || undefined,
-            ids: p.ids || (p.id ? [p.id] : []),
-            includeThread: Boolean(p.includeThread),
-            includeFlowChildren: Boolean(p.includeFlowChildren),
-            cancelRunning: Boolean(p.cancelRunning),
-          }),
-        });
-      },
-      archiveJobs(opts) {
-        const p = opts || {};
-        return fetchJson('/api/archive', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            workspace: p.trajectoryId ? undefined : currentWorkspace,
-            trajectoryId: p.trajectoryId || undefined,
-            ids: p.ids || (p.id ? [p.id] : []),
-            includeThread: p.includeThread !== false,
-            archived: p.archived !== false,
-          }),
-        });
-      },
-      continueJob(opts) {
-        const p = opts || {};
-        return fetchJson('/api/continue', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            workspace: p.trajectoryId ? undefined : currentWorkspace,
-            trajectoryId: p.trajectoryId || undefined,
-            id: p.id || p.jobId,
-            prompt: p.prompt,
-            timeout: p.timeout || undefined,
-            model: p.model || undefined,
-            effort: p.effort || undefined,
-          }),
-        });
-      },
-      restartJob(opts) {
-        const p = opts || {};
-        return fetchJson('/api/restart', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            workspace: p.trajectoryId ? undefined : currentWorkspace,
-            trajectoryId: p.trajectoryId || undefined,
-            id: p.id || p.jobId,
-            timeout: p.timeout || undefined,
-          }),
-        });
-      },
-      handoffJob(opts) {
-        const p = opts || {};
-        return fetchJson('/api/handoff', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            workspace: p.trajectoryId ? undefined : currentWorkspace,
-            trajectoryId: p.trajectoryId || undefined,
-            id: p.id || p.jobId,
-            to: p.to,
-            prompt: p.prompt || '',
-            timeout: p.timeout || undefined,
-          }),
-        });
-      },
-      async cleanupWorktree(opts) {
-        const p = opts || {};
-        try {
-          return await fetchJson('/api/worktree/cleanup', {
-            method: 'POST',
-            headers: buildHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({
-              workspace: p.trajectoryId ? undefined : currentWorkspace,
-              trajectoryId: p.trajectoryId || undefined,
-              path: p.path || undefined,
-              name: p.name || undefined,
-              force: Boolean(p.force),
-            }),
-          });
-        } catch (err) {
-          // Surface a 409 dirty refusal as data so the UI can confirm and retry with force.
+      invoke: invokeCtl,
+      overrides: {
+        getInitialState() {
           return {
-            ok: false,
-            dirty: Boolean(err && err.dirty),
-            dirty_count: (err && err.dirty_count) || 0,
-            error: (err && err.message) || 'Worktree cleanup failed.',
+            workspaceLabel: currentWorkspace,
+            sessionId: currentConversationId,
           };
-        }
-      },
-      subscribeEvents(onChange, onStatus) {
-        if (typeof window.EventSource !== 'function' || typeof onChange !== 'function') {
-          return () => {};
-        }
-        let es = null;
-        let closed = false;
-        let disabled = false;
-        let errorStreak = 0;
-        let readyTimer = null;
-        let connectedWorkspace = null;
-
-        const clearReadyTimer = () => {
-          if (!readyTimer) return;
-          clearTimeout(readyTimer);
-          readyTimer = null;
-        };
-
-        const closeEs = () => {
-          clearReadyTimer();
-          if (!es) return;
-          if (typeof onStatus === 'function') onStatus(false);
-          try {
-            es.close();
-          } catch {}
-          es = null;
-        };
-
-        const connectEs = () => {
-          closeEs();
-          if (closed || disabled) return;
-          if (typeof document !== 'undefined' && document.hidden === true) return;
-          connectedWorkspace = currentWorkspace;
-          const q = new URLSearchParams();
-          if (currentWorkspace) q.set('workspace', currentWorkspace);
-          if (token) q.set('token', token);
-          q.set('clientId', sseClientId);
-          try {
-            const nextEs = new window.EventSource(`/api/events?${q.toString()}`);
-            es = nextEs;
-            const markReady = () => {
-              if (es !== nextEs) return;
-              clearReadyTimer();
-              errorStreak = 0;
-              if (typeof onStatus === 'function') onStatus(true);
-            };
-            // If the host sidecar:// proxy buffers SSE streams instead of streaming, abort within
-            // 4s so the socket is freed and Chromium's 6-connection HTTP/1.1 pool never deadlocks.
-            readyTimer = setTimeout(() => {
-              if (es !== nextEs) return;
-              disabled = true;
-              closeEs();
-            }, SSE_READY_TIMEOUT_MS);
-            nextEs.addEventListener('ready', markReady);
-            nextEs.addEventListener('board_changed', (ev) => {
-              markReady();
-              let payload = null;
-              try {
-                payload = ev && ev.data ? JSON.parse(ev.data) : null;
-              } catch {}
-              onChange(payload);
-            });
-            nextEs.addEventListener('evicted', () => {
-              if (es !== nextEs) return;
-              // Lost the sidecar client pool: degrade to polling instead of reconnect thrash.
-              disabled = true;
-              closeEs();
-            });
-            nextEs.addEventListener('error', () => {
-              if (es !== nextEs) return;
-              errorStreak += 1;
-              if (typeof onStatus === 'function') onStatus(false);
-              if (errorStreak >= 2) {
-                disabled = true;
+        },
+        subscribe(onUpdate) {
+          listeners.add(onUpdate);
+          return () => listeners.delete(onUpdate);
+        },
+        subscribeEvents(onChange, onStatus) {
+          return window.BraidBoard.createSseSubscriber({
+            onChange,
+            onStatus,
+            readyTimeoutMs: SSE_READY_TIMEOUT_MS,
+            buildUrl() {
+              const q = new URLSearchParams();
+              if (currentWorkspace) q.set('workspace', currentWorkspace);
+              if (token) q.set('token', token);
+              q.set('clientId', sseClientId);
+              return `/api/events?${q.toString()}`;
+            },
+            onConnectedUrlChanged(onUrlChange) {
+              listeners.add(onUrlChange);
+              return () => listeners.delete(onUrlChange);
+            },
+            onAttachSource(nextEs, sseState, closeEs, isCurrent) {
+              nextEs.addEventListener('evicted', () => {
+                if (!isCurrent()) return;
+                // Lost the sidecar client pool: degrade to polling instead of reconnect thrash.
+                sseState.disabled = true;
                 closeEs();
-              }
-            });
-          } catch {
-            closeEs();
-          }
-        };
-
-        const onWorkspacePatch = () => {
-          if (closed || disabled || currentWorkspace === connectedWorkspace) return;
-          connectEs();
-        };
-        const onVisibilityChange = () => {
-          if (closed || disabled) return;
-          if (typeof document !== 'undefined' && document.hidden === true) closeEs();
-          else if (!es) connectEs();
-        };
-        const onPageUnload = () => {
-          closed = true;
-          closeEs();
-        };
-        listeners.add(onWorkspacePatch);
-        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-          document.addEventListener('visibilitychange', onVisibilityChange);
-        }
-        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-          window.addEventListener('pagehide', onPageUnload);
-          window.addEventListener('beforeunload', onPageUnload);
-        }
-        connectEs();
-
-        return () => {
-          closed = true;
-          listeners.delete(onWorkspacePatch);
-          if (
-            typeof document !== 'undefined' &&
-            typeof document.removeEventListener === 'function'
-          ) {
-            document.removeEventListener('visibilitychange', onVisibilityChange);
-          }
-          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-            window.removeEventListener('pagehide', onPageUnload);
-            window.removeEventListener('beforeunload', onPageUnload);
-          }
-          const hadEs = Boolean(es);
-          closeEs();
-          if (!hadEs && typeof onStatus === 'function') onStatus(false);
-        };
+              });
+            },
+          });
+        },
       },
-      listModels({ refresh, target, fast } = {}) {
-        const q = new URLSearchParams();
-        if (currentWorkspace) q.set('workspace', currentWorkspace);
-        if (refresh) q.set('refresh', '1');
-        if (target) q.set('target', target);
-        if (fast) q.set('fast', '1');
-        return fetchJson(`/api/models?${q.toString()}`, { headers: buildHeaders() });
-      },
-      saveConfig({ target, key, value }) {
-        return fetchJson('/api/config', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ target, key, value }),
-        });
-      },
-      getSettings(opts) {
-        const q = new URLSearchParams();
-        if (currentWorkspace) q.set('workspace', currentWorkspace);
-        if (opts && opts.includeTargets) q.set('targets', '1');
-        return fetchJson(`/api/settings?${q.toString()}`, { headers: buildHeaders() });
-      },
-      patchSettings(patch) {
-        return fetchJson('/api/settings', {
-          method: 'POST',
-          headers: buildHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ workspace: currentWorkspace, patch }),
-        });
-      },
-    };
+    });
 
     if (viewMode === 'sidebar' && typeof window.BraidBoard.mountWorkbench === 'function') {
       window.BraidBoard.mountWorkbench(container, adapter);

@@ -106,10 +106,12 @@ function createBoardQa(ctx) {
     qaRec.currentText = safeText;
 
     if (qaRec.isReply) {
-      const targetId = (meta && meta.targetId) || 'agy';
+      const targetId = (meta && meta.targetId) || DEFAULT_TARGET_ID;
       if (qaRec.glyphTarget !== targetId) {
         qaRec.glyph.textContent = '';
-        qaRec.glyph.appendChild(svgNode(TARGET_PIXEL_SVGS[targetId] || TARGET_PIXEL_SVGS.agy));
+        qaRec.glyph.appendChild(
+          svgNode(TARGET_PIXEL_SVGS[targetId] || TARGET_PIXEL_SVGS[DEFAULT_TARGET_ID])
+        );
         qaRec.glyphTarget = targetId;
       }
     }

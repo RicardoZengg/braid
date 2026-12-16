@@ -6,6 +6,7 @@ function applyBraidAppearance(palette, themeMode, extraNode) {
     localStorage.setItem(PALETTE_STORAGE_KEY, pal);
     localStorage.setItem(THEME_STORAGE_KEY, mode);
   } catch {}
+  patchSharedUi({ palette: pal, themeMode: mode });
   const node = document.documentElement || extraNode;
   if (!node?.dataset) return;
   node.dataset.braidPalette = pal;
@@ -70,17 +71,6 @@ function applyBoardPrefs(state, ui) {
     );
   }
   Object.assign(state.uiPrefs, ui);
-}
-
-function readSavedLang() {
-  try {
-    const saved = localStorage.getItem(LANG_STORAGE_KEY);
-    if (saved === 'zh' || saved === 'en') return saved;
-  } catch {
-    /* ignore */
-  }
-  if (typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '')) return 'zh';
-  return 'en';
 }
 
 // UI prefs (config.ui) load on first Settings open, never during the sidebar's first paint.

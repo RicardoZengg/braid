@@ -52,6 +52,15 @@ const PIXEL_BRAID_SVG =
   '<line x1="-7.5" y1="-1.5" x2="-7.5" y2="16.5" stroke="#4EA8DE" stroke-width="7.4" stroke-linecap="round"/>' +
   '</g></svg>';
 
+const DEFAULT_TARGET_ID = 'agy';
+const TARGET_ICON_FAMILIES = {
+  agy: 'google',
+  codex: 'openai',
+  claude: 'claude',
+  dsh: 'deepseek',
+  grok: 'grok',
+};
+
 const TARGET_PIXEL_SVGS = {
   agy:
     '<svg width="16" height="16" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">' +
@@ -350,10 +359,8 @@ function modelFamilyFor(targetId, modelId, modelLabel) {
   if (/(llama|meta-llama)/u.test(text)) return 'llama';
   if (/(mistral|codestral|devstral|mixtral)/u.test(text)) return 'mistral';
   if (/(doubao|bytedance|(?:^|[/\-_\s])seed[_.0-9-])/u.test(text)) return 'doubao';
-  if (targetId === 'claude') return 'claude';
-  if (targetId === 'codex') return 'openai';
-  if (targetId === 'dsh') return 'deepseek';
-  return 'gemini';
+  const mapped = TARGET_ICON_FAMILIES[targetId];
+  return mapped && MODEL_FAMILY_SVGS[mapped] ? mapped : 'gemini';
 }
 
 function createDisclosureEl(open, size) {

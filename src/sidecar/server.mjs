@@ -3,7 +3,11 @@ import { createServer } from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { executeControlAction, resolveControlWorkspace } from '../control-actions.mjs';
+import {
+  executeControlAction,
+  GLOBAL_CONTROL_ACTIONS,
+  resolveControlWorkspace,
+} from '../control-actions.mjs';
 import { etagMatches } from '../board-cache.mjs';
 import { createAgyDeletedProbe, reconcileDeletedHostSessions } from '../host-session-sync.mjs';
 import { resolveTrajectoryDirById } from '../job-manage.mjs';
@@ -93,17 +97,13 @@ async function syncDeletedAgySessions({
   } catch {}
 }
 
-function sendResponse(res, status, contentType, body, headers = {}) {
+function sendJson(res, status, payload, headers = {}) {
   res.writeHead(status, {
-    'Content-Type': contentType,
+    'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     ...headers,
   });
-  res.end(body);
-}
-
-function sendJson(res, status, payload, headers = {}) {
-  sendResponse(res, status, 'application/json; charset=utf-8', JSON.stringify(payload), headers);
+  res.end(JSON.stringify(payload));
 }
 
 function parseBoolParam(raw) {
@@ -156,37 +156,40 @@ async function readPostJson(req, res) {
   }
 }
 
-async function serveBoardGet(req, res, url, wsParam, trajParam, workspaceFallback) {
+async function loadAgyBoard({ wsParam, trajParam, workspaceFallback, conv, payload }) {
+  const action = trajParam ? 'trajectory:jobs' : 'list';
   const resolved = resolveControlWorkspace({
     workspace: wsParam,
     trajectoryId: trajParam,
     fallback: workspaceFallback,
-    action: trajParam ? 'trajectory:jobs' : 'list',
+    action,
   });
   if (!resolved.ok) {
-    if (resolved.existsEmpty) {
-      sendJson(res, 200, { ok: true, workspace: '', jobs: [], session_titles: {} });
-    } else {
-      sendJson(res, 404, { ok: false, error: resolved.error });
-    }
-    return true;
+    return resolved.existsEmpty
+      ? { ok: true, status: 200, body: { ok: true, workspace: '', jobs: [], session_titles: {} } }
+      : { ok: false, status: 404, body: { ok: false, error: resolved.error } };
   }
-  const conv =
-    url.searchParams.get('conversationId') || process.env.ANTIGRAVITY_CONVERSATION_ID || null;
   const agy = await fetchAgySessions();
   await syncDeletedAgySessions({
     workspace: resolved.workspace,
     trajectoryDir: resolved.trajectoryDir,
     liveIds: agy.liveIds,
   });
-  const out = await executeControlAction({
-    action: trajParam ? 'trajectory:jobs' : 'list',
+  return executeControlAction({
+    action,
     workspace: resolved.workspace,
     trajectoryDir: resolved.trajectoryDir,
     sessionId: conv,
+    payload,
     liveTitles: agy.map,
     currentHost: 'agy',
   });
+}
+
+async function serveBoardGet(req, res, url, wsParam, trajParam, workspaceFallback) {
+  const conv =
+    url.searchParams.get('conversationId') || process.env.ANTIGRAVITY_CONVERSATION_ID || null;
+  const out = await loadAgyBoard({ wsParam, trajParam, workspaceFallback, conv });
   const etag = out.body?.etag;
   const headers = etag ? { ETag: `"${etag}"` } : {};
   // Reads stay `no-store`; only the fingerprint is revalidated, so a 304 is never a cached body.
@@ -233,53 +236,72 @@ async function serveJobOrDiffGet(res, url, wsParam, trajParam, workspaceFallback
   return true;
 }
 
-async function buildSimpleGetAction(url, ws) {
-  if (url.pathname === '/api/doctor') {
-    return { action: 'doctor', workspace: ws, currentHost: 'agy' };
-  }
-  if (url.pathname === '/api/usage') {
-    const days = url.searchParams.get('days');
+function resolveConvId(body, url) {
+  return (
+    body?.conversationId ||
+    body?.sessionId ||
+    url.searchParams.get('conversationId') ||
+    process.env.ANTIGRAVITY_CONVERSATION_ID ||
+    null
+  );
+}
+
+async function listAgyTrajectories(ws) {
+  const agy = await fetchAgySessions();
+  await syncDeletedAgySessions({ workspace: ws, allWorkspaces: true, liveIds: agy.liveIds });
+  const out = await executeControlAction({
+    action: 'trajectories:list',
+    workspace: ws,
+    liveTitles: agy.map,
+    currentHost: 'agy',
+  });
+  if (!out.body.session_titles) out.body.session_titles = {};
+  return out;
+}
+
+function buildSimpleGetAction(url, ws) {
+  const sp = url.searchParams;
+  const p = url.pathname;
+  if (p === '/api/doctor') return { action: 'doctor', workspace: ws, currentHost: 'agy' };
+  if (p === '/api/usage') {
+    const days = sp.get('days');
     return {
       action: 'usage',
       workspace: ws,
-      payload: {
-        allWorkspaces: parseBoolParam(url.searchParams.get('all')),
-        days: days ? Number(days) : 30,
-      },
+      payload: { allWorkspaces: parseBoolParam(sp.get('all')), days: days ? Number(days) : 30 },
       currentHost: 'agy',
     };
   }
-  if (url.pathname === '/api/models') {
+  if (p === '/api/models') {
     return {
       action: 'models',
       workspace: ws,
       payload: {
-        target: url.searchParams.get('target') || '',
-        refresh: parseBoolParam(url.searchParams.get('refresh')),
-        fast: parseBoolParam(url.searchParams.get('fast')),
+        target: sp.get('target') || '',
+        refresh: parseBoolParam(sp.get('refresh')),
+        fast: parseBoolParam(sp.get('fast')),
       },
       currentHost: 'agy',
     };
   }
-  if (url.pathname === '/api/settings') {
+  if (p === '/api/settings') {
     return {
       action: 'settings:get',
       workspace: ws,
-      payload: { includeTargets: parseBoolParam(url.searchParams.get('targets')) },
-      currentHost: 'agy',
-    };
-  }
-  if (url.pathname === '/api/trajectories') {
-    const agy = await fetchAgySessions();
-    await syncDeletedAgySessions({ workspace: ws, allWorkspaces: true, liveIds: agy.liveIds });
-    return {
-      action: 'trajectories:list',
-      workspace: ws,
-      liveTitles: agy.map,
+      payload: { includeTargets: parseBoolParam(sp.get('targets')) },
       currentHost: 'agy',
     };
   }
   return null;
+}
+
+function resolveSimpleWorkspace(wsParam, trajParam, workspaceFallback) {
+  let ws = wsParam || workspaceFallback || process.cwd();
+  if (trajParam) {
+    const resolved = resolveControlWorkspace({ trajectoryId: trajParam });
+    if (resolved.ok && resolved.workspace) ws = resolved.workspace;
+  }
+  return ws;
 }
 
 async function serveGetRoute(req, res, url, workspaceFallback) {
@@ -298,17 +320,15 @@ async function serveGetRoute(req, res, url, workspaceFallback) {
   }
   // `/api/doctor` and `/api/settings` are sessionless GETs: a trajectoryId must resolve to the
   // workspace the trajectory belongs to, not fall back to the daemon's process.cwd().
-  let simpleWs = wsParam || workspaceFallback || process.cwd();
-  if (trajParam) {
-    const resolved = resolveControlWorkspace({ trajectoryId: trajParam });
-    if (resolved.ok && resolved.workspace) simpleWs = resolved.workspace;
+  const simpleWs = resolveSimpleWorkspace(wsParam, trajParam, workspaceFallback);
+  if (url.pathname === '/api/trajectories') {
+    const out = await listAgyTrajectories(simpleWs);
+    sendJson(res, out.status, out.body);
+    return true;
   }
-  const simple = await buildSimpleGetAction(url, simpleWs);
+  const simple = buildSimpleGetAction(url, simpleWs);
   if (!simple) return false;
   const out = await executeControlAction(simple);
-  if (url.pathname === '/api/trajectories' && !out.body.session_titles) {
-    out.body.session_titles = {};
-  }
   sendJson(res, out.status, out.body);
   return true;
 }
@@ -371,14 +391,15 @@ async function serveTrajectoryDeletePost(res, url, body, workspaceFallback, sseH
   return true;
 }
 
-async function servePostRoute(req, res, url, workspaceFallback, sseHub) {
-  const action = POST_ROUTE_ACTIONS[url.pathname];
-  if (!action) return false;
-  const body = await readPostJson(req, res);
-  if (!body) return true;
-  if (action === 'trajectory:delete') {
-    return serveTrajectoryDeletePost(res, url, body, workspaceFallback, sseHub);
-  }
+const MUTATING_CTL_ACTIONS = new Set([...Object.values(POST_ROUTE_ACTIONS), 'send']);
+
+function notifySidecarMutation(sseHub, action, workspace, trajectoryDir) {
+  if (!sseHub || !MUTATING_CTL_ACTIONS.has(action)) return;
+  if (workspace) sseHub.notifyWorkspace(workspace, action);
+  else if (trajectoryDir) sseHub.notifyTrajectoriesChanged(action, { dirKeys: [trajectoryDir] });
+}
+
+async function executeScopedPostAction(res, url, action, body, workspaceFallback, sseHub) {
   const traj = typeof body.trajectoryId === 'string' ? body.trajectoryId.trim() : '';
   const resolved = resolveControlWorkspace({
     workspace: body.workspace || url.searchParams.get('workspace') || '',
@@ -398,17 +419,109 @@ async function servePostRoute(req, res, url, workspaceFallback, sseHub) {
     action,
     workspace: resolved.workspace,
     trajectoryDir: resolved.trajectoryDir,
+    sessionId: resolveConvId(body, url),
     payload: merged,
     currentHost: 'agy',
   });
-  if (out.ok && sseHub) {
-    if (resolved.workspace) sseHub.notifyWorkspace(resolved.workspace, action);
-    else if (resolved.trajectoryDir) {
-      sseHub.notifyTrajectoriesChanged(action, { dirKeys: [resolved.trajectoryDir] });
-    }
-  }
+  if (out.ok) notifySidecarMutation(sseHub, action, resolved.workspace, resolved.trajectoryDir);
   sendJson(res, out.status, out.body);
   return true;
+}
+
+async function serveCtlPost(req, res, url, workspaceFallback, sseHub) {
+  const body = await readPostJson(req, res);
+  if (!body) return true;
+  if (typeof body !== 'object' || Array.isArray(body)) {
+    sendJson(res, 400, { ok: false, error: 'Request body must be a JSON object.' });
+    return true;
+  }
+  const action = typeof body.action === 'string' ? body.action.trim() : '';
+  if (!action) {
+    sendJson(res, 400, { ok: false, error: 'Missing control action.' });
+    return true;
+  }
+  if (action === 'trajectory:delete') {
+    return serveTrajectoryDeletePost(res, url, body, workspaceFallback, sseHub);
+  }
+  const traj = typeof body.trajectoryId === 'string' ? body.trajectoryId.trim() : '';
+  const wsParam = body.workspace || url.searchParams.get('workspace') || '';
+  if (action === 'list' || action === 'trajectory:jobs') {
+    const out = await loadAgyBoard({
+      wsParam,
+      trajParam: traj,
+      workspaceFallback,
+      conv: resolveConvId(body, url),
+      payload: body,
+    });
+    sendJson(res, out.status, out.body);
+    return true;
+  }
+  if (action === 'trajectories:list') {
+    const out = await listAgyTrajectories(resolveSimpleWorkspace(wsParam, traj, workspaceFallback));
+    sendJson(res, out.status, out.body);
+    return true;
+  }
+  if (GLOBAL_CONTROL_ACTIONS.has(action)) {
+    const ws = resolveSimpleWorkspace(wsParam, traj, workspaceFallback);
+    const out = await executeControlAction({
+      action,
+      workspace: ws,
+      payload: body,
+      currentHost: 'agy',
+    });
+    if (out.ok) notifySidecarMutation(sseHub, action, ws, null);
+    sendJson(res, out.status, out.body);
+    return true;
+  }
+  return executeScopedPostAction(res, url, action, body, workspaceFallback, sseHub);
+}
+
+async function servePostRoute(req, res, url, workspaceFallback, sseHub) {
+  if (url.pathname === '/api/ctl') {
+    return serveCtlPost(req, res, url, workspaceFallback, sseHub);
+  }
+  const action = POST_ROUTE_ACTIONS[url.pathname];
+  if (!action) return false;
+  const body = await readPostJson(req, res);
+  if (!body) return true;
+  if (action === 'trajectory:delete') {
+    return serveTrajectoryDeletePost(res, url, body, workspaceFallback, sseHub);
+  }
+  return executeScopedPostAction(res, url, action, body, workspaceFallback, sseHub);
+}
+
+function listenOn(srv, portNum) {
+  return new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(portNum, BIND_HOST, () => resolve(srv.address()?.port || portNum));
+  });
+}
+
+async function bindServerAvoidingBadPorts(server, listenPort) {
+  if (listenPort !== 0) {
+    await listenOn(server, listenPort);
+    return;
+  }
+  const held = [];
+  try {
+    for (let attempt = 0; attempt < 24; attempt += 1) {
+      const probe = net.createServer();
+      const portNum = await listenOn(probe, 0);
+      if (!isWhatwgBadPort(portNum)) {
+        await new Promise((done) => probe.close(() => done()));
+        await listenOn(server, portNum);
+        return;
+      }
+      held.push(probe);
+    }
+    await listenOn(server, 0);
+  } finally {
+    for (const s of held) {
+      try {
+        s.close();
+      } catch {}
+    }
+  }
 }
 
 export function startSidecarServer({
@@ -474,46 +587,7 @@ export function startSidecarServer({
     }
   });
 
-  async function bindAvoidingBadPorts() {
-    if (listenPort !== 0) {
-      await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(listenPort, BIND_HOST, resolve);
-      });
-      return;
-    }
-    const held = [];
-    try {
-      for (let attempt = 0; attempt < 24; attempt += 1) {
-        const probe = net.createServer();
-        const portNum = await new Promise((resolve, reject) => {
-          probe.once('error', reject);
-          probe.listen(0, BIND_HOST, () => resolve(probe.address()?.port || 0));
-        });
-        if (!isWhatwgBadPort(portNum)) {
-          await new Promise((done) => probe.close(() => done()));
-          await new Promise((resolve, reject) => {
-            server.once('error', reject);
-            server.listen(portNum, BIND_HOST, resolve);
-          });
-          return;
-        }
-        held.push(probe);
-      }
-      await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(0, BIND_HOST, resolve);
-      });
-    } finally {
-      for (const s of held) {
-        try {
-          s.close();
-        } catch {}
-      }
-    }
-  }
-
-  return bindAvoidingBadPorts().then(() => {
+  return bindServerAvoidingBadPorts(server, listenPort).then(() => {
     const addr = server.address();
     const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
     if (!quiet) {

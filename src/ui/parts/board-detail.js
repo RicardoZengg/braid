@@ -244,7 +244,7 @@ function createBoardDetail(ctx) {
         (detail && detail.log_tail) ||
         (state.detailLoading.has(job.id) ? tr.loadingDetail : tr.noReplyYet);
 
-    const targetId = job.target || 'agy';
+    const targetId = job.target || DEFAULT_TARGET_ID;
 
     ctx.updateQaCardRecord(detailRec.queryCard, qText, {
       label: formatDelegatorLabel(job, tr),
@@ -327,7 +327,7 @@ function createBoardDetail(ctx) {
     const contKey = `cont:${job.id}`;
     const contCopied = state.copiedKeys.has(contKey);
     const contDraft = canInsert
-      ? `/braid-${job.target || 'agy'} Continue task ${job.id}: `
+      ? `/braid-${job.target || DEFAULT_TARGET_ID} Continue task ${job.id}: `
       : `braid continue --id ${job.id} --prompt "..."`;
     detailRec.inspectBtn.textContent = `⤢ ${tr.inspectBtn}`;
     detailRec.inspectBtn.title = tr.inspectTip;

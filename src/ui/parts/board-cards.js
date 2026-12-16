@@ -200,10 +200,12 @@ function createBoardCards(ctx) {
       rec.getChev().dataset.open = String(isExpanded);
     }
 
-    const targetId = job.target || 'agy';
+    const targetId = job.target || DEFAULT_TARGET_ID;
     if (rec.iconTarget !== targetId) {
       rec.iconBox.textContent = '';
-      rec.iconBox.appendChild(svgNode(TARGET_PIXEL_SVGS[targetId] || TARGET_PIXEL_SVGS.agy));
+      rec.iconBox.appendChild(
+        svgNode(TARGET_PIXEL_SVGS[targetId] || TARGET_PIXEL_SVGS[DEFAULT_TARGET_ID])
+      );
       rec.iconTarget = targetId;
     }
 

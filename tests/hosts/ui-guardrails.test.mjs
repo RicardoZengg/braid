@@ -7,15 +7,17 @@ import { flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 import { ROOT_DIR } from '../helpers/paths.mjs';
 
 const PARTS_DIR = path.join(ROOT_DIR, 'src', 'ui', 'parts');
+const DSH_BRIDGE_PATH = path.join(ROOT_DIR, 'dsh', 'client-bridge.js');
 
 // Guardrail 1 — line ratchet.
 const NEW_UI_FILE_MAX_LINES = 500;
+const DSH_BRIDGE_MAX_LINES = 500;
 // Non-increasing ratchet for files that were already too big when the guardrail landed.
 // Lower a ceiling when a file shrinks; delete the entry once the file fits in 500 lines.
 const LEGACY_LINE_BASELINES = {
   'diff-review.js': 521,
-  'i18n.js': 938,
-  'icons.js': 544,
+  'i18n.js': 807,
+  'icons.js': 527,
   'model-picker.css': 1024,
   'settings.css': 816,
   'tokens.css': 809,
@@ -35,10 +37,14 @@ function readPart(name) {
   return fs.readFileSync(path.join(PARTS_DIR, name), 'utf8').replace(/\r\n/g, '\n');
 }
 
-function lineCount(name) {
-  const lines = readPart(name).split('\n');
+function countFileLines(filePath) {
+  const lines = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n').split('\n');
   if (lines.at(-1) === '') lines.pop();
   return lines.length;
+}
+
+function lineCount(name) {
+  return countFileLines(path.join(PARTS_DIR, name));
 }
 
 // Drops CSS/JS comments so prose about tokens cannot trip the colour scan.
@@ -113,6 +119,12 @@ test('lineRatchet: src/ui/parts files never grow past their line ceiling', () =>
     } else if (lineCount(name) <= NEW_UI_FILE_MAX_LINES) {
       problems.push(`${name}: baseline is retired (${ceiling}), delete the entry`);
     }
+  }
+  const dshBridgeLines = countFileLines(DSH_BRIDGE_PATH);
+  if (dshBridgeLines > DSH_BRIDGE_MAX_LINES) {
+    problems.push(
+      `dsh/client-bridge.js: ${dshBridgeLines} lines > ceiling ${DSH_BRIDGE_MAX_LINES}`
+    );
   }
   assert.deepEqual(problems, []);
 });
@@ -200,6 +212,12 @@ test('i18nParity: en and zh stay in lockstep', () => {
         problems.push(`${key}.${lang} rendered ${JSON.stringify(rendered)}`);
       }
     }
+  }
+  const dshBridgeLines = countFileLines(DSH_BRIDGE_PATH);
+  if (dshBridgeLines > DSH_BRIDGE_MAX_LINES) {
+    problems.push(
+      `dsh/client-bridge.js: ${dshBridgeLines} lines > ceiling ${DSH_BRIDGE_MAX_LINES}`
+    );
   }
   assert.deepEqual(problems, []);
 });

@@ -296,13 +296,16 @@ function mount(container, adapter) {
   });
 
   langBtn.addEventListener('click', () => {
-    state.lang = state.lang === 'zh' ? 'en' : 'zh';
-    try {
-      localStorage.setItem(LANG_STORAGE_KEY, state.lang);
-    } catch {
-      /* ignore */
-    }
+    state.lang = writeSavedLang(state.lang === 'zh' ? 'en' : 'zh');
     ctx.renderAll();
+  });
+
+  const unsubSharedUi = subscribeSharedUi((next, prev) => {
+    if (state.destroyed) return;
+    if (next.lang && next.lang !== prev.lang && next.lang !== state.lang) {
+      state.lang = next.lang;
+      ctx.renderAll();
+    }
   });
 
   refreshBtn.addEventListener('click', () => {
@@ -348,6 +351,7 @@ function mount(container, adapter) {
         state.sseReleaseTimer = null;
       }
       if (typeof unsubscribe === 'function') unsubscribe();
+      if (typeof unsubSharedUi === 'function') unsubSharedUi();
       if (typeof state.unsubscribeEvents === 'function') state.unsubscribeEvents();
       container.textContent = '';
     },

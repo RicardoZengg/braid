@@ -144,7 +144,14 @@ function dispatch(to, run) {
   prompt.focus();
 }
 
-function adapterFor(run) {
+function adapterFor(run, overrides) {
+  const base = {
+    deleteJobs: (payload) => run('delete', payload),
+    ...overrides,
+  };
+  if (typeof BraidBoard.createControlAdapter === 'function') {
+    return BraidBoard.createControlAdapter({ host: 'codex', invoke: run, overrides: base });
+  }
   return {
     host: 'codex',
     listModels: (opts) => run('models', opts),
@@ -157,41 +164,46 @@ function adapterFor(run) {
     continueJob: (payload) => run('continue', payload),
     handoffJob: (payload) => run('handoff', payload),
     cancelJob: (id, opts) => run('cancel', { ...opts, id }),
-    deleteJobs: (payload) => run('delete', payload),
+    ...base,
   };
 }
 
 function mountGlobal(context) {
   let initial = context.trajectories;
   const list = (trajectoryId) => invoke('list', { trajectoryId });
-  instance = BraidBoard.mountWorkbench(board, {
-    ...adapterFor(invoke),
-    fetchBoard: () => list(context.primary),
-    listTrajectories: () => {
-      if (!initial) return invoke('trajectories:list');
-      const trajectories = initial;
-      initial = null;
-      return { ok: true, trajectories };
-    },
-    fetchTrajectoryJobs: list,
-    archiveJobs: (payload) => invoke('archive', payload),
-  });
+  instance = BraidBoard.mountWorkbench(
+    board,
+    adapterFor(invoke, {
+      fetchBoard: () => list(context.primary),
+      listTrajectories: () => {
+        if (!initial) return invoke('trajectories:list');
+        const trajectories = initial;
+        initial = null;
+        return { ok: true, trajectories };
+      },
+      fetchTrajectoryJobs: list,
+      archiveJobs: (payload) => invoke('archive', payload),
+    })
+  );
 }
 
 function mountThread({ sessionId, workspace }, initialBoard = null) {
   let seed = initialBoard;
   const run = (action, payload) => invoke(action, { ...payload, sessionId, workspace });
   board.textContent = '';
-  instance = BraidBoard.mount(board, {
-    ...adapterFor(run),
-    getInitialState: () => ({ sessionId, workspaceLabel: workspace }),
-    async fetchBoard() {
-      const result = seed || (await run('list'));
-      seed = null;
-      return result;
-    },
-    dispatch: (to) => dispatch(to, run),
-  });
+  instance = BraidBoard.mount(
+    board,
+    adapterFor(run, {
+      getInitialState: () => ({ sessionId, workspaceLabel: workspace }),
+      async fetchBoard() {
+        const result = seed || (await run('list'));
+        seed = null;
+        return result;
+      },
+      dispatch: (to) => dispatch(to, run),
+      archiveJobs: undefined,
+    })
+  );
 }
 
 function node(tag, className, text) {

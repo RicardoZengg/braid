@@ -1,0 +1,300 @@
+/* Shared UI bridge contract: canonical control-action adapter and SSE stream lifecycle. */
+function withTraj(body, opts) {
+  if (opts && opts.trajectoryId) body.trajectoryId = opts.trajectoryId;
+  return body;
+}
+
+function createControlAdapter(config) {
+  const cfg = config || {};
+  const inv = cfg.invoke;
+  if (typeof inv !== 'function') {
+    throw new Error('createControlAdapter requires an invoke(action, payload, opts) function');
+  }
+  const wrInv = typeof cfg.writeInvoke === 'function' ? cfg.writeInvoke : inv;
+  const gR = { global: true };
+  const gW = { global: true, write: true };
+  const wR = { read: true };
+  const wW = { write: true };
+  const rd = (a, p) => inv(a, p, wR);
+  const wr = (a, p) => wrInv(a, p, wW);
+  const gr = (a, p) => inv(a, p, gR);
+  const gw = (a, p) => inv(a, p, gW);
+  const ids = (p) => p.ids || (p.id ? [p.id] : []);
+  const jid = (p) => p.id || p.jobId;
+
+  const adapter = {
+    host: cfg.host || 'agy',
+    fetchBoard(opts) {
+      const p = opts || {};
+      const b = withTraj({}, p);
+      if (p.scope) b.scope = p.scope;
+      return rd('list', b);
+    },
+    fetchDetail(jobId, opts) {
+      const p = opts || {};
+      const b = withTraj({ id: jobId, full: Boolean(p.full) }, p);
+      if (p.timelineOnly || Number(p.sinceOffset) > 0) {
+        b.sinceOffset = Math.max(0, Math.floor(Number(p.sinceOffset) || 0));
+        b.timelineOnly = p.timelineOnly !== false;
+      }
+      return rd('detail', b);
+    },
+    fetchDiff: (id, o) => rd('diff', withTraj({ id }, o)),
+    exportMarkdown: (id, o) =>
+      rd('export-markdown', withTraj({ id, includeThread: !(o && o.includeThread === false) }, o)),
+    runDoctor: (o) => gr('doctor', o || {}),
+    fetchUsage(o) {
+      const p = o || {};
+      const b = { allWorkspaces: Boolean(p.all) };
+      if (p.days !== undefined) b.days = p.days;
+      return gr('usage', b);
+    },
+    listTrajectories: () => gr('trajectories:list', {}),
+    fetchTrajectoryJobs: (trajectoryId) => gr('trajectory:jobs', { trajectoryId }),
+    deleteTrajectory(o) {
+      const p = o || {};
+      return gw('trajectory:delete', {
+        trajectoryId: p.trajectoryId || p.id || '',
+        includeExtras: Boolean(p.includeExtras),
+        dryRun: Boolean(p.dryRun),
+      });
+    },
+    openConfig: (o) => gr('open-config', o || {}),
+    cancelJob: (id, o) => wr('cancel', withTraj({ id }, o)),
+    deleteJobs(o) {
+      const p = o || {};
+      return wr(
+        'delete',
+        withTraj(
+          {
+            ids: ids(p),
+            includeThread: Boolean(p.includeThread),
+            includeFlowChildren: Boolean(p.includeFlowChildren),
+            cancelRunning: Boolean(p.cancelRunning),
+          },
+          p
+        )
+      );
+    },
+    archiveJobs(o) {
+      const p = o || {};
+      return wr(
+        'archive',
+        withTraj(
+          { ids: ids(p), includeThread: p.includeThread !== false, archived: p.archived !== false },
+          p
+        )
+      );
+    },
+    continueJob(o) {
+      const p = o || {};
+      return wr(
+        'continue',
+        withTraj(
+          {
+            id: jid(p),
+            prompt: p.prompt,
+            timeout: p.timeout || undefined,
+            model: p.model || undefined,
+            effort: p.effort || undefined,
+          },
+          p
+        )
+      );
+    },
+    restartJob(o) {
+      const p = o || {};
+      return wr('restart', withTraj({ id: jid(p), timeout: p.timeout || undefined }, p));
+    },
+    handoffJob(o) {
+      const p = o || {};
+      return wr(
+        'handoff',
+        withTraj(
+          {
+            id: jid(p),
+            to: p.to,
+            prompt: p.prompt || '',
+            timeout: p.timeout || undefined,
+            model: p.model || undefined,
+            effort: p.effort || undefined,
+          },
+          p
+        )
+      );
+    },
+    sendJob: (o) => wr('send', Object.assign({}, o || {})),
+    async cleanupWorktree(o) {
+      const p = o || {};
+      try {
+        return await wr(
+          'worktree:cleanup',
+          withTraj(
+            { path: p.path || undefined, name: p.name || undefined, force: Boolean(p.force) },
+            p
+          )
+        );
+      } catch (e) {
+        return {
+          ok: false,
+          dirty: Boolean(e && e.dirty),
+          dirty_count: (e && e.dirty_count) || 0,
+          error: (e && e.message) || 'Worktree cleanup failed.',
+        };
+      }
+    },
+    listModels(o) {
+      const p = o || {};
+      const b = { refresh: Boolean(p.refresh), fast: Boolean(p.fast) };
+      if (p.target) b.target = p.target;
+      return gr('models', b);
+    },
+    saveConfig: (o) => {
+      const p = o || {};
+      return gw('config', { target: p.target, key: p.key, value: p.value });
+    },
+    getSettings: (o) => gr('settings:get', { includeTargets: Boolean(o && o.includeTargets) }),
+    patchSettings: (patch) => gw('settings:patch', { patch }),
+  };
+
+  if (cfg.overrides && typeof cfg.overrides === 'object') Object.assign(adapter, cfg.overrides);
+  return adapter;
+}
+
+function createSseSubscriber(config) {
+  const cfg = config || {};
+  const { onChange, onStatus } = cfg;
+  if (typeof onChange !== 'function') return () => {};
+  const ms = Number(cfg.readyTimeoutMs) > 0 ? Number(cfg.readyTimeoutMs) : 4000;
+  const rmL = typeof cfg.onLocalListener === 'function' ? cfg.onLocalListener(onChange) : null;
+  let es = null;
+  let rt = null;
+  let lastUrl = null;
+  const st = { closed: false, disabled: false, errorStreak: 0 };
+
+  const clr = () => {
+    if (!rt) return;
+    clearTimeout(rt);
+    rt = null;
+  };
+  const close = () => {
+    clr();
+    if (!es) return;
+    if (typeof onStatus === 'function') onStatus(false);
+    try {
+      es.close();
+    } catch {}
+    es = null;
+  };
+  const open = () => {
+    close();
+    if (st.closed || st.disabled) return;
+    if (typeof document !== 'undefined' && document.hidden === true) return;
+    if (typeof window === 'undefined' || typeof window.EventSource !== 'function') return;
+    if (typeof cfg.isReadyToConnect === 'function' && !cfg.isReadyToConnect()) return;
+    const url = typeof cfg.buildUrl === 'function' ? cfg.buildUrl() : '';
+    if (!url) return;
+    lastUrl = url;
+    try {
+      const next = new window.EventSource(url);
+      es = next;
+      const cur = () => es === next;
+      const ready = () => {
+        if (!cur()) return;
+        clr();
+        st.errorStreak = 0;
+        if (typeof onStatus === 'function') onStatus(true);
+      };
+      rt = setTimeout(() => {
+        if (!cur()) return;
+        st.disabled = true;
+        close();
+      }, ms);
+      next.addEventListener('ready', ready);
+      next.addEventListener('board_changed', (ev) => {
+        ready();
+        let data = null;
+        try {
+          data = ev && ev.data ? JSON.parse(ev.data) : null;
+        } catch {}
+        onChange(data);
+      });
+      if (typeof cfg.onAttachSource === 'function') cfg.onAttachSource(next, st, close, cur);
+      else {
+        next.addEventListener('evicted', () => {
+          if (!cur()) return;
+          st.disabled = true;
+          close();
+        });
+      }
+      next.addEventListener('error', () => {
+        if (!cur()) return;
+        st.errorStreak += 1;
+        if (typeof onStatus === 'function') onStatus(false);
+        if (st.errorStreak >= 2) {
+          st.disabled = true;
+          close();
+        }
+      });
+    } catch {
+      close();
+    }
+  };
+  const onVis = () => {
+    if (st.closed || st.disabled) return;
+    if (typeof document !== 'undefined' && document.hidden === true) close();
+    else if (!es) open();
+  };
+  const onEnd = () => {
+    st.closed = true;
+    close();
+  };
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', onVis);
+  }
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('pagehide', onEnd);
+    window.addEventListener('beforeunload', onEnd);
+  }
+  const rmW =
+    typeof cfg.onConnectedUrlChanged === 'function'
+      ? cfg.onConnectedUrlChanged(() => {
+          if (st.closed || st.disabled) return;
+          const nextUrl = typeof cfg.buildUrl === 'function' ? cfg.buildUrl() : '';
+          if (nextUrl === lastUrl && es) return;
+          st.errorStreak = 0;
+          open();
+        })
+      : null;
+
+  open();
+
+  const off = () => {
+    st.closed = true;
+    if (typeof rmL === 'function') rmL();
+    if (typeof rmW === 'function') rmW();
+    if (typeof cfg.onExtraCleanup === 'function') cfg.onExtraCleanup();
+    if (typeof document !== 'undefined' && document.removeEventListener) {
+      document.removeEventListener('visibilitychange', onVis);
+    }
+    if (typeof window !== 'undefined' && window.removeEventListener) {
+      window.removeEventListener('pagehide', onEnd);
+      window.removeEventListener('beforeunload', onEnd);
+    }
+    const had = Boolean(es);
+    close();
+    if (!had && typeof onStatus === 'function') onStatus(false);
+  };
+  off.reconnect = (reset) => {
+    if (st.closed || st.disabled) return;
+    if (reset) st.errorStreak = 0;
+    open();
+  };
+  off.revive = () => {
+    if (st.closed || !st.disabled || es) return;
+    st.disabled = false;
+    st.errorStreak = 0;
+    open();
+  };
+  return off;
+}
