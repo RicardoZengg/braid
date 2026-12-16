@@ -254,7 +254,19 @@ function dispatchInput(payload) {
   return input;
 }
 
-export async function boardAction({ surface, action, payload = {} }, sessionId, send) {
+async function handleThreadSend(threadScope, sessionId, payload) {
+  const response = await executeControlAction({
+    action: 'send',
+    workspace: threadScope.workspace,
+    sessionId,
+    currentHost: 'codex',
+    payload: dispatchInput(payload),
+  });
+  if (!response.ok) throw new Error(response.body?.error || 'Send failed.');
+  return response.body;
+}
+
+export async function boardAction({ surface, action, payload = {} }, sessionId) {
   const thread = surface === 'thread';
   if (!thread && surface !== 'global') throw new Error('Unknown Braid surface.');
   if (action === 'context') return contextFor(surface, sessionId);
@@ -275,7 +287,7 @@ export async function boardAction({ surface, action, payload = {} }, sessionId, 
     });
     return result.body;
   }
-  if (thread && action === 'send') return send(dispatchInput(payload));
+  if (thread && action === 'send') return handleThreadSend(threadScope, sessionId, payload);
   return workspaceAction(
     threadScope || resolveGlobal(payload),
     action,

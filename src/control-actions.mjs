@@ -31,6 +31,7 @@ import {
   readBoardJobDetail,
   resolveBoardWorkspace,
 } from './sidebar-state.mjs';
+import { dispatchSend, formatSendJsonPayload } from './dispatch-service.mjs';
 import { launchHandoffJob } from './handoff.mjs';
 import { collectUsageLedger } from './usage-ledger.mjs';
 import { discoverAllTargetsAsync } from './targets.mjs';
@@ -307,6 +308,52 @@ async function handleCancelAction({ workspace, trajectoryDir, payload, currentHo
   return { ok: res.ok, status, body: res };
 }
 
+function buildControlSendOptions({ workspace, sessionId, payload, currentHost, cwd }) {
+  const p = payload || {};
+  return {
+    to: p.to,
+    prompt: p.prompt,
+    cwd,
+    workspaceRoot: workspace || undefined,
+    readonly: p.readonly,
+    restricted: Boolean(p.restricted),
+    unrestricted: Boolean(p.unrestricted),
+    explicitConfigPath: p.explicitConfigPath || p.config || null,
+    raw: Boolean(p.raw),
+    model: p.model,
+    effort: p.effort,
+    timeout: p.timeout,
+    worktree: p.worktree === 'auto' ? true : p.worktree,
+    mirrorEnv: Boolean(p.mirrorEnv || p.mirror_env),
+    verifyCmd: p.verifyCmd || p.verify || null,
+    callerHost: p.callerHost || currentHost || null,
+    callerSessionId: p.callerSessionId || sessionId || null,
+    callerSessionTitle: p.callerSessionTitle || null,
+  };
+}
+
+function handleSendAction({ workspace, sessionId, payload, currentHost }) {
+  const cwd = payload?.cwd || workspace;
+  if (!cwd) {
+    return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };
+  }
+  try {
+    const opts = buildControlSendOptions({ workspace, sessionId, payload, currentHost, cwd });
+    const { record } = dispatchSend(opts);
+    return {
+      ok: true,
+      status: 200,
+      body: { ok: true, ...formatSendJsonPayload(record), job: record },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 400,
+      body: { ok: false, error: err?.message || 'Send failed.' },
+    };
+  }
+}
+
 function handleHandoffAction({ workspace, trajectoryDir, payload }) {
   const res = launchHandoffJob({
     workspace,
@@ -389,6 +436,7 @@ const CONTROL_ACTION_HANDLERS = {
     handleDelete(workspace, payload, trajectoryDir),
   archive: ({ workspace, trajectoryDir, payload }) =>
     handleArchive(workspace, payload, trajectoryDir),
+  send: handleSendAction,
   continue: ({ workspace, trajectoryDir, payload }) =>
     continueJobFromControl({ workspace, trajectoryDir, payload }),
   restart: ({ workspace, trajectoryDir, payload }) =>

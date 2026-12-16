@@ -8,15 +8,20 @@ import {
   GLOBAL_CONTROL_ACTIONS,
   resolveControlWorkspace,
 } from '../src/control-actions.mjs';
-import {
-  hasTrajectoryById,
-  listAllTrajectories,
-  resolveTrajectoryDirById,
-  resolveTrajectoryWorkspaceById,
-} from '../src/job-manage.mjs';
+import { hasTrajectoryById, resolveTrajectoryDirById } from '../src/job-manage.mjs';
 import { createDshDeletedProbe, reconcileDeletedHostSessions } from '../src/host-session-sync.mjs';
 import { reconcileDshReportReinject, watchDshReportReinject } from '../src/dsh-report-reinject.mjs';
 import { createSidecarSseHub } from '../src/sidecar/sse.mjs';
+import {
+  collectLiveDshTitles,
+  extractDshSessionTitle,
+  resolveEventsStreamWorkspace,
+  resolveGlobalActionCwd,
+  resolveLatestWorkspaceCwd,
+  resolveRecordedSessionCwd,
+  resolveSessionCwd,
+  resolveSessionId,
+} from './session-resolve.mjs';
 
 const DSH_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(DSH_DIR, '..');
@@ -24,6 +29,7 @@ const BRAID_BIN = path.join(REPO_ROOT, 'bin', 'braid.mjs');
 const SKILLS_ROOT = path.join(REPO_ROOT, 'skills');
 const PROVIDER_NAME = 'braid';
 const BUNDLED_SKILL_RANK = 600;
+const AGENT_ID_SET = new Set(CONFIGURABLE_AGENT_IDS);
 
 export const name = 'braid';
 
@@ -54,8 +60,6 @@ function hydrateSkillBody(body, skillDir) {
     .replaceAll('<skill-dir>', normalizeSkillPath(skillDir))
     .replaceAll('<plugin-root>', normalizeSkillPath(REPO_ROOT));
 }
-
-const AGENT_ID_SET = new Set(CONFIGURABLE_AGENT_IDS);
 
 function readGlobalConfigSafe() {
   try {
@@ -102,19 +106,6 @@ function loadSkillCandidates() {
     } catch {}
   }
   return candidates;
-}
-
-function resolveSessionCwd(ctx, agent) {
-  const fromHeader = agent?.session?.header?.cwd;
-  if (typeof fromHeader === 'string' && fromHeader.trim()) return fromHeader;
-  const fromPolicy = ctx.get?.('sandboxPolicy')?.workspaceRoot;
-  if (typeof fromPolicy === 'string' && fromPolicy.trim()) return fromPolicy;
-  return null;
-}
-
-function resolveSessionId(agent) {
-  const direct = agent?.session?.id || agent?.session?.header?.id || null;
-  return typeof direct === 'string' && direct.trim() ? direct.trim() : null;
 }
 
 function buildDshToolParameters(inputSchema) {
@@ -239,104 +230,12 @@ async function dispatchCtlAction(cwd, sessionId, payload) {
   return ctlJsonResponse(res.ok ? 'success' : 'error', res.body);
 }
 
-function normalizeAbsoluteCwd(raw) {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  return trimmed && path.isAbsolute(trimmed) ? trimmed : null;
-}
-
-function extractDshSessionTitle(obj) {
-  if (!obj || typeof obj !== 'object') return null;
-  const raw =
-    obj.header?.title ||
-    obj.header?.customTitle ||
-    obj.header?.name ||
-    obj.title ||
-    obj.name ||
-    obj.header?.summary ||
-    '';
-  const clean = String(raw).trim();
-  return clean ? clean.slice(0, 120) : null;
-}
-
-function collectLiveDshTitles(ctx) {
-  const map = {};
-  const liveMap = ctx?.get?.('sessions');
-  if (!liveMap || typeof liveMap.entries !== 'function') return map;
-  for (const [id, sess] of liveMap.entries()) {
-    const title = extractDshSessionTitle(sess);
-    if (id && title) map[`dsh:${id}`] = title;
-  }
-  return map;
-}
-
-async function resolveRecordedSessionCwd(ctx, sessionId) {
-  const id = typeof sessionId === 'string' ? sessionId.trim() : '';
-  if (!id) return null;
-  const live = ctx.get?.('sessions')?.get?.(id);
-  const liveCwd = normalizeAbsoluteCwd(live?.header?.cwd);
-  if (liveCwd) return liveCwd;
-  const persistence = ctx.get?.('sessionPersistence');
-  if (typeof persistence?.stat !== 'function') return null;
-  try {
-    const stored = await persistence.stat(id);
-    return normalizeAbsoluteCwd(stored?.header?.cwd);
-  } catch {
-    return null;
-  }
-}
-
 function ctlHttpJson(body, status = 200) {
   return Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
 }
 
-function sessionUpdatedAt(sess) {
-  const header = sess?.header;
-  const raw = sess?.updatedAt ?? sess?.updated_at ?? header?.updatedAt ?? header?.updated_at;
-  const ms = typeof raw === 'number' ? raw : Date.parse(String(raw || ''));
-  return Number.isFinite(ms) ? ms : 0;
-}
-
-/**
- * Sessionless fallback (DSH left sidebar `main` slot passes no `sessionId`): resolve the most
- * recently updated live session cwd, then the sandbox workspace root, then the newest trajectory.
- * Returns the resolved session id too, so the client can pin reads/writes to it.
- */
-function resolveLatestWorkspaceCwd(ctx) {
-  const liveMap = ctx?.get?.('sessions');
-  if (liveMap && typeof liveMap.entries === 'function') {
-    let best = null;
-    let bestId = null;
-    let bestAt = -1;
-    for (const [id, sess] of liveMap.entries()) {
-      const cwd = normalizeAbsoluteCwd(sess?.header?.cwd);
-      if (!cwd) continue;
-      const at = sessionUpdatedAt(sess);
-      if (at > bestAt) {
-        best = cwd;
-        bestId = id;
-        bestAt = at;
-      }
-    }
-    if (best) return { cwd: best, sessionId: bestId || null };
-  }
-  const policyCwd = normalizeAbsoluteCwd(ctx?.get?.('sandboxPolicy')?.workspaceRoot);
-  if (policyCwd) return { cwd: policyCwd, sessionId: null };
-  try {
-    const trajs = listAllTrajectories();
-    const newest = [...trajs].sort((a, b) =>
-      String(b.last_activity_at || '').localeCompare(String(a.last_activity_at || ''))
-    )[0];
-    if (newest?.id) {
-      return { cwd: resolveTrajectoryWorkspaceById(newest.id) || null, sessionId: null };
-    }
-  } catch {
-    /* no trajectory storage yet */
-  }
-  return { cwd: null, sessionId: null };
-}
-
 const PUSH_CONTROL_ACTIONS = new Set([
+  'send',
   'cancel',
   'delete',
   'archive',
@@ -351,6 +250,7 @@ const PUSH_CONTROL_ACTIONS = new Set([
 // Actions that change one workspace's jobs. `fallbackLatest` resolves a different workspace on
 // every request, so these must carry an explicit sessionId or the pinned trajectoryId instead.
 const WORKSPACE_WRITE_ACTIONS = new Set([
+  'send',
   'cancel',
   'delete',
   'archive',
@@ -377,29 +277,6 @@ function pushControlChange(sseHub, cwd, action, res, { before = null, trajectory
   if (cwd) sseHub.notifyWorkspace(cwd, action);
   else if (trajectoryDir) sseHub.notifyTrajectoriesChanged(action, { dirKeys: [trajectoryDir] });
   else sseHub.notifyTrajectoriesChanged(action);
-}
-
-// Global actions that still read or write ONE workspace: sessionless Workbench/Settings must
-// resolve the active workspace instead of leaking the daemon `process.cwd()`.
-const WORKSPACE_SCOPED_GLOBAL_ACTIONS = new Set([
-  'trajectories:list',
-  'trajectory:delete',
-  'models',
-  'settings:get',
-  'settings:patch',
-  'doctor',
-  'usage',
-]);
-
-async function resolveGlobalActionCwd(connCtx, action, sessionId, payload) {
-  const fromSession = sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null;
-  if (fromSession || !WORKSPACE_SCOPED_GLOBAL_ACTIONS.has(action)) return fromSession;
-  const trajId = String(payload?.trajectoryId || '').trim();
-  return (
-    (trajId ? resolveTrajectoryWorkspaceById(trajId) : null) ||
-    resolveLatestWorkspaceCwd(connCtx).cwd ||
-    null
-  );
 }
 
 async function handleGlobalCtlAction(connCtx, sseHub, action, sessionId, payload) {
@@ -508,35 +385,16 @@ async function handleSessionlessCtl(connCtx, sseHub, action, payload, liveTitles
   return ctlHttpJson(res.body, res.status);
 }
 
-// Same session-isolation rules as `/api/braid/ctl`: never stream another session's workspace.
 async function handleBraidEventsFetch(connCtx, sseHub, req) {
   const url = new URL(req.url || '/api/braid/events', 'http://127.0.0.1');
   const clientId = String(url.searchParams.get('clientId') || '').trim() || null;
-  const trajectoryId = String(url.searchParams.get('trajectoryId') || '').trim();
-  if (trajectoryId) {
-    const trajCwd = resolveTrajectoryWorkspaceById(trajectoryId);
-    if (!trajCwd) {
-      return ctlHttpJson({ ok: false, error: 'Unknown or invalid trajectoryId.' }, 404);
-    }
-    return sseHub.createWebStreamResponse({ workspace: trajCwd, clientId, signal: req.signal });
-  }
-  const sessionId = String(url.searchParams.get('sessionId') || '').trim();
-  if (sessionId) {
-    const cwd = await resolveRecordedSessionCwd(connCtx, sessionId);
-    if (!cwd) {
-      return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
-    }
-    return sseHub.createWebStreamResponse({ workspace: cwd, clientId, signal: req.signal });
-  }
-  const fallbackLatest = url.searchParams.get('fallbackLatest');
-  if (fallbackLatest !== '1' && fallbackLatest !== 'true') {
-    return ctlHttpJson({ ok: false, error: 'Missing sessionId.' }, 400);
-  }
-  const fallback = resolveLatestWorkspaceCwd(connCtx);
-  if (!fallback.cwd) {
-    return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
-  }
-  return sseHub.createWebStreamResponse({ workspace: fallback.cwd, clientId, signal: req.signal });
+  const resolved = await resolveEventsStreamWorkspace(connCtx, url);
+  if (!resolved.ok) return ctlHttpJson({ ok: false, error: resolved.error }, resolved.status);
+  return sseHub.createWebStreamResponse({
+    workspace: resolved.workspace,
+    clientId,
+    signal: req.signal,
+  });
 }
 
 function registerBraidCtlApi(connCtx) {
