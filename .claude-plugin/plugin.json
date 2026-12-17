@@ -1,6 +1,6 @@
 {
   "name": "braid",
-  "version": "1.4.5",
+  "version": "1.5.0",
   "description": "Unified orchestration across coding agents — connect Antigravity, OpenAI Codex, Claude Code, DeepSeek Harness, and Grok Build via async delegation.",
   "icon": "assets/icon-512.png",
   "author": {
