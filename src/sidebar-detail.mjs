@@ -195,6 +195,8 @@ export function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = 
       typeof job.native?.total_cost_usd === 'number' ? job.native.total_cost_usd : null,
     worktree_path: job.worktree_path || null,
     worktree_branch: job.worktree_branch || null,
+    worktree_status: job.worktree_status ?? null,
+    needs_cleanup: typeof job.needs_cleanup === 'boolean' ? job.needs_cleanup : null,
     workspace_delta_count: workspaceDelta.length,
     started_at: job.started_at || null,
     finished_at: finishedAt,
@@ -300,6 +302,11 @@ export function buildDetailThreadTurns(familyEntries, threadIds) {
         handed_off_from_target: src?.target || null,
         has_result: t.has_result,
         usage_stats: t.usage_stats,
+        callback_receipts: Array.isArray(tj.callback_receipts) ? tj.callback_receipts : [],
+        report_reinject: tj.report_reinject || null,
+        workflow_phase: tj.workflow?.phase || null,
+        reason: tj.reason || null,
+        execution_seq: tj.workflow?.execution_seq ?? 1,
       };
     })
     .sort((a, b) => String(a.started_at || '').localeCompare(String(b.started_at || '')));
@@ -342,6 +349,12 @@ export function extractReinjectFields(job) {
   return {
     report_reinject: job.report_reinject || null,
     callback_receipts: Array.isArray(job.callback_receipts) ? job.callback_receipts : [],
+    callback_receipt_history: Array.isArray(job.callback_receipt_history)
+      ? job.callback_receipt_history
+      : [],
+    report_reinject_history: Array.isArray(job.report_reinject_history)
+      ? job.report_reinject_history
+      : [],
   };
 }
 

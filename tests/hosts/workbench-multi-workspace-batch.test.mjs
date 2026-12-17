@@ -257,6 +257,37 @@ test('late reinjection and channel receipts update the open detail without SSE',
   });
 });
 
+test('sidebar board reloads expanded detail on late delivery receipts without SSE', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, cloudJob, state } = createFixture();
+    cloudJob.caller_match = true;
+    cloudJob.report_reinject = { status: 'pending' };
+    cloudJob.callback_receipts = [{ kind: 'webhook', status: 'pending' }];
+    const fetchBoard = adapter.fetchBoard;
+    adapter.fetchBoard = async () => ({ ...(await fetchBoard()), jobs: [{ ...cloudJob }] });
+    const fetchDetail = adapter.fetchDetail;
+    adapter.fetchDetail = async (...args) => ({
+      ...(await fetchDetail(...args)),
+      report_reinject: cloudJob.report_reinject,
+      callback_receipts: cloudJob.callback_receipts,
+    });
+    const inst = BraidBoard.mount(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('.braid-task-summary').click();
+    await flushMicrotasks();
+    assert.equal(state.detailCalls.length, 1);
+    cloudJob.report_reinject = { status: 'delivered' };
+    cloudJob.callback_receipts = [
+      { kind: 'webhook', status: 'failed', status_code: 500 },
+      { kind: 'command', status: 'delivered', exit_code: 0 },
+    ];
+    inst.refresh();
+    await flushMicrotasks();
+    assert.equal(state.detailCalls.length, 2);
+    inst.destroy();
+  });
+});
+
 test('reopening a thread restores the chosen turn after workspace and search changes', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const { adapter, cloudJob, backendJob, state } = createFixture();
@@ -639,5 +670,212 @@ test('Inspector delete failures, trajectory reset, and empty prompt fallback', a
     );
     assert.match(collectText(container.querySelector('.braid-msg-user-body')), /Second trajectory/);
     wb.destroy();
+  });
+});
+
+test('P1-06 workbench: dispatch entry, grouped nav, turns, followup meta and empty', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, cloudJob, backendJob } = createFixture();
+    const firstTurn = {
+      ...cloudJob,
+      id: 'cloud-turn-1',
+      prompt_preview: 'Initial turn',
+      started_at: '2026-12-06T00:50:00Z',
+    };
+    cloudJob.continued_from = firstTurn.id;
+    cloudJob.conversation_id = 'conv-cloud-1';
+    cloudJob.readonly = true;
+    const dispatchCalls = [];
+    adapter.openDispatch = (payload) => {
+      dispatchCalls.push(payload);
+      return true;
+    };
+    const origFetch = adapter.fetchBoard;
+    adapter.fetchBoard = async () => ({
+      ...(await origFetch()),
+      jobs: [cloudJob, firstTurn],
+    });
+    const origDetail = adapter.fetchDetail;
+    adapter.fetchDetail = async (id, opts) => ({
+      ...(await origDetail(id, opts)),
+      job: id === firstTurn.id ? firstTurn : cloudJob,
+      thread_turns: [firstTurn, cloudJob],
+      verification: { ok: true, exit_code: 0 },
+      report_reinject: { status: 'delivered' },
+    });
+
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+
+    // Sidebar grouped nav & new-delegation entry
+    const newBtn = container.querySelector('[data-action="new-delegation"]');
+    assert.ok(newBtn, 'workbench sidebar exposes new-delegation button');
+    newBtn.click();
+    assert.equal(dispatchCalls.length, 1);
+    assert.equal(dispatchCalls[0].source, 'workbench');
+    assert.ok(container.querySelector('[data-wb-nav-group="tasks"]'));
+    assert.ok(container.querySelector('[data-wb-nav-group="system"]'));
+
+    // Multi-turn expansion inside thread card
+    const toggleTurns = container.querySelector('[data-action="toggle-turns"]');
+    assert.ok(toggleTurns, 'multi-turn card exposes toggle-turns button');
+    toggleTurns.click();
+    const turnRows = container.querySelectorAll('.braid-wb-turn[data-wb-turn]');
+    assert.equal(turnRows.length, 2);
+    turnRows[0].click();
+    await flushMicrotasks();
+
+    // Follow-up bar metadata pills & result summary strip
+    assert.ok(container.querySelector('[data-followup-target]'));
+    assert.ok(container.querySelector('[data-followup-model]'));
+    assert.ok(container.querySelector('[data-followup-permission]'));
+    assert.ok(container.querySelector('[data-result-summary="true"]'));
+
+    // Keep scrollTop & search across archive refresh
+    const scrollBox = container.querySelector('.braid-wb-list-scroll');
+    scrollBox.scrollTop = 42;
+    const search = container.querySelector('.braid-wb-search');
+    search.value = 'backend';
+    search.emit('input', { target: search });
+    wb.refresh();
+    await flushMicrotasks();
+    assert.equal(search.value, 'backend');
+    assert.equal(scrollBox.scrollTop, 42);
+    assert.equal(
+      container.querySelectorAll('.braid-wb-card').map((n) => n.dataset.jobId)[0],
+      backendJob.id
+    );
+
+    // Empty nav view offers action buttons
+    search.value = '';
+    search.emit('input', { target: search });
+    container.querySelector('[data-wb-nav="ledger"]').click();
+    await flushMicrotasks();
+    const emptyBox = container.querySelector('.braid-wb-empty');
+    assert.ok(emptyBox && emptyBox.querySelector('[data-action="new-delegation"]'));
+    wb.destroy();
+  });
+});
+
+test('P1-07 sidebar: state actions, scroll preservation and cross-window archive', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const runningJob = makeJob('sb-run-1', {
+      status: 'running',
+      caller_match: true,
+      caller_host: 'agy',
+      caller_session_id: 'sess-sync',
+      prompt_preview: 'Long running title that should remain readable in narrow sidebar cards',
+      live_state: 'running_tool',
+      active_tool: 'read_file',
+    });
+    const doneJob = makeJob('sb-done-1', {
+      status: 'done',
+      caller_match: true,
+      caller_host: 'agy',
+      caller_session_id: 'sess-sync',
+      conversation_id: 'conv-done-1',
+      prompt_preview: 'Finished task with receipts',
+      verification: { ok: true, exit_code: 0 },
+      report_reinject: { status: 'delivered' },
+    });
+    const errJob = makeJob('sb-err-1', {
+      status: 'error',
+      caller_match: true,
+      caller_host: 'agy',
+      caller_session_id: 'sess-sync',
+      prompt_preview: 'Failed task needing recovery',
+    });
+    const calls = { dispatch: 0, restart: [], handoff: [], cancel: [], archive: [] };
+    let jobs = [runningJob, doneJob, errJob];
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: CLOUD, sessionId: 'sess-sync' }),
+      fetchBoard: async () => ({
+        workspace: CLOUD,
+        trajectory_id: 'traj-sync',
+        caller_session_id: 'sess-sync',
+        project: { name: 'dsjgch-cloud' },
+        jobs: jobs.map((j) => ({ ...j })),
+      }),
+      listTrajectories: async () => ({
+        ok: true,
+        trajectories: [{ id: 'traj-sync', workspace_root: CLOUD, is_active: true, total: 3 }],
+      }),
+      fetchDetail: async (id) => ({
+        ok: true,
+        job_id: id,
+        job: jobs.find((j) => j.id === id) || doneJob,
+        prompt: 'prompt',
+        result_text: 'result text',
+      }),
+      openDispatch: () => {
+        calls.dispatch += 1;
+        return true;
+      },
+      cancelJob: async (id) => {
+        calls.cancel.push(id);
+        return { ok: true };
+      },
+      restartJob: async (opts) => {
+        calls.restart.push(opts);
+        return { ok: true };
+      },
+      handoffJob: async (opts) => {
+        calls.handoff.push(opts);
+        return { ok: true };
+      },
+      archiveJobs: async (opts) => {
+        calls.archive.push(opts);
+        const ids = new Set(opts.ids || []);
+        jobs = jobs.map((j) => (ids.has(j.id) ? { ...j, archived_at: '2026-12-16T09:00:00Z' } : j));
+        return { ok: true, updated: opts.ids };
+      },
+    };
+
+    const sbHost = globalThis.document.createElement('div');
+    const wbHost = globalThis.document.createElement('div');
+    container.append(sbHost, wbHost);
+    const sb = BraidBoard.mount(sbHost, adapter);
+    const wb = BraidBoard.mountWorkbench(wbHost, adapter);
+    await flushMicrotasks();
+
+    // Header dispatch, workspace path & session count
+    const dispatchBtn = sbHost.querySelector('[data-action="open-dispatch"]');
+    assert.ok(dispatchBtn, 'sidebar exposes open-dispatch button');
+    dispatchBtn.click();
+    assert.equal(calls.dispatch, 1);
+    assert.equal(sbHost.querySelector('.braid-workspace-strip').dataset.workspacePath, CLOUD);
+    assert.equal(sbHost.querySelector('.braid-seg-count').dataset.sessionCount, '3');
+
+    // Quick actions per state: cancel running, retry & handoff failed
+    sbHost.querySelector('[data-action="card-cancel"]').click();
+    sbHost.querySelector('[data-action="card-retry"]').click();
+    sbHost.querySelector('[data-action="card-handoff"]').click();
+    await flushMicrotasks();
+    const handoffChoice = sbHost.querySelector('[data-handoff-agent]');
+    assert.ok(handoffChoice, 'failed card opens inline handoff agent choices');
+    handoffChoice.click();
+    await flushMicrotasks();
+    assert.deepEqual(calls.cancel, ['sb-run-1']);
+    assert.equal(calls.restart[0].id, 'sb-err-1');
+    assert.equal(calls.handoff[0].id, 'sb-err-1');
+
+    // Scroll preservation on expand/collapse
+    const scrollEl = sbHost.querySelector('.braid-scroll');
+    scrollEl.scrollTop = 64;
+    sbHost.querySelector('.braid-task-summary').click();
+    assert.equal(scrollEl.scrollTop, 64);
+
+    // Cross-window archive sync: archive doneJob in workbench -> removed in sidebar immediately
+    wbHost.querySelector('[data-wb-nav="completed"]').click();
+    await flushMicrotasks();
+    wbHost.querySelector('.braid-wb-card[data-job-id="sb-done-1"]').click();
+    await flushMicrotasks();
+    wbHost.querySelector('[data-action="archive-job"]').click();
+    await flushMicrotasks();
+    assert.equal(sbHost.querySelector('.braid-seg-count').dataset.sessionCount, '2');
+
+    wb.destroy();
+    sb.destroy();
   });
 });

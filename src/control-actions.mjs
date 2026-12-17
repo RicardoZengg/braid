@@ -23,7 +23,7 @@ import {
   resolveTrajectoryWorkspaceById,
   runEnvironmentDoctor,
 } from './job-manage.mjs';
-import { repoRoot } from './job-store.mjs';
+import { loadState, loadTrajectoryJobs, lookupJob, repoRoot } from './job-store.mjs';
 import { discoverAllModelsAsync } from './model-catalog.mjs';
 import {
   cancelBoardJob,
@@ -33,6 +33,7 @@ import {
 } from './sidebar-state.mjs';
 import { dispatchSend, formatSendJsonPayload } from './dispatch-service.mjs';
 import { launchHandoffJob } from './handoff.mjs';
+import { dispatchJobCallbacks } from './job-callbacks.mjs';
 import { collectUsageLedger } from './usage-ledger.mjs';
 import { discoverAllTargetsAsync } from './targets.mjs';
 import { continueJobFromControl, restartJobFromControl } from './sidecar/exec-actions.mjs';
@@ -369,6 +370,99 @@ function handleHandoffAction({ workspace, trajectoryDir, payload }) {
   return { ok: res.ok, status: res.status, body: res.body };
 }
 
+async function handleCallbackRetry({ workspace, trajectoryDir, payload }) {
+  const id = extractJobId(payload);
+  const kind = String(payload?.kind || payload?.callbackKind || '').trim();
+  if (!id) {
+    return { ok: false, status: 400, body: { ok: false, error: 'Missing job id' } };
+  }
+  if (kind !== 'webhook' && kind !== 'command') {
+    return {
+      ok: false,
+      status: 400,
+      body: { ok: false, error: 'kind must be "webhook" or "command".' },
+    };
+  }
+  let job = null;
+  let stateRoot = null;
+  let configRoot = null;
+  if (trajectoryDir) {
+    job = loadTrajectoryJobs(trajectoryDir).find((item) => item?.id === id) || null;
+    const wsRoot = job?.cwd || workspace || process.cwd();
+    configRoot = resolveBoardWorkspace(wsRoot);
+    stateRoot = repoRoot(wsRoot);
+  } else {
+    const ws = resolveBoardWorkspace(workspace || process.cwd());
+    const found = lookupJob(id, repoRoot(ws));
+    if (found?.job) {
+      job = found.job;
+      stateRoot = found.root || repoRoot(ws);
+      configRoot = ws;
+    }
+  }
+  if (!job) {
+    return { ok: false, status: 404, body: { ok: false, error: `Job "${id}" not found.` } };
+  }
+  const receipts = Array.isArray(job.callback_receipts) ? job.callback_receipts : [];
+  const previous = receipts.find((item) => item?.kind === kind) || null;
+  if (!previous) {
+    return {
+      ok: false,
+      status: 400,
+      body: { ok: false, error: 'No delivery record for the selected channel.' },
+    };
+  }
+  if (previous.status === 'unknown' || previous.outcome_unknown) {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        ok: false,
+        code: 'callback_outcome_unknown',
+        error: 'Delivery outcome unknown. Verify with the receiver before taking further action.',
+      },
+    };
+  }
+  if (previous.status !== 'failed') {
+    return {
+      ok: false,
+      status: 400,
+      body: {
+        ok: false,
+        error: 'Only a failed channel configured for the current execution can be retried.',
+      },
+    };
+  }
+  const { config } = loadEffectiveConfig({ workspaceRoot: configRoot });
+  const [receipt] = await dispatchJobCallbacks(job, {
+    config,
+    root: stateRoot,
+    retryKind: kind,
+    resultText: job.callback_summary,
+  });
+  if (!receipt) {
+    return {
+      ok: false,
+      status: 400,
+      body: {
+        ok: false,
+        error: 'Only a failed channel configured for the current execution can be retried.',
+      },
+    };
+  }
+  let latest = null;
+  try {
+    latest = loadState(stateRoot).jobs?.find((item) => item?.id === id) || null;
+  } catch {}
+  if (!latest) {
+    latest = {
+      ...job,
+      callback_receipts: receipts.map((item) => (item?.kind === kind ? receipt : item)),
+    };
+  }
+  return { ok: true, status: 200, body: { ok: true, receipt, job: latest } };
+}
+
 function handleWorktreeCleanup({ workspace, payload }) {
   if (!workspace) {
     return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };
@@ -442,6 +536,7 @@ const CONTROL_ACTION_HANDLERS = {
   restart: ({ workspace, trajectoryDir, payload }) =>
     restartJobFromControl({ workspace, trajectoryDir, payload }),
   handoff: handleHandoffAction,
+  'callback:retry': handleCallbackRetry,
   'worktree:list': ({ workspace }) => {
     if (!workspace) {
       return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };

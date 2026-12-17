@@ -281,7 +281,65 @@
 .braid-followup-wrap {
   display: flex;
   flex-direction: column;
+  gap: var(--braid-space-2);
+}
+
+/* P1-06: follow-up context capsules state target, model, effort and permission up front. */
+.braid-followup-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--braid-space-2);
+  min-width: 0;
+}
+
+.braid-followup-meta-label {
+  font-size: var(--braid-text-xs);
+  font-weight: var(--braid-weight-semibold);
+  color: var(--braid-muted);
+  white-space: nowrap;
+}
+
+.braid-followup-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--braid-space-1);
+  min-width: 0;
+}
+
+.braid-followup-pill {
   gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  background: var(--braid-surface-subtle);
+  border-color: var(--braid-border);
+  color: var(--braid-secondary);
+}
+
+.braid-followup-pill-key {
+  color: var(--braid-muted);
+  font-size: 9.5px;
+}
+
+.braid-followup-pill-val {
+  color: var(--braid-ink);
+  font-weight: var(--braid-weight-semibold);
+  font-size: var(--braid-text-xs);
+}
+
+.braid-followup-unavailable {
+  font-size: var(--braid-text-sm);
+  color: var(--braid-muted);
+}
+
+/* Structured result summary chips shown under a settled reply. */
+.braid-result-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--braid-space-1);
+  min-width: 0;
 }
 
 .braid-handoff-pill {
@@ -433,4 +491,320 @@
   bottom: 14px;
   transform: translateX(-50%);
   border-radius: 999px;
+}
+
+/* P1 Wave 3: completion summary, next-step guidance, delivery cards and callback retry controls. */
+.braid-live-tool-dur {
+  margin-left: 6px;
+  flex: none;
+  font-size: 10.5px;
+  color: var(--braid-muted);
+}
+
+.braid-completion-summary {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--braid-border);
+  border-radius: var(--braid-radius-lg);
+  background: var(--braid-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.braid-completion-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.braid-completion-title {
+  font-size: var(--braid-text-base);
+  font-weight: var(--braid-weight-semibold);
+  color: var(--braid-ink);
+}
+
+.braid-turn-indicator,
+.braid-completion-exit {
+  font-size: var(--braid-text-xs);
+  font-weight: var(--braid-weight-semibold);
+  color: var(--braid-secondary);
+  background: var(--braid-surface);
+  border: 1px solid var(--braid-border);
+  border-radius: var(--braid-radius-pill);
+  padding: 1px 7px;
+  font-variant-numeric: tabular-nums;
+}
+
+.braid-completion-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px 10px;
+}
+
+.braid-completion-item,
+.braid-completion-reinject,
+.braid-completion-callback-aggregate {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: var(--braid-text-xs);
+}
+
+.braid-completion-k,
+.braid-ins-k {
+  color: var(--braid-muted);
+  flex: none;
+}
+
+.braid-completion-v {
+  color: var(--braid-ink);
+  font-weight: var(--braid-weight-medium);
+  overflow-wrap: anywhere;
+}
+
+.braid-completion-verify,
+.braid-aside-verify {
+  border: 1px solid var(--braid-border);
+  border-radius: var(--braid-radius-md);
+  background: var(--braid-surface);
+  padding: 5px 8px;
+  font-size: var(--braid-text-xs);
+}
+
+.braid-completion-verify.is-fail,
+.braid-aside-verify.is-fail {
+  border-color: color-mix(in srgb, var(--braid-red) 40%, transparent);
+}
+
+.braid-completion-verify.is-stale,
+.braid-aside-verify.is-stale {
+  border-color: color-mix(in srgb, var(--braid-amber) 45%, transparent);
+}
+
+.braid-completion-verify.is-pass,
+.braid-aside-verify.is-pass {
+  border-color: color-mix(in srgb, var(--braid-green) 35%, transparent);
+}
+
+.braid-completion-verify-summary,
+.braid-aside-verify-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  cursor: pointer;
+}
+
+.braid-completion-verify-body,
+.braid-aside-verify-body {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.braid-aside-verify-log {
+  max-height: 140px;
+  overflow: auto;
+  margin: 4px 0 0;
+}
+
+.braid-completion-reinject {
+  padding: 4px 0;
+}
+
+.braid-completion-reinjects {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.braid-completion-reinject.is-previous,
+.braid-reinject-detail.is-previous {
+  opacity: 0.78;
+}
+
+.braid-completion-callbacks,
+.braid-delivery-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.braid-callback-channel-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 4px 6px;
+  border: 1px solid var(--braid-border);
+  border-radius: var(--braid-radius-sm);
+  background: var(--braid-surface);
+  font-size: var(--braid-text-xs);
+  min-width: 0;
+}
+
+.braid-callback-kind {
+  font-weight: var(--braid-weight-semibold);
+  color: var(--braid-ink);
+}
+
+.braid-callback-code,
+.braid-callback-reason {
+  color: var(--braid-secondary);
+  overflow-wrap: anywhere;
+}
+
+.braid-callback-details,
+.braid-callback-details-summary {
+  font-size: var(--braid-text-xs);
+  color: var(--braid-secondary);
+}
+
+.braid-callback-details-summary {
+  cursor: pointer;
+}
+
+.braid-callback-detail-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 0 0 8px;
+}
+
+.braid-callback-channel {
+  border: 1px solid var(--braid-border);
+  border-radius: var(--braid-radius-md);
+  background: var(--braid-surface);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: var(--braid-text-xs);
+  min-width: 0;
+}
+
+.braid-callback-channel.is-failed {
+  border-color: color-mix(in srgb, var(--braid-red) 38%, transparent);
+}
+
+.braid-callback-channel.is-unknown {
+  border-color: color-mix(in srgb, var(--braid-amber) 45%, transparent);
+}
+
+.braid-callback-channel.is-previous {
+  opacity: 0.78;
+}
+
+.braid-callback-channel-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.braid-callback-channel-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.braid-callback-unknown-notice {
+  font-size: var(--braid-text-xs);
+  color: var(--braid-amber-ink);
+  background: var(--braid-amber-tint);
+  border-radius: var(--braid-radius-sm);
+  padding: 3px 6px;
+}
+
+.braid-callback-old-tag {
+  font-size: 9.5px;
+  color: var(--braid-muted);
+  border: 1px solid var(--braid-border);
+  border-radius: var(--braid-radius-pill);
+  padding: 0 5px;
+}
+
+.braid-callback-round {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.braid-callback-round-title,
+.braid-completion-callback-round-title {
+  font-size: var(--braid-text-xs);
+  font-weight: var(--braid-weight-semibold);
+  color: var(--braid-muted);
+}
+
+.braid-reinject-detail {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: var(--braid-text-xs);
+}
+
+.braid-next-step {
+  border: 1px solid var(--braid-border);
+  border-left: 3px solid var(--braid-accent);
+  border-radius: var(--braid-radius-md);
+  background: var(--braid-surface);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.braid-next-step.is-waiting_approval,
+.braid-next-step.is-attention {
+  border-left-color: var(--braid-amber);
+}
+
+.braid-next-step.is-error {
+  border-left-color: var(--braid-red);
+}
+
+.braid-next-step-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.braid-next-step-label {
+  font-size: var(--braid-text-xs);
+  font-weight: var(--braid-weight-semibold);
+  color: var(--braid-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.braid-next-step-title {
+  font-size: var(--braid-text-base);
+  color: var(--braid-ink);
+}
+
+.braid-next-step-desc {
+  font-size: var(--braid-text-sm);
+  color: var(--braid-secondary);
+  line-height: var(--braid-leading-normal);
+}
+
+.braid-next-step-actions,
+.braid-completion-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }

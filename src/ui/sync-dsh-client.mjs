@@ -20,6 +20,7 @@ const CSS_PARTS = [
   'board-qa.css',
   'markdown.css',
   'model-picker.css',
+  'dispatch-panel.css',
   'workbench-sidebar.css',
   'workbench-tree.css',
   'workbench-chrome.css',
@@ -50,6 +51,7 @@ const JS_PARTS = [
   'model-picker-line.js',
   'model-picker-view.js',
   'model-picker.js',
+  'dispatch-panel.js',
   'board-main.js',
   'board-data.js',
   'board-qa.js',
@@ -440,7 +442,7 @@ export function buildBoardJsBundle() {
     `${GENERATED_LINE}\n${BOARD_GLOBALS}\n// prettier-ignore\n` +
     `const BraidBoard = (function () {\n${body}\n` +
     'return { mount, mountSettings, mountWorkbench, mountDispatchPicker, ' +
-    'openInspector, renderFormattedMarkdown, ' +
+    'openDispatchPanel, openInspector, renderFormattedMarkdown, ' +
     'createControlAdapter, createSseSubscriber, createUiStore };\n' +
     `})();\n\n${BOARD_FOOTER}`
   );

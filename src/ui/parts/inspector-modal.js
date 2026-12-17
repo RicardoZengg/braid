@@ -47,7 +47,11 @@ function openInspector(opts) {
     trigger?.focus?.();
   };
   const onKey = (ev) => {
-    if (ev && ev.key === 'Escape') close();
+    if (ev && ev.key === 'Escape') {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      close();
+    }
   };
   overlay.addEventListener('click', (ev) => {
     if (ev && ev.target === overlay) close();

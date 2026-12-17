@@ -1,6 +1,17 @@
 /* Workbench thread tree: keyed workspace/session groups, thread cards and in-place card painting. */
 function createWorkbenchThreads(ctx) {
-  const { st, t, selectJob, onRerender } = ctx;
+  const {
+    st,
+    t,
+    selectJob,
+    onRerender,
+    onNewDelegation,
+    onShowArchived,
+    onShowTasks,
+    onSwitchWorkspace,
+    clearSearch,
+    onActivateThread,
+  } = ctx;
 
   const cardRefs = new Map();
   const groupSigs = new Map();
@@ -19,6 +30,15 @@ function createWorkbenchThreads(ctx) {
     const name = el('span', 'braid-tree-ws-title', ws.projectName);
     name.title = ws.workspace || ws.projectName;
     hdr.appendChild(name);
+    if (ws.workspace) {
+      const pathHint = el(
+        'span',
+        'braid-tree-ws-path braid-mono',
+        formatWorkspaceLabel(ws.workspace)
+      );
+      pathHint.title = ws.workspace;
+      hdr.appendChild(pathHint);
+    }
     if (ws.isActive) hdr.appendChild(el('span', 'braid-tree-ws-active', tr.setSessionsActiveBadge));
     hdr.appendChild(el('span', 'braid-tree-ws-count', String(ws.totalThreads)));
     hdr.addEventListener('click', () => {
@@ -30,10 +50,11 @@ function createWorkbenchThreads(ctx) {
   }
 
   function paintWorkspaceGroup(box, ws, tr) {
-    const isOpen = !st.collapsedWorkspaces.has(ws.key) || Boolean(st.query);
+    const isOpen = !st.collapsedWorkspaces.has(ws.key) || Boolean(st.searchQuery);
     const sig = [
       st.lang,
       ws.projectName,
+      ws.workspace || '',
       ws.isActive ? 1 : 0,
       ws.totalThreads,
       isOpen ? 1 : 0,
@@ -78,6 +99,13 @@ function createWorkbenchThreads(ctx) {
     const tSpan = el('span', 'braid-tree-sess-title', group.title);
     tSpan.title = group.title;
     sHdr.appendChild(tSpan);
+    const wsPath = sess.workspace || group.workspace || '';
+    if (wsPath) {
+      const pathTag = el('span', 'braid-tree-sess-path braid-mono', formatWorkspaceLabel(wsPath));
+      pathTag.title = wsPath;
+      sHdr.appendChild(pathTag);
+      sHdr.setAttribute('data-session-workspace', wsPath);
+    }
     if (sess.host && sess.host !== 'cli') {
       sHdr.appendChild(
         el('span', 'braid-tree-host-tag braid-mono', String(sess.host).toUpperCase())
@@ -94,10 +122,11 @@ function createWorkbenchThreads(ctx) {
 
   function paintSessionGroup(box, group, tr) {
     const sess = group.sess;
-    const isOpen = !st.collapsedSessions.has(sess.key) || Boolean(st.query);
+    const isOpen = !st.collapsedSessions.has(sess.key) || Boolean(st.searchQuery);
     const sig = [
       st.lang,
       group.title,
+      sess.workspace || '',
       sess.is_current ? 1 : 0,
       sess.host || '',
       group.threads.length,
@@ -151,11 +180,32 @@ function createWorkbenchThreads(ctx) {
       top.appendChild(chk);
     }
     const dotCls = thread.waiting_approval ? 'is-waiting' : statusTone(thread.status, 'is-error');
-    top.appendChild(el('span', `braid-wb-dot ${dotCls}`));
-    top.appendChild(el('span', 'braid-wb-card-title', thread.prompt_preview || thread.head_job_id));
+    const statusText = threadStatusText(thread, tr);
+    const dot = el('span', `braid-wb-dot ${dotCls}`);
+    dot.setAttribute('role', 'img');
+    dot.setAttribute('aria-label', statusText);
+    dot.title = statusText;
+    top.appendChild(dot);
+    const titleEl = el('span', 'braid-wb-card-title', thread.prompt_preview || thread.head_job_id);
+    titleEl.title = `${thread.prompt_preview || thread.head_job_id} · ${thread.head_job_id}`;
+    top.appendChild(titleEl);
+    const chip = el('span', `braid-wb-card-status braid-status-chip ${dotCls}`);
+    chip.textContent = statusText;
+    top.appendChild(chip);
     const badge = formatLiveStateBadge(headJobOf(thread), null, tr);
     if (badge) top.appendChild(badge);
     return top;
+  }
+
+  function threadStatusText(thread, tr) {
+    if (thread.waiting_approval) return tr.liveStateWaitingApproval || tr.statusFailed;
+    const status = String(thread.status || '');
+    if (status === 'running' || status === 'queued') return tr.statusRunning;
+    if (status === 'done') return tr.statusDone;
+    if (status === 'attention') return tr.insStepAttention || tr.statusFailed;
+    if (status === 'canceled' || status === 'cancelled') return tr.statusCanceled;
+    if (status === 'error' || status === 'crashed') return tr.statusFailed;
+    return formatStatusWord(status, tr);
   }
 
   function buildCardMeta(tr, thread) {
@@ -164,6 +214,12 @@ function createWorkbenchThreads(ctx) {
     mLeft.appendChild(
       el('span', '', `${thread.target} · ${shortModelLabel(thread.model, thread.effort)}`)
     );
+    const wsPath = thread.workspace_root || thread._workspace_root || thread.workspace || '';
+    if (wsPath) {
+      const wsHint = el('span', 'braid-wb-card-ws braid-mono', formatWorkspaceLabel(wsPath));
+      wsHint.title = wsPath;
+      mLeft.appendChild(wsHint);
+    }
     if (thread.turn_count > 1) {
       mLeft.appendChild(el('span', 'braid-pill-tag', tr.threadBadge(thread.turn_count)));
     }
@@ -171,24 +227,37 @@ function createWorkbenchThreads(ctx) {
       mLeft.appendChild(el('span', 'braid-pill-tag', `wt:${thread.worktree_name}`));
     }
     if (thread.worktree_status === 'missing') {
-      mLeft.appendChild(el('span', 'braid-pill-tag', tr.wtMissingBadge));
+      const wtPill = el('span', 'braid-pill-tag', tr.wtMissingBadge);
+      wtPill.setAttribute('data-worktree-status', 'missing');
+      mLeft.appendChild(wtPill);
     } else if (thread.needs_cleanup) {
-      mLeft.appendChild(el('span', 'braid-pill-tag', tr.wtNeedsCleanup));
+      const cleanPill = el('span', 'braid-pill-tag', tr.wtNeedsCleanup);
+      cleanPill.setAttribute('data-needs-cleanup', 'true');
+      mLeft.appendChild(cleanPill);
     }
     meta.appendChild(mLeft);
-    meta.appendChild(el('span', '', formatTimeTag(thread.latest_at, tr)));
+    const timeNode = el('span', '', formatTimeTag(thread.latest_at, tr));
+    if (thread.latest_at) timeNode.title = String(thread.latest_at);
+    meta.appendChild(timeNode);
     return meta;
   }
 
   function threadCardSig(thread) {
     const job = headJobOf(thread);
     const tool = (job && job.active_tool) || null;
+    const turnIds = Array.isArray(thread.turn_ids) ? thread.turn_ids : [];
+    const turnStates = turnIds.map((id) => {
+      const turn = jobsById.get(id);
+      return `${id}:${(turn && turn.status) || ''}`;
+    });
     return [
       st.lang,
       st.selectMode ? 1 : 0,
       st.selectedThreadIds.has(thread.head_job_id) ? 1 : 0,
       st.selectedId === thread.head_job_id ? 1 : 0,
+      turnIds.includes(st.selectedId) ? 1 : 0,
       Array.isArray(thread.turn_ids) && thread.turn_ids.includes(st.selectedId) ? 1 : 0,
+      st.expandedTurns.has(thread.head_job_id) ? 1 : 0,
       thread.status || '',
       thread.waiting_approval ? 1 : 0,
       thread.prompt_preview || '',
@@ -200,9 +269,60 @@ function createWorkbenchThreads(ctx) {
       thread.worktree_name || '',
       thread.worktree_status || '',
       thread.needs_cleanup ? 1 : 0,
+      thread.workspace_root || thread._workspace_root || '',
+      thread.ws_label || '',
       (job && job.live_state) || '',
       (tool && tool.name) || '',
+      turnStates.join(','),
     ].join('|');
+  }
+
+  function buildCardTurns(tr, thread) {
+    const turnIds = Array.isArray(thread.turn_ids) ? thread.turn_ids : [];
+    const total = Math.max(Number(thread.turn_count) || 0, turnIds.length);
+    if (total <= 1) return null;
+    const open = st.expandedTurns.has(thread.head_job_id);
+    const wrap = el('div', 'braid-wb-turns-wrap');
+    const toggle = el('button', 'braid-wb-turns-toggle');
+    toggle.type = 'button';
+    toggle.setAttribute('data-action', 'toggle-turns');
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.title = tr.wbTurnsTip;
+    toggle.append(
+      el('span', 'braid-wb-turns-label', tr.threadBadge(total)),
+      el('span', 'braid-wb-turns-chev', open ? '▴' : '▾')
+    );
+    toggle.addEventListener('click', (ev) => {
+      ev?.stopPropagation?.();
+      if (st.expandedTurns.has(thread.head_job_id)) st.expandedTurns.delete(thread.head_job_id);
+      else st.expandedTurns.add(thread.head_job_id);
+      onRerender();
+    });
+    wrap.appendChild(toggle);
+    if (open && turnIds.length > 0) {
+      const list = el('div', 'braid-wb-turns');
+      turnIds.forEach((turnId, idx) => {
+        const turn = jobsById.get(turnId) || {};
+        const isActive = st.selectedId === turnId;
+        const row = el('button', `braid-wb-turn${isActive ? ' is-selected' : ''}`);
+        row.type = 'button';
+        row.setAttribute('data-wb-turn', turnId);
+        row.setAttribute('aria-selected', String(isActive));
+        row.appendChild(el('span', `braid-wb-dot ${statusTone(turn.status, 'is-done')}`));
+        row.appendChild(el('span', 'braid-wb-turn-label', tr.insTurnChip(idx + 1, turnIds.length)));
+        if (turn.status) {
+          row.appendChild(el('span', 'braid-wb-turn-status', formatStatusWord(turn.status, tr)));
+        }
+        row.title = turn.prompt_preview || turnId;
+        row.addEventListener('click', (ev) => {
+          ev?.stopPropagation?.();
+          selectJob(turnId, true);
+        });
+        list.appendChild(row);
+      });
+      wrap.appendChild(list);
+    }
+    return wrap;
   }
 
   function paintThreadCard(thread) {
@@ -217,14 +337,21 @@ function createWorkbenchThreads(ctx) {
       st.selectedId === thread.head_job_id ||
       (Array.isArray(thread.turn_ids) && thread.turn_ids.includes(st.selectedId));
     card.className = `braid-wb-card${isSelected ? ' is-selected' : ''}`;
+    card.setAttribute('aria-selected', String(isSelected));
+    card.setAttribute('data-worktree-status', thread.worktree_status || '');
+    card.setAttribute('data-needs-cleanup', thread.needs_cleanup ? 'true' : 'false');
+    card.setAttribute('data-task-summary', thread.prompt_preview || '');
     for (const child of Array.prototype.slice.call(card.children || [])) card.removeChild(child);
     card.appendChild(buildCardTop(tr, thread));
     card.appendChild(buildCardMeta(tr, thread));
+    const turns = buildCardTurns(tr, thread);
+    if (turns) card.appendChild(turns);
   }
 
   function buildThreadCard(tr, thread) {
-    const card = el('button', 'braid-wb-card');
-    card.type = 'button';
+    const card = el('div', 'braid-wb-card');
+    card.setAttribute('role', 'button');
+    card.setAttribute('tabindex', '0');
     card.setAttribute('data-job-id', thread.head_job_id);
     card.addEventListener('click', () => {
       if (st.selectMode) {
@@ -237,6 +364,15 @@ function createWorkbenchThreads(ctx) {
         return;
       }
       selectJob(thread.head_job_id);
+    });
+    card.addEventListener('keydown', (ev) => {
+      if (!ev) return;
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      if (ev.target && ev.target !== card) return;
+      ev.preventDefault?.();
+      if (st.selectMode) return;
+      selectJob(thread.head_job_id);
+      if (typeof onActivateThread === 'function') onActivateThread();
     });
     cardRefs.set(thread.head_job_id, { card, sig: '' });
     paintThreadCard(thread);
@@ -263,7 +399,9 @@ function createWorkbenchThreads(ctx) {
 
   function paintTree(host, tr, sessions, workspaces, emptyText) {
     jobsById = new Map(st.jobs.map((job) => [job.id, job]));
-    let items = [{ id: '__braid_empty__', text: emptyText }];
+    let items = [
+      { id: `__braid_empty__:${st.nav}:${st.lang}:${emptyText}`, text: emptyText, empty: true },
+    ];
     if (sessions.length > 0) {
       items =
         workspaces.length > 1
@@ -274,26 +412,59 @@ function createWorkbenchThreads(ctx) {
       getKey: (item) => item.id,
       create: (item) => {
         if (item.ws) return buildWorkspaceGroup(tr, item.ws);
-        return item.group ? buildSessionGroup(tr, item.group) : buildEmptyRow(item.text);
+        return item.group ? buildSessionGroup(tr, item.group) : buildEmptyRow(tr, item.text);
       },
       update: (node, item) => {
         if (item.ws) {
           paintWorkspaceGroup(node, item.ws, tr);
           return;
         }
-        if (!item.group) {
-          node.className = 'braid-ins-muted';
-          if (node.textContent !== item.text) node.textContent = item.text;
-          return;
-        }
+        if (!item.group) return;
         paintSessionGroup(node, item.group, tr);
       },
     });
     pruneSidebarRefs(sessions, workspaces);
   }
 
-  function buildEmptyRow(text) {
-    return el('div', 'braid-ins-muted', text);
+  function buildEmptyRow(tr, text) {
+    const box = el('div', 'braid-wb-empty');
+    box.appendChild(el('div', 'braid-wb-empty-text braid-ins-muted', text));
+    const actions = el('div', 'braid-wb-empty-actions');
+    const newBtn = el('button', 'braid-btn-primary braid-wb-empty-primary', tr.wbNewDelegation);
+    newBtn.type = 'button';
+    newBtn.setAttribute('data-action', 'new-delegation');
+    newBtn.title = tr.wbNewDelegationTip;
+    newBtn.addEventListener('click', () => onNewDelegation?.(newBtn));
+    actions.appendChild(newBtn);
+    if (st.nav === 'ledger') {
+      const tasksBtn = el('button', 'braid-btn-secondary', tr.wbShowAllTasks);
+      tasksBtn.type = 'button';
+      tasksBtn.setAttribute('data-action', 'show-tasks');
+      tasksBtn.addEventListener('click', () => onShowTasks?.());
+      actions.appendChild(tasksBtn);
+    } else {
+      const archiveBtn = el('button', 'braid-btn-secondary', tr.wbShowArchived);
+      archiveBtn.type = 'button';
+      archiveBtn.setAttribute('data-action', 'show-archived');
+      archiveBtn.addEventListener('click', () => onShowArchived?.());
+      actions.appendChild(archiveBtn);
+    }
+    if (String(st.searchQuery || '').trim() && typeof clearSearch === 'function') {
+      const clearBtn = el('button', 'braid-btn-secondary', tr.wbClearSearchEmpty);
+      clearBtn.type = 'button';
+      clearBtn.setAttribute('data-action', 'clear-wb-search');
+      clearBtn.addEventListener('click', () => clearSearch());
+      actions.appendChild(clearBtn);
+    }
+    if (typeof onSwitchWorkspace === 'function') {
+      const wsBtn = el('button', 'braid-btn-secondary', tr.wbSwitchWorkspace);
+      wsBtn.type = 'button';
+      wsBtn.setAttribute('data-action', 'switch-workspace');
+      wsBtn.addEventListener('click', () => onSwitchWorkspace());
+      actions.appendChild(wsBtn);
+    }
+    box.appendChild(actions);
+    return box;
   }
 
   function reset() {
@@ -302,5 +473,12 @@ function createWorkbenchThreads(ctx) {
     wsSigs.clear();
   }
 
-  return { paintTree, reset };
+  return {
+    paintTree,
+    reset,
+    destroy() {
+      reset();
+      jobsById = new Map();
+    },
+  };
 }

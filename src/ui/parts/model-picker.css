@@ -488,6 +488,7 @@
 
 /* Floating picker popover (portaled to document.body; inline fallback in fake DOM) */
 .braid-model-popover {
+  max-width: calc(100vw - 24px);
   padding: 10px 8px 9px;
   border-radius: 14px;
   border: 1px solid var(--braid-popover-border);

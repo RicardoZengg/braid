@@ -22,6 +22,7 @@ function createModelPickerData(ctx) {
   // Three visible states (cached|probing|error) with a compact reason: a failing background probe
   // must never disappear into a silent catch, or the row keeps showing stale models with no Retry.
   function settleProbe(targetId, status, reason) {
+    if (state.destroyed) return;
     setProbe(targetId, status, reason);
     ctx.bumpModelsRev();
     if (!state.openMenuKey) ctx.renderModels();
@@ -42,6 +43,7 @@ function createModelPickerData(ctx) {
   }
 
   async function refreshPendingTarget(targetId, mySeq) {
+    if (state.destroyed) return;
     if (!adapter || typeof adapter.listModels !== 'function') return;
     const changed = captureModelChanges();
     settleProbe(targetId, 'probing', '');
@@ -76,6 +78,7 @@ function createModelPickerData(ctx) {
   }
 
   async function loadModels(refresh) {
+    if (state.destroyed) return;
     if (!adapter || typeof adapter.listModels !== 'function') return;
     ctx.hasFetchedThisMount = true;
     const mySeq = (ctx.loadSeq += 1);
@@ -148,6 +151,7 @@ function createModelPickerData(ctx) {
   }
 
   async function saveModelDefault(targetId, key, value) {
+    if (state.destroyed) return;
     if (ctx.draft) {
       ctx.draft[key] = value;
       ctx.bumpModelsRev();
@@ -241,11 +245,14 @@ function createModelPickerData(ctx) {
     } finally {
       if (ctx.modelSaveSeq.get(fieldKey) === seq) ctx.inFlightSaves.delete(fieldKey);
     }
-    ctx.bumpModelsRev();
-    ctx.renderModels();
+    if (!state.destroyed) {
+      ctx.bumpModelsRev();
+      ctx.renderModels();
+    }
   }
 
   function ensureLoaded(refresh) {
+    if (state.destroyed) return;
     if (refresh) {
       void loadModels(true);
       return;
@@ -264,6 +271,7 @@ function createModelPickerData(ctx) {
   }
 
   function retryProbe(targetId) {
+    if (state.destroyed) return;
     if (!adapter || typeof adapter.listModels !== 'function') return;
     if (
       state.modelsLoading ||

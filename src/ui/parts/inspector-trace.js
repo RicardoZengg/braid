@@ -8,19 +8,27 @@ function createInspectorTrace(ctx) {
     if (timelineItems.length > 0) {
       // Full normalized timeline (thinking + intermediate text + all tool calls) beats the
       // 5-activity progress.json cap.
-      timelineItems.forEach((item, idx) => {
-        if (item.kind === 'thinking') {
-          wrap.appendChild(
-            renderLiveThinkingBlock(item, tr, `tt${idx}`, st.liveOpenKeys, (key, open) => {
-              if (open) st.liveOpenKeys.add(key);
-              else st.liveOpenKeys.delete(key);
-            })
-          );
-        } else if (item.kind === 'tool') wrap.appendChild(renderLiveToolRow(item, tr));
-        else if (item.kind === 'text') {
+      const liveState = {
+        openKeys: st.liveOpenKeys,
+        onToggle: (key, open) => {
+          if (open) st.liveOpenKeys.add(key);
+          else st.liveOpenKeys.delete(key);
+        },
+      };
+      buildLiveEntries(timelineItems).forEach((entry) => {
+        const item = entry.item;
+        if (item.kind === 'burst') {
+          wrap.appendChild(renderLiveBurstRow(item, tr, entry.key, liveState));
+        } else if (item.kind === 'thinking') {
+          wrap.appendChild(renderLiveTimelineEntry(entry, tr, liveState));
+        } else if (item.kind === 'tool') {
+          wrap.appendChild(renderLiveToolRow(item, tr, entry.key, liveState));
+        } else if (item.kind === 'text') {
           wrap.appendChild(el('div', 'braid-trace-row is-step', item.text || ''));
         } else if (item.kind === 'error') {
           wrap.appendChild(el('div', 'braid-live-error', item.text || ''));
+        } else {
+          wrap.appendChild(renderLiveTimelineEntry(entry, tr, liveState));
         }
       });
       appendLogTail(wrap, tr);

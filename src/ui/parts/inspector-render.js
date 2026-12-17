@@ -32,8 +32,9 @@ function createInspectorRender(ctx) {
   // Rebuilding the stage wipes focus, selection and open <details>. While the user types in the
   // inspector, keep the DOM alive and flush the pending rebuild once focus leaves.
   function resumeRender() {
-    if (!st.renderDeferred) return;
-    setTimeout(() => {
+    if (!st.renderDeferred || st.resumeTimer) return;
+    st.resumeTimer = setTimeout(() => {
+      st.resumeTimer = null;
       if (st.destroyed || st.renderDeferred === false || hasActiveInput()) return;
       st.renderDeferred = false;
       renderNow();
@@ -41,7 +42,14 @@ function createInspectorRender(ctx) {
   }
   root.addEventListener('focusout', resumeRender);
   document.addEventListener?.('selectionchange', resumeRender);
-  ctx.releaseSelection = () => document.removeEventListener?.('selectionchange', resumeRender);
+  ctx.releaseSelection = () => {
+    root.removeEventListener?.('focusout', resumeRender);
+    document.removeEventListener?.('selectionchange', resumeRender);
+    if (st.resumeTimer) {
+      clearTimeout(st.resumeTimer);
+      st.resumeTimer = null;
+    }
+  };
 
   let stageRef = null;
 
@@ -94,6 +102,7 @@ function createInspectorRender(ctx) {
       st.diffFilterQuery,
       st.expandedBursts.size,
       st.collapsedDiffFiles.size,
+      st.expandedDiffFiles ? st.expandedDiffFiles.size : 0,
       st.hideGeneratedDiff ? 1 : 0,
     ].join('~');
   }
@@ -112,6 +121,10 @@ function createInspectorRender(ctx) {
     main.addEventListener('scroll', () => {
       st.stickScroll = isScrollNearBottom(main);
       btn.hidden = st.stickScroll;
+      if (st.stickScroll && st.renderDeferred && !hasActiveInput()) {
+        st.renderDeferred = false;
+        render();
+      }
     });
     host.appendChild(btn);
   }
@@ -146,6 +159,10 @@ function createInspectorRender(ctx) {
       st.mainScrollEl.scrollTop = st.restoreScroll;
       st.restoreScroll = 0;
     }
+    if (st.restoreTimelineScroll && st.timelineScrollEl) {
+      st.timelineScrollEl.scrollTop = st.restoreTimelineScroll;
+      st.restoreTimelineScroll = 0;
+    }
   }
 
   function renderNow() {
@@ -154,11 +171,48 @@ function createInspectorRender(ctx) {
     const tr = t();
     root.textContent = '';
     stageRef = null;
+    st.timelineScrollEl = null;
 
     if (!st.job) {
       const empty = el('div', 'braid-ins-empty');
       empty.appendChild(svgNode(PIXEL_BRAID_SVG));
       empty.appendChild(el('div', 'braid-ins-muted', tr.wbSelectHint));
+      const actions = el('div', 'braid-ins-empty-actions');
+      if (typeof ctx.onNewDelegation === 'function') {
+        const newBtn = el(
+          'button',
+          'braid-btn-primary braid-ins-empty-primary',
+          tr.wbNewDelegation
+        );
+        newBtn.type = 'button';
+        newBtn.setAttribute('data-action', 'new-delegation');
+        newBtn.title = tr.wbNewDelegationTip;
+        newBtn.addEventListener('click', () => ctx.onNewDelegation(newBtn));
+        actions.appendChild(newBtn);
+      }
+      if (ctx.getNav() === 'ledger') {
+        if (typeof ctx.onShowTasks === 'function') {
+          const tasksBtn = el('button', 'braid-btn-secondary', tr.wbShowAllTasks);
+          tasksBtn.type = 'button';
+          tasksBtn.setAttribute('data-action', 'show-tasks');
+          tasksBtn.addEventListener('click', () => ctx.onShowTasks());
+          actions.appendChild(tasksBtn);
+        }
+      } else if (typeof ctx.onShowArchived === 'function') {
+        const archiveBtn = el('button', 'braid-btn-secondary', tr.wbShowArchived);
+        archiveBtn.type = 'button';
+        archiveBtn.setAttribute('data-action', 'show-archived');
+        archiveBtn.addEventListener('click', () => ctx.onShowArchived());
+        actions.appendChild(archiveBtn);
+      }
+      if (typeof ctx.onSwitchWorkspace === 'function') {
+        const wsBtn = el('button', 'braid-btn-secondary', tr.wbSwitchWorkspace);
+        wsBtn.type = 'button';
+        wsBtn.setAttribute('data-action', 'switch-workspace');
+        wsBtn.addEventListener('click', () => ctx.onSwitchWorkspace());
+        actions.appendChild(wsBtn);
+      }
+      if (actions.children.length > 0) empty.appendChild(actions);
       root.appendChild(empty);
       stageApi.mark({ tr, jobId: null, tab: st.activeTab, tabStamp: '' });
       return;
@@ -356,6 +410,7 @@ function createInspectorRender(ctx) {
       mounted.followup = ctx.renderQuickFollowupBar(tr);
       if (mounted.followup) stream.appendChild(mounted.followup);
       mounted.liveBody = stageApi.findLiveBody(mounted.reply);
+      st.timelineScrollEl = mounted.liveBody;
       mounted.sigs = stageApi.sigs();
     } else if (st.activeTab === 'split') {
       stream.appendChild(ctx.renderSplitView(tr));

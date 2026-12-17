@@ -337,15 +337,24 @@ function bindMetricDismiss(st, rerender) {
     st.metricPopover = null;
     rerender({ force: true });
   };
-  document.addEventListener('mousedown', (ev) => {
+  const onMouseDown = (ev) => {
     const target = ev && ev.target;
     const inside = target && typeof target.closest === 'function';
     if (!inside || !target.closest('[data-metrics-row="true"]')) close();
-  });
-  document.addEventListener('keydown', (ev) => {
+  };
+  const onKeyDown = (ev) => {
     if (ev && ev.key === 'Escape') close();
-  });
+  };
+  document.addEventListener('mousedown', onMouseDown);
+  document.addEventListener('keydown', onKeyDown);
   st.metricClose = close;
+  st.metricDismissCleanup = () => {
+    if (typeof document.removeEventListener === 'function') {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    }
+    st.metricDismissBound = false;
+  };
 }
 
 /** One capsule plus its popover; `st.metricPopover` keeps one slot+kind open at a time. */

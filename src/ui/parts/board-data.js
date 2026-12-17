@@ -1,6 +1,7 @@
 /* Board instance actions: detail loading, cancel/delete flows and drawer toggles. */
 function createBoardData(ctx) {
-  const { state, adapter, modelPicker } = ctx;
+  const { state, t, adapter, modelPicker } = ctx;
+  const copyTimers = new Map();
 
   function clearInlineDeleteConfirm() {
     if (state.deleteConfirmTimer) {
@@ -11,13 +12,22 @@ function createBoardData(ctx) {
   }
 
   function markCopied(key) {
+    if (state.destroyed) return;
     state.copiedKeys.add(key);
     ctx.renderAll();
-    setTimeout(() => {
+    if (copyTimers.has(key)) clearTimeout(copyTimers.get(key));
+    const timer = setTimeout(() => {
+      copyTimers.delete(key);
       if (state.destroyed) return;
       state.copiedKeys.delete(key);
       ctx.renderAll();
     }, 1500);
+    copyTimers.set(key, timer);
+  }
+
+  function clearCopyTimers() {
+    for (const timer of copyTimers.values()) clearTimeout(timer);
+    copyTimers.clear();
   }
 
   async function triggerDraftOrCopy(text, copyKey) {
@@ -29,6 +39,7 @@ function createBoardData(ctx) {
       }
     }
     await copyTextSafe(text);
+    if (state.destroyed) return;
     markCopied(copyKey);
   }
 
@@ -46,15 +57,43 @@ function createBoardData(ctx) {
         includeThread: true,
         archived: nextArchived,
       });
+      if (state.destroyed) return;
       if (!res || res.ok === false) {
         throw new Error((res && (res.error || res.message)) || 'Failed to update archive state.');
       }
       const updated = new Set(
         Array.isArray(res.updated) && res.updated.length > 0 ? res.updated : [job.id]
       );
+      const entry =
+        state.sessionTree && state.sessionTree.byTurn && state.sessionTree.byTurn.get(job.id);
+      const threadIds =
+        entry && entry.thread && Array.isArray(entry.thread.turn_ids) ? entry.thread.turn_ids : [];
+      for (const id of threadIds) updated.add(id);
+      if (
+        threadIds.length === 0 &&
+        state.sessionTree &&
+        Array.isArray(state.sessionTree.sessions)
+      ) {
+        for (const sess of state.sessionTree.sessions) {
+          for (const th of sess.threads || []) {
+            if (
+              th.head_job_id === job.id ||
+              (Array.isArray(th.turn_ids) && th.turn_ids.includes(job.id))
+            ) {
+              for (const id of th.turn_ids || []) updated.add(id);
+            }
+          }
+        }
+      }
       const stamp = nextArchived ? new Date().toISOString() : null;
       state.jobs = state.jobs.map((j) => (updated.has(j.id) ? { ...j, archived_at: stamp } : j));
       state.error = '';
+      patchSharedUi({
+        lastArchiveAt: Date.now(),
+        archivedIds: nextArchived ? [...updated] : [],
+        restoredIds: nextArchived ? [] : [...updated],
+        archiveOrigin: 'sidebar',
+      });
     } catch (err) {
       if (!state.destroyed) {
         state.error = (err && err.message) || 'Failed to update archive state.';
@@ -63,6 +102,141 @@ function createBoardData(ctx) {
       state.archivingIds.delete(job.id);
     }
     if (!state.destroyed) ctx.renderAll();
+  }
+
+  // Host overrides win; otherwise mount the shared dispatch panel when `sendJob` is available.
+  function openDispatchModal(triggerEl) {
+    if (state.destroyed) return false;
+    const tr = t();
+    const payload = {
+      workspace: state.workspace,
+      sessionId: state.callerSessionId,
+      source: 'sidebar',
+    };
+    const handler =
+      adapter && (adapter.openDispatch || adapter.openDispatchModal || adapter.onOpenDispatch);
+    if (typeof handler === 'function') {
+      try {
+        const announce = (res) => {
+          if (res && res.job_id) {
+            patchSharedUi({ lastDispatchAt: Date.now(), lastDispatchJobId: res.job_id });
+          }
+        };
+        const res = handler(payload);
+        if (res === false) {
+          showBraidToast(tr.wbDispatchNotReady, 'info');
+          return false;
+        }
+        if (res && typeof res.then === 'function') {
+          res.then(announce).catch(() => {
+            if (!state.destroyed) showBraidToast(tr.wbDispatchNotReady, 'error');
+          });
+        } else announce(res);
+        return true;
+      } catch {
+        showBraidToast(tr.wbDispatchNotReady, 'error');
+        return false;
+      }
+    }
+    if (adapter && typeof adapter.sendJob === 'function') {
+      const trigger =
+        triggerEl ||
+        (typeof document !== 'undefined' && document.activeElement ? document.activeElement : null);
+      if (ctx.dispatchPanel && typeof ctx.dispatchPanel.close === 'function') {
+        ctx.dispatchPanel.close();
+        ctx.dispatchPanel = null;
+      }
+      let panel = null;
+      panel = openDispatchPanel({
+        adapter,
+        host: ctx.host,
+        source: 'sidebar',
+        workspace: state.workspace,
+        projectName: '',
+        sessionId: state.callerSessionId,
+        enabledAgents: state.enabledAgents,
+        lang: state.lang,
+        trigger,
+        onDispatched: (res) => {
+          if (state.destroyed || !res || !res.job_id) return;
+          state.lastDispatchedJobId = res.job_id;
+          state.expanded.add(res.job_id);
+          void ctx.refresh({ force: true }).then(() => {
+            if (state.destroyed) return;
+            const card = ctx.cardRecords.get(res.job_id)?.card;
+            if (card && typeof card.scrollIntoView === 'function') {
+              card.scrollIntoView({ block: 'nearest' });
+            }
+          });
+        },
+        onClose: () => {
+          if (ctx.dispatchPanel === panel) ctx.dispatchPanel = null;
+        },
+      });
+      ctx.dispatchPanel = panel && panel !== false ? panel : null;
+      return panel !== false;
+    }
+    showBraidToast(tr.wbDispatchNotReady, 'info');
+    return false;
+  }
+
+  async function handleCardRetry(job) {
+    if (!job || state.destroyed) return;
+    const tr = t();
+    if (adapter && typeof adapter.restartJob === 'function') {
+      try {
+        const res = await adapter.restartJob({ id: job.id });
+        if (res && res.ok) {
+          showBraidToast(tr.directRestartSentToast, 'ok');
+          if (typeof ctx.refresh === 'function') await ctx.refresh({ force: true });
+        } else {
+          showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+        }
+      } catch (err) {
+        showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
+      }
+      return;
+    }
+    if (adapter && typeof adapter.prefillInput === 'function') {
+      try {
+        await adapter.prefillInput(`braid restart ${job.id}`);
+        showBraidToast(tr.insertedInline, 'ok');
+      } catch {
+        showBraidToast(tr.diffReviewErrToast, 'error');
+      }
+      return;
+    }
+    showBraidToast(tr.diffReviewErrToast, 'error');
+  }
+
+  async function handleCardHandoff(job, targetId) {
+    if (!job || !targetId || state.destroyed) return;
+    const tr = t();
+    state.handoffMenuJobId = null;
+    if (adapter && typeof adapter.handoffJob === 'function') {
+      try {
+        const res = await adapter.handoffJob({ id: job.id, to: targetId });
+        if (res && res.ok) {
+          showBraidToast(tr.handoffSentToast(targetId), 'ok');
+          if (typeof ctx.refresh === 'function') await ctx.refresh({ force: true });
+        } else {
+          showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+        }
+      } catch (err) {
+        showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
+      }
+      return;
+    }
+    if (adapter && typeof adapter.prefillInput === 'function') {
+      try {
+        await adapter.prefillInput(`braid handoff ${job.id} --to ${targetId}`);
+        showBraidToast(tr.insertedInline, 'ok');
+      } catch {
+        showBraidToast(tr.diffReviewErrToast, 'error');
+      }
+      return;
+    }
+    showBraidToast(tr.diffReviewErrToast, 'error');
   }
 
   async function toggleAgentEnabled(agentId) {
@@ -157,6 +331,7 @@ function createBoardData(ctx) {
     ctx.renderCardById(jobId);
     try {
       const res = await adapter.cancelJob(jobId);
+      if (state.destroyed) return;
       if (res && res.ok === false && res.message) state.error = res.message;
     } catch (err) {
       state.error = (err && err.message) || 'Failed to cancel task.';
@@ -236,8 +411,16 @@ function createBoardData(ctx) {
 
   return {
     clearInlineDeleteConfirm,
+    clearCopyTimers,
+    closeDispatchPanel() {
+      if (ctx.dispatchPanel && typeof ctx.dispatchPanel.close === 'function') {
+        ctx.dispatchPanel.close();
+      }
+      ctx.dispatchPanel = null;
+    },
     markCopied,
     triggerDraftOrCopy,
+    openDispatchModal,
     toggleArchiveJob,
     toggleAgentEnabled,
     toggleSettingsDrawer,
@@ -245,5 +428,7 @@ function createBoardData(ctx) {
     handleCancel,
     executeDelete,
     requestDeleteJob,
+    handleCardRetry,
+    handleCardHandoff,
   };
 }

@@ -3,7 +3,7 @@
 > **The best code is the code you never wrote.**
 > `SIMPLIFY.md` answers one question: **which layer of complexity can be removed, and where should we stop?**
 > Be **lazy about the solution, never about reading**—trace the real call path and existing modules first, then choose the smallest design that holds.
-> ESLint ([`eslint.config.mjs`](eslint.config.mjs)) enforces relaxed mechanical caps (`<= 600` lines, `<= 120` lines/fn, `<= 20` complexity, zero cycles) to catch true God files without forcing artificial forwarding slices. This guide targets the **semantic and architectural bloat** linters cannot catch.
+> ESLint ([`eslint.config.mjs`](eslint.config.mjs)) enforces ESM hygiene and zero circular imports without mechanical line-count caps that force artificial forwarding slices. This guide targets the **semantic and architectural bloat** linters cannot catch.
 
 ## 1. The Simplicity Ladder
 

@@ -94,56 +94,6 @@ function button(label, type = 'button') {
   return btn;
 }
 
-function dispatch(to, run) {
-  const dialog = document.createElement('dialog');
-  const form = document.createElement('form');
-  form.className = 'braid-settings-root';
-  const slot = document.createElement('div');
-  const draft = {};
-  const prompt = document.createElement('textarea');
-  prompt.placeholder = zh ? '输入委派任务' : 'Describe the task';
-  prompt.rows = 5;
-  prompt.required = true;
-  const readonly = document.createElement('input');
-  readonly.type = 'checkbox';
-  readonly.checked = true;
-  const access = document.createElement('label');
-  access.append(readonly, zh ? '只读' : 'Read only');
-  const submit = button(zh ? '派发' : 'Send', 'submit');
-  const cancel = button(zh ? '取消' : 'Cancel');
-  const error = document.createElement('div');
-  cancel.onclick = () => dialog.close();
-  form.append('Braid · ' + to, prompt, slot, access, error, submit, cancel);
-  const destroyPicker = BraidBoard.mountDispatchPicker(
-    slot,
-    adapterFor(run),
-    to,
-    draft,
-    zh ? 'zh' : 'en'
-  );
-  form.onsubmit = async (event) => {
-    event.preventDefault();
-    if (!prompt.value.trim() || submit.disabled) return;
-    submit.disabled = true;
-    try {
-      await run('send', { to, prompt: prompt.value, readonly: readonly.checked, ...draft });
-      dialog.close();
-      instance?.refresh({ force: true });
-    } catch (err) {
-      error.textContent = err.message;
-      submit.disabled = false;
-    }
-  };
-  dialog.onclose = () => {
-    destroyPicker();
-    dialog.remove();
-  };
-  dialog.append(form);
-  document.body.append(dialog);
-  dialog.showModal();
-  prompt.focus();
-}
-
 function adapterFor(run, overrides) {
   const base = {
     deleteJobs: (payload) => run('delete', payload),
@@ -171,6 +121,7 @@ function adapterFor(run, overrides) {
 function mountGlobal(context) {
   let initial = context.trajectories;
   let initialBoard = context.primaryBoard || null;
+  const primaryWorkspace = (initialBoard && initialBoard.workspace) || context.workspace || '';
   const list = (trajectoryId) => invoke('list', { trajectoryId });
   instance = BraidBoard.mountWorkbench(
     board,
@@ -189,6 +140,14 @@ function mountGlobal(context) {
       },
       fetchTrajectoryJobs: list,
       archiveJobs: (payload) => invoke('archive', payload),
+      sendJob: (payload) => {
+        const next = Object.assign({}, payload || {});
+        if (!next.workspace && !next.trajectoryId) {
+          if (context.primary) next.trajectoryId = context.primary;
+          else if (primaryWorkspace) next.workspace = primaryWorkspace;
+        }
+        return invoke('send', next);
+      },
     })
   );
 }
@@ -206,7 +165,6 @@ function mountThread({ sessionId, workspace }, initialBoard = null) {
         seed = null;
         return result;
       },
-      dispatch: (to) => dispatch(to, run),
       archiveJobs: undefined,
     })
   );

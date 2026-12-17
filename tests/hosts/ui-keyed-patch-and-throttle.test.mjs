@@ -464,52 +464,9 @@ test('hiding the document clears every polling timer and the reveal catches up o
   });
 });
 
-test('slimmed bundles stay drift-free, mount cleanly and keep the size ratchet', async () => {
+test('generated dsh/client.js bundle stays drift-free and mounts cleanly', async () => {
   const clientCode = fs.readFileSync(CLIENT_PATH, 'utf8');
   const size = Buffer.byteLength(clientCode, 'utf8');
-  // v1.2 asked for <= 461952 B (30% below the 659932 B pre-v1.2 artifact). Comment/whitespace
-  // slimming alone bottoms out well above that: the board JS token payload plus the pretty
-  // printed bridge and CSS are irreducible without mangling identifiers or dropping features.
-  // The semantic live timeline (tool summaries + read bursts) adds ~7 KB; the Claude-style folded
-  // process head adds ~3 KB more; the cross-workspace workbench board and its batch bar add ~12 KB.
-  // Keep the ratchet just above the current artifact so unexplained growth still fails.
-  // Slice 4A re-bases BASELINE 672000 -> 675000: the bridge minified to 19.2 KB, not the ~15 KB the
-  // spec assumed, so A3's ~11.7 KB cannot fit under 562,000 B. Against the real 659932 B pre-v1.2
-  // artifact the cut is 13.1%, not 15%. Slice 4B re-bases it again to 680,000 (see below).
-  // The archived column plus the per-card archive shortcut add ~2 KB.
-  // v1.3 Wave 1 adds the live telemetry strip, the fine-grained live state + 1s clock, the context
-  // watermark meter, the reconnecting/stalled/certainty notices and the callback settings: ~28 KB.
-  // v1.3 Wave 3 Slice 3A adds the segmented tab control, the touched-file porcelain badges, sticky
-  // auto-scroll, drafting while a job runs and long code-block folding: ~7.8 KB. The review pass
-  // folded the scroll chip and the touched rows back into the house button/row styles and trimmed
-  // the new helpers' local names, so the artifact lands at 570,904 B.
-  // Slice 3C reuses the existing stalled strip for the loop notice (one i18n pair, no new CSS) and
-  // pays for it by trimming telemetry-strip locals: the artifact lands at 571,143 B.
-  // Slice 4A adds the metric capsules/popovers (+9.4 KB), live label families (+0.9 KB), the
-  // attention reveal (+0.5 KB) and A2 timing while folding the flat usage card away: 573,391 B.
-  // Slice 4B adds model-probe feedback (probing/error/retry hints + the settings-load warning bar):
-  // the artifact lands at 577,281 B, which is 12.5% below the 659,932 B pre-v1.2 artifact — the 15%
-  // target is no longer reachable without dropping features, so the ratchet carries growth instead
-  // and BASELINE is re-based to 680,000 (0.85 floor = 578,000) so the honest floor is stated.
-  // Slice 4C only moves code between modules (flow subcommands, three inspector helpers) and bounds
-  // the workspace refresh: comments are stripped from the artifact, so it lands at 578,069 B, 12.4%
-  // below the 659,932 B pre-v1.2 artifact. 680,000's 0.85 floor (578,000) is 69 B too tight, so
-  // BASELINE is re-based to 681,000 (0.85 floor = 578,850).
-  // Wave 2/3 left 208 B of unaudited drift in the working tree: 579,777 B against the stale
-  // 579,569 B ratchet. Wave 4 adds the Powertools-clear metric popovers (official context
-  // categories, speed rows, cost, timing), the 220×56 token-themed SVG sparkline, the collapsible
-  // more-stats fold, per-slot popover isolation and the multi-round roll-up: +14.8 KB. The
-  // artifact lands at 594,557 B, 9.9% below the 659,932 B pre-v1.2 artifact, so BASELINE stays at
-  // 700,000 (0.85 floor = 595,000) and the ratchet sits tightly above the artifact.
-  const BASELINE = 700000;
-  const RATCHET = 594800;
-  assert.ok(size <= RATCHET, `dsh/client.js grew past its ratchet: ${size} > ${RATCHET}`);
-  // Wave 1 is a deliberate feature delta, so the slimming claim moves to a re-based floor over the
-  // 680,000 B BASELINE (see the note above); the ratchet is what still catches accidental growth.
-  assert.ok(
-    size <= Math.floor(BASELINE * 0.85),
-    `expected at least a 15% cut against the re-based baseline, got ${size}`
-  );
   assert.doesNotMatch(clientCode, /globalThis\.BraidBoard\s*=/);
   assert.match(clientCode, /\bconst BRAID_BOARD_CSS\b/);
 

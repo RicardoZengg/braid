@@ -159,6 +159,7 @@ window.__ModuleLoader__.load({
       'continue',
       'restart',
       'handoff',
+      'callback:retry',
       'send',
       'worktree:cleanup',
       'config',
@@ -239,10 +240,14 @@ window.__ModuleLoader__.load({
       const pinCtl = (body, explicitTraj) => {
         const sid = pSid();
         const traj = explicitTraj || pinTraj || undefined;
+        const ws =
+          body && typeof body.workspace === 'string' && body.workspace.trim()
+            ? body.workspace.trim()
+            : '';
         return postCtl(
           sid,
           sid || traj ? Object.assign(body, { trajectoryId: traj }) : withFb(body),
-          ctlO(Boolean(traj))
+          ctlO(Boolean(traj) || Boolean(ws))
         );
       };
 
@@ -269,7 +274,8 @@ window.__ModuleLoader__.load({
 
       const writeInvoke = (action, payload) => {
         const t = (payload && payload.trajectoryId) || undefined;
-        if (!hasPin() && !t) {
+        const ws = payload && typeof payload.workspace === 'string' && payload.workspace.trim();
+        if (!hasPin() && !t && !ws) {
           return { ok: false, error: 'Open a conversation session to change tasks.' };
         }
         return pinCtl(Object.assign({ action }, payload || {}), t);

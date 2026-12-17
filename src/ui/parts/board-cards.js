@@ -68,6 +68,282 @@ function createBoardCards(ctx) {
     rec.confirmBar.appendChild(btns);
   }
 
+  // Expand or focus a card detail while keeping the board scroll position exactly where it was.
+  function openCardDetail(jobId, rec, focusSelector) {
+    const prevScroll = ctx.scrollEl ? ctx.scrollEl.scrollTop : 0;
+    state.expanded.add(jobId);
+    void ctx.loadDetail(jobId, false);
+    ctx.renderCardById(jobId);
+    if (focusSelector && rec && rec.card) {
+      const node = rec.card.querySelector(focusSelector);
+      if (node && typeof node.focus === 'function') node.focus();
+    }
+    if (ctx.scrollEl && ctx.scrollEl.scrollTop !== prevScroll) ctx.scrollEl.scrollTop = prevScroll;
+  }
+
+  function toggleCardDetail(jobId, rec, focusSelector) {
+    if (state.expanded.has(jobId)) {
+      const prevScroll = ctx.scrollEl ? ctx.scrollEl.scrollTop : 0;
+      state.expanded.delete(jobId);
+      state.detailQueued.delete(jobId);
+      if (state.handoffMenuJobId === jobId) state.handoffMenuJobId = null;
+      ctx.renderCardById(jobId);
+      if (ctx.scrollEl && ctx.scrollEl.scrollTop !== prevScroll)
+        ctx.scrollEl.scrollTop = prevScroll;
+      return;
+    }
+    openCardDetail(jobId, rec, focusSelector);
+  }
+
+  function quickActionButton(label, action, cls, onClick) {
+    const btn = el('button', `braid-task-quick-btn${cls ? ` ${cls}` : ''}`, label);
+    btn.type = 'button';
+    btn.setAttribute('data-action', action);
+    btn.addEventListener('click', (ev) => {
+      ev?.stopPropagation?.();
+      onClick();
+    });
+    return btn;
+  }
+
+  function followupFocusSelector(job) {
+    if (adapter && typeof adapter.continueJob === 'function' && job && job.conversation_id) {
+      return '.braid-board-followup-input';
+    }
+    return '.braid-continue-btn';
+  }
+
+  function paintQuickActions(rec, job, tr) {
+    const statusKey = String(job.status || 'done').toLowerCase();
+    const isRunning = isLiveRunning(job.status);
+    const isAttention = statusKey === 'attention';
+    const isError = statusKey === 'error' || statusKey === 'crashed';
+    const isDone = statusKey === 'done';
+    const isCanceled = statusKey === 'canceled' || statusKey === 'cancelled';
+    const canCancel = Boolean(adapter && typeof adapter.cancelJob === 'function');
+    const canRetry = Boolean(
+      adapter &&
+      (typeof adapter.restartJob === 'function' || typeof adapter.prefillInput === 'function')
+    );
+    const canContinue = Boolean(
+      adapter &&
+      (typeof adapter.continueJob === 'function' || typeof adapter.prefillInput === 'function')
+    );
+    const canHandoff = Boolean(
+      adapter &&
+      (typeof adapter.handoffJob === 'function' || typeof adapter.prefillInput === 'function')
+    );
+    const sig = JSON.stringify([
+      state.lang,
+      job.id,
+      job.status,
+      job.conversation_id || '',
+      state.expanded.has(job.id) ? 1 : 0,
+      state.canceling.has(job.id) ? 1 : 0,
+      canCancel,
+      canRetry,
+      canContinue,
+      canHandoff,
+      Array.isArray(job.recent_activities) ? job.recent_activities.length : 0,
+      Number(job.total_tool_calls) || 0,
+      job.elapsed_ms || 0,
+      Array.isArray(job.touched_files) ? job.touched_files.length : 0,
+      Number(job.workspace_delta_count) || 0,
+    ]);
+    if (rec.quickSig === sig) return;
+    rec.quickSig = sig;
+    rec.quickRow.textContent = '';
+
+    if (isRunning) {
+      const steps =
+        Number(job.total_tool_calls) ||
+        (Array.isArray(job.recent_activities) ? job.recent_activities.length : 0);
+      const files =
+        (Array.isArray(job.touched_files) ? job.touched_files.length : 0) ||
+        Number(job.workspace_delta_count) ||
+        0;
+      const elapsed =
+        Number(job.elapsed_ms) || (job.started_at ? Date.now() - Date.parse(job.started_at) : 0);
+      const progress = el(
+        'span',
+        'braid-task-live-progress braid-mono',
+        tr.insExecSummary(tr.statusRunning, formatClockDuration(elapsed), steps, files)
+      );
+      progress.setAttribute('data-card-live-progress', 'true');
+      rec.quickRow.appendChild(progress);
+    }
+
+    const actions = [];
+    if (isRunning) {
+      actions.push(
+        quickActionButton(tr.cardViewDetail, 'card-view-detail', '', () =>
+          toggleCardDetail(job.id, rec)
+        )
+      );
+      if (canCancel) {
+        actions.push(
+          quickActionButton(
+            state.canceling.has(job.id) ? tr.cancelingBtn : tr.cardStop,
+            'card-cancel',
+            'braid-btn-danger',
+            () => void ctx.handleCancel(job.id)
+          )
+        );
+      }
+    } else if (isError || isAttention) {
+      actions.push(
+        quickActionButton(tr.cardViewError, 'card-view-error', '', () =>
+          toggleCardDetail(job.id, rec)
+        )
+      );
+      if (canRetry) {
+        actions.push(
+          quickActionButton(tr.cardRetry, 'card-retry', '', () => void ctx.handleCardRetry(job))
+        );
+      }
+      if (canContinue) {
+        actions.push(
+          quickActionButton(tr.cardContinue, 'card-continue', '', () =>
+            openCardDetail(job.id, rec, followupFocusSelector(job))
+          )
+        );
+      }
+      if (canHandoff) {
+        actions.push(
+          quickActionButton(`${tr.cardHandoff} ▾`, 'card-handoff', '', () => {
+            state.handoffMenuJobId = state.handoffMenuJobId === job.id ? null : job.id;
+            ctx.renderCardById(job.id);
+          })
+        );
+      }
+    } else if (isDone) {
+      if (!state.expanded.has(job.id)) {
+        actions.push(
+          quickActionButton(tr.cardViewDetail, 'card-view-detail', '', () =>
+            openCardDetail(job.id, rec)
+          )
+        );
+      }
+      if (job.conversation_id && canContinue) {
+        actions.push(
+          quickActionButton(tr.cardFollowup, 'card-followup', 'is-primary', () =>
+            openCardDetail(job.id, rec, followupFocusSelector(job))
+          )
+        );
+      }
+    } else if (isCanceled && canRetry) {
+      actions.push(
+        quickActionButton(tr.cardRetry, 'card-retry', '', () => void ctx.handleCardRetry(job))
+      );
+    }
+
+    if (actions.length > 0) {
+      const group = el('div', 'braid-task-quick-btns');
+      for (const btn of actions) group.appendChild(btn);
+      rec.quickRow.appendChild(group);
+    }
+    rec.quickRow.hidden = rec.quickRow.children.length === 0;
+  }
+
+  function paintResultMeta(rec, job, tr) {
+    const isRunning = isLiveRunning(job.status);
+    const sig = JSON.stringify([
+      state.lang,
+      job.id,
+      job.status,
+      job.verification || null,
+      job.verification_freshness || '',
+      job.callback_receipts || null,
+      job.report_reinject || null,
+      job.latest_text || '',
+    ]);
+    if (rec.resultSig === sig) return;
+    rec.resultSig = sig;
+    rec.resultRow.textContent = '';
+    if (isRunning) {
+      rec.resultRow.hidden = true;
+      return;
+    }
+    const chips = el('div', 'braid-task-result-chips');
+    const verification = job.verification;
+    if (verification) {
+      const stale = job.verification_freshness === 'stale';
+      const tone = !verification.ok ? 'is-error' : stale ? 'is-attention' : 'is-done';
+      const label = !verification.ok
+        ? tr.verifyFailedBadge
+        : stale
+          ? tr.verifyStaleBadge
+          : tr.verifyPassedBadge;
+      const chip = el('span', `braid-status-chip ${tone}`, label);
+      chip.setAttribute('data-verify-state', !verification.ok ? 'fail' : stale ? 'stale' : 'pass');
+      chips.appendChild(chip);
+    }
+    const callbacks = summarizeCallbackStatus(job.callback_receipts);
+    if (callbacks) {
+      const tone =
+        callbacks.status === 'delivered'
+          ? 'is-done'
+          : callbacks.status === 'failed'
+            ? 'is-error'
+            : 'is-attention';
+      const chip = el('span', `braid-status-chip ${tone}`, callbackStatusLabel(callbacks, tr));
+      chip.setAttribute('data-callback-status', callbacks.status);
+      chips.appendChild(chip);
+    }
+    if (job.report_reinject && job.report_reinject.status) {
+      const tone =
+        job.report_reinject.status === 'delivered'
+          ? 'is-done'
+          : job.report_reinject.status === 'dropped'
+            ? 'is-error'
+            : 'is-attention';
+      const chip = el(
+        'span',
+        `braid-status-chip ${tone}`,
+        reinjectStatusLabel(job.report_reinject, tr)
+      );
+      chip.setAttribute('data-reinject-status', job.report_reinject.status);
+      chips.appendChild(chip);
+    }
+    if (chips.children.length > 0) rec.resultRow.appendChild(chips);
+    const excerpt = job.latest_text ? String(job.latest_text).trim() : '';
+    if (excerpt) {
+      const text = el('div', 'braid-task-result-excerpt', excerpt);
+      text.title = excerpt;
+      rec.resultRow.appendChild(text);
+    }
+    rec.resultRow.hidden = rec.resultRow.children.length === 0;
+  }
+
+  function paintHandoffRow(rec, job, tr) {
+    const open = state.handoffMenuJobId === job.id && !isLiveRunning(job.status);
+    rec.handoffRow.hidden = !open;
+    if (!open) {
+      if (rec.handoffRow.children.length > 0) rec.handoffRow.textContent = '';
+      rec.handoffSig = '';
+      return;
+    }
+    const alts = enabledAgentAlternatives(job.target, state.enabledAgents);
+    const sig = JSON.stringify([state.lang, job.id, job.target || '', alts]);
+    if (rec.handoffSig === sig) return;
+    rec.handoffSig = sig;
+    rec.handoffRow.textContent = '';
+    if (alts.length === 0) {
+      rec.handoffRow.appendChild(el('span', 'braid-ins-muted', tr.cardHandoffEmpty));
+      return;
+    }
+    for (const alt of alts) {
+      const btn = el('button', 'braid-task-quick-btn', tr.cardHandoffTo(alt));
+      btn.type = 'button';
+      btn.setAttribute('data-handoff-agent', alt);
+      btn.addEventListener('click', (ev) => {
+        ev?.stopPropagation?.();
+        void ctx.handleCardHandoff(job, alt);
+      });
+      rec.handoffRow.appendChild(btn);
+    }
+  }
+
   function createCardRecord(jobId) {
     const card = el('article', 'braid-task-card');
     const headRow = el('div', 'braid-task-head-row');
@@ -95,21 +371,31 @@ function createBoardCards(ctx) {
 
     const rowInspectBtn = el('button', 'braid-row-inspect-btn');
     rowInspectBtn.type = 'button';
+    rowInspectBtn.setAttribute('data-action', 'card-inspect');
     rowInspectBtn.appendChild(svgNode(EXPAND_GLYPH_SVG));
 
     const rowArchiveBtn = el('button', 'braid-row-archive-btn');
     rowArchiveBtn.type = 'button';
+    rowArchiveBtn.setAttribute('data-action', 'card-archive');
     rowArchiveBtn.hidden = true;
 
     const rowDelBtn = el('button', 'braid-row-del-btn');
     rowDelBtn.type = 'button';
+    rowDelBtn.setAttribute('data-action', 'card-delete');
     rowDelBtn.hidden = !(adapter && typeof adapter.deleteJobs === 'function');
+
+    const quickRow = el('div', 'braid-task-quick-actions');
+    quickRow.hidden = true;
+    const resultRow = el('div', 'braid-task-result-meta');
+    resultRow.hidden = true;
+    const handoffRow = el('div', 'braid-task-handoff-row');
+    handoffRow.hidden = true;
 
     const confirmBar = el('div', 'braid-del-confirm-bar');
     confirmBar.hidden = true;
 
     headRow.append(summary, rowInspectBtn, rowArchiveBtn, rowDelBtn);
-    card.append(headRow, confirmBar);
+    card.append(headRow, quickRow, resultRow, handoffRow, confirmBar);
 
     const rec = {
       card,
@@ -117,6 +403,9 @@ function createBoardCards(ctx) {
       rowInspectBtn,
       rowArchiveBtn,
       rowDelBtn,
+      quickRow,
+      resultRow,
+      handoffRow,
       confirmBar,
       getChev: () => chevEl,
       setChev: (next) => {
@@ -141,6 +430,9 @@ function createBoardCards(ctx) {
       liveBadge: null,
       liveBadgeSig: '',
       pillsSig: '',
+      quickSig: '',
+      resultSig: '',
+      handoffSig: '',
       rowDelSig: '',
       rowArchiveSig: '',
       confirmSig: '',
@@ -149,14 +441,19 @@ function createBoardCards(ctx) {
     };
 
     summary.addEventListener('click', () => {
+      const prevScroll = ctx.scrollEl ? ctx.scrollEl.scrollTop : 0;
       if (state.expanded.has(jobId)) {
         state.expanded.delete(jobId);
         state.detailQueued.delete(jobId);
+        if (state.handoffMenuJobId === jobId) state.handoffMenuJobId = null;
       } else {
         state.expanded.add(jobId);
         void ctx.loadDetail(jobId, false);
       }
       ctx.renderCardById(jobId);
+      if (ctx.scrollEl && ctx.scrollEl.scrollTop !== prevScroll) {
+        ctx.scrollEl.scrollTop = prevScroll;
+      }
     });
 
     rowInspectBtn.addEventListener('click', (ev) => {
@@ -194,6 +491,8 @@ function createBoardCards(ctx) {
     const isRunning = job.status === 'running';
     const isExpanded = state.expanded.has(job.id);
     rec.card.dataset.running = String(isRunning);
+    rec.card.dataset.status = String(job.status || 'done').toLowerCase();
+    rec.card.dataset.dispatchedNew = String(state.lastDispatchedJobId === job.id);
     rec.summary.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
 
     if (rec.getChev().dataset.open !== String(isExpanded)) {
@@ -241,12 +540,18 @@ function createBoardCards(ctx) {
       if (liveBadge) rec.top.appendChild(liveBadge);
     }
 
+    const tokenTotal =
+      Number(job.usage_stats && job.usage_stats.total_tokens) ||
+      Number(job.usage && job.usage.total_tokens) ||
+      (Number(job.usage && job.usage.input_tokens) || 0) +
+        (Number(job.usage && job.usage.output_tokens) || 0);
     const nextPillsSig = JSON.stringify([
       job.worktree_name || '',
       job.workspace_root || '',
       job.target || '',
       job.thread_size || 1,
       Boolean(job.readonly),
+      tokenTotal,
       state.lang,
     ]);
     if (rec.pillsSig !== nextPillsSig) {
@@ -264,6 +569,15 @@ function createBoardCards(ctx) {
       }
       if (job.readonly) {
         rec.pillsWrap.appendChild(el('span', 'braid-pill', tr.readOnly));
+      }
+      if (tokenTotal > 0) {
+        rec.pillsWrap.appendChild(
+          el(
+            'span',
+            'braid-pill braid-task-token-pill braid-mono',
+            `${formatNumberCompact(tokenTotal)} tok`
+          )
+        );
       }
       rec.pillsWrap.hidden = rec.pillsWrap.children.length === 0;
     }
@@ -296,6 +610,7 @@ function createBoardCards(ctx) {
     }
 
     rec.rowInspectBtn.title = tr.inspectTip;
+    rec.rowInspectBtn.setAttribute('aria-label', tr.inspectTip);
     const canArchive = Boolean(adapter && typeof adapter.archiveJobs === 'function') && !isRunning;
     rec.rowArchiveBtn.hidden = !canArchive;
     if (canArchive) {
@@ -307,6 +622,7 @@ function createBoardCards(ctx) {
         rec.rowArchiveBtn.disabled = isArchiving;
         rec.rowArchiveBtn.dataset.archived = String(isArchived);
         rec.rowArchiveBtn.title = isArchived ? tr.unarchiveBtn : tr.archiveBtn;
+        rec.rowArchiveBtn.setAttribute('aria-label', rec.rowArchiveBtn.title);
         rec.rowArchiveBtn.textContent = '';
         if (isArchiving) rec.rowArchiveBtn.textContent = '…';
         else rec.rowArchiveBtn.appendChild(svgNode(ARCHIVE_GLYPH_SVG));
@@ -323,6 +639,7 @@ function createBoardCards(ctx) {
         rec.rowDelBtn.disabled = isDeleting;
         rec.rowDelBtn.dataset.confirm = String(isConfirm);
         rec.rowDelBtn.title = tr.deleteTip;
+        rec.rowDelBtn.setAttribute('aria-label', tr.deleteTip);
         rec.rowDelBtn.textContent = '';
         if (isDeleting) rec.rowDelBtn.textContent = '…';
         else if (isConfirm) rec.rowDelBtn.textContent = tr.deleteConfirmInline;
@@ -330,6 +647,9 @@ function createBoardCards(ctx) {
       }
     }
 
+    paintQuickActions(rec, job, tr);
+    paintResultMeta(rec, job, tr);
+    paintHandoffRow(rec, job, tr);
     renderCascadeConfirmBar(rec, job);
 
     if (!isExpanded) {

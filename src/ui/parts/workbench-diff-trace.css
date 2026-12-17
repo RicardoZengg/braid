@@ -3,14 +3,20 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
 }
 
 .braid-diff-summary {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   font-size: 12.5px;
   color: var(--braid-secondary);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-diff-add-badge {
@@ -30,6 +36,8 @@
   border: 1px solid var(--braid-border);
   border-radius: 11px;
   overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-diff-file-hdr {
@@ -42,10 +50,13 @@
   gap: 8px;
   cursor: pointer;
   text-align: left;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .braid-diff-path {
   flex: 1;
+  min-width: 0;
   font-size: 12.5px;
   font-weight: 600;
   overflow: hidden;
@@ -56,6 +67,77 @@
 .braid-diff-stat {
   display: inline-flex;
   gap: 6px;
+  flex: none;
+}
+
+/* P1 Wave 3: file counts, top file navigation and focused patch highlight. */
+.braid-diff-counts {
+  font-size: var(--braid-text-xs);
+  color: var(--braid-secondary);
+}
+
+.braid-diff-total-line {
+  font-size: var(--braid-text-xs);
+  font-weight: 600;
+  color: var(--braid-secondary);
+}
+
+.braid-diff-file-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 7px 9px;
+  border: 1px solid var(--braid-border);
+  border-radius: var(--braid-radius-md);
+  background: var(--braid-surface-subtle);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.braid-diff-nav-title {
+  font-size: var(--braid-text-xs);
+  font-weight: var(--braid-weight-semibold);
+  color: var(--braid-muted);
+  margin-right: 2px;
+}
+
+.braid-diff-nav-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  border: 1px solid transparent;
+  border-radius: var(--braid-radius-sm);
+  padding: 2px 7px;
+  background: var(--braid-surface);
+  color: var(--braid-secondary);
+  font-size: var(--braid-text-xs);
+  cursor: pointer;
+  text-align: left;
+}
+
+.braid-diff-nav-item:hover,
+.braid-diff-nav-item.is-active {
+  border-color: var(--braid-accent-border);
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+}
+
+.braid-diff-nav-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: min(240px, 100%);
+}
+
+.braid-diff-file.is-focused {
+  border-color: var(--braid-accent-border);
+  box-shadow: 0 0 0 2px var(--braid-accent-tint);
+}
+
+.braid-diff-file.is-focused .braid-diff-file-hdr {
+  background: var(--braid-accent-tint);
 }
 
 .braid-diff-code {
@@ -64,6 +146,10 @@
   font-size: 12px;
   line-height: 1.5;
   padding: 6px 0;
+}
+
+.braid-diff-expand-btn {
+  margin: 8px 12px 10px;
 }
 
 .braid-diff-line {
@@ -98,6 +184,8 @@
   background: var(--braid-surface);
   border: 1px solid var(--braid-border);
   border-radius: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-trace-row {
@@ -106,6 +194,8 @@
   align-items: center;
   gap: 8px;
   font-size: 12.5px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .braid-trace-tag {
@@ -138,6 +228,8 @@
   gap: 8px;
   cursor: pointer;
   text-align: left;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .braid-trace-burst-text {
@@ -145,6 +237,9 @@
   flex-direction: column;
   gap: 2px;
   font-size: 12.5px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
 }
 
 .braid-trace-burst-list {
@@ -153,11 +248,14 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
 .braid-trace-sub-row {
   font-size: 12px;
   color: var(--braid-secondary);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .braid-ins-log-details {
@@ -180,24 +278,30 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-wf-hdr {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
   font-size: 13px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--braid-divider);
+  min-width: 0;
 }
 
 .braid-wf-row {
   display: grid;
-  grid-template-columns: minmax(140px, 210px) minmax(110px, 1fr) 56px;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) 56px;
   align-items: center;
   gap: 10px;
   padding: 6px 8px;
   border-radius: 8px;
+  min-width: 0;
 }
 
 .braid-wf-row.is-clickable {
@@ -217,6 +321,7 @@
 }
 
 .braid-wf-stage {
+  min-width: 0;
   font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
@@ -230,6 +335,7 @@
   border-radius: 999px;
   background: var(--braid-surface-subtle);
   overflow: hidden;
+  min-width: 0;
 }
 
 .braid-wf-bar {
@@ -264,6 +370,8 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-rec-banner.is-error {
@@ -274,6 +382,7 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .braid-rec-top {
@@ -306,6 +415,8 @@
   font-size: 12.5px;
   line-height: 1.5;
   color: var(--braid-secondary);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .braid-rec-actions,
@@ -314,6 +425,8 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-rec-foot {
@@ -322,4 +435,16 @@
   gap: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--braid-border);
+  min-width: 0;
+}
+
+@media (max-width: 520px) {
+  .braid-wf-row {
+    grid-template-columns: minmax(0, 1fr) 56px;
+  }
+
+  .braid-wf-track {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
 }

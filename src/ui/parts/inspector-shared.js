@@ -100,10 +100,13 @@ function showBraidToast(message, tone) {
   if (!stack && typeof document.body.appendChild === 'function') {
     stack = el('div', 'braid-toast-stack');
     stack.id = 'braid-toast-stack';
+    stack.setAttribute('role', 'status');
+    stack.setAttribute('aria-live', 'polite');
     document.body.appendChild(stack);
   }
   if (!stack) return;
   const item = el('div', `braid-toast braid-toast-${tone || 'info'}`, String(message));
+  item.setAttribute('role', tone === 'error' ? 'alert' : 'status');
   stack.appendChild(item);
   while (stack.children && stack.children.length > 3 && stack.firstChild) {
     stack.removeChild(stack.firstChild);
@@ -120,7 +123,14 @@ function parseUnifiedDiffSections(diffText) {
   for (const line of String(diffText || '').split(/\r?\n/u)) {
     const hdr = /^diff --git a\/(.+?) b\/(.+)$/u.exec(line);
     if (hdr) {
-      cur = { path: hdr[2], added: 0, removed: 0, lines: [] };
+      cur = {
+        path: hdr[2],
+        added: 0,
+        removed: 0,
+        isNew: false,
+        isDeleted: false,
+        lines: [],
+      };
       sections.push(cur);
       inHunk = false;
       continue;
@@ -128,6 +138,10 @@ function parseUnifiedDiffSections(diffText) {
     if (!cur) continue;
     // Only the file header precedes a hunk: inside one, "-- x" / "++ x" are real content lines.
     if (line.startsWith('@@ ')) inHunk = true;
+    if (!inHunk) {
+      if (line.startsWith('new file') || line.startsWith('--- /dev/null')) cur.isNew = true;
+      if (line.startsWith('deleted file') || line.startsWith('+++ /dev/null')) cur.isDeleted = true;
+    }
     if (
       !inHunk &&
       (line.startsWith('index ') ||
@@ -143,6 +157,19 @@ function parseUnifiedDiffSections(diffText) {
     cur.lines.push(line);
   }
   return sections;
+}
+
+function summarizeDiffSections(sections) {
+  const list = Array.isArray(sections) ? sections : [];
+  let added = 0;
+  let modified = 0;
+  let deleted = 0;
+  for (const sec of list) {
+    if (sec && sec.isNew) added += 1;
+    else if (sec && sec.isDeleted) deleted += 1;
+    else modified += 1;
+  }
+  return { added, modified, deleted, files: list.length };
 }
 
 function deliveryStamp(source) {
@@ -228,6 +255,22 @@ function mergeIncrementalTimeline(prev, delta, cap) {
 
 const SCROLL_STICKY_PX = 48;
 
+function draftKeyForJob(jobOrId, trajectoryId) {
+  const job = jobOrId && typeof jobOrId === 'object' ? jobOrId : null;
+  const id = typeof jobOrId === 'string' ? jobOrId : job?.id;
+  if (!id) return '';
+  const scope = String(
+    trajectoryId ||
+      job?._trajectory_id ||
+      job?.trajectory_id ||
+      job?.workspace_root ||
+      job?._workspace_root ||
+      job?.cwd ||
+      ''
+  ).trim();
+  return scope ? `${scope}::${id}` : String(id);
+}
+
 /** A container without layout metrics (a detached host) reads as stuck: `NaN > n` is false. */
 function inspectorReadingPosition(st) {
   return {
@@ -236,6 +279,14 @@ function inspectorReadingPosition(st) {
     hideGenerated: st.hideGeneratedDiff,
     scroll: st.restoreScroll || st.mainScrollEl?.scrollTop || 0,
     stick: st.stickScroll,
+    timelineScroll: st.restoreTimelineScroll || st.timelineScrollEl?.scrollTop || 0,
+    turnId: (st.job && st.job.id) || '',
+    execExpanded: Boolean(st.execExpanded),
+    expandedBursts: [...(st.expandedBursts || [])],
+    liveOpenKeys: [...(st.liveOpenKeys || [])],
+    liveProcOpen: typeof st.liveProcOpen === 'boolean' ? st.liveProcOpen : null,
+    diffFocusFile: st.diffFocusFile || '',
+    collapsedDiffFiles: [...(st.collapsedDiffFiles || [])],
   };
 }
 
@@ -249,6 +300,22 @@ function scrollNodeToBottom(node, smooth) {
   if (node.scrollTo)
     node.scrollTo({ top: node.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
   else node.scrollTop = node.scrollHeight;
+}
+
+function hasWindowSelection() {
+  try {
+    const sel =
+      (typeof window !== 'undefined' && typeof window.getSelection === 'function'
+        ? window.getSelection()
+        : null) ||
+      (typeof document !== 'undefined' && typeof document.getSelection === 'function'
+        ? document.getSelection()
+        : null);
+    const text = sel && typeof sel.toString === 'function' ? sel.toString() : '';
+    return Boolean(text && text.trim());
+  } catch {
+    return false;
+  }
 }
 
 /** A live run has nowhere to hand off yet: omit the action, never a dead button. */
@@ -323,6 +390,122 @@ function extractUsageSummary(job) {
     null;
   if (input === null && output === null && cached === null) return null;
   return { input, output, cached };
+}
+
+function statusExitCode(status) {
+  const key = String(status || '').toLowerCase();
+  if (key === 'done') return 0;
+  if (key === 'running' || key === 'queued') return 2;
+  if (key === 'error' || key === 'crashed') return 3;
+  if (key === 'canceled' || key === 'cancelled') return 4;
+  if (key === 'attention') return 5;
+  return null;
+}
+
+function jobExecutionExitCode(job) {
+  if (job && typeof job.exit_code === 'number' && Number.isFinite(job.exit_code)) {
+    return job.exit_code;
+  }
+  return statusExitCode(job && job.status);
+}
+
+function callbackChannelStatus(item) {
+  if (!item || typeof item !== 'object') return 'missing';
+  if (item.status === 'unknown' || item.outcome_unknown) return 'unknown';
+  return item.status ? String(item.status) : 'missing';
+}
+
+function callbackKindLabel(kind, tr) {
+  if (kind === 'webhook') return tr.callbackKindWebhook || 'Webhook';
+  if (kind === 'command') return tr.callbackKindCommand || 'Local command';
+  return String(kind || '');
+}
+
+function callbackChannelCodeText(item) {
+  if (!item || typeof item !== 'object') return '';
+  if (item.status_code != null) return `HTTP ${item.status_code}`;
+  if (item.exit_code != null) return `exit ${item.exit_code}`;
+  return '';
+}
+
+function callbackIdempotencyKeyFor(job, receipt) {
+  if (!receipt || receipt.kind !== 'webhook') return '';
+  const jobId = receipt.job_id || (job && job.id) || '';
+  const seq = receipt.execution_seq ?? (job && job.workflow && job.workflow.execution_seq) ?? 1;
+  const waiting =
+    job &&
+    job.status === 'attention' &&
+    (job.reason === 'waiting_approval' ||
+      (job.workflow && job.workflow.phase === 'waiting_approval'));
+  const event = receipt.event || (waiting ? 'waiting_approval' : (job && job.status) || 'error');
+  return [jobId, seq, event, 'webhook'].join(':');
+}
+
+function callbackVerificationText(job, receipt, tr) {
+  const kind = (receipt && receipt.kind) || '';
+  const seq = (receipt && receipt.execution_seq) ?? 1;
+  const lines = [
+    `${tr.callbackTitle}: ${callbackKindLabel(kind, tr)} (${kind})`,
+    `Job ID: ${(receipt && receipt.job_id) || (job && job.id) || ''}`,
+    `Status: ${callbackChannelStatus(receipt)}`,
+    tr.callbackExecRound ? tr.callbackExecRound(seq) : `Execution #${seq}`,
+  ];
+  const event = (receipt && receipt.event) || '';
+  if (event) lines.push(`Event: ${event}`);
+  const code = callbackChannelCodeText(receipt);
+  if (code) lines.push(code);
+  if (receipt && receipt.attempts) lines.push(tr.callbackAttempts(receipt.attempts));
+  const idem = callbackIdempotencyKeyFor(job, receipt);
+  if (idem) lines.push(`${tr.callbackIdempotencyKey}: ${idem}`);
+  if (receipt && receipt.at) lines.push(`${tr.callbackAt}: ${receipt.at}`);
+  const reason = redactExportMarkdown((receipt && receipt.error) || '');
+  if (reason) lines.push(`${tr.callbackReason}: ${reason}`);
+  return lines.join('\n');
+}
+
+function groupCallbackReceipts(receipts, job, explicitSeq) {
+  const list = Array.isArray(receipts) ? receipts.filter((item) => item && item.kind) : [];
+  const currentSeq = Number(
+    explicitSeq ?? (job && job.workflow && job.workflow.execution_seq) ?? job?.execution_seq ?? 1
+  );
+  const groups = new Map();
+  for (const item of list) {
+    const seq = Number(item.execution_seq ?? currentSeq) || 1;
+    if (!groups.has(seq)) groups.set(seq, []);
+    groups.get(seq).push(item);
+  }
+  return { currentSeq, groups: [...groups.entries()].sort((a, b) => b[0] - a[0]) };
+}
+
+function collectCallbackReceipts(detail, job) {
+  const rawCurrent = detail?.callback_receipts ?? job?.callback_receipts;
+  const current = Array.isArray(rawCurrent) ? rawCurrent : [];
+  const rawHistory = detail?.callback_receipt_history ?? job?.callback_receipt_history;
+  const history = Array.isArray(rawHistory) ? rawHistory : [];
+  const turns = Array.isArray(detail?.thread_turns) ? detail.thread_turns : [];
+  const turnReceipts = [];
+  for (const turn of turns) {
+    if (!turn || turn.id === (job && job.id)) continue;
+    if (Array.isArray(turn.callback_receipts)) turnReceipts.push(...turn.callback_receipts);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of [...history, ...turnReceipts, ...current]) {
+    if (!item || !item.kind) continue;
+    const key = [
+      item.kind,
+      item.execution_seq ?? 1,
+      item.at || '',
+      item.status || '',
+      item.status_code ?? '',
+      item.exit_code ?? '',
+      item.error || '',
+    ].join('|');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
 }
 
 function formatStatusWord(status, tr) {

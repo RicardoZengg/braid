@@ -330,6 +330,22 @@ export function claimStagedFlowResume(
       };
     }
     const claimToken = randomUUID();
+    const priorSeq = Number(wf.execution_seq) || 1;
+    if (Array.isArray(job.callback_receipts) && job.callback_receipts.length > 0) {
+      const archived = job.callback_receipts.map((item) =>
+        item && typeof item === 'object'
+          ? { ...item, execution_seq: item.execution_seq ?? priorSeq }
+          : item
+      );
+      const history = Array.isArray(job.callback_receipt_history)
+        ? job.callback_receipt_history
+        : [];
+      job.callback_receipt_history = [...history, ...archived].slice(-50);
+    }
+    if (job.report_reinject && job.report_reinject.status) {
+      const history = Array.isArray(job.report_reinject_history) ? job.report_reinject_history : [];
+      job.report_reinject_history = [...history, job.report_reinject].slice(-20);
+    }
     wf.execution_seq = (Number(wf.execution_seq) || 1) + 1;
     wf.phase = 'running';
     wf.resume_claim_token = claimToken;

@@ -106,6 +106,10 @@ function createControlAdapter(config) {
       const p = o || {};
       return wr('restart', withTraj({ id: jid(p), timeout: p.timeout || undefined }, p));
     },
+    retryCallback(o) {
+      const p = o || {};
+      return wr('callback:retry', withTraj({ id: jid(p), kind: p.kind }, p));
+    },
     handoffJob(o) {
       const p = o || {};
       return wr(

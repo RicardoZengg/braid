@@ -223,11 +223,11 @@
     const body = Object.assign(legacyPost ? {} : { action }, payload || {});
     const isGlobal = Boolean(opts && opts.global);
     if (currentWorkspace) {
-      if (action === 'trajectory:delete' || isGlobal || !body.trajectoryId) {
+      if (action === 'trajectory:delete' || isGlobal || (!body.workspace && !body.trajectoryId)) {
         body.workspace = currentWorkspace;
       }
     }
-    if (currentConversationId && action === 'send') {
+    if (currentConversationId && action === 'send' && !body.conversationId && !body.sessionId) {
       body.conversationId = currentConversationId;
     }
     return fetchJson(legacyPost || '/api/ctl', {

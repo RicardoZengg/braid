@@ -45,6 +45,7 @@ function createSettingsData(ctx) {
   }
 
   async function loadSettings(includeTargets) {
+    if (st.destroyed) return null;
     if (!adapter || !adapter.getSettings) {
       st.loading = false;
       render();
@@ -87,6 +88,7 @@ function createSettingsData(ctx) {
   }
 
   async function runDoctorScan() {
+    if (st.destroyed) return;
     if (st.scanning || !adapter || !adapter.runDoctor) return;
     st.scanning = true;
     render();
@@ -107,6 +109,7 @@ function createSettingsData(ctx) {
   }
 
   async function applyPatch(patch, silent) {
+    if (st.destroyed) return false;
     if (!adapter || !adapter.patchSettings) return false;
     st.saving = true;
     try {
@@ -150,6 +153,7 @@ function createSettingsData(ctx) {
   }
 
   async function loadTrajectories(opts) {
+    if (st.destroyed) return;
     if (!adapter || !adapter.listTrajectories || st.trajectoriesLoading) return;
     const silent = Boolean(opts && opts.silent && st.trajectories);
     const refreshExpanded = Boolean(opts && opts.refreshExpanded);
@@ -182,6 +186,7 @@ function createSettingsData(ctx) {
   }
 
   async function loadTrajectoryJobs(trajId, opts) {
+    if (st.destroyed) return;
     if (!adapter || !adapter.fetchTrajectoryJobs || st.trajLoading.has(trajId)) return;
     const silent = Boolean(opts && opts.silent && st.trajJobs.has(trajId));
     st.trajLoading.add(trajId);
@@ -214,6 +219,7 @@ function createSettingsData(ctx) {
   }
 
   async function deleteTrajJobs(trajId, ids, cancelRunning) {
+    if (st.destroyed) return;
     if (!adapter || !adapter.deleteJobs || !ids.length) return;
     try {
       const res = await adapter.deleteJobs({
@@ -221,6 +227,7 @@ function createSettingsData(ctx) {
         trajectoryId: trajId,
         cancelRunning: Boolean(cancelRunning),
       });
+      if (st.destroyed) return;
       if (res && res.ok) {
         const deletedIds = Array.isArray(res.deleted) ? res.deleted : [];
         const skippedCount = Array.isArray(res.skipped_running) ? res.skipped_running.length : 0;
@@ -249,6 +256,7 @@ function createSettingsData(ctx) {
   }
 
   async function archiveTrajJobs(trajId, ids, archived) {
+    if (st.destroyed) return;
     if (!adapter || typeof adapter.archiveJobs !== 'function' || !ids.length) return;
     try {
       const res = await adapter.archiveJobs({
@@ -257,6 +265,7 @@ function createSettingsData(ctx) {
         includeThread: true,
         archived: archived !== false,
       });
+      if (st.destroyed) return;
       if (res && res.ok) {
         const updated = Array.isArray(res.updated) ? res.updated : ids;
         const sel = st.selectedJobs.get(trajId);
@@ -277,6 +286,7 @@ function createSettingsData(ctx) {
   }
 
   async function deleteWorkspaceRecord(traj) {
+    if (st.destroyed) return;
     if (!adapter || typeof adapter.deleteTrajectory !== 'function' || !traj || !traj.id) return;
     const extrasList = Array.isArray(traj.extra_files) ? traj.extra_files : [];
     const includeExtras = Boolean(
@@ -320,7 +330,10 @@ function createSettingsData(ctx) {
   }
 
   function destroyModelPicker() {
-    if (mpInstance) mpInstance.destroy();
+    if (mpInstance) {
+      mpInstance.destroy();
+      mpInstance = null;
+    }
   }
 
   return {

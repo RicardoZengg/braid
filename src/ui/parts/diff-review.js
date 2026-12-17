@@ -9,6 +9,8 @@ const DIFF_GENERATED_PATH_RE =
 // Diff metadata carries no reviewable content: no comment gutter, no line numbers.
 const DIFF_META_LINE_RE =
   /^(?:\\ No newline at end of file|Binary files .* differ|old mode |new mode |index )/u;
+// Large file patches mount a bounded prefix first; the rest expands on demand.
+const DIFF_FILE_PREVIEW_LINES = 600;
 
 function isGeneratedDiffSection(sec) {
   const fp = String((sec && sec.path) || '').replaceAll('\\', '/');
@@ -73,7 +75,15 @@ function isEmptyDraftRecord(rec) {
 function loadJobDraft(jobId) {
   if (!jobId) return null;
   hydrateDraftStoreOnce();
-  return braidDraftStoreMem.get(jobId) || null;
+  const direct = braidDraftStoreMem.get(jobId);
+  if (direct) return direct;
+  const text = String(jobId);
+  const sep = text.lastIndexOf('::');
+  if (sep !== -1) {
+    const legacy = text.slice(sep + 2);
+    if (legacy && braidDraftStoreMem.has(legacy)) return braidDraftStoreMem.get(legacy);
+  }
+  return null;
 }
 
 function saveJobDraft(jobId, patch, immediate) {
@@ -200,11 +210,23 @@ function renderInteractiveDiffTab({
   );
 
   const summary = el('div', 'braid-diff-summary');
-  summary.appendChild(el('span', '', `${sections.length} files`));
-  if (d.totals) {
-    summary.appendChild(el('span', 'braid-diff-add-badge', `+${d.totals.added}`));
-    summary.appendChild(el('span', 'braid-diff-del-badge', `-${d.totals.removed}`));
-  }
+  summary.appendChild(el('span', '', tr.insChangedFilesCount(sections.length)));
+  const counts = summarizeDiffSections(sections);
+  summary.appendChild(
+    el(
+      'span',
+      'braid-diff-counts',
+      tr.diffCountsSummary(counts.added, counts.modified, counts.deleted)
+    )
+  );
+  const totalAdded = d.totals
+    ? Number(d.totals.added) || 0
+    : sections.reduce((sum, sec) => sum + (Number(sec.added) || 0), 0);
+  const totalRemoved = d.totals
+    ? Number(d.totals.removed) || 0
+    : sections.reduce((sum, sec) => sum + (Number(sec.removed) || 0), 0);
+  summary.appendChild(el('span', 'braid-diff-add-badge', `+${totalAdded}`));
+  summary.appendChild(el('span', 'braid-diff-del-badge', `-${totalRemoved}`));
   if (d.base_head) {
     summary.appendChild(
       el('span', 'braid-pill-tag braid-mono', `@${String(d.base_head).slice(0, 7)}`)
@@ -216,6 +238,7 @@ function renderInteractiveDiffTab({
 
   if (!Array.isArray(st.diffComments)) st.diffComments = [];
   const currentSig = computeDiffSignature(d);
+  const draftKey = draftKeyForJob(st.job, trajectoryId);
   const hasDraftedDiff =
     st.diffComments.length > 0 || Boolean(String(st.activeCommentDraft || '').trim());
   const isStaleDraft = Boolean(
@@ -228,7 +251,8 @@ function renderInteractiveDiffTab({
     const nextSig = hasNow ? sigOverride || st.diffDraftSignature || currentSig : '';
     st.diffDraftSignature = nextSig;
     st.diffDraftBaseHead = hasNow ? st.diffDraftBaseHead || d.base_head || '' : '';
-    saveJobDraft(st.job.id, {
+    if (!draftKey) return;
+    saveJobDraft(draftKey, {
       diffComments: st.diffComments,
       activeCommentKey: st.activeCommentKey,
       activeCommentDraft: st.activeCommentDraft,
@@ -244,6 +268,7 @@ function renderInteractiveDiffTab({
     const staleActs = el('div', 'braid-diff-stale-actions');
     const keepBtn = el('button', 'braid-mini-btn', tr.diffDraftKeepBtn);
     keepBtn.type = 'button';
+    keepBtn.setAttribute('data-action', 'keep-stale-diff-draft');
     keepBtn.addEventListener('click', () => {
       st.diffDraftSignature = currentSig;
       st.diffDraftBaseHead = d.base_head || '';
@@ -324,12 +349,79 @@ function renderInteractiveDiffTab({
   }
   wrap.appendChild(filterBar);
 
+  const fileCards = new Map();
+  const navItems = new Map();
+  const fileNav = el('div', 'braid-diff-file-nav');
+  fileNav.setAttribute('data-diff-file-nav', 'true');
+  fileNav.appendChild(el('span', 'braid-diff-nav-title', tr.diffFileNavTitle));
+  if (visibleSections.length === 0) {
+    fileNav.appendChild(el('span', 'braid-ins-muted', tr.diffFileNavEmpty));
+  }
+  const focusDiffFile = (path) => {
+    st.diffFocusFile = path;
+    for (const [p, card] of fileCards.entries()) {
+      const active = p === path;
+      if (active) {
+        card.classList.add('is-focused');
+        card.setAttribute('data-diff-focus', 'true');
+      } else {
+        card.classList.remove('is-focused');
+        setNodeAttr(card, 'data-diff-focus', null);
+      }
+    }
+    for (const [p, chip] of navItems.entries()) {
+      if (p === path) chip.classList.add('is-active');
+      else chip.classList.remove('is-active');
+    }
+    const target = fileCards.get(path);
+    if (target) {
+      if (typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else if (
+        st.mainScrollEl &&
+        typeof target.offsetTop === 'number' &&
+        Number.isFinite(target.offsetTop)
+      ) {
+        st.mainScrollEl.scrollTop = Math.max(0, target.offsetTop - 12);
+      }
+    }
+  };
+  for (const sec of visibleSections) {
+    const chip = el(
+      'button',
+      `braid-diff-nav-item${st.diffFocusFile === sec.path ? ' is-active' : ''}`
+    );
+    chip.type = 'button';
+    chip.setAttribute('data-diff-jump', sec.path);
+    chip.setAttribute('data-diff-file-nav-item', sec.path);
+    chip.title = sec.path;
+    chip.appendChild(el('span', 'braid-diff-nav-path braid-mono', sec.path));
+    chip.appendChild(el('span', 'braid-diff-add-badge', `+${sec.added}`));
+    chip.appendChild(el('span', 'braid-diff-del-badge', `-${sec.removed}`));
+    chip.addEventListener('click', () => {
+      st.diffFocusFile = sec.path;
+      if (st.collapsedDiffFiles.has(sec.path)) {
+        st.collapsedDiffFiles.delete(sec.path);
+        render();
+        return;
+      }
+      focusDiffFile(sec.path);
+    });
+    navItems.set(sec.path, chip);
+    fileNav.appendChild(chip);
+  }
+  wrap.appendChild(fileNav);
+
   if (visibleSections.length === 0) {
     wrap.appendChild(el('div', 'braid-ins-muted', tr.diffFilterEmpty));
   }
 
   for (const sec of visibleSections) {
-    const card = el('div', 'braid-diff-file');
+    const focused = st.diffFocusFile === sec.path;
+    const card = el('div', `braid-diff-file${focused ? ' is-focused' : ''}`);
+    card.setAttribute('data-diff-file', sec.path);
+    if (focused) card.setAttribute('data-diff-focus', 'true');
+    fileCards.set(sec.path, card);
     const collapsed = st.collapsedDiffFiles.has(sec.path);
     const hdr = el('button', 'braid-diff-file-hdr');
     hdr.type = 'button';
@@ -347,7 +439,11 @@ function renderInteractiveDiffTab({
     card.appendChild(hdr);
     if (!collapsed) {
       const pre = el('div', 'braid-diff-code braid-mono');
-      const annotated = annotateDiffSectionLines(sec.lines);
+      const allLines = Array.isArray(sec.lines) ? sec.lines : [];
+      if (!st.expandedDiffFiles) st.expandedDiffFiles = new Set();
+      const expanded = st.expandedDiffFiles.has(sec.path);
+      const limit = expanded ? allLines.length : Math.min(allLines.length, DIFF_FILE_PREVIEW_LINES);
+      const annotated = annotateDiffSectionLines(allLines.slice(0, limit));
       for (const item of annotated) {
         const lineKey = `${sec.path}#${item.idx}`;
         const annotatable = item.kind !== 'hunk' && item.kind !== 'meta';
@@ -439,6 +535,22 @@ function renderInteractiveDiffTab({
         }
       }
       card.appendChild(pre);
+      if (!expanded && allLines.length > limit) {
+        const remaining = allLines.length - limit;
+        const expandBtn = el(
+          'button',
+          'braid-mini-btn braid-diff-expand-btn',
+          tr.diffExpandLines(remaining)
+        );
+        expandBtn.type = 'button';
+        expandBtn.setAttribute('data-action', 'expand-diff-file-lines');
+        expandBtn.setAttribute('data-diff-expand-file', sec.path);
+        expandBtn.addEventListener('click', () => {
+          st.expandedDiffFiles.add(sec.path);
+          render();
+        });
+        card.appendChild(expandBtn);
+      }
     }
     wrap.appendChild(card);
   }
@@ -463,9 +575,10 @@ function renderInteractiveDiffTab({
     const sendBtn = el(
       'button',
       'braid-ins-btn is-primary',
-      st.sendingReview ? tr.diffSendingReviewBtn : tr.diffSendReviewBtn
+      st.sendingReview ? tr.diffSendingReviewBtn : tr.diffContinueWithReviewBtn
     );
     sendBtn.type = 'button';
+    sendBtn.title = tr.diffSendReviewBtn;
     sendBtn.disabled = Boolean(st.sendingReview);
     sendBtn.setAttribute('data-action', 'send-diff-review');
     sendBtn.addEventListener('click', async () => {
@@ -482,13 +595,15 @@ function renderInteractiveDiffTab({
             trajectoryId: trajectoryId || undefined,
           });
           if (res && res.ok) {
-            saveJobDraft(targetJobId, {
-              diffComments: [],
-              activeCommentKey: null,
-              activeCommentDraft: '',
-              diffDraftSignature: '',
-              diffDraftBaseHead: '',
-            });
+            if (draftKey) {
+              saveJobDraft(draftKey, {
+                diffComments: [],
+                activeCommentKey: null,
+                activeCommentDraft: '',
+                diffDraftSignature: '',
+                diffDraftBaseHead: '',
+              });
+            }
             if (!st.destroyed && st.job && st.job.id === targetJobId) {
               st.diffComments = [];
               st.activeCommentKey = null;
@@ -512,6 +627,27 @@ function renderInteractiveDiffTab({
       }
     });
     acts.appendChild(clearBtn);
+    const toFollowupBtn = el('button', 'braid-ins-btn', tr.diffReviewToFollowupBtn);
+    toFollowupBtn.type = 'button';
+    toFollowupBtn.setAttribute('data-action', 'review-to-followup');
+    toFollowupBtn.addEventListener('click', () => {
+      const prompt = composeDiffReviewPrompt(st.diffComments);
+      if (!prompt) return;
+      const existing = String(st.followupDraft || '').trim();
+      st.followupDraft = existing ? `${existing}\n\n${prompt}` : prompt;
+      const running = isLiveRunning(st.job && st.job.status);
+      st.followupDraftStamp = running ? '' : jobContentStamp(st.job);
+      if (draftKey) {
+        saveJobDraft(draftKey, {
+          followupDraft: st.followupDraft,
+          followupDraftStamp: st.followupDraftStamp,
+        });
+      }
+      st.activeTab = 'conversation';
+      render();
+      showBraidToast(tr.diffReviewAttachedToast, 'ok');
+    });
+    acts.appendChild(toFollowupBtn);
     acts.appendChild(sendBtn);
     tray.appendChild(acts);
     wrap.appendChild(tray);

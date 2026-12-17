@@ -97,6 +97,10 @@ function createModelPicker({
     setSavedSlots: ctx.setSavedSlots,
     closeMenu: ctx.closeMenu,
     hasOpenMenu: () => Boolean(state.openMenuKey),
-    destroy: ctx.destroy,
+    destroy() {
+      state.destroyed = true;
+      ctx.loadSeq += 1;
+      ctx.destroy();
+    },
   };
 }

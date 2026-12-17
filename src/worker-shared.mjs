@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fork, spawn } from 'node:child_process';
-import { JOB_EXIT_CODES, setWorkerMode } from './cli-args.mjs';
+import { DEFAULT_CANCEL_GRACE_MS, JOB_EXIT_CODES, setWorkerMode } from './cli-args.mjs';
 import { loadEffectiveConfig } from './config.mjs';
 import { queueDshReportReinject } from './dsh-report-reinject.mjs';
 import { hostSupportsReinject } from './host-registry.mjs';
@@ -17,7 +17,7 @@ import {
 import { finishJob, loadState, pidAlive, repoRoot, updateJob } from './job-store.mjs';
 import { isProcessIdentityAlive, processIdentity } from './process-tree.mjs';
 
-export const DEFAULT_CANCEL_GRACE_MS = process.platform === 'win32' ? 10000 : 3000;
+export { DEFAULT_CANCEL_GRACE_MS };
 
 export function buildJobArtifactPaths(jobsDir, id) {
   return {

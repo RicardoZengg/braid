@@ -271,11 +271,10 @@ function logCallbackFailures(receipts) {
 }
 
 function sameExecution(job, identity) {
-  return (
-    job?.id === identity.job_id &&
-    (job.workflow?.execution_seq ?? 1) === identity.execution_seq &&
-    resolveCallbackEventName(job) === identity.event
-  );
+  if (!job || !identity) return false;
+  if (job.id !== (identity.job_id ?? job.id)) return false;
+  if ((job.workflow?.execution_seq ?? 1) !== (identity.execution_seq ?? 1)) return false;
+  return resolveCallbackEventName(job) === (identity.event ?? resolveCallbackEventName(job));
 }
 
 // 在产生外部副作用之前占用渠道。并行补投只能有一个获准发送。

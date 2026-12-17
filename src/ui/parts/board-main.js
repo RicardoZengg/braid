@@ -21,6 +21,10 @@ function mount(container, adapter) {
     inFlight: false,
     queuedRefresh: false,
     expanded: new Set(),
+    handoffMenuJobId: null,
+    lastDispatchedJobId: null,
+    followupDrafts: new Map(),
+    sendingFollowup: new Set(),
     expandedBlocks: new Set(),
     expandedEnvelopes: new Set(),
     expandedTraces: new Set(),
@@ -51,13 +55,14 @@ function mount(container, adapter) {
     lastSavedTarget: '',
     lastSavedSeq: 0,
     sseConnected: false,
-    sseRefreshTimer: null,
     pollTimer: null,
     lastRefreshAt: 0,
     missedWhileHidden: false,
     tickTimer: null,
     agentTogglesSig: '',
     sseReleaseTimer: null,
+    manualSpinTimer: null,
+    manualSpinResolve: null,
     unsubscribeEvents: null,
   };
 
@@ -184,6 +189,12 @@ function mount(container, adapter) {
   sectionTitle.append(sectionGlyph, sectionTitleText);
 
   const sectionControls = el('div', 'braid-section-controls');
+  const dispatchBtn = el('button', 'braid-dispatch-btn braid-btn-primary');
+  dispatchBtn.type = 'button';
+  dispatchBtn.setAttribute('data-action', 'open-dispatch');
+  const dispatchBtnText = el('span', 'braid-dispatch-btn-label');
+  dispatchBtn.appendChild(dispatchBtnText);
+  dispatchBtn.addEventListener('click', () => ctx.openDispatchModal(dispatchBtn));
   const sessionBadge = el('span', 'braid-session-badge');
   const sessionBadgeText = el('span');
   const sessionCountEl = el('span', 'braid-seg-count braid-mono', '0');
@@ -191,11 +202,12 @@ function mount(container, adapter) {
 
   const refreshBtn = el('button', 'braid-icon-btn braid-mono');
   refreshBtn.type = 'button';
+  refreshBtn.setAttribute('data-action', 'refresh-board');
   const refreshGlyph = el('span', 'braid-refresh-glyph');
   refreshGlyph.appendChild(svgNode(REFRESH_GLYPH_SVG));
   refreshBtn.appendChild(refreshGlyph);
 
-  sectionControls.append(sessionBadge, refreshBtn);
+  sectionControls.append(dispatchBtn, sessionBadge, refreshBtn);
   sectionBar.append(sectionTitle, sectionControls);
 
   const workspaceStrip = el('div', 'braid-workspace-strip braid-mono');
@@ -249,6 +261,8 @@ function mount(container, adapter) {
     sessionBadgeText,
     sessionCountEl,
     refreshBtn,
+    dispatchBtn,
+    dispatchBtnText,
     workspaceStrip,
     filterRow,
     filterInput,
@@ -302,6 +316,40 @@ function mount(container, adapter) {
       state.lang = next.lang;
       ctx.renderAll();
     }
+    if (next.lastArchiveAt && next.lastArchiveAt !== prev.lastArchiveAt) {
+      const archivedIds = Array.isArray(next.archivedIds) ? next.archivedIds : [];
+      const restoredIds = Array.isArray(next.restoredIds) ? next.restoredIds : [];
+      if (archivedIds.length || restoredIds.length) {
+        const archivedSet = new Set(archivedIds);
+        const restoredSet = new Set(restoredIds);
+        const stamp = new Date().toISOString();
+        let changed = false;
+        state.jobs = state.jobs.map((job) => {
+          if (archivedSet.has(job.id)) {
+            changed = true;
+            return job.archived_at ? job : { ...job, archived_at: stamp };
+          }
+          if (restoredSet.has(job.id)) {
+            changed = true;
+            return job.archived_at ? { ...job, archived_at: null } : job;
+          }
+          return job;
+        });
+        for (const id of archivedIds) {
+          state.expanded.delete(id);
+          state.details.delete(id);
+          state.expandedBlocks.delete(`${id}:q`);
+          state.expandedBlocks.delete(`${id}:r`);
+          state.expandedEnvelopes.delete(id);
+          state.expandedTraces.delete(id);
+          state.rawReplyMode.delete(id);
+        }
+        if (changed) ctx.renderAll();
+      }
+    }
+    if (next.lastDispatchAt && next.lastDispatchAt !== prev.lastDispatchAt) {
+      if (ctx.isVisible()) void ctx.refresh();
+    }
   });
 
   refreshBtn.addEventListener('click', () => {
@@ -333,22 +381,46 @@ function mount(container, adapter) {
 
   return {
     refresh: ctx.refresh,
+    openDispatch: ctx.openDispatchModal,
     // The right sidebar is session-only now; the no-op keeps older host callers working.
     setScope() {},
     destroy() {
+      if (state.destroyed) return;
       state.destroyed = true;
       ctx.clearInlineDeleteConfirm();
+      ctx.clearCopyTimers();
+      ctx.closeDispatchPanel();
+      ctx.destroyBoardList();
       modelPicker.destroy();
-      ctx.stopTimers();
+      ctx.destroyTimers();
       visibilityMonitor.destroy();
       stopTheme();
-      if (state.sseReleaseTimer) {
-        clearTimeout(state.sseReleaseTimer);
-        state.sseReleaseTimer = null;
-      }
       if (typeof unsubscribe === 'function') unsubscribe();
       if (typeof unsubSharedUi === 'function') unsubSharedUi();
-      if (typeof state.unsubscribeEvents === 'function') state.unsubscribeEvents();
+      if (typeof state.unsubscribeEvents === 'function') {
+        state.unsubscribeEvents();
+        state.unsubscribeEvents = null;
+      }
+      state.jobs = [];
+      state.details.clear();
+      state.detailLoading.clear();
+      state.detailQueued.clear();
+      state.fullLoading.clear();
+      state.expanded.clear();
+      state.expandedBlocks.clear();
+      state.expandedEnvelopes.clear();
+      state.expandedTraces.clear();
+      state.collapsedTraces.clear();
+      state.expandedFiles.clear();
+      state.expandedDiagnostics.clear();
+      state.rawReplyMode.clear();
+      state.expandedThreadRoots.clear();
+      state.canceling.clear();
+      state.archivingIds.clear();
+      state.deletingIds.clear();
+      state.copiedKeys.clear();
+      state.followupDrafts.clear();
+      state.sendingFollowup.clear();
       container.textContent = '';
     },
   };

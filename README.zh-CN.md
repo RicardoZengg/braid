@@ -40,10 +40,11 @@
 - **无墙钟误杀的异步生命周期与看门狗** — 后台 `braid send` 默认 `timeouts.send: "none"`（不再用固定墙钟掐断活跃推进中的任务），配套 5 驱动 `isTurnCompleted()` + `15s` 终态后收尾宽限、与 `none` 解耦的 `20m` 组合 `--wait` / `braid wait --fail-fast`、传输活性 vs 有效进展分层，以及零依赖轻量 `StuckDetector`（仅告警循环、绝不自动硬杀写任务）。
 - **Windows 默认 Git Bash 与安全跨工作区同步** — Windows 委托任务、`--verify` 与本地回调自动探测并默认使用 Git Bash（`src/win-shell.mjs`）；支持按目标工作区隔离的 AGY/DSH 删除会话联动清理（离线磁盘保守跳过）与未归档任务 5 天自动清理（`maxRetainedDays`）。
 - **跨 Harness 结构化交接（`braid handoff`）** — 把当前任务的上下文、父会话归属、Diff 摘要与线程血缘直接交接给另一家 Agent（如 `codex` 审查完一键转给 `claude` 修复），支持 CLI、MCP（`braid_handoff`）与工作台按钮触发。
-- **Claude 风格工作台与侧边栏（`agy`、`dsh`、`braid ui`）**：
-  - 正版官方 Claude 暖羊皮纸画布（`#FAF9F5`）+ **6 套精选配色主题** + 暗色模式，DeepSeek Harness 提供独立左侧跨工作区全屏工作台（`sidebar.panellist` + `main`）与忙碌态单行 **Live Telemetry Strip**。
-  - **工作区 → 父会话 → 线程 → 轮次**两级会话树（自动聚合嵌套子仓），配备四分桶导航、细粒度实时状态机与 1 秒本地走字、校准后的**上下文水位条**（支持 DeepSeek V4/V4.1 `1M` 与 Claude `[1m]`）、高对比度分段页签、运行态 Sticky Auto-Scroll（`↓ 回到最新`）、运行中起草追问草稿与超 24 行代码块折叠。
-  - **待你处理（Needs You）** 收件箱与键盘分诊（`j` / `k`、`a`）、双宿主 **SSE 实时推送**（运行态 `ETag`/`304`）、带 `failure_certainty` 分层的直连 `continue`/`restart`、安全工作区轨迹删除（共享 `agy` ↔ `dsh` 工作区按宿主隔离侧边栏），以及**行级交互式 Diff 审查**（相对路径触及文件语义徽标点击直跳 Diff、路径筛选、隐藏 lockfile 与持久化批注/续问草稿）。
+- **Claude 风格工作台、会话右栏与三端共享轻量派发面板（`agy`、`dsh`、`codex`、`braid ui`）**：
+  - 在 Antigravity、DeepSeek Harness 与 Codex MCP Apps（`global` / `thread` 双入口）之间统一视觉设计令牌、按钮层级、**6 套精选配色主题**与跨宿主明暗同步，并在忙碌态提供单行 **Live Telemetry Strip**。
+  - 三端共用**轻量单任务派发面板**（「新建委派」/「派发任务」），按目标能力动态加载模型与推理强度、支持 Worktree 与高级选项、防重复提交、失败保留重试及按工作区/右栏隔离的草稿恢复。
+  - **工作区 → 父会话 → 线程 → 轮次**层级会话树（自动聚合嵌套子仓），配备四分桶导航、缓存加速多字段搜索与一键清空、A→B→A 作用域阅读与草稿持久化、完成摘要条、选区/滚动保护流式时间线、离线/错误恢复横幅、全键盘导航（`/`、`j`/`k`、`Enter`、`Escape`、`a`）与浮层焦点还原，以及 `300–600px` 窄侧栏到宽屏工作台零横向溢出响应式布局。
+  - **行级交互式 Diff 审查**（文件导航跳转、单文件 >600 行折叠按需展开、路径筛选、隐藏生成文件、草稿过期提示与一键追问/重试/转交），并支持在工作台直接通过 **`callback:retry`** 仅补投已确认失败的回调渠道而不重复投递已送达渠道。
 - **受管 Git Worktree 隔离（`braid send --worktree`）** — 自动在仓库外创建隔离 worktree（Monorepo 自动保留子目录 `cwd`）、支持 `.env` 安全镜像（`--mirror-env`）与脏工作区保护清理（`braid worktree cleanup`）。
 - **实证门禁、终态回调、成本账本与复盘导出**：
   - `--verify "<命令>"` 在任务完成后自动实跑校验并记录证据、检测过期（stale）；支持可选轻量 **Webhook / 本地脚本终态回调**与 DSH 幂等 `[braid-report]` 完成回注。
@@ -245,7 +246,7 @@ export default async ({ prompt }) => {
 
 - **分层配置**：内置默认 → `~/.braid/config.json` → `~/.braid/trajectories/<repo-hash>/config.json` → `<workspace>/.braid/config.json`。
 - **仓库外存储**：完整事件日志、Diff、锁文件与轨迹保存在 `~/.braid/trajectories/`，仓库 `git status` 始终干净。
-- **硬工程门禁与演进路线**：纯 ESM `.mjs`、零运行时依赖、单文件 `<= 600` 有效行、零循环依赖，覆盖 Ubuntu / macOS / Windows 离线测试门禁。详见 [`AGENTS.md`](AGENTS.md)、[`CONTRIBUTING.md`](CONTRIBUTING.md)、[`tests/README.md`](tests/README.md) 与 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+- **工程门禁与演进路线**：纯 ESM `.mjs`、零运行时依赖、零循环依赖，覆盖 Ubuntu / macOS / Windows 离线测试门禁。详见 [`AGENTS.md`](AGENTS.md)、[`CONTRIBUTING.md`](CONTRIBUTING.md)、[`tests/README.md`](tests/README.md) 与 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 
 ---
 

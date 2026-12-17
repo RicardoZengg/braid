@@ -123,7 +123,9 @@ function buildThreadRecord(threadKey, turns) {
   const anyAttention = !anyRunning && threadNeedsAttention(head);
   const allArchived = ordered.every((j) => Boolean(j.archived_at));
   const latestAt = head.finished_at || head.started_at || '';
-  const wtStatus = head.worktree_name ? classifyWorktreePath(head.workspace_root) : null;
+  const wtStatus =
+    head.worktree_status || (head.worktree_name ? classifyWorktreePath(head.workspace_root) : null);
+  const storedCleanup = typeof head.needs_cleanup === 'boolean' ? head.needs_cleanup : null;
   return {
     thread_key: threadKey,
     thread_id: head.thread_id || ordered[0].id,
@@ -138,9 +140,10 @@ function buildThreadRecord(threadKey, turns) {
     readonly: Boolean(head.readonly),
     worktree_name: head.worktree_name || null,
     worktree_status: wtStatus,
-    needs_cleanup: Boolean(
-      head.worktree_name && wtStatus === 'exists' && !anyRunning && !allArchived
-    ),
+    needs_cleanup:
+      storedCleanup !== null
+        ? storedCleanup
+        : Boolean(head.worktree_name && wtStatus === 'exists' && !anyRunning && !allArchived),
     prompt_preview: head.prompt_preview || ordered[0].prompt_preview || '',
     latest_at: latestAt,
     turn_count: ordered.length,

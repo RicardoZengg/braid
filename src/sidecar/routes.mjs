@@ -412,7 +412,11 @@ async function serveTrajectoryDeletePost(res, url, body, workspaceFallback, sseH
   return true;
 }
 
-const MUTATING_CTL_ACTIONS = new Set([...Object.values(POST_ROUTE_ACTIONS), 'send']);
+const MUTATING_CTL_ACTIONS = new Set([
+  ...Object.values(POST_ROUTE_ACTIONS),
+  'send',
+  'callback:retry',
+]);
 
 function notifySidecarMutation(sseHub, action, workspace, trajectoryDir) {
   if (!sseHub || !MUTATING_CTL_ACTIONS.has(action)) return;

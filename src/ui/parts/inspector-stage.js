@@ -25,6 +25,28 @@ function createInspectorStage(ctx) {
 
   const isRunningJob = () => isLiveRunning(st.job && st.job.status);
 
+  function isScrolledUp(node) {
+    if (!node) return false;
+    if (typeof node.scrollHeight === 'number' && typeof node.clientHeight === 'number') {
+      return node.scrollHeight - node.scrollTop - node.clientHeight > SCROLL_STICKY_PX;
+    }
+    return false;
+  }
+
+  function isReadingProtected() {
+    if (hasWindowSelection()) return true;
+    if (st.stickScroll === false) return true;
+    if (isScrolledUp(st.mainScrollEl)) return true;
+    if (
+      st.timelineScrollEl &&
+      st.timelineScrollEl.scrollTop > 0 &&
+      isScrolledUp(st.timelineScrollEl)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   function liveState() {
     const clock = liveClockState(st.job, st.detail, t(), Date.now());
     return {
@@ -124,6 +146,14 @@ function createInspectorStage(ctx) {
       st.job.usage_stats?.total_tokens || 0,
       st.job.context_window?.used_tokens || 0,
       Array.isArray(d.thread_turns) ? d.thread_turns.length : 0,
+      st.diffRev,
+      st.diffJobId === st.job.id ? JSON.stringify(st.diff?.totals || null) : '',
+      st.diffComments.length,
+      st.retryingCallback || '',
+      st.sendingReview ? 1 : 0,
+      (st.job.workflow && st.job.workflow.execution_seq) || 0,
+      (st.job.workflow && st.job.workflow.phase) || st.job.workflow_phase || '',
+      st.job.reason || '',
     ].join('\u0004');
   }
 
@@ -144,6 +174,10 @@ function createInspectorStage(ctx) {
       st.job.usage_stats?.total_tokens || 0,
       st.job.context_window?.used_tokens || 0,
       Array.isArray(d.thread_turns) ? d.thread_turns.length : 0,
+      st.diffRev,
+      st.retryingCallback || '',
+      st.diffComments.length,
+      st.diffFocusFile || '',
     ].join('\u0005');
   }
 
@@ -177,8 +211,11 @@ function createInspectorStage(ctx) {
       st.diffComments.length,
       st.activeCommentKey || '',
       st.diffFilterQuery,
+      st.diffFocusFile || '',
+      st.diffDraftSignature || '',
       st.expandedBursts.size,
       st.collapsedDiffFiles.size,
+      st.expandedDiffFiles ? st.expandedDiffFiles.size : 0,
       st.hideGeneratedDiff ? 1 : 0,
     ].join('~');
   }
@@ -248,7 +285,8 @@ function createInspectorStage(ctx) {
     const body = stage.liveBody;
     if (!body) return;
     // Follow the live tail only while the reader has not scrolled the fold away from it.
-    const stick = isScrollNearBottom(body);
+    const protect = isReadingProtected();
+    const stick = !protect && isScrollNearBottom(body);
     syncLiveStreamHead(
       stage.reply,
       st.detail && st.detail.timeline,
@@ -258,6 +296,10 @@ function createInspectorStage(ctx) {
     );
     const state = liveState();
     const entries = buildLiveEntries(timelineItems());
+    if (protect) {
+      appendOnlyLiveEntries(body, entries, tr, state);
+      return;
+    }
     patchKeyedChildren(body, entries, {
       getKey: (entry) => entry.key,
       create: (entry) => {
@@ -272,6 +314,51 @@ function createInspectorStage(ctx) {
       },
     });
     if (stick) scrollNodeToBottom(body, false);
+  }
+
+  function appendOnlyLiveEntries(body, entries, tr, state) {
+    const existing = new Map();
+    for (const node of Array.from(body.children || [])) {
+      const key = node?.dataset?.patchKey ?? node?.dataset?.liveKey;
+      if (key !== undefined && key !== null) existing.set(String(key), node);
+    }
+    for (const entry of entries) {
+      const found = existing.get(entry.key);
+      if (found) {
+        if (entry.item && entry.item.kind === 'burst') {
+          const list = found.querySelector ? found.querySelector('.braid-live-burst-list') : null;
+          const rendered = list ? Array.from(list.children || []) : [];
+          if (list && rendered.length < entry.item.items.length) {
+            for (const sub of entry.item.items.slice(rendered.length)) {
+              const row = renderLiveToolRow(sub.item, tr, sub.key, state);
+              LIVE_ROW_SIG.set(row, sub.sig);
+              list.appendChild(row);
+            }
+          }
+        }
+        continue;
+      }
+      if (entry.item && entry.item.kind === 'burst') {
+        const subNodes = entry.item.items.map((sub) => existing.get(sub.key)).filter(Boolean);
+        if (subNodes.length > 0) {
+          for (const sub of entry.item.items) {
+            if (existing.has(sub.key)) continue;
+            const row = renderLiveToolRow(sub.item, tr, sub.key, state);
+            if (row.dataset) row.dataset.patchKey = sub.key;
+            LIVE_ROW_SIG.set(row, sub.sig);
+            body.appendChild(row);
+            existing.set(sub.key, row);
+          }
+          continue;
+        }
+      }
+      const node = renderLiveTimelineEntry(entry, tr, state);
+      if (!node) continue;
+      if (node.dataset) node.dataset.patchKey = entry.key;
+      LIVE_ROW_SIG.set(node, entry.sig);
+      body.appendChild(node);
+      existing.set(entry.key, node);
+    }
   }
 
   function patchStage() {
@@ -296,13 +383,19 @@ function createInspectorStage(ctx) {
     }
     const rsig = replySig();
     if (rsig !== stage.sigs.reply) {
-      stage.reply = swapNode(
-        stage.reply,
-        ctx.renderAssistantReply(tr, { absorbedFailure: Boolean(resolvedFailure()) })
-      );
-      stage.liveBody = findLiveBody(stage.reply);
-      paintFollowup(tr);
-      stage.sigs.reply = rsig;
+      if (isReadingProtected() && stage.tab === 'conversation') {
+        patchLiveTimeline(tr);
+        st.renderDeferred = true;
+      } else {
+        stage.reply = swapNode(
+          stage.reply,
+          ctx.renderAssistantReply(tr, { absorbedFailure: Boolean(resolvedFailure()) })
+        );
+        stage.liveBody = findLiveBody(stage.reply);
+        st.timelineScrollEl = stage.liveBody;
+        paintFollowup(tr);
+        stage.sigs.reply = rsig;
+      }
     } else {
       patchLiveTimeline(tr);
     }
@@ -311,7 +404,14 @@ function createInspectorStage(ctx) {
       stage.aside = swapNode(stage.aside, ctx.renderMetaAside(tr));
       stage.sigs.aside = asig;
     }
-    if (isRunningJob() && st.stickScroll) scrollNodeToBottom(st.mainScrollEl, false);
+    if (
+      isRunningJob() &&
+      st.stickScroll &&
+      !isReadingProtected() &&
+      isScrollNearBottom(st.mainScrollEl)
+    ) {
+      scrollNodeToBottom(st.mainScrollEl, false);
+    }
   }
 
   return {

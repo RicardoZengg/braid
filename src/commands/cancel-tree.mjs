@@ -10,7 +10,7 @@ import {
 } from '../job-store.mjs';
 import { processIdentity, sameBorn } from '../process-tree.mjs';
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
-import { DEFAULT_CANCEL_GRACE_MS } from '../worker-shared.mjs';
+import { DEFAULT_CANCEL_GRACE_MS } from '../cli-args.mjs';
 
 function checkMatchingWorkerIdentity(targetJob, preChecked) {
   const identity = targetJob.worker_identity;

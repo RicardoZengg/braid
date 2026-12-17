@@ -7,6 +7,7 @@ function createWorkbenchSidebar(ctx) {
     adapter,
     toggleSidebar,
     toggleQuickTheme,
+    openDispatchModal,
     locateTask,
     selectJob,
     switchNav,
@@ -16,6 +17,11 @@ function createWorkbenchSidebar(ctx) {
     collectVisibleThreads,
     collectVisibleWorkspaces,
     renderSidebarExpandAffordance,
+    onSearchKeyDown,
+    onActivateThread,
+    onShowArchived,
+    onShowTasks,
+    onSwitchWorkspace,
     onLangPicked,
   } = ctx;
 
@@ -43,18 +49,45 @@ function createWorkbenchSidebar(ctx) {
     const colBtn = el('button', 'braid-ins-icon-btn');
     colBtn.type = 'button';
     colBtn.title = tr.wbToggleSidebarTip;
+    colBtn.setAttribute('data-action', 'toggle-sidebar');
+    colBtn.setAttribute('aria-label', tr.wbToggleSidebarTip);
     colBtn.appendChild(svgNode(SIDEBAR_LEFT_GLYPH_SVG));
     colBtn.addEventListener('click', toggleSidebar);
     head.appendChild(colBtn);
 
+    const newBtn = el('button', 'braid-wb-new-btn braid-btn-primary');
+    newBtn.type = 'button';
+    newBtn.setAttribute('data-action', 'new-delegation');
+    newBtn.title = tr.wbNewDelegationTip;
+    const newPlus = el('span', 'braid-wb-new-plus', '+');
+    newPlus.setAttribute('aria-hidden', 'true');
+    const newLabel = el('span', 'braid-wb-new-label', tr.wbNewDelegation);
+    newBtn.append(newPlus, newLabel);
+    newBtn.addEventListener('click', () => openDispatchModal(newBtn));
+
     const nav = el('nav', 'braid-wb-sb-nav');
+    const navGroupTasks = el('div', 'braid-wb-nav-group');
+    navGroupTasks.setAttribute('data-wb-nav-group', 'tasks');
+    const navGroupTasksLabel = el('div', 'braid-wb-nav-group-label', tr.wbNavGroupTasks);
+    const navMain = el('div', 'braid-wb-nav-list');
+    navGroupTasks.append(navGroupTasksLabel, navMain);
+    const navGroupSystem = el('div', 'braid-wb-nav-group');
+    navGroupSystem.setAttribute('data-wb-nav-group', 'system');
+    const navGroupSystemLabel = el('div', 'braid-wb-nav-group-label', tr.wbNavGroupSystem);
+    const navSystem = el('div', 'braid-wb-nav-list');
+    navGroupSystem.append(navGroupSystemLabel, navSystem);
+    nav.append(navGroupTasks, navGroupSystem);
+
     const searchWrap = el('div', 'braid-wb-search-wrap');
     searchWrap.appendChild(svgNode(SEARCH_GLYPH_SVG));
     const searchInput = el('input', 'braid-wb-search');
     searchInput.type = 'search';
     bindImeInput(searchInput, (ev) => {
-      st.query = (ev && ev.target && ev.target.value) || '';
+      st.searchQuery = (ev && ev.target && ev.target.value) || '';
       renderSidebar();
+    });
+    searchInput.addEventListener('keydown', (ev) => {
+      if (typeof onSearchKeyDown === 'function') onSearchKeyDown(ev, searchInput);
     });
     searchInput.addEventListener('compositionstart', () => {
       searchComposing = true;
@@ -70,6 +103,25 @@ function createWorkbenchSidebar(ctx) {
     searchInput.addEventListener('blur', endComposition);
     searchInputRef = searchInput;
     searchWrap.appendChild(searchInput);
+
+    const searchMeta = el('div', 'braid-wb-search-meta');
+    searchMeta.hidden = true;
+    const searchCount = el('span', 'braid-wb-search-count');
+    const searchClear = el('button', 'braid-mini-btn braid-wb-search-clear', tr.wbClearSearch);
+    searchClear.type = 'button';
+    searchClear.addEventListener('click', () => clearSearch());
+    searchMeta.append(searchCount, searchClear);
+
+    const errorBanner = el('div', 'braid-wb-error-banner');
+    errorBanner.setAttribute('data-wb-error', 'true');
+    errorBanner.setAttribute('role', 'status');
+    errorBanner.hidden = true;
+    const errorText = el('span', 'braid-wb-error-text', '');
+    const errorRetry = el('button', 'braid-mini-btn braid-wb-error-retry', tr.wbRetry);
+    errorRetry.type = 'button';
+    errorRetry.setAttribute('data-action', 'retry-board');
+    errorRetry.addEventListener('click', () => void refreshBoard());
+    errorBanner.append(errorText, errorRetry);
 
     const filters = el('div', 'braid-wb-filters');
     const treeHdr = el('div', 'braid-wb-tree-hdr');
@@ -101,12 +153,37 @@ function createWorkbenchSidebar(ctx) {
     foot.appendChild(langBtn);
 
     const telemetry = el('div', 'braid-wb-telemetry');
-    sidebar.append(head, telemetry, nav, searchWrap, filters, treeHdr, scroll, foot);
+    sidebar.append(
+      head,
+      newBtn,
+      telemetry,
+      nav,
+      searchWrap,
+      searchMeta,
+      errorBanner,
+      filters,
+      treeHdr,
+      scroll,
+      foot
+    );
     sidebarSkeleton = {
       nav,
+      navMain,
+      navSystem,
+      navGroupTasksLabel,
+      navGroupSystemLabel,
       telemetry,
+      newBtn,
+      newLabel,
+      colBtn,
       searchWrap,
       searchInput,
+      searchMeta,
+      searchCount,
+      searchClear,
+      errorBanner,
+      errorText,
+      errorRetry,
       filters,
       treeHdr,
       treeWs,
@@ -118,7 +195,25 @@ function createWorkbenchSidebar(ctx) {
     return sidebarSkeleton;
   }
 
-  const threads = createWorkbenchThreads({ st, t, selectJob, onRerender: () => renderSidebar() });
+  const threads = createWorkbenchThreads({
+    st,
+    t,
+    selectJob,
+    onRerender: () => renderSidebar(),
+    onNewDelegation: openDispatchModal,
+    onShowArchived,
+    onShowTasks,
+    onSwitchWorkspace,
+    clearSearch,
+    onActivateThread,
+  });
+
+  function clearSearch() {
+    st.searchQuery = '';
+    if (searchInputRef) searchInputRef.value = '';
+    renderSidebar();
+    focusSafe(searchInputRef);
+  }
 
   function forgetSidebarRefs() {
     navRefs.clear();
@@ -151,8 +246,11 @@ function createWorkbenchSidebar(ctx) {
         count: stats.completed,
       },
       { id: 'ledger', label: tr.wbNavLedger, icon: ARCHIVE_GLYPH_SVG, count: stats.ledger },
-      { id: 'settings', label: tr.wbNavSettings, icon: SLIDERS_GLYPH_SVG, count: null },
     ];
+  }
+
+  function systemNavItemDefs(tr) {
+    return [{ id: 'settings', label: tr.wbNavSettings, icon: SLIDERS_GLYPH_SVG, count: null }];
   }
 
   function paintNavItem(node, item) {
@@ -161,6 +259,10 @@ function createWorkbenchSidebar(ctx) {
     node.className = `braid-wb-nav-item${st.nav === item.id ? ' is-active' : ''}${
       urgent ? ' is-urgent' : ''
     }`;
+    node.setAttribute('aria-selected', String(st.nav === item.id));
+    if (st.nav === item.id) node.setAttribute('aria-current', 'page');
+    else node.removeAttribute?.('aria-current');
+    node.dataset.navCount = item.count === null ? '' : String(item.count);
     if (item.title && node.title !== item.title) node.title = item.title;
     if (refs.label && refs.label.textContent !== item.label) refs.label.textContent = item.label;
     const showBadge = item.count !== null && item.count > 0;
@@ -427,10 +529,31 @@ function createWorkbenchSidebar(ctx) {
 
     if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
     else sidebar.classList.remove('is-collapsed');
+    if (sb.colBtn) {
+      sb.colBtn.setAttribute('aria-expanded', String(!st.sidebarCollapsed));
+      if (sb.colBtn.title !== tr.wbToggleSidebarTip) sb.colBtn.title = tr.wbToggleSidebarTip;
+    }
+    if (sb.newBtn) {
+      if (sb.newBtn.title !== tr.wbNewDelegationTip) sb.newBtn.title = tr.wbNewDelegationTip;
+      if (sb.newLabel && sb.newLabel.textContent !== tr.wbNewDelegation) {
+        sb.newLabel.textContent = tr.wbNewDelegation;
+      }
+    }
+    if (sb.navGroupTasksLabel && sb.navGroupTasksLabel.textContent !== tr.wbNavGroupTasks) {
+      sb.navGroupTasksLabel.textContent = tr.wbNavGroupTasks;
+    }
+    if (sb.navGroupSystemLabel && sb.navGroupSystemLabel.textContent !== tr.wbNavGroupSystem) {
+      sb.navGroupSystemLabel.textContent = tr.wbNavGroupSystem;
+    }
 
     // 1. Brand header + telemetry strip + primary nav
     syncTelemetryStrip(sb.telemetry, st.jobs, tr, { onClickNeedsYou: openNeedsYou });
-    patchKeyedChildren(sb.nav, navItemDefs(tr), {
+    patchKeyedChildren(sb.navMain, navItemDefs(tr), {
+      getKey: (item) => item.id,
+      create: (item) => buildNavItem(tr, item),
+      update: (node, item) => paintNavItem(node, item),
+    });
+    patchKeyedChildren(sb.navSystem, systemNavItemDefs(tr), {
       getKey: (item) => item.id,
       create: (item) => buildNavItem(tr, item),
       update: (node, item) => paintNavItem(node, item),
@@ -438,14 +561,24 @@ function createWorkbenchSidebar(ctx) {
 
     // 2. Search + optional filters + parent session tree (visible outside settings)
     sb.searchWrap.hidden = isSettings;
+    sb.searchMeta.hidden = isSettings || !String(st.searchQuery || '').trim();
     sb.filters.hidden = isSettings || st.nav !== 'ledger';
     sb.treeHdr.hidden = isSettings;
+    const boardError = String(st.boardError || '').trim();
+    sb.errorBanner.hidden = !boardError;
+    const errorTextValue = boardError || tr.wbBoardLoadFailed;
+    if (sb.errorText.textContent !== errorTextValue) sb.errorText.textContent = errorTextValue;
+    if (sb.errorRetry.textContent !== tr.wbRetry) sb.errorRetry.textContent = tr.wbRetry;
     if (!isSettings) {
       if (sb.searchInput.placeholder !== tr.wbSearchPlaceholder) {
         sb.searchInput.placeholder = tr.wbSearchPlaceholder;
       }
-      if (sb.searchInput.value !== st.query) sb.searchInput.value = st.query;
+      if (sb.searchInput.value !== st.searchQuery) sb.searchInput.value = st.searchQuery;
       if (st.nav === 'ledger') paintFilters(tr);
+      const showSearchMeta = Boolean(String(st.searchQuery || '').trim());
+      setActionAttr(sb.searchClear, showSearchMeta ? 'clear-search' : '');
+    } else {
+      setActionAttr(sb.searchClear, '');
     }
 
     // 3. Quiet footer
@@ -468,6 +601,13 @@ function createWorkbenchSidebar(ctx) {
     }
 
     const groups = collectVisibleThreads();
+    const searchQuery = String(st.searchQuery || '').trim();
+    if (searchQuery) {
+      const matchedCount = groups.reduce((sum, group) => sum + group.threads.length, 0);
+      sb.searchCount.textContent = tr.wbSearchMatches(matchedCount);
+      sb.searchCount.setAttribute('data-search-count', String(matchedCount));
+      sb.searchClear.textContent = tr.wbClearSearch;
+    }
     visibleHeadIds = groups.flatMap((group) => group.threads.map((th) => th.head_job_id));
     const canBatchArchive = Boolean(
       adapter &&
@@ -478,21 +618,40 @@ function createWorkbenchSidebar(ctx) {
     paintTreeHeader(tr, canBatchArchive);
     paintBatchBar(tr, canBatchArchive);
 
-    const emptyText =
-      st.nav === 'needs_you'
+    const emptyText = searchQuery
+      ? tr.wbSearchNoResults(searchQuery)
+      : st.nav === 'needs_you'
         ? tr.wbNeedsYouEmpty
         : st.nav === 'completed'
           ? tr.wbCompletedEmpty
           : st.nav === 'tasks'
             ? tr.wbRunningEmpty
-            : tr.emptyWorkspaceTitle;
+            : st.nav === 'ledger'
+              ? tr.wbLedgerEmpty
+              : tr.emptyWorkspaceTitle;
+    const prevScrollTop = sb.scroll.scrollTop;
     threads.paintTree(sb.scroll, tr, groups, collectVisibleWorkspaces(groups), emptyText);
+    if (sb.scroll.scrollTop !== prevScrollTop) sb.scroll.scrollTop = prevScrollTop;
     renderSidebarExpandAffordance();
   }
 
   return {
     render: renderSidebar,
+    resetScroll: () => {
+      if (sidebarSkeleton) sidebarSkeleton.scroll.scrollTop = 0;
+    },
     focusSearch: () => focusSafe(searchInputRef),
+    clearSearch,
     isComposing: () => searchComposing,
+    destroy() {
+      forgetSidebarRefs();
+      navRefs.clear();
+      searchInputRef = null;
+      sidebarSkeleton = null;
+      batchBar = null;
+      batchLeft = null;
+      batchRight = null;
+      visibleHeadIds = [];
+    },
   };
 }

@@ -1,17 +1,11 @@
-import { collectUniqueWaitIds, waitForBatchJobs } from '../batch-wait.mjs';
 import {
+  DEFAULT_CANCEL_GRACE_MS,
   DEFAULT_WAIT_TIMEOUT,
   die,
   durationToMs,
   isUnlimitedTimeout,
   JOB_EXIT_CODES,
 } from '../cli-args.mjs';
-import { loadEffectiveConfig } from '../config.mjs';
-import { buildRedactedMarkdownExport } from '../export-markdown.mjs';
-import { dispatchJobCallbacks } from '../job-callbacks.mjs';
-import { readObservation, renderJobResponse } from '../job-diagnostics.mjs';
-import { boundSnapshot } from '../observation.mjs';
-import { findWaitEarlyExit } from '../pending-decision.mjs';
 import { fileExistsRetry, readTextRetry } from '../state-lock.mjs';
 import {
   findJob,
@@ -23,8 +17,6 @@ import {
   repoRoot,
   resolveJob,
 } from '../job-store.mjs';
-import { DEFAULT_CANCEL_GRACE_MS } from '../worker-shared.mjs';
-import { jobWatchPaths, watchWait } from '../watch-wait.mjs';
 import {
   cancelFlowDescendants,
   cancelJobTree,
@@ -112,6 +104,8 @@ function readProgressSnapshot(job) {
 }
 
 async function awaitJobSettlement({ targetId, findTarget, sig, deadline, pollMs, job, status }) {
+  const { jobWatchPaths, watchWait } = await import('../watch-wait.mjs');
+  const { findWaitEarlyExit } = await import('../pending-decision.mjs');
   const pausedForApproval = () => job?.workflow?.phase === 'waiting_approval';
   let earlyExit = null;
   while (status === 'running') {
@@ -161,7 +155,11 @@ function waitEarlyExitHint(earlyExit) {
   );
 }
 
-function writeWaitEarlyExit(job, earlyExit) {
+async function writeWaitEarlyExit(job, earlyExit) {
+  const [{ readObservation }, { boundSnapshot }] = await Promise.all([
+    import('../job-diagnostics.mjs'),
+    import('../observation.mjs'),
+  ]);
   const body = boundSnapshot({
     ...readObservation(job),
     early_exit: true,
@@ -209,9 +207,10 @@ export async function waitForSingleJob(
       status: liveJobStatus(initial),
     });
     if (earlyExit && liveJobStatus(job) === 'running') {
-      writeWaitEarlyExit(job, earlyExit);
+      await writeWaitEarlyExit(job, earlyExit);
       return;
     }
+    const { renderJobResponse } = await import('../job-diagnostics.mjs');
     return renderJobResponse(job, { root: jobRoot });
   } finally {
     sig?.detach();
@@ -219,6 +218,7 @@ export async function waitForSingleJob(
 }
 
 export async function cmdWait(opts) {
+  const { collectUniqueWaitIds, waitForBatchJobs } = await import('../batch-wait.mjs');
   const ids = collectUniqueWaitIds(opts);
   const timeout = opts.timeout || DEFAULT_WAIT_TIMEOUT;
   // `wait` is a bounded collection window: `none` belongs to `send --timeout`, not here.
@@ -238,9 +238,10 @@ export async function cmdWait(opts) {
   return waitForSingleJob(ids[0] || null, { root: jobRoot, budget });
 }
 
-export function cmdObserve(opts) {
+export async function cmdObserve(opts) {
   const id = opts._[0] || opts.id || null;
   const { job, root } = resolveJob(id);
+  const { renderJobResponse } = await import('../job-diagnostics.mjs');
   renderJobResponse(job, { observeOnly: true, root });
 }
 
@@ -255,6 +256,10 @@ export async function cmdCallback(opts) {
   if (previous.status === 'unknown' || previous.outcome_unknown) {
     die('Delivery outcome unknown. Verify with the receiver before taking further action.');
   }
+  const [{ loadEffectiveConfig }, { dispatchJobCallbacks }] = await Promise.all([
+    import('../config.mjs'),
+    import('../job-callbacks.mjs'),
+  ]);
   const { config } = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath: opts.config });
   const [receipt] = await dispatchJobCallbacks(job, {
     config,
@@ -267,7 +272,7 @@ export async function cmdCallback(opts) {
   if (receipt.status !== 'delivered') process.exitCode = 1;
 }
 
-export function cmdResult(opts) {
+export async function cmdResult(opts) {
   const root = repoRoot();
   const id = opts._[0] || opts.id || null;
   let jobRoot = root;
@@ -292,6 +297,7 @@ export function cmdResult(opts) {
     );
   }
   if (opts.markdown) {
+    const { buildRedactedMarkdownExport } = await import('../export-markdown.mjs');
     const exported = buildRedactedMarkdownExport(jobRoot, job.id);
     if (!exported.ok) die(exported.error || `failed to export markdown for ${job.id}`);
     if (opts.json) process.stdout.write(JSON.stringify(exported, null, 2) + '\n');
@@ -302,6 +308,7 @@ export function cmdResult(opts) {
   if (!fileExistsRetry(job.result_file)) {
     die(`job ${job.id} (${job.status}) has no stored result. Log: ${job.log_file}`);
   }
+  const { renderJobResponse } = await import('../job-diagnostics.mjs');
   renderJobResponse(job, { root: jobRoot, redact: Boolean(opts.redact) });
   process.exitCode = job.status === 'attention' ? 5 : 0;
 }

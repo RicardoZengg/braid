@@ -12,7 +12,10 @@
 
 .braid-modal-dialog {
   width: min(1140px, 100%);
+  max-width: calc(100vw - 24px);
   height: min(88vh, 860px);
+  max-height: calc(100vh - 24px);
+  min-width: 0;
   border-radius: 16px;
   border: 1px solid var(--braid-border-strong);
   background: var(--braid-bg);
@@ -273,13 +276,21 @@
 
 .braid-followup-bar {
   margin-top: 12px;
-  padding: 8px 10px;
-  border-radius: 12px;
+  padding: var(--braid-space-3) var(--braid-space-4);
+  border-radius: var(--braid-radius-lg);
   border: 1px solid var(--braid-border);
   background: var(--braid-surface);
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--braid-space-3);
+  transition:
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+
+.braid-followup-bar:focus-within {
+  border-color: var(--braid-accent-border);
+  box-shadow: 0 0 0 2px var(--braid-accent-tint);
 }
 
 .braid-followup-input {
@@ -290,7 +301,7 @@
   background: transparent;
   color: var(--braid-ink);
   font-family: var(--braid-font-ui);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: var(--braid-text-md);
+  line-height: var(--braid-leading-normal);
   resize: none;
 }

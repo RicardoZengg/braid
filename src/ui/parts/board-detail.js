@@ -2,6 +2,32 @@
 function createBoardDetail(ctx) {
   const { state, t, adapter } = ctx;
 
+  async function sendBoardFollowup(jobId) {
+    if (!adapter || typeof adapter.continueJob !== 'function') return;
+    const job = state.jobs.find((j) => j.id === jobId);
+    if (!job || isLiveRunning(job.status)) return;
+    const drafts = state.followupDrafts || new Map();
+    const prompt = String(drafts.get(jobId) || '').trim();
+    if (!prompt || state.sendingFollowup.has(jobId)) return;
+    state.sendingFollowup.add(jobId);
+    ctx.renderCardById(jobId);
+    try {
+      const res = await adapter.continueJob({ id: jobId, prompt });
+      if (res && res.ok) {
+        drafts.set(jobId, '');
+        showBraidToast(t().quickFollowupSentToast, 'ok');
+        if (typeof ctx.refresh === 'function') await ctx.refresh({ force: true });
+      } else {
+        showBraidToast((res && res.error) || t().diffReviewErrToast, 'error');
+      }
+    } catch (err) {
+      showBraidToast((err && err.message) || t().diffReviewErrToast, 'error');
+    } finally {
+      state.sendingFollowup.delete(jobId);
+      if (!state.destroyed) ctx.renderAll();
+    }
+  }
+
   function updateTraceBox(detailRec, job, detail) {
     const tr = t();
     const isRunning = job.status === 'running';
@@ -145,6 +171,38 @@ function createBoardDetail(ctx) {
     const footer = el('div', 'braid-continue-bar');
     const meta = el('div', 'braid-footer-meta');
     const footerActions = el('div', 'braid-footer-actions');
+    const resultSummary = el('div', 'braid-task-detail-summary');
+    resultSummary.hidden = true;
+
+    const followupWrap = el('div', 'braid-board-followup');
+    followupWrap.hidden = true;
+    const followupInput = el('textarea', 'braid-followup-input braid-board-followup-input');
+    followupInput.rows = 1;
+    const followupSend = el('button', 'braid-btn-primary braid-board-followup-send');
+    followupSend.type = 'button';
+    followupSend.setAttribute('data-action', 'card-followup-send');
+    followupSend.disabled = true;
+    const syncFollowupButton = () => {
+      followupSend.disabled =
+        state.sendingFollowup.has(jobId) || !String(followupInput.value || '').trim();
+    };
+    followupInput.addEventListener('input', (ev) => {
+      const value = (ev && ev.target && ev.target.value) || '';
+      if (!state.followupDrafts) state.followupDrafts = new Map();
+      state.followupDrafts.set(jobId, value);
+      syncFollowupButton();
+    });
+    followupInput.addEventListener('keydown', (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+        ev.preventDefault?.();
+        void sendBoardFollowup(jobId);
+      }
+    });
+    followupSend.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      void sendBoardFollowup(jobId);
+    });
+    followupWrap.append(followupInput, followupSend);
 
     const cancelBtn = el('button', 'braid-cancel-btn');
     cancelBtn.type = 'button';
@@ -176,6 +234,10 @@ function createBoardDetail(ctx) {
       replyCard,
       filesList,
       meta,
+      resultSummary,
+      followupWrap,
+      followupInput,
+      followupSend,
       cancelBtn,
       delBtn,
       inspectBtn,
@@ -188,6 +250,7 @@ function createBoardDetail(ctx) {
       contSig: '',
       contDraft: '',
       contKey: '',
+      followupSig: '',
       jobRef: null,
     };
 
@@ -219,8 +282,71 @@ function createBoardDetail(ctx) {
 
     footerActions.append(cancelBtn, delBtn, inspectBtn, contBtn);
     footer.append(meta, footerActions);
-    wrap.append(qaStack, footer);
+    wrap.append(qaStack, resultSummary, followupWrap, footer);
     return detailRec;
+  }
+
+  function updateResultSummary(detailRec, job, detail, tr) {
+    const isRunning = isLiveRunning(job.status);
+    const verification = (detail && detail.verification) || job.verification || null;
+    const freshness =
+      (detail && detail.verification_freshness) || job.verification_freshness || null;
+    const callbacks = summarizeCallbackStatus(
+      (detail && detail.callback_receipts) || job.callback_receipts
+    );
+    const reinject = (detail && detail.report_reinject) || job.report_reinject || null;
+    const sig = JSON.stringify([
+      tr ? state.lang : '',
+      isRunning,
+      verification,
+      freshness,
+      callbacks,
+      reinject,
+    ]);
+    if (detailRec.summarySig === sig) return;
+    detailRec.summarySig = sig;
+    detailRec.resultSummary.textContent = '';
+    if (isRunning) {
+      detailRec.resultSummary.hidden = true;
+      return;
+    }
+    const chips = el('div', 'braid-task-result-chips');
+    if (verification) {
+      const stale = freshness === 'stale';
+      const tone = !verification.ok ? 'is-error' : stale ? 'is-attention' : 'is-done';
+      const label = !verification.ok
+        ? tr.verifyFailedBadge
+        : stale
+          ? tr.verifyStaleBadge
+          : tr.verifyPassedBadge;
+      const chip = el('span', `braid-status-chip ${tone}`, label);
+      chip.setAttribute('data-verify-state', !verification.ok ? 'fail' : stale ? 'stale' : 'pass');
+      chips.appendChild(chip);
+    }
+    if (callbacks) {
+      const tone =
+        callbacks.status === 'delivered'
+          ? 'is-done'
+          : callbacks.status === 'failed'
+            ? 'is-error'
+            : 'is-attention';
+      const chip = el('span', `braid-status-chip ${tone}`, callbackStatusLabel(callbacks, tr));
+      chip.setAttribute('data-callback-status', callbacks.status);
+      chips.appendChild(chip);
+    }
+    if (reinject && reinject.status) {
+      const tone =
+        reinject.status === 'delivered'
+          ? 'is-done'
+          : reinject.status === 'dropped'
+            ? 'is-error'
+            : 'is-attention';
+      const chip = el('span', `braid-status-chip ${tone}`, reinjectStatusLabel(reinject, tr));
+      chip.setAttribute('data-reinject-status', reinject.status);
+      chips.appendChild(chip);
+    }
+    if (chips.children.length > 0) detailRec.resultSummary.appendChild(chips);
+    detailRec.resultSummary.hidden = detailRec.resultSummary.children.length === 0;
   }
 
   function updateDetailRecord(detailRec, job) {
@@ -230,6 +356,34 @@ function createBoardDetail(ctx) {
     const isRunning = job.status === 'running';
 
     updateTraceBox(detailRec, job, detail);
+    updateResultSummary(detailRec, job, detail, tr);
+
+    const canFollowup = Boolean(
+      !isLiveRunning(job.status) &&
+      job.conversation_id &&
+      adapter &&
+      typeof adapter.continueJob === 'function'
+    );
+    detailRec.followupWrap.hidden = !canFollowup;
+    if (canFollowup) {
+      const draft =
+        (state.followupDrafts && state.followupDrafts.get(job.id)) ||
+        (detailRec.followupInput.value !== undefined ? detailRec.followupInput.value : '') ||
+        '';
+      if (detailRec.followupInput.value !== draft) detailRec.followupInput.value = draft;
+      const placeholder = tr.quickFollowupPlaceholder;
+      if (detailRec.followupInput.placeholder !== placeholder) {
+        detailRec.followupInput.placeholder = placeholder;
+      }
+      const sendLabel = tr.quickFollowupSendBtn;
+      const sending = state.sendingFollowup.has(job.id);
+      const nextSig = `${sendLabel}:${placeholder}:${sending}:${Boolean(String(draft).trim())}`;
+      if (detailRec.followupSig !== nextSig) {
+        detailRec.followupSig = nextSig;
+        detailRec.followupSend.textContent = sendLabel;
+        detailRec.followupSend.disabled = sending || !String(draft).trim();
+      }
+    }
 
     const qText = (detail && detail.prompt) || job.prompt_preview || job.id;
     const liveText =

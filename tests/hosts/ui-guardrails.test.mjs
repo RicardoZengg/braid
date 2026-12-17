@@ -289,3 +289,18 @@ test('execSummary: yields to the process fold only when timeline data exists', a
     plain.destroy();
   });
 });
+
+test('visualSystem: tokens.css defines button hierarchy, focus ring, and status tokens', () => {
+  const tokensCss = fs.readFileSync(path.join(PARTS_DIR, 'tokens.css'), 'utf8');
+  for (const needle of [
+    '--braid-focus-ring-strong',
+    '--braid-status-',
+    '.braid-btn-primary',
+    '.braid-btn-secondary',
+    '.braid-btn-danger',
+    ':focus-visible',
+    '.braid-status-chip',
+  ]) {
+    assert.ok(tokensCss.includes(needle), `tokens.css should declare ${needle}`);
+  }
+});

@@ -23,15 +23,40 @@ function timelineItemSig(item) {
     item.input_preview,
     item.output_preview,
     item.error ? 1 : 0,
+    toolItemDurationMs(item) || '',
   ]
     .map((part) => (part === undefined || part === null ? '' : String(part)))
     .join('\u0001');
 }
 
-function isReadOnlyToolItem(item) {
-  if (!item || item.kind !== 'tool' || item.status !== 'done') return false;
+function toolItemDurationMs(item) {
+  if (!item || typeof item !== 'object') return 0;
+  const direct = item.duration_ms ?? item.elapsed_ms ?? item.durationMs ?? item.elapsedMs ?? null;
+  if (direct !== null && Number.isFinite(Number(direct)) && Number(direct) > 0) {
+    return Number(direct);
+  }
+  const start = Date.parse(item.started_at || item.ts || '');
+  const end = Date.parse(item.finished_at || item.completed_at || item.end_ts || '');
+  if (Number.isFinite(start) && Number.isFinite(end) && end >= start) return end - start;
+  return 0;
+}
+
+function formatToolDuration(ms) {
+  const value = Math.max(0, Number(ms) || 0);
+  if (!value) return '';
+  if (value < 1000) return `${Math.round(value)}ms`;
+  if (value < 60_000) return `${(value / 1000).toFixed(1)}s`;
+  const m = Math.floor(value / 60_000);
+  const s = Math.round((value % 60_000) / 1000);
+  return `${m}m ${s}s`;
+}
+
+function toolBurstFamily(item) {
+  if (!item || item.kind !== 'tool' || item.status !== 'done') return null;
   const family = liveToolFamily(item.tool);
-  return family === 'read' || family === 'search';
+  if (family === 'read' || family === 'search') return 'readonly';
+  if (family === 'edit' || family === 'exec') return family;
+  return null;
 }
 
 /** Folds runs of >=2 finished read/search tools into one quiet, expandable burst row. */
@@ -39,22 +64,27 @@ function buildLiveEntries(items) {
   const list = Array.isArray(items) ? items : [];
   const out = [];
   let buffer = [];
+  let bufferFamily = null;
   const flush = () => {
     if (buffer.length >= 2) {
       out.push({
         key: `burst:${buffer[0].key}`,
         idx: buffer[0].idx,
         sig: buffer.map((entry) => entry.sig).join('\u0001'),
-        item: { kind: 'burst', items: buffer.slice() },
+        item: { kind: 'burst', family: bufferFamily, items: buffer.slice() },
       });
     } else if (buffer.length === 1) {
       out.push(buffer[0]);
     }
     buffer = [];
+    bufferFamily = null;
   };
   list.forEach((item, idx) => {
     const entry = { key: timelineItemKey(item, idx), idx, sig: timelineItemSig(item), item };
-    if (isReadOnlyToolItem(item)) {
+    const family = toolBurstFamily(item);
+    if (family) {
+      if (bufferFamily && family !== bufferFamily) flush();
+      bufferFamily = family;
       buffer.push(entry);
       return;
     }
@@ -90,10 +120,19 @@ function appendLiveSummary(row, verb, chips) {
 function renderLiveToolRow(item, tr, key, liveState) {
   const summary = summarizeToolActivity(item.tool, item.input_preview, tr);
   const box = el('details', `braid-live-tool is-${item.status || 'running'}`);
+  box.setAttribute('data-tool-name', item.tool || 'tool');
+  box.setAttribute('data-tool-status', item.status || 'running');
+  box.setAttribute('data-tool-id', item.id || '');
   attachLiveToggle(box, key, liveState);
   const row = el('summary', 'braid-live-tool-row');
   row.appendChild(el('span', 'braid-live-tool-mark braid-mono', liveMark(item.status)));
   appendLiveSummary(row, summary.verb, summary.chips);
+  const durationMs = toolItemDurationMs(item);
+  if (durationMs > 0) {
+    const dur = el('span', 'braid-live-tool-dur braid-mono', formatToolDuration(durationMs));
+    dur.title = `${durationMs}ms`;
+    row.appendChild(dur);
+  }
   row.title =
     item.status === 'error'
       ? tr.liveToolError
@@ -115,6 +154,8 @@ function renderLiveToolRow(item, tr, key, liveState) {
 
 function renderLiveBurstRow(item, tr, key, liveState) {
   const box = el('details', 'braid-live-burst');
+  box.setAttribute('data-live-burst-count', String(item.items.length));
+  if (item.family) box.setAttribute('data-burst-family', item.family);
   attachLiveToggle(box, key, liveState);
   const summary = el('summary', 'braid-live-burst-summary');
   summary.appendChild(

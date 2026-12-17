@@ -26,6 +26,8 @@ export const DEFAULT_ASK_TIMEOUT = '2m';
 export const DEFAULT_WAIT_TIMEOUT = '100s';
 // A `none` worker is never killed by `--wait`: the wait window is a one-shot collection budget.
 export const DEFAULT_SEND_WAIT_TIMEOUT = '20m';
+// Shared by worker shutdown, flow settlement and signal-triggered cancellation.
+export const DEFAULT_CANCEL_GRACE_MS = process.platform === 'win32' ? 10000 : 3000;
 
 export const JOB_EXIT_CODES = {
   done: 0,

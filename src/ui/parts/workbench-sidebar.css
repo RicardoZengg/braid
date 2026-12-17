@@ -2,24 +2,30 @@
 .braid-wb {
   height: 100%;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   background: var(--braid-bg);
   color: var(--braid-ink);
   overflow: hidden;
+  overflow-x: hidden;
   user-select: text;
   font-family: var(--braid-font-ui);
 }
 
 /* Unified Collapsible Left Sidebar (Claude Desktop style — replaces 50px rail + flat list) */
 .braid-wb-sidebar {
-  width: 268px;
+  width: clamp(232px, 23vw, 288px);
   flex: none;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   background: var(--braid-sidebar-bg);
   border-right: 1px solid var(--braid-border);
   min-height: 0;
   overflow: hidden;
+  overflow-x: hidden;
   transition:
     width 0.2s cubic-bezier(0.22, 1, 0.36, 1),
     border-color 0.2s ease;
@@ -42,6 +48,38 @@
   justify-content: space-between;
   gap: 8px;
   flex: none;
+  min-width: 0;
+}
+
+/* P1-06: top-of-sidebar primary action, grouped nav and responsive tree density. */
+.braid-wb-new-btn {
+  margin: 0 10px 8px;
+  min-height: 30px;
+  width: calc(100% - 20px);
+  min-width: 0;
+  justify-content: flex-start;
+  padding: 0 10px;
+  border-radius: var(--braid-radius-md);
+  font-size: var(--braid-text-base);
+  flex: none;
+}
+
+.braid-wb-new-plus {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--braid-icon-md);
+  height: var(--braid-icon-md);
+  font-size: 15px;
+  line-height: 1;
+  font-weight: var(--braid-weight-regular);
+}
+
+.braid-wb-new-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .braid-wb-brand {
@@ -63,23 +101,51 @@
   padding: 2px 8px 8px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
   flex: none;
+  min-width: 0;
+}
+
+.braid-wb-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.braid-wb-nav-group + .braid-wb-nav-group {
+  padding-top: 6px;
+  border-top: 1px solid var(--braid-divider);
+}
+
+.braid-wb-nav-group-label {
+  padding: 2px 10px;
+  font-size: var(--braid-text-xs);
+  font-weight: var(--braid-weight-semibold);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--braid-muted);
+}
+
+.braid-wb-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .braid-wb-nav-item {
   width: 100%;
+  min-width: 0;
   border: none;
-  border-radius: 8px;
-  padding: 6px 10px;
+  border-radius: var(--braid-radius-md);
+  padding: 6px var(--braid-space-4);
   background: transparent;
   color: var(--braid-secondary);
-  font-size: 13px;
-  font-weight: 500;
+  font-size: var(--braid-text-base);
+  font-weight: var(--braid-weight-medium);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--braid-space-3);
   cursor: pointer;
   text-align: left;
   transition:
@@ -95,7 +161,17 @@
 .braid-wb-nav-item.is-active {
   background: var(--braid-option-selected-bg);
   color: var(--braid-ink);
-  font-weight: 600;
+  font-weight: var(--braid-weight-semibold);
+  box-shadow: inset 2px 0 0 var(--braid-accent);
+}
+
+.braid-wb-nav-item.is-active .braid-wb-nav-badge {
+  color: var(--braid-ink);
+}
+
+.braid-wb-nav-item:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 .braid-wb-nav-left {
@@ -103,12 +179,23 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .braid-wb-nav-badge {
-  font-size: 11px;
+  font-size: var(--braid-text-xs);
   color: var(--braid-muted);
-  font-weight: 500;
+  font-weight: var(--braid-weight-medium);
+  font-variant-numeric: tabular-nums;
+}
+
+.braid-wb-nav-badge.is-urgent {
+  color: var(--braid-status-attention-ink);
+  background: var(--braid-status-attention-tint);
+  border-radius: var(--braid-radius-pill);
+  padding: 0 5px;
 }
 
 .braid-wb-search-wrap {
@@ -116,16 +203,19 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 9px;
+  padding: 5px var(--braid-space-3);
   border: 1px solid var(--braid-border);
-  border-radius: 8px;
+  border-radius: var(--braid-radius-md);
   background: var(--braid-surface);
   color: var(--braid-muted);
   flex: none;
+  min-width: 0;
+  max-width: calc(100% - 20px);
 }
 
 .braid-wb-search-wrap:focus-within {
   border-color: var(--braid-accent-border);
+  box-shadow: 0 0 0 2px var(--braid-accent-tint);
 }
 
 .braid-wb-search {
@@ -133,7 +223,7 @@
   outline: none;
   background: transparent;
   color: var(--braid-ink);
-  font-size: 12px;
+  font-size: var(--braid-text-base);
   width: 100%;
   min-width: 0;
 }
@@ -180,6 +270,7 @@
   gap: 4px;
   min-width: 0;
   flex: none;
+  flex-wrap: wrap;
 }
 
 .braid-wb-tree-acts {
@@ -187,9 +278,14 @@
   align-items: center;
   gap: 4px;
   flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 100%;
 }
 
 .braid-wb-tree-ws {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 11px;
   font-weight: 600;
   color: var(--braid-muted);
@@ -201,11 +297,13 @@
 .braid-wb-list-scroll {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 4px 8px 12px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--braid-space-2);
 }
 
 /* Unified Parent Session Tree (shared by Workbench sidebar & Settings) */
@@ -213,17 +311,18 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .braid-tree-sess-hdr {
   width: 100%;
   border: none;
-  border-radius: 7px;
-  padding: 5px 7px;
+  border-radius: var(--braid-radius-sm);
+  padding: 5px var(--braid-space-3);
   background: transparent;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--braid-space-2);
   min-width: 0;
   cursor: pointer;
   text-align: left;
@@ -236,6 +335,7 @@
 
 .braid-tree-sess.is-current > .braid-tree-sess-hdr {
   background: var(--braid-accent-tint);
+  box-shadow: inset 2px 0 0 var(--braid-accent);
 }
 
 .braid-tree-chev {
@@ -249,8 +349,8 @@
 .braid-tree-sess-title {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: var(--braid-text-base);
+  font-weight: var(--braid-weight-semibold);
   color: var(--braid-ink);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -279,22 +379,25 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding-left: 12px;
-  margin-left: 7px;
+  padding-left: 10px;
+  margin-left: 8px;
   border-left: 1px solid var(--braid-divider);
+  gap: 1px;
+  min-width: 0;
 }
 
 .braid-wb-card {
   width: 100%;
+  max-width: 100%;
   text-align: left;
   border: 1px solid transparent;
-  border-radius: 8px;
-  padding: 6px 8px;
+  border-radius: var(--braid-radius-md);
+  padding: 6px var(--braid-space-3);
   background: transparent;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
   transition:
     background 0.12s ease,
@@ -307,7 +410,13 @@
 
 .braid-wb-card.is-selected {
   background: var(--braid-option-selected-bg);
-  border-color: var(--braid-border);
+  border-color: var(--braid-accent-border);
+  box-shadow: inset 2px 0 0 var(--braid-accent);
+}
+
+.braid-wb-card:focus-visible {
+  outline: var(--braid-focus-ring-width) solid var(--braid-focus-ring-strong);
+  outline-offset: -2px;
 }
 
 .braid-wb-card-top {
@@ -315,6 +424,8 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .braid-wb-dot {
@@ -343,8 +454,8 @@
 }
 
 .braid-wb-card-title {
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--braid-text-base);
+  font-weight: var(--braid-weight-semibold);
   color: var(--braid-ink);
   overflow: hidden;
   line-height: 1.45;
@@ -353,7 +464,12 @@
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   flex: 1;
-  min-width: 0;
+  min-width: 72px;
+}
+
+.braid-wb-card-top .braid-live-state-badge {
+  max-width: 100%;
+  flex: none;
 }
 
 .braid-wb-card-meta {
@@ -361,10 +477,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 10.5px;
+  font-size: var(--braid-text-xs);
   color: var(--braid-muted);
   padding-left: 12px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .braid-wb-card-meta-left {
@@ -376,6 +493,132 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.braid-wb-card-status {
+  flex: none;
+  height: 16px;
+  padding: 0 5px;
+  font-size: 9.5px;
+}
+
+.braid-wb-turns-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 12px;
+}
+
+.braid-wb-turns-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: none;
+  background: transparent;
+  padding: 1px 4px;
+  border-radius: var(--braid-radius-xs);
+  color: var(--braid-muted);
+  font-size: var(--braid-text-xs);
+  cursor: pointer;
+}
+
+.braid-wb-turns-toggle:hover {
+  background: var(--braid-surface-hover);
+  color: var(--braid-ink);
+}
+
+.braid-wb-turns {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 8px;
+  margin-left: 4px;
+  border-left: 1px solid var(--braid-divider);
+}
+
+.braid-wb-turn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: var(--braid-radius-xs);
+  padding: 3px 5px;
+  background: transparent;
+  color: var(--braid-secondary);
+  font-size: var(--braid-text-xs);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.braid-wb-turn:hover {
+  background: var(--braid-surface-hover);
+  color: var(--braid-ink);
+}
+
+.braid-wb-turn.is-selected,
+.braid-wb-turn[aria-selected='true'] {
+  background: var(--braid-accent-tint);
+  border-color: var(--braid-accent-border);
+  color: var(--braid-accent-ink);
+  font-weight: var(--braid-weight-semibold);
+}
+
+.braid-wb-turn-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.braid-wb-turn-status {
+  flex: none;
+  color: var(--braid-muted);
+  font-size: 9.5px;
+}
+
+.braid-wb-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--braid-space-3);
+  padding: 22px 12px;
+  border: 1px dashed var(--braid-border);
+  border-radius: var(--braid-radius-lg);
+  text-align: center;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.braid-wb-empty-text {
+  line-height: var(--braid-leading-normal);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.braid-wb-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--braid-space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.braid-wb-empty-primary {
+  min-height: var(--braid-control-h-sm);
+  padding: 0 var(--braid-space-3);
+  font-size: var(--braid-text-sm);
+}
+
+.braid-wb-empty-actions .braid-btn-secondary {
+  min-height: var(--braid-control-h-sm);
+  padding: 0 var(--braid-space-3);
+  font-size: var(--braid-text-sm);
 }
 
 .braid-wb-card-meta > span:last-child {
@@ -401,9 +644,9 @@
 
 .braid-wb-lang-btn {
   border: 1px solid var(--braid-border);
-  border-radius: 7px;
+  border-radius: var(--braid-radius-sm);
   padding: 3px 7px;
-  font-size: 11px;
+  font-size: var(--braid-text-sm);
   background: transparent;
   color: var(--braid-secondary);
   cursor: pointer;
@@ -414,10 +657,16 @@
   background: var(--braid-surface-hover);
 }
 
+.braid-wb-lang-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
 .braid-wb-stage {
   flex: 1;
   min-width: 0;
   min-height: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   background: var(--braid-bg);
@@ -454,8 +703,124 @@
 
 .braid-wb-expand-sidebar:hover,
 .braid-wb-expand-sidebar:focus-visible {
-  outline: none;
   background: var(--braid-surface-hover);
   border-color: var(--braid-border-strong);
   color: var(--braid-ink);
+}
+
+/* Narrow windows keep both the tree and the reading canvas usable. */
+@media (max-width: 900px) {
+  .braid-wb-sidebar {
+    width: clamp(208px, 28vw, 248px);
+  }
+}
+
+@media (max-width: 720px) {
+  .braid-wb-sidebar {
+    width: 196px;
+  }
+  .braid-wb-card-meta {
+    padding-left: 10px;
+  }
+}
+
+/* P1 Wave 3: unified search feedback and workspace/path hints that separate same-name items. */
+.braid-wb-search-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: -2px 10px 6px;
+  padding: 0 2px;
+  flex: none;
+}
+
+.braid-wb-search-count {
+  font-size: var(--braid-text-xs);
+  color: var(--braid-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.braid-wb-search-clear {
+  flex: none;
+  padding: 1px 7px;
+  font-size: var(--braid-text-xs);
+}
+
+.braid-tree-ws-path,
+.braid-tree-sess-path,
+.braid-wb-card-ws {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 108px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9.5px;
+  color: var(--braid-muted);
+}
+
+.braid-tree-ws-path {
+  max-width: 96px;
+}
+
+.braid-wb-card-ws {
+  max-width: 92px;
+  padding: 0 4px;
+  border-radius: var(--braid-radius-xs);
+  background: var(--braid-surface-subtle);
+  color: var(--braid-muted);
+}
+
+/* P2-14: calm offline/error recovery banner shown above the sidebar tree. */
+.braid-wb-error-banner {
+  margin: 0 10px 8px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  border: 1px solid color-mix(in srgb, var(--braid-amber) 38%, transparent);
+  border-radius: var(--braid-radius-md);
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+  font-size: var(--braid-text-xs);
+  line-height: var(--braid-leading-normal);
+  min-width: 0;
+  max-width: calc(100% - 20px);
+  overflow-wrap: anywhere;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.braid-wb-error-text {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.braid-wb-error-retry {
+  flex: none;
+}
+
+@media (max-width: 480px) {
+  .braid-tree-ws-path,
+  .braid-tree-sess-path,
+  .braid-wb-card-ws {
+    max-width: 72px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .braid-wb,
+  .braid-wb-sidebar,
+  .braid-wb-sidebar *,
+  .braid-wb-expand-sidebar,
+  .braid-wb-card,
+  .braid-wb-error-banner {
+    animation: none !important;
+    transition: none !important;
+  }
 }

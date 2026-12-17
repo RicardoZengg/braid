@@ -259,18 +259,65 @@ function checkTargets({ trajectoryDir, jobFilter }, payload) {
 
 const SETTINGS_ACTIONS = new Set(['models', 'settings:get', 'settings:patch', 'config', 'doctor']);
 
-function dispatchInput(payload) {
+function validateDispatchCwd(raw) {
+  if (typeof raw !== 'string') throw new Error('Invalid cwd');
+  const value = raw.trim();
+  if (!value || value.includes('\0') || !path.isAbsolute(value)) {
+    throw new Error('Enter an absolute working directory path.');
+  }
+  const checked = validateToolCwd(value);
+  if (!checked.ok) throw new Error(checked.error);
+  return checked.cwd;
+}
+
+function resolveGlobalSendWorkspace(payload) {
+  const trajId = typeof payload?.trajectoryId === 'string' ? payload.trajectoryId.trim() : '';
+  if (trajId) {
+    const scope = resolveControlWorkspace({ trajectoryId: trajId, action: 'send' });
+    if (!scope.ok) throw new Error(scope.error || 'Invalid trajectory');
+    if (scope.workspace) return repoRoot(validateDispatchCwd(scope.workspace));
+  }
+  if (typeof payload?.workspace === 'string' && payload.workspace.trim()) {
+    return repoRoot(validateDispatchCwd(payload.workspace));
+  }
+  throw new Error('Choose a workspace in Braid.');
+}
+
+function dispatchInput(payload, defaultCwd) {
   const { to, prompt, model, effort, readonly } = payload;
   if (!CONFIG_SET_TARGETS.has(to) || typeof prompt !== 'string' || !prompt.trim()) {
     throw new Error('Select an agent and enter a prompt.');
   }
-  const input = { cwd: payload.workspace, to, prompt };
+  const cwdSource =
+    typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : defaultCwd;
+  const input = { cwd: validateDispatchCwd(cwdSource), to, prompt };
   if (typeof readonly === 'boolean') input.readonly = readonly;
   for (const [key, value] of Object.entries({ model, effort })) {
     if (value === undefined) continue;
     if (typeof value !== 'string' || !value.trim()) throw new Error('Invalid ' + key);
     input[key] = value.trim();
   }
+  if (payload.worktree !== undefined && payload.worktree !== null && payload.worktree !== false) {
+    if (typeof payload.worktree === 'boolean') {
+      input.worktree = true;
+    } else if (typeof payload.worktree === 'string' && payload.worktree.trim()) {
+      input.worktree = payload.worktree.trim();
+    } else {
+      throw new Error('Invalid worktree');
+    }
+  }
+  if (payload.timeout !== undefined && payload.timeout !== null) {
+    if (typeof payload.timeout !== 'string' || !payload.timeout.trim()) {
+      throw new Error('Invalid timeout');
+    }
+    input.timeout = payload.timeout.trim();
+  }
+  if (payload.verifyCmd !== undefined && payload.verifyCmd !== null) {
+    if (typeof payload.verifyCmd !== 'string') throw new Error('Invalid verifyCmd');
+    const verifyCmd = payload.verifyCmd.trim();
+    if (verifyCmd) input.verifyCmd = verifyCmd;
+  }
+  if (typeof payload.raw === 'boolean') input.raw = payload.raw;
   return input;
 }
 
@@ -280,7 +327,19 @@ async function handleThreadSend(threadScope, sessionId, payload) {
     workspace: threadScope.workspace,
     sessionId,
     currentHost: 'codex',
-    payload: dispatchInput(payload),
+    payload: dispatchInput(payload, threadScope.workspace),
+  });
+  if (!response.ok) throw new Error(response.body?.error || 'Send failed.');
+  return response.body;
+}
+
+async function handleGlobalSend(payload) {
+  const workspace = resolveGlobalSendWorkspace(payload);
+  const response = await executeControlAction({
+    action: 'send',
+    workspace,
+    currentHost: 'codex',
+    payload: dispatchInput(payload, workspace),
   });
   if (!response.ok) throw new Error(response.body?.error || 'Send failed.');
   return response.body;
@@ -290,7 +349,7 @@ export async function boardAction({ surface, action, payload = {} }, sessionId) 
   const thread = surface === 'thread';
   if (!thread && surface !== 'global') throw new Error('Unknown Braid surface.');
   if (action === 'context') return contextFor(surface, sessionId);
-  if (!thread && action === 'trajectories:list') {
+  if (action === 'trajectories:list') {
     return { ok: true, trajectories: listAllTrajectories({ currentHost: 'codex' }) };
   }
   if (!thread && action === 'list' && !payload.trajectoryId) {
@@ -308,6 +367,7 @@ export async function boardAction({ surface, action, payload = {} }, sessionId) 
     return result.body;
   }
   if (thread && action === 'send') return handleThreadSend(threadScope, sessionId, payload);
+  if (!thread && action === 'send') return handleGlobalSend(payload);
   return workspaceAction(
     threadScope || resolveGlobal(payload),
     action,
@@ -337,13 +397,21 @@ async function workspaceAction(scope, action, payload, sessionId) {
       timelineOnly: payload.timelineOnly,
     });
   }
-  const allowed = ['diff', 'continue', 'handoff', 'cancel', 'delete'];
+  const allowed = ['diff', 'continue', 'restart', 'handoff', 'cancel', 'delete', 'callback:retry'];
   if (!sessionId) allowed.push('archive');
   if (!allowed.includes(action)) throw new Error('Unknown board action.');
   const args =
     action === 'archive' || action === 'delete'
       ? payload
-      : { id: payload.id, prompt: payload.prompt, to: payload.to };
+      : {
+          id: payload.id,
+          prompt: payload.prompt,
+          to: payload.to,
+          timeout: payload.timeout,
+          model: payload.model,
+          effort: payload.effort,
+          kind: payload.kind,
+        };
   checkTargets(scope, args);
   const response = await executeControlAction({
     action,

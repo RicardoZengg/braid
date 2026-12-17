@@ -1,6 +1,14 @@
 /* Board polling: visibility-gated refresh loop, SSE wiring and the running-task ticker. */
 function createBoardPoll(ctx) {
   const { state, t, adapter, listEl, visibilityMonitor } = ctx;
+  const lastDeliveryStamps = new Map();
+  const sseRefreshThrottler = createRefreshThrottler(
+    () => {
+      if (!state.destroyed && isVisible()) return refresh();
+      return undefined;
+    },
+    { minIntervalMs: 150, leadingDelayMs: 150 }
+  );
 
   function isVisible() {
     if (state.destroyed) return false;
@@ -29,14 +37,35 @@ function createBoardPoll(ctx) {
       clearTimeout(state.pollTimer);
       state.pollTimer = null;
     }
-    if (state.sseRefreshTimer) {
-      clearTimeout(state.sseRefreshTimer);
-      state.sseRefreshTimer = null;
-    }
+    sseRefreshThrottler.clear();
     if (state.tickTimer) {
       clearInterval(state.tickTimer);
       state.tickTimer = null;
     }
+  }
+
+  function destroyTimers() {
+    stopTimers();
+    sseRefreshThrottler.cancel();
+    if (state.sseReleaseTimer) {
+      clearTimeout(state.sseReleaseTimer);
+      state.sseReleaseTimer = null;
+    }
+    if (state.manualSpinTimer) {
+      clearTimeout(state.manualSpinTimer);
+      state.manualSpinTimer = null;
+    }
+    if (typeof state.manualSpinResolve === 'function') {
+      const resolve = state.manualSpinResolve;
+      state.manualSpinResolve = null;
+      resolve();
+    }
+    if (typeof state.unsubscribeEvents === 'function') {
+      state.unsubscribeEvents();
+      state.unsubscribeEvents = null;
+    }
+    lastDeliveryStamps.clear();
+    state.manualRefreshing = false;
   }
 
   function scheduleNextPoll() {
@@ -119,15 +148,22 @@ function createBoardPoll(ctx) {
           continue;
         }
         const prev = prevStatuses.get(id);
+        const nextDelivery = deliveryStamp(job);
+        const prevDelivery = lastDeliveryStamps.get(id);
         if (
           !state.details.has(id) ||
           job.status === 'running' ||
           prev !== job.status ||
+          (prevDelivery !== undefined && prevDelivery !== nextDelivery) ||
           state.detailQueued.has(id)
         ) {
           state.detailQueued.delete(id);
           void ctx.loadDetail(id, true);
         }
+      }
+      lastDeliveryStamps.clear();
+      for (const job of state.jobs) {
+        lastDeliveryStamps.set(job.id, deliveryStamp(job));
       }
     } catch (err) {
       if (!state.destroyed) {
@@ -153,10 +189,21 @@ function createBoardPoll(ctx) {
     if (state.destroyed || state.manualRefreshing) return;
     state.manualRefreshing = true;
     ctx.renderHeaderAndCaps();
-    const minSpin = new Promise((resolve) => setTimeout(resolve, 560));
+    const minSpin = new Promise((resolve) => {
+      state.manualSpinResolve = resolve;
+      state.manualSpinTimer = setTimeout(() => {
+        state.manualSpinTimer = null;
+        state.manualSpinResolve = null;
+        resolve();
+      }, 560);
+    });
     try {
       await Promise.all([refresh({ force: true }), minSpin]);
     } finally {
+      if (state.manualSpinTimer) {
+        clearTimeout(state.manualSpinTimer);
+        state.manualSpinTimer = null;
+      }
       if (!state.destroyed) {
         state.manualRefreshing = false;
         ctx.renderHeaderAndCaps();
@@ -198,12 +245,7 @@ function createBoardPoll(ctx) {
     return adapter.subscribeEvents(
       () => {
         if (state.destroyed || !isVisible()) return;
-        if (!state.sseRefreshTimer) {
-          state.sseRefreshTimer = setTimeout(() => {
-            state.sseRefreshTimer = null;
-            if (!state.destroyed && isVisible()) void refresh();
-          }, 150);
-        }
+        sseRefreshThrottler.trigger();
       },
       (connected) => {
         state.sseConnected = Boolean(connected);
@@ -216,6 +258,7 @@ function createBoardPoll(ctx) {
     isVisible,
     isSseLive,
     stopTimers,
+    destroyTimers,
     scheduleNextPoll,
     refresh,
     handleManualRefresh,

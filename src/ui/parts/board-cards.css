@@ -3,26 +3,32 @@
   flex: none;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--braid-space-3);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-section-bar {
-  height: 30px;
+  min-height: 30px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--braid-space-3);
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-section-title {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: var(--braid-text-md);
+  font-weight: var(--braid-weight-semibold);
   line-height: 20px;
   color: var(--braid-ink);
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--braid-space-3);
+  min-width: 0;
 }
 
 .braid-section-glyph {
@@ -41,21 +47,44 @@
 .braid-section-controls {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--braid-space-2);
   flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* P1-07 compact top action: dispatch entry sits next to the session count and refresh. */
+.braid-dispatch-btn {
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: var(--braid-radius-sm);
+  font-size: var(--braid-text-sm);
+  gap: var(--braid-space-1);
+}
+
+@media (max-width: 420px) {
+  .braid-section-bar {
+    align-items: flex-start;
+  }
+  .braid-section-controls {
+    width: 100%;
+    justify-content: flex-start;
+  }
 }
 
 /* Quiet badge: this sidebar only ever shows the current conversation's live delegations. */
 .braid-session-badge {
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 8px;
+  height: 26px;
+  padding: 0 var(--braid-space-3);
+  border-radius: var(--braid-radius-md);
   border: 1px solid var(--braid-border);
   background: var(--braid-surface-subtle);
   color: var(--braid-secondary);
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 26px;
+  font-size: var(--braid-text-sm);
+  font-weight: var(--braid-weight-medium);
+  line-height: 24px;
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
@@ -63,16 +92,16 @@
 }
 
 .braid-seg-count {
-  font-size: 10.5px;
+  font-size: var(--braid-text-xs);
   color: var(--braid-muted);
   font-variant-numeric: tabular-nums;
 }
 
 .braid-icon-btn {
-  width: 28px;
-  height: 28px;
+  width: var(--braid-control-h-md);
+  height: var(--braid-control-h-md);
   padding: 0;
-  border-radius: 8px;
+  border-radius: var(--braid-radius-md);
   border: 1px solid var(--braid-border);
   background: var(--braid-surface-subtle);
   color: var(--braid-secondary);
@@ -98,6 +127,12 @@
   transform: scale(0.94);
 }
 
+.braid-icon-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
 .braid-icon-btn[data-refreshing='true'] {
   border-color: color-mix(in srgb, var(--braid-orange) 48%, transparent);
   background: var(--braid-orange-tint);
@@ -120,52 +155,82 @@
 }
 
 .braid-workspace-strip {
-  font-size: 11px;
+  font-size: var(--braid-text-sm);
   color: var(--braid-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   padding: 0 2px;
+  min-height: 18px;
+  line-height: var(--braid-leading-tight);
 }
 
 .braid-error-banner {
   padding: 7px 10px;
-  border-radius: 8px;
+  border-radius: var(--braid-radius-md);
   border: 1px solid color-mix(in srgb, var(--braid-red) 32%, transparent);
   background: var(--braid-red-tint);
   color: var(--braid-red-ink);
-  font-size: 11.5px;
+  font-size: var(--braid-text-sm);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 /* Task Cards */
 .braid-task-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--braid-space-3);
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
 }
 
 .braid-empty-state {
   border-radius: 10px;
   border: 1px dashed var(--braid-border);
-  padding: 26px 16px;
+  padding: 22px 14px;
   text-align: center;
   color: var(--braid-muted);
-  font-size: 12px;
+  font-size: var(--braid-text-base);
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: var(--braid-space-3);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.braid-empty-state[data-empty-kind='search'] {
+  border-style: solid;
+  background: var(--braid-surface-subtle);
+}
+
+.braid-empty-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--braid-space-2);
+  margin-top: 2px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-empty-title {
-  font-weight: 600;
+  font-weight: var(--braid-weight-semibold);
   color: var(--braid-ink);
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .braid-empty-sub {
-  font-size: 11.5px;
+  font-size: var(--braid-text-sm);
   color: var(--braid-muted);
   max-width: 34ch;
+  overflow-wrap: anywhere;
 }
 
 .braid-task-card {
@@ -173,7 +238,7 @@
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  border-radius: 9px;
+  border-radius: var(--braid-radius-lg);
   border: 1px solid var(--braid-border);
   background: var(--braid-surface);
   transition:
@@ -195,7 +260,8 @@
   align-items: center;
   gap: 4px;
   padding-right: 6px;
-  border-radius: 9px;
+  border-radius: var(--braid-radius-lg);
+  min-width: 0;
 }
 
 .braid-task-head-row:hover {
@@ -203,20 +269,20 @@
 }
 
 [data-braid-host] :is(button, input, textarea):focus-visible {
-  outline: 2px solid var(--braid-blue);
-  outline-offset: -2px;
+  outline: var(--braid-focus-ring-width) solid var(--braid-focus-ring-strong);
+  outline-offset: var(--braid-focus-ring-offset);
 }
 
 @media (max-width: 420px) {
   .braid-task-card:not(:focus-within):not(:hover) .braid-task-pills-row {
-    display: none;
+    gap: 3px;
   }
 }
 
 .braid-task-summary {
   flex: 1;
   min-width: 0;
-  padding: 8px 6px 8px 10px;
+  padding: var(--braid-space-3) 6px var(--braid-space-3) var(--braid-space-4);
   border: none;
   background: transparent;
   color: inherit;
@@ -224,14 +290,15 @@
   cursor: pointer;
   display: flex;
   align-items: center;
-  gap: 8px;
-  border-radius: 9px;
+  gap: var(--braid-space-3);
+  border-radius: var(--braid-radius-lg);
+  min-height: 44px;
 }
 
 .braid-task-icon {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
+  width: var(--braid-icon-lg);
+  height: var(--braid-icon-lg);
+  border-radius: var(--braid-radius-sm);
   background: var(--braid-surface-subtle);
   display: flex;
   align-items: center;
@@ -244,7 +311,7 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
 }
 
 .braid-task-top {
@@ -252,14 +319,35 @@
   align-items: center;
   gap: 5px;
   min-width: 0;
-  height: 17px;
+  min-height: 17px;
+  flex-wrap: wrap;
 }
 
 .braid-task-role {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--braid-ink);
+  font-size: var(--braid-text-xs);
+  font-weight: var(--braid-weight-medium);
+  color: var(--braid-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .braid-icon-btn,
+  .braid-refresh-glyph,
+  .braid-task-card,
+  .braid-task-summary,
+  .braid-empty-state,
+  .braid-error-banner,
+  .braid-task-status,
+  .braid-task-status.is-running::before {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .braid-icon-btn:active,
+  .braid-icon-btn:hover:not([data-refreshing='true']) .braid-refresh-glyph {
+    transform: none;
+  }
 }

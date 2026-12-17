@@ -1,5 +1,11 @@
 .braid-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--braid-font-code);
+}
+
+.braid-board {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
 }
 
 .braid-scroll {
@@ -10,10 +16,26 @@
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
-  padding: 12px 13px 28px;
+  padding: var(--braid-space-5) 13px 28px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--braid-space-5);
+}
+
+@media (max-width: 600px) {
+  .braid-scroll {
+    padding: var(--braid-space-3) var(--braid-space-3) 20px;
+    gap: var(--braid-space-3);
+  }
+}
+
+@media (max-width: 360px) {
+  .braid-cap-subtitle {
+    display: none;
+  }
+  .braid-cap-header {
+    padding: var(--braid-space-1) var(--braid-space-3);
+  }
 }
 
 .braid-scroll > * {
@@ -76,12 +98,14 @@
 }
 
 .braid-cap-header {
-  min-height: 40px;
-  padding: 6px 10px;
+  min-height: 38px;
+  padding: var(--braid-space-2) var(--braid-space-4);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-cap-brand {
@@ -93,8 +117,8 @@
 }
 
 .braid-cap-title {
-  font-size: 13.5px;
-  font-weight: 650;
+  font-size: var(--braid-text-md);
+  font-weight: var(--braid-weight-semibold);
   letter-spacing: -0.01em;
   color: var(--braid-ink);
   white-space: nowrap;
@@ -102,7 +126,7 @@
 
 .braid-cap-subtitle {
   min-width: 0;
-  font-size: 11px;
+  font-size: var(--braid-text-xs);
   color: var(--braid-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -117,9 +141,9 @@
 }
 
 .braid-lang-btn {
-  height: 24px;
+  height: var(--braid-control-h-sm);
   padding: 0 7px;
-  border-radius: 6px;
+  border-radius: var(--braid-radius-sm);
   border: 1px solid var(--braid-border);
   background: var(--braid-surface-subtle);
   color: var(--braid-secondary);
@@ -146,6 +170,12 @@
   transform: scale(0.96);
 }
 
+.braid-lang-btn:disabled,
+.braid-gear-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
 .braid-lang-opt {
   display: inline-flex;
   align-items: center;
@@ -164,9 +194,9 @@
 
 .braid-gear-btn {
   width: 26px;
-  height: 24px;
+  height: var(--braid-control-h-sm);
   padding: 0;
-  border-radius: 6px;
+  border-radius: var(--braid-radius-sm);
   border: 1px solid var(--braid-border);
   background: var(--braid-surface-subtle);
   color: var(--braid-secondary);
@@ -212,21 +242,25 @@
 /* Quick Settings Drawer (Agent Toggles + Extracted Model Picker) */
 .braid-settings-drawer {
   border-top: 1px solid var(--braid-border);
-  padding: 10px;
+  padding: var(--braid-space-4);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--braid-space-4);
   max-height: 52vh;
   overflow-y: auto;
+  overflow-x: hidden;
   background: var(--braid-surface-subtle);
   border-bottom-left-radius: 10px;
   border-bottom-right-radius: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-drawer-group {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .braid-drawer-head {
@@ -234,16 +268,18 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .braid-drawer-title {
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: var(--braid-text-sm);
+  font-weight: var(--braid-weight-semibold);
   color: var(--braid-ink);
 }
 
 .braid-drawer-sub {
-  font-size: 10.5px;
+  font-size: var(--braid-text-xs);
   color: var(--braid-muted);
 }
 
@@ -254,9 +290,9 @@
 }
 
 .braid-agent-toggle {
-  height: 32px;
-  padding: 0 8px;
-  border-radius: 7px;
+  height: var(--braid-control-h-lg);
+  padding: 0 var(--braid-space-3);
+  border-radius: var(--braid-radius-md);
   border: 1px solid var(--braid-border);
   background: var(--braid-surface);
   color: var(--braid-ink);
@@ -265,6 +301,7 @@
   justify-content: space-between;
   gap: 6px;
   cursor: pointer;
+  min-width: 0;
   transition:
     border-color 0.14s ease,
     background 0.14s ease,
@@ -286,8 +323,11 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: var(--braid-text-sm);
+  font-weight: var(--braid-weight-semibold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .braid-switch {

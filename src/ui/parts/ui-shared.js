@@ -172,7 +172,9 @@ function bindImeInput(node, handler) {
 function createVisibilityMonitor(container, onChange) {
   let visible = true;
   let intersecting = true;
+  let destroyed = false;
   const read = () => {
+    if (destroyed) return false;
     if (!intersecting) return false;
     if (typeof document !== 'undefined' && document.hidden === true) return false;
     if (!container) return true;
@@ -186,6 +188,7 @@ function createVisibilityMonitor(container, onChange) {
   // and the first visibilitychange must still fire onChange.
   visible = read();
   const apply = () => {
+    if (destroyed) return;
     const next = read();
     if (next === visible) return;
     visible = next;
@@ -216,6 +219,8 @@ function createVisibilityMonitor(container, onChange) {
     isVisible: read,
     apply,
     destroy() {
+      if (destroyed) return;
+      destroyed = true;
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('visibilitychange', onDoc);
       }
@@ -232,10 +237,120 @@ function createVisibilityMonitor(container, onChange) {
   };
 }
 
+// VS Code-style trailing throttler: at most one run in flight plus one coalesced trailing run.
+function createRefreshThrottler(fn, options) {
+  const minIntervalMs = Math.max(0, Number(options && options.minIntervalMs) || 0);
+  const leadingDelayMs = Math.max(0, Number(options && options.leadingDelayMs) || 0);
+  let timer = null;
+  let pending = false;
+  let running = false;
+  let canceled = false;
+  let lastRunAt = 0;
+
+  function clearTimer() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  function waitForNextRun() {
+    if (!lastRunAt) return leadingDelayMs;
+    if (minIntervalMs <= 0) return 0;
+    return Math.max(0, lastRunAt + minIntervalMs - Date.now());
+  }
+
+  function schedule(delay) {
+    if (canceled || timer !== null || running) return;
+    timer = setTimeout(
+      () => {
+        timer = null;
+        execute();
+      },
+      Math.max(0, delay)
+    );
+  }
+
+  function finish() {
+    running = false;
+    if (canceled) return;
+    if (pending) {
+      pending = false;
+      schedule(waitForNextRun());
+    }
+  }
+
+  function execute() {
+    if (canceled || running) return;
+    running = true;
+    pending = false;
+    lastRunAt = Date.now();
+    let result;
+    try {
+      result = fn();
+    } catch (error) {
+      finish();
+      throw error;
+    }
+    if (result && typeof result.then === 'function') {
+      result.then(finish, finish);
+    } else {
+      finish();
+    }
+  }
+
+  return {
+    trigger() {
+      if (canceled) return;
+      if (running) {
+        pending = true;
+        return;
+      }
+      if (timer !== null) return;
+      schedule(waitForNextRun());
+    },
+    clear() {
+      pending = false;
+      lastRunAt = 0;
+      clearTimer();
+    },
+    cancel() {
+      canceled = true;
+      pending = false;
+      lastRunAt = 0;
+      clearTimer();
+    },
+    isPending() {
+      return Boolean(timer !== null || running || pending);
+    },
+  };
+}
+
 function setStyleProp(node, prop, val) {
   if (!node || !node.style) return;
   if (typeof node.style.setProperty === 'function') node.style.setProperty(prop, val);
   else node.style[prop] = val;
+}
+
+function setNodeAttr(node, name, value) {
+  if (!node || !name) return;
+  if (value !== null && value !== undefined) {
+    node.setAttribute(name, String(value));
+    return;
+  }
+  if (typeof node.removeAttribute === 'function') {
+    node.removeAttribute(name);
+    return;
+  }
+  if (node.attributes) delete node.attributes[name];
+  if (node.dataset && name.startsWith('data-')) {
+    const key = name.slice(5).replace(/-([a-z])/gu, (_match, ch) => ch.toUpperCase());
+    delete node.dataset[key];
+  }
+}
+
+function setActionAttr(node, action) {
+  setNodeAttr(node, 'data-action', action || null);
 }
 
 function effortFillRatio(idx, count, isInherit) {
@@ -430,7 +545,66 @@ function threadBucket(thread) {
   return isLiveRunning(thread.status) ? 'tasks' : 'completed';
 }
 
-function threadMatchesFilter(thread, filter, query, sessionTitle) {
+function normalizeSearchQuery(query) {
+  if (query === undefined || query === null) return '';
+  const text = String(query).trim();
+  if (!text) return '';
+  return text.toLowerCase();
+}
+
+function normalizeSearchText(parts) {
+  let out = '';
+  for (const part of parts || []) {
+    if (part === undefined || part === null || part === '') continue;
+    const text = String(part);
+    if (!text) continue;
+    out = out ? `${out} ${text}` : text;
+  }
+  return out.toLowerCase();
+}
+
+function sameSearchSignature(left, right) {
+  if (left === right) return true;
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+// Bounded pre-normalized haystack cache; key-field signature invalidation avoids rebuilding
+// concatenated lowercase text on every keystroke or refresh.
+function createSearchIndexCache(maxEntries) {
+  const limit = Number(maxEntries) > 0 ? Number(maxEntries) : 1000;
+  const store = new Map();
+  return {
+    lookup(key, parts) {
+      const source = Array.isArray(parts) ? parts : [];
+      if (key === undefined || key === null || key === '') return normalizeSearchText(source);
+      const hit = store.get(key);
+      if (hit && sameSearchSignature(hit.parts, source)) return hit.haystack;
+      const haystack = normalizeSearchText(source);
+      store.delete(key);
+      store.set(key, { parts: source.slice(), haystack });
+      while (store.size > limit) store.delete(store.keys().next().value);
+      return haystack;
+    },
+    clear() {
+      store.clear();
+    },
+    get size() {
+      return store.size;
+    },
+  };
+}
+
+function jobSearchParts(job, extraParts) {
+  const parts = [job && job.id, job && job.target, job && job.model, job && job.prompt_preview];
+  if (Array.isArray(extraParts)) parts.push(...extraParts);
+  return parts;
+}
+
+function threadPassesStatusFilter(thread, filter) {
   const status = String(thread.status || '');
   if (
     filter === 'running' &&
@@ -450,11 +624,84 @@ function threadMatchesFilter(thread, filter, query, sessionTitle) {
     return false;
   }
   if (filter === 'done' && status !== 'done' && status !== 'canceled') return false;
-  const q = String(query || '')
-    .trim()
-    .toLowerCase();
+  return true;
+}
+
+function buildThreadSearchHaystack(thread, sessionTitle) {
+  const parts = [
+    thread.head_job_id,
+    thread.target,
+    thread.model,
+    thread.effort,
+    thread.prompt_preview,
+    thread.worktree_name,
+    thread.worktree_status,
+    thread.ws_label,
+    thread.workspace_root,
+    thread._workspace_root,
+  ];
+  if (Array.isArray(sessionTitle)) parts.push(...sessionTitle);
+  else if (typeof sessionTitle === 'string') parts.push(sessionTitle);
+  else if (sessionTitle && typeof sessionTitle === 'object' && Array.isArray(sessionTitle.parts)) {
+    parts.push(...sessionTitle.parts);
+  }
+  return normalizeSearchText(parts);
+}
+
+function threadMatchesFilter(thread, filter, query, sessionTitle, precomputedHay) {
+  if (!threadPassesStatusFilter(thread, filter)) return false;
+  const q = normalizeSearchQuery(query);
   if (!q) return true;
   const hay =
-    `${thread.head_job_id} ${thread.target} ${thread.model || ''} ${thread.prompt_preview || ''} ${sessionTitle || ''}`.toLowerCase();
+    typeof precomputedHay === 'string'
+      ? precomputedHay
+      : buildThreadSearchHaystack(thread, sessionTitle);
   return hay.includes(q);
+}
+
+function threadMatchesQuery(thread, filter, normalizedQuery, haystack) {
+  if (!normalizedQuery) return threadMatchesFilter(thread, filter, '', null, '');
+  if (!threadPassesStatusFilter(thread, filter)) return false;
+  return typeof haystack === 'string' ? haystack.includes(normalizedQuery) : false;
+}
+
+function threadSearchParts(thread, session, title, jobsById) {
+  const parts = [
+    title,
+    session && session.ws_label,
+    session && session.workspace,
+    session && session.project_name,
+    session && session.title,
+    session && session.session_id,
+    session && session.host,
+    thread && thread.head_job_id,
+    thread && thread.target,
+    thread && thread.model,
+    thread && thread.prompt_preview,
+    thread && thread.workspace_root,
+    thread && thread._workspace_root,
+  ];
+  const turnIds =
+    thread && Array.isArray(thread.turn_ids) && thread.turn_ids.length
+      ? thread.turn_ids
+      : thread && thread.head_job_id
+        ? [thread.head_job_id]
+        : [];
+  if (thread && Array.isArray(thread.turn_ids)) parts.push(...thread.turn_ids);
+  for (const id of turnIds) {
+    const job = jobsById && typeof jobsById.get === 'function' ? jobsById.get(id) : null;
+    if (!job) continue;
+    parts.push(
+      job.id,
+      job.target,
+      job.model,
+      job.effort,
+      job.prompt_preview,
+      job.caller_session_title,
+      job.workspace_root,
+      job._workspace_root,
+      job.cwd
+    );
+  }
+  return parts;
 }

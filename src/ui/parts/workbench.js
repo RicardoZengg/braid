@@ -9,29 +9,34 @@ function mountWorkbench(container, adapter) {
     palette: readSavedPalette(),
     themeMode: readSavedThemeMode(),
     nav: 'tasks',
+    lastTaskNav: 'tasks',
     userPickedNav: false,
     sidebarCollapsed: false,
     workspace: initial.workspaceLabel || '',
+    settingsTab: 'agents',
     projectName: '',
     jobs: [],
     workspaceBoards: [],
     sessionTree: { sessions: [], stats: {}, byTurn: new Map() },
     selectedTurns: new Map(),
+    expandedTurns: new Set(),
     collapsedSessions: new Set(),
     collapsedWorkspaces: new Set(),
     enabledAgents: defaultEnabledAgents(),
     uiPrefs: { groupThreads: true, notifyOnFinish: false, soundOnFinish: 'off' },
     selectedId: null,
+    pendingSelectJobId: null,
     selectMode: false,
     selectedThreadIds: new Set(),
+    diffCache: new Map(),
     batchArchiving: false,
     batchDeleting: false,
     batchDeleteArmed: false,
     batchDeleteArmedFor: '',
     filter: 'all',
-    query: '',
+    searchQuery: '',
     sseConnected: false,
-    sseRefreshTimer: null,
+    boardError: '',
     pollTimer: null,
     lastRefreshAt: 0,
     missedWhileHidden: false,
@@ -58,8 +63,15 @@ function mountWorkbench(container, adapter) {
 
   let inspectorCtrl = null;
   let settingsCtrl = null;
+  let openDispatchHandle = null;
   let sseReleaseTimer = null;
   let missedEvents = false;
+  const sseRefreshThrottler = createRefreshThrottler(
+    () => {
+      if (!st.destroyed && isVisible()) void refreshBoard();
+    },
+    { minIntervalMs: 150, leadingDelayMs: 180 }
+  );
 
   const visibilityMonitor = createVisibilityMonitor(container, onVis);
 
@@ -73,10 +85,7 @@ function mountWorkbench(container, adapter) {
       clearTimeout(st.pollTimer);
       st.pollTimer = null;
     }
-    if (st.sseRefreshTimer) {
-      clearTimeout(st.sseRefreshTimer);
-      st.sseRefreshTimer = null;
-    }
+    sseRefreshThrottler.clear();
   }
 
   function pollPeriodMs() {
@@ -136,6 +145,91 @@ function mountWorkbench(container, adapter) {
     renderSidebar();
   }
 
+  function handleDispatched(res) {
+    if (st.destroyed || !res || !res.job_id) return;
+    st.pendingSelectJobId = res.job_id;
+    st.userPickedNav = true;
+    if (st.nav !== 'tasks') switchNav('tasks');
+    void refreshBoard({ force: true });
+  }
+
+  // One entry point for the sidebar action: host overrides win, otherwise mount the shared
+  // lightweight dispatch panel when the adapter exposes `sendJob`.
+  function openDispatchModal(triggerEl) {
+    if (st.destroyed) return false;
+    const payload = {
+      workspace: st.workspace,
+      projectName: st.projectName,
+      source: 'workbench',
+    };
+    const hasPanelHook = Boolean(
+      adapter &&
+      (typeof adapter.openDispatch === 'function' ||
+        typeof adapter.openDispatchModal === 'function')
+    );
+    const handler =
+      (adapter &&
+        (hasPanelHook
+          ? adapter.openDispatch || adapter.openDispatchModal
+          : adapter.onOpenDispatch)) ||
+      null;
+    if (typeof handler === 'function') {
+      try {
+        const announce = (res) => {
+          if (res && res.job_id) {
+            patchSharedUi({ lastDispatchAt: Date.now(), lastDispatchJobId: res.job_id });
+          }
+        };
+        const res = handler(payload);
+        if (res === false) {
+          showBraidToast(t().wbDispatchNotReady, 'info');
+          return false;
+        }
+        if (!hasPanelHook && res !== true) {
+          showBraidToast(t().wbDispatchNotReady, 'info');
+        }
+        if (res && typeof res.then === 'function') {
+          res.then(announce).catch(() => {
+            if (!st.destroyed) showBraidToast(t().wbDispatchNotReady, 'error');
+          });
+        } else announce(res);
+        return true;
+      } catch {
+        showBraidToast(t().wbDispatchNotReady, 'error');
+        return false;
+      }
+    }
+    if (adapter && typeof adapter.sendJob === 'function') {
+      const trigger =
+        triggerEl ||
+        (typeof document !== 'undefined' && document.activeElement ? document.activeElement : null);
+      if (openDispatchHandle && typeof openDispatchHandle.close === 'function') {
+        openDispatchHandle.close();
+        openDispatchHandle = null;
+      }
+      let panel = null;
+      panel = openDispatchPanel({
+        adapter,
+        host,
+        source: 'workbench',
+        workspace: st.workspace,
+        projectName: st.projectName,
+        sessionId: null,
+        enabledAgents: st.enabledAgents,
+        lang: st.lang,
+        trigger,
+        onDispatched: handleDispatched,
+        onClose: () => {
+          if (openDispatchHandle === panel) openDispatchHandle = null;
+        },
+      });
+      openDispatchHandle = panel && panel !== false ? panel : null;
+      return panel !== false;
+    }
+    showBraidToast(t().wbDispatchNotReady, 'info');
+    return false;
+  }
+
   function selectJob(jobId, exactTurn = false) {
     const entry = st.sessionTree.byTurn.get(jobId);
     const head = entry?.thread.head_job_id;
@@ -165,7 +259,8 @@ function mountWorkbench(container, adapter) {
     st.collapsedSessions.delete(selected.sess.key);
     st.userPickedNav = true;
     st.nav = selected.nav;
-    st.query = '';
+    st.lastTaskNav = st.nav;
+    st.searchQuery = '';
     st.filter = 'all';
     renderSidebar();
     sidebar.querySelector('.braid-wb-card.is-selected')?.scrollIntoView?.({ block: 'nearest' });
@@ -188,6 +283,7 @@ function mountWorkbench(container, adapter) {
     adapter,
     toggleSidebar,
     toggleQuickTheme,
+    openDispatchModal,
     locateTask,
     selectJob,
     switchNav,
@@ -197,6 +293,25 @@ function mountWorkbench(container, adapter) {
     collectVisibleThreads: workspaces.collectVisibleThreads,
     collectVisibleWorkspaces: workspaces.collectVisibleWorkspaces,
     renderSidebarExpandAffordance,
+    onSearchKeyDown: (ev, input) => handleSearchKeyDown(ev, input),
+    onActivateThread: () => focusInspectorEntry(),
+    onShowArchived: () => {
+      st.userPickedNav = true;
+      switchNav('ledger');
+    },
+    onShowTasks: () => {
+      st.userPickedNav = true;
+      switchNav('tasks');
+    },
+    onSwitchWorkspace: () => {
+      if (adapter && typeof adapter.openWorkspacePicker === 'function') {
+        adapter.openWorkspacePicker({ workspace: st.workspace });
+        return;
+      }
+      st.userPickedNav = true;
+      st.settingsTab = 'sessions';
+      switchNav('settings');
+    },
     onLangPicked: () => {
       writeSavedLang(st.lang);
       if (inspectorCtrl) inspectorCtrl.refresh();
@@ -205,6 +320,7 @@ function mountWorkbench(container, adapter) {
   });
 
   function renderSidebar() {
+    if (st.destroyed) return;
     sidebarUi.render();
   }
 
@@ -213,7 +329,12 @@ function mountWorkbench(container, adapter) {
     st.selectedThreadIds.clear();
     st.batchDeleteArmed = false;
     st.batchDeleteArmedFor = '';
-    st.nav = ['settings', 'ledger', 'needs_you', 'completed'].includes(next) ? next : 'tasks';
+    const nextNav = ['settings', 'ledger', 'needs_you', 'completed'].includes(next)
+      ? next
+      : 'tasks';
+    if (nextNav !== 'settings') st.lastTaskNav = nextNav;
+    st.nav = nextNav;
+    if (sidebarUi && typeof sidebarUi.resetScroll === 'function') sidebarUi.resetScroll();
     if (inspectorCtrl) {
       inspectorCtrl.destroy();
       inspectorCtrl = null;
@@ -228,10 +349,30 @@ function mountWorkbench(container, adapter) {
     if (st.nav !== 'settings') {
       inspectorCtrl = createInspectorController(stage, {
         adapter,
+        diffCache: st.diffCache,
         isSseLive: () => !st.destroyed && st.sseConnected,
         getLang: () => st.lang,
         getEnabledAgents: () => st.enabledAgents,
         getParentTitle: (job) => findParentSessionTitleForJob(st.sessionTree, job, t()),
+        onNewDelegation: openDispatchModal,
+        getNav: () => st.nav,
+        onShowArchived: () => {
+          st.userPickedNav = true;
+          switchNav('ledger');
+        },
+        onShowTasks: () => {
+          st.userPickedNav = true;
+          switchNav('tasks');
+        },
+        onSwitchWorkspace: () => {
+          if (adapter && typeof adapter.openWorkspacePicker === 'function') {
+            adapter.openWorkspacePicker({ workspace: st.workspace });
+            return;
+          }
+          st.userPickedNav = true;
+          st.settingsTab = 'sessions';
+          switchNav('settings');
+        },
         onSelectJobId: (id) => selectJob(id, true),
         onDeleted: () => {
           st.selectedId = null;
@@ -253,6 +394,7 @@ function mountWorkbench(container, adapter) {
         applyBraidAppearance(st.palette, st.themeMode, root);
       });
       settingsCtrl = mountSettings(stage, adapter, {
+        initialTab: st.settingsTab || 'agents',
         initialEnabledAgents: st.enabledAgents,
         onSettingsChanged: (res) => {
           if (res && res.enabled_agents) {
@@ -267,18 +409,25 @@ function mountWorkbench(container, adapter) {
           void refreshBoard();
         },
       });
+      st.settingsTab = 'agents';
     }
     renderSidebarExpandAffordance();
   }
 
-  function applyBoard(merged) {
-    const prev = new Map(st.jobs.map((j) => [j.id, j.status]));
+  function applyBoard(merged, opts) {
+    const partial = Boolean(opts && opts.partial);
+    const prev = (opts && opts.prevStatuses) || new Map(st.jobs.map((j) => [j.id, j.status]));
+    const notified = opts && opts.notified;
     Object.assign(st, merged);
     // 全局入口可能在首个任务出现前打开，此时只有后续加载的工作区有名称。
     if (st.workspaceBoards.length === 1) st.projectName = st.workspaceBoards[0].label;
     st.lastRefreshAt = Date.now();
     for (const job of st.jobs) {
       if (prev.get(job.id) === 'running' && !isLiveRunning(job.status)) {
+        if (notified) {
+          if (notified.has(job.id)) continue;
+          notified.add(job.id);
+        }
         notifyBraidJobFinished(job, st.uiPrefs, t());
       }
     }
@@ -291,10 +440,38 @@ function mountWorkbench(container, adapter) {
           : stats.completed
             ? 'completed'
             : 'tasks';
+      st.lastTaskNav = st.nav;
     }
-    if (!byTurn.has(st.selectedId)) chooseVisibleJob();
+    // While secondary workspaces catch up, keep the reader's selection, tab and scroll intact.
+    const keepSelection = partial && Boolean(st.selectedId) && !byTurn.has(st.selectedId);
+    if (!keepSelection) {
+      if (!byTurn.has(st.selectedId)) chooseVisibleJob();
+      if (st.pendingSelectJobId && byTurn.has(st.pendingSelectJobId)) {
+        const pendingId = st.pendingSelectJobId;
+        st.pendingSelectJobId = null;
+        const entry = byTurn.get(pendingId);
+        st.selectedId = pendingId;
+        st.userPickedNav = true;
+        st.nav = entry.nav;
+        patchSharedUi({ selectedJobId: pendingId });
+      }
+    }
     renderSidebar();
-    inspectorCtrl?.setJob(st.jobs.find((j) => j.id === st.selectedId));
+    if (!keepSelection) {
+      const selectedJob = st.jobs.find((j) => j.id === st.selectedId);
+      if (selectedJob) inspectorCtrl?.setJob(selectedJob);
+    }
+  }
+
+  function sanitizeBoardError(err) {
+    const raw =
+      (err && typeof err === 'object' && (err.message || err.error || err.reason)) ||
+      (typeof err === 'string' ? err : '');
+    return String(raw || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 180);
   }
 
   async function refreshBoard(opts) {
@@ -307,7 +484,13 @@ function mountWorkbench(container, adapter) {
     try {
       const prefetchedTraj = workspaces.prefetchTrajectories();
       const board = await adapter.fetchBoard({ scope: 'workspace' });
-      if (st.destroyed || !board) return;
+      if (st.destroyed) return;
+      if (!board || board.ok === false) {
+        st.boardError = sanitizeBoardError(board) || t().wbBoardLoadFailed;
+        renderSidebar();
+        return;
+      }
+      st.boardError = '';
       st.projectName = board.project?.name || '';
       if (typeof board.workspace === 'string') {
         st.workspace = board.workspace;
@@ -317,8 +500,11 @@ function mountWorkbench(container, adapter) {
       if (board.enabled_agents)
         st.enabledAgents = Object.assign(defaultEnabledAgents(), board.enabled_agents);
       await workspaces.loadBoard(board, applyBoard, prefetchedTraj);
-    } catch {
-      if (!st.destroyed) renderSidebar();
+    } catch (err) {
+      if (!st.destroyed) {
+        st.boardError = sanitizeBoardError(err) || t().wbBoardLoadFailed;
+        renderSidebar();
+      }
     } finally {
       st.inFlight = false;
       if (!st.destroyed && st.queuedRefresh) {
@@ -331,15 +517,161 @@ function mountWorkbench(container, adapter) {
     }
   }
 
+  function hasOpenOverlay() {
+    if (openDispatchHandle) return true;
+    if (typeof document === 'undefined') return false;
+    if (
+      typeof document.querySelector === 'function' &&
+      document.querySelector('.braid-modal-overlay, .braid-dispatch-overlay, [role="dialog"]')
+    ) {
+      return true;
+    }
+    const body = document.body;
+    if (body && typeof body.querySelector === 'function') {
+      if (
+        body.querySelector('.braid-modal-overlay') ||
+        body.querySelector('.braid-dispatch-overlay')
+      ) {
+        return true;
+      }
+    }
+    for (const hostNode of [container, root]) {
+      if (!hostNode || typeof hostNode.querySelector !== 'function') continue;
+      if (
+        hostNode.querySelector('.braid-modal-overlay') ||
+        hostNode.querySelector('.braid-dispatch-overlay')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasOpenModelMenu() {
+    if (
+      typeof document !== 'undefined' &&
+      typeof document.querySelector === 'function' &&
+      document.querySelector('.braid-model-popover')
+    ) {
+      return true;
+    }
+    const body = typeof document !== 'undefined' ? document.body : null;
+    if (
+      body &&
+      typeof body.querySelector === 'function' &&
+      body.querySelector('.braid-model-popover')
+    ) {
+      return true;
+    }
+    for (const hostNode of [container, root]) {
+      if (
+        hostNode &&
+        typeof hostNode.querySelector === 'function' &&
+        hostNode.querySelector('.braid-model-popover')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function focusInspectorEntry() {
+    if (!stage) return false;
+    const followup =
+      typeof stage.querySelector === 'function'
+        ? stage.querySelector('.braid-followup-input')
+        : null;
+    if (followup && typeof followup.focus === 'function') {
+      followup.focus();
+      return true;
+    }
+    const main =
+      typeof stage.querySelector === 'function' ? stage.querySelector('.braid-ins-main') : null;
+    const fallback = main || stage;
+    if (fallback && typeof fallback.focus === 'function') {
+      if (typeof fallback.tabIndex !== 'number' || fallback.tabIndex < 0) fallback.tabIndex = -1;
+      fallback.focus();
+      return true;
+    }
+    return false;
+  }
+
+  function visibleHeadJobIds() {
+    const flat = [];
+    for (const g of workspaces.collectVisibleThreads()) {
+      for (const th of g.threads) flat.push(th.head_job_id);
+    }
+    return flat;
+  }
+
+  function handleSearchKeyDown(ev, input) {
+    if (!ev || (ev.key !== 'Escape' && ev.key !== 'Enter')) return false;
+    if (ev.__braidSearchKeyHandled) return true;
+    ev.__braidSearchKeyHandled = true;
+    if (ev.key === 'Escape') {
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
+      const value = String((input && input.value) || st.searchQuery || '');
+      if (value.trim()) {
+        if (sidebarUi && typeof sidebarUi.clearSearch === 'function') sidebarUi.clearSearch();
+        else {
+          st.searchQuery = '';
+          if (input) input.value = '';
+          renderSidebar();
+          focusSafe(input);
+        }
+      } else if (input && typeof input.blur === 'function') {
+        input.blur();
+      }
+      return true;
+    }
+    if (ev.isComposing) return true;
+    ev.preventDefault?.();
+    ev.stopPropagation?.();
+    const flat = visibleHeadJobIds();
+    if (flat.length > 0) {
+      const entry = st.sessionTree.byTurn.get(st.selectedId);
+      const currentHead = entry?.thread?.head_job_id;
+      if (!currentHead || !flat.includes(currentHead)) selectJob(flat[0]);
+      focusInspectorEntry();
+    }
+    return true;
+  }
+
   function onKeyDown(ev) {
     if (st.destroyed || !ev) return;
-    if (ev.key === 'Escape' && inspectorCtrl) {
-      inspectorCtrl.closeAside();
+    if (hasOpenOverlay()) return;
+    const target =
+      ev.target ||
+      (typeof document !== 'undefined' && document.activeElement ? document.activeElement : null);
+    const tag = target && target.tagName ? String(target.tagName).toLowerCase() : '';
+    const typing =
+      tag === 'input' ||
+      tag === 'textarea' ||
+      tag === 'select' ||
+      Boolean(target && target.isContentEditable);
+    const isSearchInput = Boolean(
+      target &&
+      target.classList &&
+      typeof target.classList.contains === 'function' &&
+      target.classList.contains('braid-wb-search')
+    );
+    if (st.nav === 'settings') {
+      if (ev.key === 'Escape' && !typing && !hasOpenModelMenu()) {
+        ev.preventDefault?.();
+        switchNav(st.lastTaskNav || 'tasks');
+      }
       return;
     }
-    if (st.nav === 'settings') return;
-    const tag = ev.target && ev.target.tagName ? String(ev.target.tagName).toLowerCase() : '';
-    const typing = tag === 'input' || tag === 'textarea';
+    if (isSearchInput && handleSearchKeyDown(ev, target)) return;
+    if (ev.key === 'Escape') {
+      if (inspectorCtrl) inspectorCtrl.closeAside();
+      if (typing && target && typeof target.blur === 'function') {
+        ev.preventDefault?.();
+        target.blur();
+      }
+      return;
+    }
     if (ev.key === '/' && !typing) {
       ev.preventDefault?.();
       sidebarUi.focusSearch();
@@ -350,9 +682,9 @@ function mountWorkbench(container, adapter) {
       if (waiting.length > 0) {
         ev.preventDefault?.();
         const curIdx = waiting.findIndex((th) => th.head_job_id === st.selectedId);
-        const target = waiting[(curIdx + 1) % waiting.length];
+        const targetThread = waiting[(curIdx + 1) % waiting.length];
         if (st.nav !== 'needs_you') switchNav('needs_you');
-        selectJob(target.head_job_id);
+        selectJob(targetThread.head_job_id);
       }
       return;
     }
@@ -360,16 +692,28 @@ function mountWorkbench(container, adapter) {
       (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'j' || ev.key === 'k') &&
       !typing
     ) {
-      const flat = [];
-      for (const g of workspaces.collectVisibleThreads())
-        for (const th of g.threads) flat.push(th.head_job_id);
+      const flat = visibleHeadJobIds();
       if (flat.length === 0) return;
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') ev.preventDefault?.();
       const idx = flat.indexOf(st.selectedId);
       const isDown = ev.key === 'ArrowDown' || ev.key === 'j';
       const nextIdx = isDown
         ? Math.min(flat.length - 1, idx + 1)
         : Math.max(0, idx <= 0 ? 0 : idx - 1);
       selectJob(flat[nextIdx]);
+      return;
+    }
+    if (
+      ev.key === 'Enter' &&
+      !typing &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      tag !== 'button' &&
+      tag !== 'a' &&
+      tag !== 'summary'
+    ) {
+      ev.preventDefault?.();
+      focusInspectorEntry();
     }
   }
 
@@ -408,6 +752,7 @@ function mountWorkbench(container, adapter) {
   const unsub =
     adapter && typeof adapter.subscribe === 'function'
       ? adapter.subscribe((patch) => {
+          if (st.destroyed) return;
           if (patch && patch.workspaceLabel) st.workspace = patch.workspaceLabel;
           if (isVisible()) void refreshBoard();
         })
@@ -425,12 +770,7 @@ function mountWorkbench(container, adapter) {
           payload.jobIds.every((id) => st.sessionTree.byTurn.has(id))
         )
           return;
-        if (!st.sseRefreshTimer) {
-          st.sseRefreshTimer = setTimeout(() => {
-            st.sseRefreshTimer = null;
-            if (!st.destroyed && isVisible()) void refreshBoard();
-          }, 150);
-        }
+        sseRefreshThrottler.trigger();
       },
       (connected) => {
         if (!connected && st.sseConnected) missedEvents = true;
@@ -454,6 +794,17 @@ function mountWorkbench(container, adapter) {
       renderSidebar();
       if (inspectorCtrl) inspectorCtrl.refresh();
     }
+    if (
+      next.lastArchiveAt &&
+      next.lastArchiveAt !== prev.lastArchiveAt &&
+      next.archiveOrigin !== 'workbench'
+    ) {
+      if (isVisible()) void refreshBoard();
+      else renderSidebar();
+    }
+    if (next.lastDispatchAt && next.lastDispatchAt !== prev.lastDispatchAt) {
+      if (isVisible()) void refreshBoard();
+    }
   });
 
   let unsubEvents = isVisible() ? attachEvents() : null;
@@ -464,12 +815,15 @@ function mountWorkbench(container, adapter) {
 
   return {
     refresh: () => void refreshBoard(),
+    openDispatch: openDispatchModal,
     setNav: (navName) => {
       st.userPickedNav = true;
       switchNav(navName);
     },
     destroy() {
+      if (st.destroyed) return;
       st.destroyed = true;
+      sseRefreshThrottler.cancel();
       stopPoll();
       visibilityMonitor.destroy();
       stopTheme();
@@ -479,12 +833,36 @@ function mountWorkbench(container, adapter) {
       }
       if (unsub) unsub();
       if (unsubSharedUi) unsubSharedUi();
-      if (unsubEvents) unsubEvents();
+      if (unsubEvents) {
+        unsubEvents();
+        unsubEvents = null;
+      }
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('keydown', onKeyDown);
       }
-      if (inspectorCtrl) inspectorCtrl.destroy();
-      if (settingsCtrl) settingsCtrl.destroy();
+      if (inspectorCtrl) {
+        inspectorCtrl.destroy();
+        inspectorCtrl = null;
+      }
+      if (settingsCtrl) {
+        settingsCtrl.destroy();
+        settingsCtrl = null;
+      }
+      if (openDispatchHandle && typeof openDispatchHandle.close === 'function') {
+        openDispatchHandle.close();
+        openDispatchHandle = null;
+      }
+      if (sidebarUi && typeof sidebarUi.destroy === 'function') sidebarUi.destroy();
+      if (workspaces && typeof workspaces.destroy === 'function') workspaces.destroy();
+      st.jobs = [];
+      st.workspaceBoards = [];
+      st.sessionTree = { sessions: [], stats: {}, byTurn: new Map() };
+      st.selectedTurns.clear();
+      st.expandedTurns.clear();
+      st.collapsedSessions.clear();
+      st.collapsedWorkspaces.clear();
+      st.selectedThreadIds.clear();
+      st.diffCache.clear();
       container.textContent = '';
     },
   };

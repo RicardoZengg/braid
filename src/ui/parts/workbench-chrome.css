@@ -4,10 +4,13 @@
 .braid-ins {
   height: 100%;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   background: var(--braid-bg);
   overflow: hidden;
+  overflow-x: hidden;
   position: relative;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -15,14 +18,27 @@
 
 .braid-ins-empty {
   height: 100%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 10px;
+  gap: var(--braid-space-4);
   padding: 32px;
   text-align: center;
   color: var(--braid-muted);
+}
+
+.braid-ins-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--braid-space-2);
+}
+
+.braid-ins-empty-primary {
+  min-height: var(--braid-control-h-md);
+  padding: 0 var(--braid-space-5);
 }
 
 /* Single-line Claude Top Bar */
@@ -37,6 +53,8 @@
   gap: 12px;
   flex: none;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .braid-ins-top-left {
@@ -48,13 +66,14 @@
 }
 
 .braid-ins-crumb-session {
-  font-size: 13.5px;
-  font-weight: 600;
+  font-size: var(--braid-text-md);
+  font-weight: var(--braid-weight-semibold);
   color: var(--braid-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 300px;
+  min-width: 0;
 }
 
 .braid-ins-crumb-sep {
@@ -97,19 +116,21 @@
   display: flex;
   align-items: center;
   padding: 2px;
-  border-radius: 10px;
+  border-radius: var(--braid-radius-lg);
   background: var(--braid-surface-subtle);
   border: 1px solid var(--braid-border);
   gap: 2px;
   min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .braid-ins-tab {
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: var(--braid-radius-sm);
   padding: 4px 10px;
-  font-size: 13px;
-  font-weight: 500;
+  font-size: var(--braid-text-md);
+  font-weight: var(--braid-weight-medium);
   background: transparent;
   color: var(--braid-secondary);
   cursor: pointer;
@@ -125,7 +146,7 @@
   background: var(--braid-surface);
   color: var(--braid-ink);
   border-color: var(--braid-border);
-  font-weight: 600;
+  font-weight: var(--braid-weight-semibold);
 }
 
 .braid-ins-top-tools {
@@ -134,6 +155,8 @@
   gap: 4px;
   padding-left: 8px;
   border-left: 1px solid var(--braid-divider);
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .braid-ins-btn,
@@ -142,12 +165,12 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-height: 28px;
+  min-height: var(--braid-control-h-md);
   border: 1px solid var(--braid-border);
-  border-radius: 8px;
+  border-radius: var(--braid-radius-md);
   padding: 4px 11px;
-  font-size: 12px;
-  font-weight: 500;
+  font-size: var(--braid-text-sm);
+  font-weight: var(--braid-weight-semibold);
   line-height: 1.3;
   background: var(--braid-surface);
   color: var(--braid-secondary);
@@ -176,9 +199,8 @@
 
 .braid-ins-btn:focus-visible,
 .braid-mini-btn:focus-visible {
-  outline: none;
-  border-color: var(--braid-accent);
-  box-shadow: 0 0 0 2px var(--braid-accent-tint);
+  outline: var(--braid-focus-ring-width) solid var(--braid-focus-ring-strong);
+  outline-offset: var(--braid-focus-ring-offset);
 }
 
 .braid-ins-btn:disabled,
@@ -204,23 +226,23 @@
 
 .braid-ins-btn.is-danger,
 .braid-mini-btn.is-danger {
-  color: var(--braid-red-ink);
-  border-color: color-mix(in srgb, var(--braid-red) 36%, transparent);
-  background: var(--braid-red-tint);
+  color: var(--braid-status-error-ink);
+  border-color: color-mix(in srgb, var(--braid-status-error) 40%, transparent);
+  background: var(--braid-status-error-tint);
 }
 
 .braid-ins-btn.is-danger:hover,
 .braid-mini-btn.is-danger:hover {
-  border-color: color-mix(in srgb, var(--braid-red) 56%, transparent);
-  background: var(--braid-red-tint);
-  color: var(--braid-red-ink);
+  border-color: color-mix(in srgb, var(--braid-status-error) 60%, transparent);
+  background: color-mix(in srgb, var(--braid-status-error) 18%, transparent);
+  color: var(--braid-status-error-ink);
 }
 
 .braid-ins-icon-btn {
-  width: 28px;
-  height: 28px;
+  width: var(--braid-control-h-md);
+  height: var(--braid-control-h-md);
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--braid-radius-md);
   background: transparent;
   color: var(--braid-secondary);
   display: inline-flex;
@@ -245,25 +267,37 @@
   border-color: var(--braid-accent-border);
 }
 
+.braid-ins-icon-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
 /* Main Grid + Collapsible Session Panel (dsh-claude-style session-panel.css) */
 .braid-ins-grid {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   overflow: hidden;
+  overflow-x: hidden;
   position: relative;
 }
 
 .braid-ins-main {
   flex: 1;
   min-width: 0;
+  max-width: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 0;
 }
 
 .braid-ins-stream {
   width: 100%;
   max-width: 720px;
+  min-width: 0;
   margin: 0 auto;
   padding: 22px 28px 44px;
   display: flex;
@@ -271,6 +305,39 @@
   gap: 18px;
 }
 
+.braid-ins-stream > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .braid-ins-stream.is-wide {
   max-width: 1060px;
+}
+
+@media (max-width: 720px) {
+  .braid-ins-topbar {
+    padding: var(--braid-space-2) var(--braid-space-3);
+    gap: var(--braid-space-2);
+  }
+  .braid-ins-stream {
+    padding: 16px 14px 32px;
+    gap: 14px;
+  }
+  .braid-ins-empty {
+    padding: 20px 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .braid-ins,
+  .braid-ins *,
+  .braid-ins-btn,
+  .braid-mini-btn,
+  .braid-ins-icon-btn,
+  .braid-ins-tab,
+  .braid-ins-topbar,
+  .braid-ins-stream {
+    animation: none !important;
+    transition: none !important;
+  }
 }

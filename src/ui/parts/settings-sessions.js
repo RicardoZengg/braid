@@ -27,6 +27,13 @@ function renderSettingsSessionsTab(ctx, tr) {
   searchInput.placeholder = tr.wbSearchPlaceholder;
   bindImeInput(searchInput, (ev) => {
     st.sessionSearch = (ev && ev.target && ev.target.value) || '';
+    if (st.sessionSearch.trim()) {
+      for (const traj of trajs) {
+        if (traj && traj.id && !st.trajJobs.has(traj.id) && !st.trajLoading.has(traj.id)) {
+          void ctx.loadTrajectoryJobs(traj.id);
+        }
+      }
+    }
     render();
   });
   ctx.sessionSearchRef = searchInput;
@@ -47,12 +54,97 @@ function renderSettingsSessionsTab(ctx, tr) {
     return frag;
   }
 
-  const q = st.sessionSearch.trim().toLowerCase();
+  const q = normalizeSearchQuery(st.sessionSearch);
+  const searchIndex = st.searchIndex || (st.searchIndex = createSearchIndexCache(800));
+  const trajEntries = [];
   for (const traj of trajs) {
     const projName = projectShortName(traj.workspace_root || traj.id, tr.setProjShortFallback);
+    const wsPath = traj.workspace_root || traj.id || '';
+    const projectMatches = Boolean(
+      q &&
+      searchIndex.lookup(`proj:${traj.id || ''}`, [projName, wsPath, traj.id || '']).includes(q)
+    );
+    const trajJobs = st.trajJobs.get(traj.id) || [];
+    const sessionGroups = groupJobsBySession(
+      trajJobs,
+      st.sessionTitles,
+      st.currentSessionId,
+      tr,
+      st.trajTrees.get(traj.id)
+    );
+    let visibleGroups = sessionGroups;
+    if (q) {
+      visibleGroups = sessionGroups
+        .map((grp, grpIdx) => {
+          const grpHay = searchIndex.lookup(
+            `grp:${traj.id || ''}:${grp.key || grp.sessionId || grp.title || grpIdx}`,
+            [grp.title, grp.fullTitle || '', grp.host || '', grp.sessionId || '', wsPath, projName]
+          );
+          const matchGrp = projectMatches || grpHay.includes(q);
+          const matchedJobs = matchGrp
+            ? grp.jobs
+            : grp.jobs.filter((j) =>
+                searchIndex
+                  .lookup(
+                    `job:${traj.id || ''}:${j.id || ''}`,
+                    jobSearchParts(j, [
+                      j.effort || '',
+                      j.caller_session_title || '',
+                      j.workspace_root || '',
+                    ])
+                  )
+                  .includes(q)
+              );
+          return matchedJobs.length > 0 ? Object.assign({}, grp, { jobs: matchedJobs }) : null;
+        })
+        .filter(Boolean);
+    }
+    if (q && !projectMatches && visibleGroups.length === 0) continue;
+    trajEntries.push({
+      traj,
+      projName,
+      wsPath,
+      projectMatches,
+      trajJobs,
+      visibleGroups,
+    });
+  }
+  const matchedCount = q
+    ? trajEntries.reduce(
+        (sum, entry) => sum + entry.visibleGroups.reduce((n, grp) => n + grp.jobs.length, 0),
+        0
+      )
+    : 0;
+  if (q) {
+    const metaBar = el('div', 'braid-set-search-meta');
+    const countNode = el('span', 'braid-set-search-count', tr.wbSearchMatches(matchedCount));
+    countNode.setAttribute('data-search-count', String(matchedCount));
+    metaBar.appendChild(countNode);
+    const clearBtn = el('button', 'braid-mini-btn', tr.wbClearSearch);
+    clearBtn.type = 'button';
+    clearBtn.setAttribute('data-action', 'clear-search');
+    clearBtn.addEventListener('click', () => {
+      st.sessionSearch = '';
+      render();
+      focusSafe(ctx.sessionSearchRef);
+    });
+    metaBar.appendChild(clearBtn);
+    frag.appendChild(metaBar);
+  }
+  if (q && trajEntries.length === 0) {
+    frag.appendChild(
+      el('div', 'braid-set-card braid-set-empty', tr.wbSearchNoResults(st.sessionSearch.trim()))
+    );
+  }
+  for (const entry of trajEntries) {
+    const { traj, projName, wsPath, projectMatches, trajJobs, visibleGroups } = entry;
     const card = el('div', 'braid-set-card braid-set-proj-card');
     card.setAttribute('data-project-id', traj.id);
-    const expanded = st.expandedProjs.has(traj.id);
+    const expanded =
+      st.expandedProjs.has(traj.id) || Boolean(q && (projectMatches || visibleGroups.length > 0));
+    if (expanded && !st.trajJobs.has(traj.id) && !st.trajLoading.has(traj.id)) {
+      void ctx.loadTrajectoryJobs(traj.id);
+    }
     const hdr = el('div', 'braid-set-proj-hdr');
     const toggleBtn = el('button', 'braid-set-traj-toggle');
     toggleBtn.type = 'button';
@@ -67,13 +159,9 @@ function renderSettingsSessionsTab(ctx, tr) {
     } else if (!traj.workspace_root) {
       toggleBtn.appendChild(el('span', 'braid-set-pill is-neutral', tr.setWsUnknownPathBadge));
     }
-    toggleBtn.appendChild(
-      el(
-        'span',
-        'braid-set-proj-path braid-mono',
-        formatWorkspaceLabel(traj.workspace_root || traj.id)
-      )
-    );
+    const projPathNode = el('span', 'braid-set-proj-path braid-mono', formatWorkspaceLabel(wsPath));
+    projPathNode.title = wsPath;
+    toggleBtn.appendChild(projPathNode);
     toggleBtn.appendChild(
       el(
         'span',
@@ -91,7 +179,6 @@ function renderSettingsSessionsTab(ctx, tr) {
     });
     hdr.appendChild(toggleBtn);
 
-    const trajJobs = st.trajJobs.get(traj.id) || [];
     const selSet = st.selectedJobs.get(traj.id) || new Set();
     const canSupportWsDel = Boolean(adapter && typeof adapter.deleteTrajectory === 'function');
     const bulkWrap = el('div', 'braid-set-traj-actions');
@@ -206,31 +293,14 @@ function renderSettingsSessionsTab(ctx, tr) {
       if (st.trajLoading.has(traj.id) && !st.trajJobs.has(traj.id)) {
         body.appendChild(el('div', 'braid-ins-muted', tr.setSessionsLoading));
       } else {
-        const sessionGroups = groupJobsBySession(
-          trajJobs,
-          st.sessionTitles,
-          st.currentSessionId,
-          tr,
-          st.trajTrees.get(traj.id)
-        );
-        const visibleGroups = sessionGroups
-          .map((grp) => {
-            if (!q) return grp;
-            const matchGrp =
-              projName.toLowerCase().includes(q) || grp.title.toLowerCase().includes(q);
-            const matchedJobs = matchGrp
-              ? grp.jobs
-              : grp.jobs.filter((j) =>
-                  `${j.id} ${j.target} ${j.model || ''} ${j.prompt_preview || ''}`
-                    .toLowerCase()
-                    .includes(q)
-                );
-            return matchedJobs.length > 0 ? Object.assign({}, grp, { jobs: matchedJobs }) : null;
-          })
-          .filter(Boolean);
-
         if (visibleGroups.length === 0) {
-          body.appendChild(el('div', 'braid-ins-muted', tr.emptyWorkspaceTitle));
+          body.appendChild(
+            el(
+              'div',
+              'braid-ins-muted',
+              q ? tr.wbSearchNoResults(st.sessionSearch.trim()) : tr.emptyWorkspaceTitle
+            )
+          );
         } else {
           for (const grp of visibleGroups) {
             const sKey = `${traj.id}::${grp.key}`;
@@ -245,6 +315,16 @@ function renderSettingsSessionsTab(ctx, tr) {
             const sTitle = el('span', 'braid-set-sess-title', grp.title);
             sTitle.title = grp.fullTitle || grp.title;
             sToggle.appendChild(sTitle);
+            if (wsPath) {
+              const sessPath = el(
+                'span',
+                'braid-set-sess-path braid-mono',
+                formatWorkspaceLabel(wsPath)
+              );
+              sessPath.title = wsPath;
+              sToggle.appendChild(sessPath);
+              sBox.setAttribute('data-session-workspace', wsPath);
+            }
             if (grp.isCurrent) {
               sToggle.appendChild(el('span', 'braid-set-pill is-ok', tr.setSessionCurrentBadge));
             }
@@ -295,6 +375,7 @@ function renderSettingsSessionsTab(ctx, tr) {
               const jList = el('div', 'braid-set-sess-jobs');
               for (const job of grp.jobs) {
                 const row = el('div', 'braid-set-job-row');
+                row.setAttribute('data-job-id', job.id);
                 const chk = el('input', 'braid-set-chk');
                 chk.type = 'checkbox';
                 chk.checked = selSet.has(job.id);
@@ -317,8 +398,18 @@ function renderSettingsSessionsTab(ctx, tr) {
                     `${job.target} · ${shortModelLabel(job.model, job.effort)}`
                   )
                 );
-                row.appendChild(el('span', 'braid-set-job-prompt', job.prompt_preview || job.id));
-                row.appendChild(el('span', 'braid-ins-muted', formatTimeTag(job.started_at, tr)));
+                const promptNode = el('span', 'braid-set-job-prompt', job.prompt_preview || job.id);
+                promptNode.title = `${job.id} · ${job.prompt_preview || ''}`;
+                row.appendChild(promptNode);
+                const timeNode = el(
+                  'span',
+                  'braid-ins-muted',
+                  formatTimeTag(job.finished_at || job.started_at, tr)
+                );
+                if (job.finished_at || job.started_at) {
+                  timeNode.title = String(job.finished_at || job.started_at);
+                }
+                row.appendChild(timeNode);
                 row.appendChild(statusIcon(job.status));
 
                 const openBtn = el('button', 'braid-ins-icon-btn');

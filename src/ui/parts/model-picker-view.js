@@ -180,6 +180,7 @@ function createModelPickerView(ctx) {
   }
 
   function renderModels(force) {
+    if (state.destroyed) return;
     // Nested sync events during DOM teardown must never mount a second popover: coalesce instead.
     if (ctx.isRendering) {
       ctx.needsRerender = true;

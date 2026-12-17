@@ -37,7 +37,9 @@ function buildJobMarkdownExport(job, detail) {
 function reinjectStatusLabel(receipt, tr) {
   if (!receipt || !receipt.status) return '';
   if (receipt.status === 'delivered') return tr.reinjectDelivered;
-  if (receipt.status === 'unknown') return tr.callbackUnknown;
+  if (receipt.status === 'unknown') {
+    return receipt.reason ? `${tr.callbackUnknown} · ${receipt.reason}` : tr.callbackUnknown;
+  }
   if (receipt.status === 'pending')
     return receipt.reason === 'host_api_unavailable'
       ? tr.reinjectPending + ' · wait / observe'
@@ -51,17 +53,25 @@ function summarizeCallbackStatus(raw) {
   if (!raw) return null;
   if (!Array.isArray(raw)) return raw.status ? raw : null;
   if (raw.length === 0) return null;
-  const statuses = raw.map((item) => item?.status || 'unknown');
+  const statuses = raw.map((item) => {
+    if (!item || typeof item !== 'object') return 'missing';
+    if (item.status === 'unknown' || item.outcome_unknown) return 'unknown';
+    return item.status ? String(item.status) : 'missing';
+  });
   const delivered = statuses.filter((s) => s === 'delivered').length;
   const status = statuses.includes('unknown')
     ? 'unknown'
     : statuses.includes('pending')
       ? 'pending'
-      : delivered === raw.length
-        ? 'delivered'
-        : delivered
+      : statuses.includes('missing')
+        ? 'missing'
+        : statuses.includes('partial')
           ? 'partial'
-          : 'failed';
+          : delivered === raw.length
+            ? 'delivered'
+            : delivered
+              ? 'partial'
+              : 'failed';
   return { count: raw.length, delivered, status };
 }
 
@@ -72,6 +82,7 @@ function callbackLabel(status, tr) {
       failed: tr.callbackFailed,
       pending: tr.callbackPending,
       partial: tr.callbackPartial,
+      missing: tr.callbackMissing,
     }[status] || tr.callbackUnknown
   );
 }
@@ -135,6 +146,42 @@ function touchedFileBadge(code, tr) {
   return /A/u.test(code) ? { text: tr.insFileAdd, tone: 'is-add' } : null;
 }
 
+function callbackToneClass(status) {
+  if (status === 'delivered') return 'is-done';
+  if (status === 'failed') return 'is-error';
+  return 'is-attention';
+}
+
+function callbackStatusTone(status) {
+  if (status === 'delivered') return 'is-ok';
+  if (status === 'failed') return 'is-bad';
+  return 'is-warn';
+}
+
+function verificationTone(v, freshness) {
+  const stale = freshness === 'stale';
+  if (!v || !v.ok) return { state: 'fail', stale: false };
+  return { state: stale ? 'stale' : 'pass', stale };
+}
+
+function verificationBadgeText(v, freshness, tr) {
+  const { state, stale } = verificationTone(v, freshness);
+  const exitCode = v && v.exit_code != null ? v.exit_code : null;
+  if (state === 'fail') {
+    return exitCode !== null && tr.verifyFailedWithExit
+      ? tr.verifyFailedWithExit(exitCode)
+      : tr.verifyFailedBadge;
+  }
+  if (stale) {
+    return exitCode !== null && tr.verifyStaleWithExit
+      ? tr.verifyStaleWithExit(exitCode)
+      : tr.verifyStaleBadge;
+  }
+  return exitCode !== null && tr.verifyPassedWithExit
+    ? tr.verifyPassedWithExit(exitCode)
+    : tr.verifyPassedBadge;
+}
+
 function createInspectorAside(ctx) {
   const {
     st,
@@ -146,6 +193,271 @@ function createInspectorAside(ctx) {
     onSelectJobId,
     onChanged,
   } = ctx;
+
+  function appendDetailRow(host, key, value, attr) {
+    if (value === undefined || value === null || value === '') return null;
+    const row = el('div', 'braid-ins-kv braid-callback-kv');
+    if (attr) row.setAttribute(attr, String(value));
+    row.appendChild(el('span', 'braid-ins-k', key));
+    const val = el('span', 'braid-ins-v braid-mono', String(value));
+    val.title = String(value);
+    row.appendChild(val);
+    host.appendChild(row);
+    return val;
+  }
+
+  function renderVerificationBlock(tr) {
+    const v = (st.detail && st.detail.verification) || (st.job && st.job.verification) || null;
+    if (!v) return null;
+    const freshness =
+      (st.detail && st.detail.verification_freshness) ||
+      (st.job && st.job.verification_freshness) ||
+      null;
+    const { state } = verificationTone(v, freshness);
+    const box = el('details', `braid-aside-verify is-${state}`);
+    box.setAttribute('data-verification-detail', 'true');
+    box.setAttribute('data-verify-state', state);
+    const summary = el('summary', 'braid-aside-verify-summary');
+    summary.appendChild(
+      el('span', `braid-verify-badge is-${state}`, verificationBadgeText(v, freshness, tr))
+    );
+    if (v.duration_ms !== undefined && v.duration_ms !== null) {
+      summary.appendChild(
+        el('span', 'braid-ins-muted braid-mono', formatClockDuration(v.duration_ms))
+      );
+    }
+    box.appendChild(summary);
+    const body = el('div', 'braid-aside-verify-body');
+    appendDetailRow(body, tr.verifyCommandLabel, v.command || '—', 'data-verify-command');
+    appendDetailRow(
+      body,
+      tr.verifyExitCodeLabel,
+      v.exit_code != null ? String(v.exit_code) : '—',
+      'data-verify-exit-code'
+    );
+    appendDetailRow(
+      body,
+      tr.verifyDurationLabel,
+      v.duration_ms != null ? formatClockDuration(v.duration_ms) : '—',
+      null
+    );
+    if (v.duration_ms != null) {
+      const durRow = body.children[body.children.length - 1];
+      const durVal = durRow && durRow.children && durRow.children[1];
+      if (durVal) durVal.setAttribute('data-verify-duration', String(v.duration_ms));
+    }
+    if (v.stdout_tail) {
+      const pre = el('pre', 'braid-ins-raw braid-mono braid-aside-verify-log', v.stdout_tail);
+      pre.setAttribute('data-verify-log', 'true');
+      body.appendChild(pre);
+    }
+    box.appendChild(body);
+    return box;
+  }
+
+  function renderCallbackChannel(item, tr, { currentSeq, job }) {
+    const status = callbackChannelStatus(item);
+    const seq = Number(item.execution_seq ?? currentSeq) || 1;
+    const isOld = seq !== currentSeq;
+    const kind = item.kind;
+    const box = el('div', `braid-callback-channel is-${status}${isOld ? ' is-previous' : ''}`);
+    box.setAttribute('data-callback-channel', kind);
+    box.setAttribute('data-callback-kind', kind);
+    box.setAttribute('data-callback-status', status);
+    box.setAttribute('data-callback-execution-seq', String(seq));
+    const head = el('div', 'braid-callback-channel-head');
+    head.appendChild(el('span', 'braid-callback-kind', callbackKindLabel(kind, tr)));
+    head.appendChild(
+      el('span', `braid-status-chip ${callbackToneClass(status)}`, callbackLabel(status, tr))
+    );
+    const codeText = callbackChannelCodeText(item);
+    if (codeText) head.appendChild(el('span', 'braid-callback-code braid-mono', codeText));
+    if (isOld) {
+      head.appendChild(el('span', 'braid-callback-old-tag', tr.callbackPreviousRound(seq)));
+    }
+    box.appendChild(head);
+
+    const det = el('details', 'braid-callback-details');
+    det.appendChild(el('summary', 'braid-callback-details-summary', tr.callbackDetailsToggle));
+    const rows = el('div', 'braid-callback-detail-rows');
+    appendDetailRow(rows, tr.callbackExecRound(seq), String(seq), 'data-callback-exec-seq');
+    if (item.event) appendDetailRow(rows, 'Event', item.event, 'data-callback-event');
+    if (item.status_code != null) {
+      appendDetailRow(rows, 'HTTP', `HTTP ${item.status_code}`, 'data-callback-http');
+    }
+    if (item.exit_code != null) {
+      appendDetailRow(rows, 'Exit', `exit ${item.exit_code}`, 'data-callback-exit');
+    }
+    const reason = redactExportMarkdown(item.error || '');
+    if (reason) appendDetailRow(rows, tr.callbackReason, reason, 'data-callback-reason');
+    if (item.attempts) {
+      appendDetailRow(
+        rows,
+        tr.callbackAttempts(item.attempts),
+        String(item.attempts),
+        'data-callback-attempts'
+      );
+    }
+    const idem = callbackIdempotencyKeyFor(job, item);
+    if (idem)
+      appendDetailRow(rows, tr.callbackIdempotencyKey, idem, 'data-callback-idempotency-key');
+    if (item.at) appendDetailRow(rows, tr.callbackAt, item.at, 'data-callback-at');
+    det.appendChild(rows);
+    box.appendChild(det);
+
+    const actions = el('div', 'braid-callback-channel-actions');
+    if (status === 'unknown') {
+      const notice = el('div', 'braid-callback-unknown-notice', tr.callbackUnknownVerifyNotice);
+      notice.setAttribute('data-callback-unknown-notice', 'true');
+      box.appendChild(notice);
+      const verifyBtn = el('button', 'braid-mini-btn', tr.callbackVerifyBtn);
+      verifyBtn.type = 'button';
+      verifyBtn.setAttribute('data-action', 'verify-callback-unknown');
+      verifyBtn.setAttribute('data-callback-kind', kind);
+      verifyBtn.addEventListener('click', () => {
+        if (typeof ctx.handleVerifyCallbackUnknown === 'function') {
+          void ctx.handleVerifyCallbackUnknown(kind, item);
+        }
+      });
+      actions.appendChild(verifyBtn);
+      const retryBtn = el('button', 'braid-mini-btn', tr.callbackRetryBtn);
+      retryBtn.type = 'button';
+      retryBtn.disabled = true;
+      retryBtn.title = tr.callbackUnknownVerifyNotice;
+      retryBtn.setAttribute('data-action', 'retry-callback');
+      retryBtn.setAttribute('data-callback-kind', kind);
+      actions.appendChild(retryBtn);
+    } else if (status === 'failed') {
+      const retryBtn = el(
+        'button',
+        'braid-mini-btn',
+        st.retryingCallback === kind ? tr.callbackRetryingBtn : tr.callbackRetryBtn
+      );
+      retryBtn.type = 'button';
+      retryBtn.disabled = isOld || Boolean(st.retryingCallback);
+      if (isOld) retryBtn.title = tr.callbackPreviousRound(seq);
+      retryBtn.setAttribute('data-action', 'retry-callback');
+      retryBtn.setAttribute('data-callback-kind', kind);
+      retryBtn.addEventListener('click', () => {
+        if (typeof ctx.handleRetryCallback === 'function') {
+          void ctx.handleRetryCallback(kind);
+        }
+      });
+      actions.appendChild(retryBtn);
+    }
+    if (actions.children.length > 0) box.appendChild(actions);
+    return box;
+  }
+
+  function renderDeliveryCard(tr) {
+    const job = st.job;
+    const reinject = (st.detail && st.detail.report_reinject) || job.report_reinject || null;
+    const rawReceipts = st.detail?.callback_receipts ?? job.callback_receipts;
+    const receipts = collectCallbackReceipts(st.detail, job);
+    const currentSeq = Number(
+      (job.workflow && job.workflow.execution_seq) ??
+        st.detail?.workflow?.execution_seq ??
+        st.detail?.job?.workflow?.execution_seq ??
+        1
+    );
+    const currentList = Array.isArray(rawReceipts)
+      ? rawReceipts.filter((item) => item && item.kind)
+      : [];
+    const currentReceipts = currentList.filter(
+      (item) => Number(item?.execution_seq ?? currentSeq) === currentSeq
+    );
+    const callbacks = summarizeCallbackStatus(
+      Array.isArray(rawReceipts)
+        ? currentReceipts.length
+          ? currentReceipts
+          : rawReceipts
+        : rawReceipts
+    );
+    const verifyBox = renderVerificationBlock(tr);
+    const hasChannels = receipts.length > 0;
+    const shouldShowMissing =
+      !callbacks && !hasChannels && Boolean(st.detail) && !isLiveRunning(job.status);
+    if (
+      !verifyBox &&
+      !(reinject && reinject.status) &&
+      !callbacks &&
+      !hasChannels &&
+      !shouldShowMissing
+    ) {
+      return null;
+    }
+    const card = el('div', 'braid-ins-meta-card braid-delivery-card');
+    card.appendChild(el('div', 'braid-ins-aside-title', tr.insCompletionTitle));
+    if (verifyBox) card.appendChild(verifyBox);
+    if (reinject && reinject.status) {
+      const box = el('div', 'braid-reinject-detail');
+      box.setAttribute('data-reinject-detail', 'true');
+      box.setAttribute('data-reinject-status', reinject.status);
+      box.appendChild(el('span', 'braid-ins-k', tr.insReinjectTitle));
+      box.appendChild(el('span', 'braid-ins-v', reinjectStatusLabel(reinject, tr)));
+      if (reinject.reason) {
+        const r = el('span', 'braid-ins-muted braid-mono', String(reinject.reason));
+        r.setAttribute('data-reinject-reason', 'true');
+        box.appendChild(r);
+      }
+      card.appendChild(box);
+    }
+    const reinjectHistory = Array.isArray(st.detail?.report_reinject_history)
+      ? st.detail.report_reinject_history
+      : [];
+    for (const old of reinjectHistory) {
+      if (!old || !old.status) continue;
+      const box = el('div', 'braid-reinject-detail is-previous');
+      box.setAttribute('data-reinject-history', 'true');
+      box.setAttribute('data-reinject-status', old.status);
+      box.appendChild(
+        el('span', 'braid-ins-k', `${tr.insReinjectTitle} · ${tr.callbackPreviousRound(1)}`)
+      );
+      box.appendChild(el('span', 'braid-ins-v', reinjectStatusLabel(old, tr)));
+      card.appendChild(box);
+    }
+    if (callbacks) {
+      const row = el('div', 'braid-callback-aggregate');
+      row.setAttribute('data-callback-status', callbacks.status);
+      row.appendChild(el('span', 'braid-ins-k', tr.insCallbackTitle));
+      row.appendChild(
+        el(
+          'span',
+          `braid-ins-v ${callbackStatusTone(callbacks.status)}`,
+          callbackStatusLabel(callbacks, tr)
+        )
+      );
+      card.appendChild(row);
+    } else if (st.detail && !isLiveRunning(job.status)) {
+      const row = el('div', 'braid-callback-aggregate');
+      row.setAttribute('data-callback-status', 'missing');
+      row.setAttribute('data-callback-missing', 'true');
+      row.appendChild(el('span', 'braid-ins-k', tr.insCallbackTitle));
+      row.appendChild(el('span', 'braid-ins-v', tr.callbackMissing));
+      card.appendChild(row);
+    }
+    if (hasChannels) {
+      const { groups } = groupCallbackReceipts(receipts, job, currentSeq);
+      for (const [seq, items] of groups) {
+        const groupBox = el('div', 'braid-callback-round');
+        groupBox.setAttribute('data-callback-round', String(seq));
+        if (groups.length > 1) {
+          groupBox.appendChild(
+            el(
+              'div',
+              'braid-callback-round-title',
+              seq === currentSeq ? tr.callbackExecRound(seq) : tr.callbackPreviousRound(seq)
+            )
+          );
+        }
+        for (const item of items) {
+          groupBox.appendChild(renderCallbackChannel(item, tr, { currentSeq, job }));
+        }
+        card.appendChild(groupBox);
+      }
+    }
+    return card;
+  }
 
   function renderMetaAside(tr) {
     const aside = el('aside', 'braid-ins-aside');
@@ -204,6 +516,25 @@ function createInspectorAside(ctx) {
       );
     }
     addKv(tr.insMetaDuration, formatClockDuration(st.job.elapsed_ms), true);
+    const exitCode = jobExecutionExitCode(st.job);
+    if (exitCode !== null) {
+      appendAsideStatusRow(
+        table,
+        tr.insExecExitCode,
+        tr.insExecExitCodeValue(exitCode),
+        'data-exec-exit-code',
+        String(exitCode),
+        exitCode === 0 ? 'is-ok' : exitCode === 5 ? 'is-warn' : 'is-bad'
+      );
+    }
+    if (st.job.worktree_status) {
+      addKv(
+        tr.wtStatusTitle,
+        st.job.worktree_status === 'missing' ? tr.wtMissingBadge : String(st.job.worktree_status),
+        true
+      );
+    }
+    if (st.job.needs_cleanup) addKv(tr.wtNeedsCleanup, tr.wtNeedsCleanup);
     addKv(tr.insMetaJobId, st.job.id, true, () => {
       void copyTextSafe(st.job.id).then((ok) => ok && showBraidToast(tr.copiedInline, 'ok'));
     });
@@ -213,61 +544,6 @@ function createInspectorAside(ctx) {
         void copyTextSafe(sid).then((ok) => ok && showBraidToast(tr.copiedInline, 'ok'));
       });
       if (sNode) sNode.setAttribute('data-copy-session', 'true');
-    }
-    const reinject = (st.detail && st.detail.report_reinject) || st.job.report_reinject || null;
-    if (reinject && reinject.status) {
-      const tone =
-        reinject.status === 'delivered'
-          ? 'is-ok'
-          : reinject.status === 'dropped'
-            ? 'is-bad'
-            : 'is-warn';
-      appendAsideStatusRow(
-        table,
-        tr.reinjectTitle,
-        reinjectStatusLabel(reinject, tr),
-        'data-reinject-status',
-        reinject.status,
-        tone
-      );
-    }
-    const receipts = st.detail?.callback_receipts || st.job.callback_receipts;
-    const callbacks = summarizeCallbackStatus(receipts);
-    if (callbacks) {
-      const tone =
-        callbacks.status === 'delivered'
-          ? 'is-ok'
-          : callbacks.status === 'failed'
-            ? 'is-bad'
-            : 'is-warn';
-      appendAsideStatusRow(
-        table,
-        tr.callbackTitle,
-        callbackStatusLabel(callbacks, tr),
-        'data-callback-status',
-        callbacks.status,
-        tone
-      );
-      if (Array.isArray(receipts)) {
-        for (const item of receipts) {
-          if (!item?.kind) continue;
-          const code =
-            item.status_code != null
-              ? 'HTTP ' + item.status_code
-              : item.exit_code != null
-                ? 'exit ' + item.exit_code
-                : '';
-          addKv(
-            item.kind,
-            [callbackLabel(item.status, tr), code, redactExportMarkdown(item.error || '')]
-              .filter(Boolean)
-              .join(' · '),
-            true
-          );
-        }
-      }
-    } else if (st.detail && !isLiveRunning(st.job.status)) {
-      addKv(tr.callbackTitle, tr.callbackMissing);
     }
     card.appendChild(table);
     if (
@@ -308,6 +584,8 @@ function createInspectorAside(ctx) {
       card.appendChild(wtBtn);
     }
     aside.appendChild(card);
+    const deliveryCard = renderDeliveryCard(tr);
+    if (deliveryCard) aside.appendChild(deliveryCard);
 
     const steps = ctx.resolveToolCallCount();
     const jobData = (st.detail && st.detail.job) || st.job;
@@ -371,6 +649,7 @@ function createInspectorAside(ctx) {
       if (jump) {
         const diffBtn = el('button', 'braid-ins-link-btn', tr.insViewDiffBtn);
         diffBtn.type = 'button';
+        diffBtn.setAttribute('data-action', 'open-diff');
         diffBtn.addEventListener('click', () => {
           st.activeTab = 'diff';
           void ensureDiff();

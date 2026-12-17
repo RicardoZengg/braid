@@ -4,14 +4,20 @@
   max-width: 100%;
   overflow-x: hidden;
   border-top: 1px solid var(--braid-border);
-  padding: 11px 11px 12px;
+  padding: var(--braid-space-4);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--braid-space-3);
   background: var(--braid-surface-subtle);
-  border-bottom-left-radius: 9px;
-  border-bottom-right-radius: 9px;
+  border-bottom-left-radius: var(--braid-radius-lg);
+  border-bottom-right-radius: var(--braid-radius-lg);
   user-select: text;
+}
+
+@media (max-width: 420px) {
+  .braid-task-detail {
+    padding: var(--braid-space-3);
+  }
 }
 
 .braid-task-detail[data-entering='true'] {
@@ -20,10 +26,12 @@
 
 /* Execution Trace Accordion (Claude-style quiet process row) */
 .braid-trace-box {
-  border-radius: 10px;
-  border: 1px solid var(--braid-border);
-  background: var(--braid-surface-subtle);
+  border-radius: var(--braid-radius-md);
+  border: 1px solid var(--braid-divider);
+  background: transparent;
   overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
   transition: border-color 0.14s ease;
 }
 
@@ -43,8 +51,8 @@
   border: none;
   background: transparent;
   color: var(--braid-secondary);
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: var(--braid-text-sm);
+  font-weight: var(--braid-weight-medium);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -132,7 +140,9 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  background: var(--braid-surface-subtle);
+  background: var(--braid-surface);
+  border-radius: 0 0 var(--braid-radius-md) var(--braid-radius-md);
+  min-width: 0;
 }
 
 .braid-trace-step {
@@ -164,6 +174,7 @@
   gap: 9px;
   min-width: 0;
   max-width: 100%;
+  overflow-x: hidden;
 }
 
 .braid-qa-card {
@@ -180,14 +191,12 @@
 .braid-qa-card[data-kind='query'] {
   background: var(--braid-qa-well);
   box-shadow: inset 0 0 0 1px var(--braid-border);
-  border-left: 3px solid var(--braid-blue);
+  border-left: 3px solid var(--braid-accent);
 }
 
 .braid-qa-card[data-kind='reply'] {
   background: var(--braid-qa-sheet);
-  box-shadow:
-    0 0 0 1px var(--braid-border),
-    var(--braid-qa-sheet-shadow);
+  box-shadow: inset 0 0 0 1px var(--braid-divider);
 }
 
 .braid-qa-head {
@@ -196,6 +205,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .braid-qa-badge {
@@ -206,9 +217,11 @@
   gap: 7px;
   color: var(--braid-ink);
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .braid-qa-badge-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -240,6 +253,8 @@
   align-items: center;
   gap: 4px;
   flex: none;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .braid-link-btn {
@@ -292,4 +307,43 @@
   color: var(--braid-secondary);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* Compact in-card follow-up composer for done/attention tasks with a resumable session. */
+.braid-board-followup {
+  display: flex;
+  align-items: center;
+  gap: var(--braid-space-2);
+  padding: var(--braid-space-2) var(--braid-space-3);
+  border-radius: var(--braid-radius-md);
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.braid-board-followup:focus-within {
+  border-color: var(--braid-accent-border);
+  box-shadow: 0 0 0 2px var(--braid-accent-tint);
+}
+
+.braid-board-followup-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--braid-ink);
+  font-family: var(--braid-font-ui);
+  font-size: var(--braid-text-base);
+  line-height: var(--braid-leading-normal);
+  resize: none;
+}
+
+.braid-board-followup-send {
+  min-height: var(--braid-control-h-sm);
+  padding: 0 var(--braid-space-3);
+  font-size: var(--braid-text-sm);
+  flex: none;
 }

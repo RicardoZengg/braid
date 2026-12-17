@@ -15,6 +15,7 @@ import { createSidecarSseHub } from '../src/sidecar/sse.mjs';
 import {
   collectLiveDshTitles,
   extractDshSessionTitle,
+  normalizeAbsoluteCwd,
   resolveEventsStreamWorkspace,
   resolveGlobalActionCwd,
   resolveLatestWorkspaceCwd,
@@ -242,6 +243,7 @@ const PUSH_CONTROL_ACTIONS = new Set([
   'continue',
   'restart',
   'handoff',
+  'callback:retry',
   'worktree:cleanup',
   'settings:patch',
   'config',
@@ -257,6 +259,7 @@ const WORKSPACE_WRITE_ACTIONS = new Set([
   'continue',
   'restart',
   'handoff',
+  'callback:retry',
   'worktree:cleanup',
 ]);
 
@@ -347,7 +350,34 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
     return ctlHttpJson(res.body, res.status);
   }
   if (!sessionId) {
+    const workspaceRaw = typeof payload.workspace === 'string' ? payload.workspace.trim() : '';
+    if (workspaceRaw && action === 'send') {
+      const explicitWorkspace = normalizeAbsoluteCwd(workspaceRaw);
+      if (!explicitWorkspace) {
+        return ctlHttpJson({ ok: false, error: 'Enter an absolute workspace path.' }, 400);
+      }
+      const res = await runCtlAction(explicitWorkspace, null, payload, liveTitles, null, connCtx);
+      pushControlChange(sseHub, explicitWorkspace, action, res);
+      return ctlHttpJson(res.body, res.status);
+    }
     return handleSessionlessCtl(connCtx, sseHub, action, payload, liveTitles);
+  }
+  const workspaceRaw = typeof payload.workspace === 'string' ? payload.workspace.trim() : '';
+  if (action === 'send' && workspaceRaw) {
+    const explicitWorkspace = normalizeAbsoluteCwd(workspaceRaw);
+    if (!explicitWorkspace) {
+      return ctlHttpJson({ ok: false, error: 'Enter an absolute workspace path.' }, 400);
+    }
+    const res = await runCtlAction(
+      explicitWorkspace,
+      sessionId,
+      payload,
+      liveTitles,
+      null,
+      connCtx
+    );
+    pushControlChange(sseHub, explicitWorkspace, action, res);
+    return ctlHttpJson(res.body, res.status);
   }
   const cwd = await resolveRecordedSessionCwd(connCtx, sessionId);
   if (!cwd) {

@@ -1,7 +1,9 @@
 /* Inspector controller: state, detail/diff fetches, live polling, drafts and public API. */
 const LIVE_TIMELINE_MAX_ITEMS = 400;
+const INSPECTOR_DIFF_CACHE_MAX = 24;
 
 function createInspectorController(container, opts) {
+  const diffCache = opts.diffCache instanceof Map ? opts.diffCache : new Map();
   const t = () => I18N[getLang()] || I18N.en;
 
   function clearDelTimer() {
@@ -58,8 +60,10 @@ function createInspectorController(container, opts) {
     approving: false,
     expandedBursts: new Set(),
     collapsedDiffFiles: new Set(),
+    expandedDiffFiles: new Set(),
     hideGeneratedDiff: true,
     diffFilterQuery: '',
+    diffFocusFile: '',
     diffComments: [],
     activeCommentKey: null,
     activeCommentDraft: '',
@@ -68,6 +72,9 @@ function createInspectorController(container, opts) {
     sendingReview: false,
     followupDraft: '',
     followupDraftStamp: '',
+    retryingCallback: null,
+    autoDiffKey: '',
+    diffInFlightKey: '',
     exportingMd: false,
     dispatchingAction: false,
     deleteConfirm: false,
@@ -76,7 +83,6 @@ function createInspectorController(container, opts) {
     archiving: false,
     liveTimer: null,
     tickTimer: null,
-    sseDetailTimer: null,
     lastSseDetailAt: 0,
     lastRefreshAt: 0,
     missedWhileHidden: false,
@@ -84,8 +90,26 @@ function createInspectorController(container, opts) {
     liveProcOpen: null,
     renderDeferred: false,
     mainScrollEl: null,
+    timelineScrollEl: null,
+    restoreTimelineScroll: 0,
     stickScroll: true,
+    resumeTimer: null,
+    metricDismissCleanup: null,
   };
+
+  const sseDetailThrottler = createRefreshThrottler(
+    () => {
+      if (!isDocVisible() || !st.job) return undefined;
+      st.lastSseDetailAt = Date.now();
+      const pending = refreshLiveDetail();
+      if (st.activeTab === 'diff') {
+        st.diffStamp = '';
+        void ensureDiff(true);
+      }
+      return pending;
+    },
+    { minIntervalMs: SSE_DETAIL_THROTTLE_MS }
+  );
 
   const root = el('div', 'braid-ins');
   container.textContent = '';
@@ -107,6 +131,11 @@ function createInspectorController(container, opts) {
     onDeleted,
     onChanged,
     onClose,
+    onNewDelegation: opts.onNewDelegation || null,
+    getNav: opts.getNav || (() => 'tasks'),
+    onShowArchived: opts.onShowArchived || null,
+    onShowTasks: opts.onShowTasks || null,
+    onSwitchWorkspace: opts.onSwitchWorkspace || null,
     render: (opts) => render(opts),
     ensureDetail: (full, silent) => ensureDetail(full, silent),
     ensureDiff: (silent) => ensureDiff(silent),
@@ -146,6 +175,35 @@ function createInspectorController(container, opts) {
     st.detailJobId = jobId;
     st.detailRev += 1;
     st.detailStamp = jobContentStamp(st.job);
+  }
+
+  function diffCacheKey(jobId, stamp) {
+    const scope =
+      activeTrajectoryId() ||
+      (st.job && (st.job.workspace_root || st.job._workspace_root || st.job.cwd)) ||
+      '';
+    return `${scope}::${jobId}::${stamp}`;
+  }
+
+  function rememberDiff(cacheKey, res) {
+    if (!cacheKey || !res) return;
+    diffCache.delete(cacheKey);
+    diffCache.set(cacheKey, res);
+    while (diffCache.size > INSPECTOR_DIFF_CACHE_MAX) {
+      diffCache.delete(diffCache.keys().next().value);
+    }
+  }
+
+  function maybePrefetchDiff() {
+    if (!st.job || !adapter || typeof adapter.fetchDiff !== 'function') return;
+    if (isLiveRunning(st.job.status) || st.job.readonly) return;
+    const jobId = st.job.id;
+    const stamp = jobContentStamp(st.job);
+    if (st.diffJobId === jobId && st.diff && st.diffStamp === stamp) return;
+    const key = diffCacheKey(jobId, stamp);
+    if (st.autoDiffKey === key || st.diffInFlightKey === key) return;
+    st.autoDiffKey = key;
+    void ensureDiff(true);
   }
 
   async function ensureDetail(full, silent, live) {
@@ -190,6 +248,7 @@ function createInspectorController(container, opts) {
           if (res.job) st.job = Object.assign({}, st.job, res.job);
           st.detailStamp = jobContentStamp(st.job);
         }
+        maybePrefetchDiff();
         st.lastRefreshAt = Date.now();
       }
     } catch {
@@ -208,10 +267,23 @@ function createInspectorController(container, opts) {
     const jobId = st.job.id;
     const stamp = jobContentStamp(st.job);
     if (st.diffJobId === jobId && st.diff && st.diffStamp === stamp) return;
+    const cacheKey = diffCacheKey(jobId, stamp);
+    const cached = diffCache.get(cacheKey);
+    if (cached) {
+      st.diff = cached;
+      st.diffJobId = jobId;
+      st.diffRev += 1;
+      st.diffStamp = stamp;
+      st.diffLoading = false;
+      if (!st.destroyed) render({ deferIfTyping: true });
+      return;
+    }
+    if (st.diffInFlightKey === cacheKey) return;
     if (!silent) {
       st.diffLoading = true;
       render();
     }
+    st.diffInFlightKey = cacheKey;
     const seq = (st.diffSeq += 1);
     try {
       const res = await adapter.fetchDiff(jobId, { trajectoryId: activeTrajectoryId() });
@@ -221,10 +293,12 @@ function createInspectorController(container, opts) {
       st.diffJobId = jobId;
       st.diffRev += 1;
       st.diffStamp = stamp;
+      if (res && res.ok !== false) rememberDiff(cacheKey, res);
     } catch (err) {
       if (seq !== st.diffSeq) return;
       st.diff = { ok: false, error: (err && err.message) || 'Diff error' };
     } finally {
+      if (st.diffInFlightKey === cacheKey) st.diffInFlightKey = '';
       if (seq === st.diffSeq) {
         st.diffLoading = false;
         if (!st.destroyed) render({ deferIfTyping: true });
@@ -277,10 +351,7 @@ function createInspectorController(container, opts) {
 
   function stopLivePoll() {
     stopLiveTimer();
-    if (st.sseDetailTimer) {
-      clearTimeout(st.sseDetailTimer);
-      st.sseDetailTimer = null;
-    }
+    sseDetailThrottler.clear();
   }
 
   function stopTickTimer() {
@@ -343,13 +414,25 @@ function createInspectorController(container, opts) {
   }
 
   function hydrateJobDraft(jobId) {
-    const saved = jobId ? loadJobDraft(jobId) : null;
+    const draftKey = jobId ? draftKeyForJob(st.job || { id: jobId }, activeTrajectoryId()) : '';
+    const saved = draftKey ? loadJobDraft(draftKey) : null;
     const reading = saved?.reading;
     st.activeTab = reading?.tab || 'conversation';
     st.diffFilterQuery = reading?.query || '';
     st.hideGeneratedDiff = reading?.hideGenerated !== false;
     st.restoreScroll = reading?.scroll || 0;
     st.stickScroll = reading?.stick !== false;
+    st.restoreTimelineScroll = reading?.timelineScroll || 0;
+    st.execExpanded = Boolean(reading?.execExpanded);
+    st.expandedBursts = new Set(
+      Array.isArray(reading?.expandedBursts) ? reading.expandedBursts : []
+    );
+    st.liveOpenKeys = new Set(Array.isArray(reading?.liveOpenKeys) ? reading.liveOpenKeys : []);
+    st.liveProcOpen = typeof reading?.liveProcOpen === 'boolean' ? reading.liveProcOpen : null;
+    st.diffFocusFile = reading?.diffFocusFile || '';
+    st.collapsedDiffFiles = new Set(
+      Array.isArray(reading?.collapsedDiffFiles) ? reading.collapsedDiffFiles : []
+    );
     st.diffComments =
       saved && Array.isArray(saved.diffComments) ? saved.diffComments.map((c) => ({ ...c })) : [];
     st.activeCommentKey = (saved && saved.activeCommentKey) || null;
@@ -362,8 +445,10 @@ function createInspectorController(container, opts) {
 
   function flushJobDraft(jobId) {
     if (!jobId) return;
+    const draftKey = draftKeyForJob(st.job || { id: jobId }, activeTrajectoryId());
+    if (!draftKey) return;
     saveJobDraft(
-      jobId,
+      draftKey,
       {
         reading: inspectorReadingPosition(st),
         diffComments: st.diffComments,
@@ -380,23 +465,12 @@ function createInspectorController(container, opts) {
 
   function scheduleThrottledSseDetailRefresh() {
     if (!isDocVisible() || !st.job) return;
-    const now = Date.now();
-    const wait = Math.max(0, SSE_DETAIL_THROTTLE_MS - (now - st.lastSseDetailAt));
-    if (st.sseDetailTimer) return;
-    st.sseDetailTimer = setTimeout(() => {
-      st.sseDetailTimer = null;
-      if (!isDocVisible() || !st.job) return;
-      st.lastSseDetailAt = Date.now();
-      void refreshLiveDetail();
-      if (st.activeTab === 'diff') {
-        st.diffStamp = '';
-        void ensureDiff(true);
-      }
-    }, wait);
+    sseDetailThrottler.trigger();
   }
 
   return {
     setJob(job, initialTab) {
+      if (st.destroyed) return;
       const prevId = st.job && st.job.id;
       const nextId = job && job.id;
       const prevTraj = (st.job && st.job._trajectory_id) || null;
@@ -410,6 +484,7 @@ function createInspectorController(container, opts) {
         clearDelTimer();
         st.mainScrollEl = null;
         st.diffSeq += 1;
+        st.diffInFlightKey = '';
         st.diffLoading = false;
         st.detail = null;
         st.detailJobId = null;
@@ -426,13 +501,19 @@ function createInspectorController(container, opts) {
         st.execExpanded = false;
         st.expandedBursts.clear();
         st.collapsedDiffFiles.clear();
+        st.expandedDiffFiles.clear();
         st.liveOpenKeys.clear();
         st.liveProcOpen = null;
+        st.diffFocusFile = '';
+        st.restoreTimelineScroll = 0;
+        st.timelineScrollEl = null;
+        st.autoDiffKey = '';
         hydrateJobDraft(nextId);
       }
       if (initialTab && initialTab !== st.activeTab) {
         st.activeTab = initialTab;
         st.restoreScroll = 0;
+        st.restoreTimelineScroll = 0;
       }
       // Board refreshes re-send the same job every few hundred ms; only rebuild when it changed.
       const changed = !sameJob || nextStamp !== prevStamp;
@@ -461,6 +542,7 @@ function createInspectorController(container, opts) {
       scheduleThrottledSseDetailRefresh();
     },
     refresh() {
+      if (st.destroyed) return;
       if (st.job) {
         // Keep detailJobId: clearing the stamp already forces the refetch, and the id is what lets
         // ensureDetail() keep serving the full reply the user loaded.
@@ -478,19 +560,44 @@ function createInspectorController(container, opts) {
       else startLivePoll();
     },
     closeAside() {
+      if (st.destroyed) return;
       if (st.asideOpen) {
         st.asideOpen = false;
         render();
       }
     },
     destroy() {
+      if (st.destroyed) return;
       if (st.job && st.job.id) flushJobDraft(st.job.id);
       st.destroyed = true;
-      ctx.releaseSelection();
+      st.detailSeq += 1;
+      st.diffSeq += 1;
+      sseDetailThrottler.cancel();
+      if (typeof ctx.releaseSelection === 'function') ctx.releaseSelection();
       stopLivePoll();
       stopTickTimer();
       clearDelTimer();
       visibilityMonitor.destroy();
+      if (st.resumeTimer) {
+        clearTimeout(st.resumeTimer);
+        st.resumeTimer = null;
+      }
+      if (typeof st.metricDismissCleanup === 'function') {
+        st.metricDismissCleanup();
+        st.metricDismissCleanup = null;
+      }
+      st.detail = null;
+      st.job = null;
+      st.diff = null;
+      st.diffComments = [];
+      st.activeCommentDraft = '';
+      st.followupDraft = '';
+      st.liveOpenKeys.clear();
+      st.expandedBursts.clear();
+      st.collapsedDiffFiles.clear();
+      st.expandedDiffFiles.clear();
+      st.mainScrollEl = null;
+      st.timelineScrollEl = null;
       container.textContent = '';
     },
   };

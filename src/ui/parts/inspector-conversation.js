@@ -19,6 +19,7 @@ function createInspectorConversation(ctx) {
       const isActive = turn.id === st.job.id;
       const chip = el('button', `braid-turn-chip${isActive ? ' is-active' : ''}`);
       chip.type = 'button';
+      chip.setAttribute('aria-selected', String(isActive));
       chip.appendChild(el('span', `braid-wb-dot ${statusTone(turn.status)}`));
       chip.appendChild(el('span', '', tr.insTurnChip(idx + 1, turns.length)));
       if (turn.handed_off_from) {
@@ -229,6 +230,452 @@ function createInspectorConversation(ctx) {
     return timelineItems().length > 0;
   }
 
+  function resolveTurnInfo() {
+    const turns = st.detail && Array.isArray(st.detail.thread_turns) ? st.detail.thread_turns : [];
+    const ids = turns.length
+      ? turns.map((turn) => turn && turn.id).filter(Boolean)
+      : st.detail && Array.isArray(st.detail.thread_job_ids)
+        ? st.detail.thread_job_ids
+        : [];
+    const total = ids.length || 1;
+    const idx = st.job ? ids.indexOf(st.job.id) : -1;
+    return { index: idx >= 0 ? idx + 1 : 1, total };
+  }
+
+  function appendCompletionRow(host, key, value, attr) {
+    if (value === undefined || value === null || value === '') return null;
+    const row = el('div', 'braid-completion-item');
+    row.appendChild(el('span', 'braid-completion-k', key));
+    const val = el('span', 'braid-completion-v', String(value));
+    if (attr) val.setAttribute(attr, String(value));
+    row.appendChild(val);
+    host.appendChild(row);
+    return val;
+  }
+
+  function renderCompletionVerification(tr) {
+    const v = (st.detail && st.detail.verification) || (st.job && st.job.verification) || null;
+    if (!v) return null;
+    const freshness =
+      (st.detail && st.detail.verification_freshness) ||
+      (st.job && st.job.verification_freshness) ||
+      null;
+    const { state } = verificationTone(v, freshness);
+    const box = el('details', `braid-completion-verify is-${state}`);
+    box.setAttribute('data-completion-verify', 'true');
+    box.setAttribute('data-verify-state', state);
+    const summary = el('summary', 'braid-completion-verify-summary');
+    summary.appendChild(el('span', 'braid-ins-k', tr.insVerifyTitle));
+    summary.appendChild(
+      el('span', `braid-verify-badge is-${state}`, verificationBadgeText(v, freshness, tr))
+    );
+    if (v.duration_ms !== undefined && v.duration_ms !== null) {
+      summary.appendChild(
+        el('span', 'braid-ins-muted braid-mono', formatClockDuration(v.duration_ms))
+      );
+    }
+    box.appendChild(summary);
+    const body = el('div', 'braid-completion-verify-body');
+    appendCompletionRow(body, tr.verifyCommandLabel, v.command || '—', 'data-verify-command');
+    appendCompletionRow(
+      body,
+      tr.verifyExitCodeLabel,
+      v.exit_code != null ? String(v.exit_code) : '—',
+      'data-verify-exit-code'
+    );
+    appendCompletionRow(
+      body,
+      tr.verifyDurationLabel,
+      v.duration_ms != null ? formatClockDuration(v.duration_ms) : '—',
+      null
+    );
+    const verifyDurRow = body.children[body.children.length - 1];
+    if (verifyDurRow && v.duration_ms != null) {
+      const val = verifyDurRow.children && verifyDurRow.children[1];
+      if (val) val.setAttribute('data-verify-duration', String(v.duration_ms));
+    }
+    if (v.stdout_tail) {
+      const pre = el('pre', 'braid-ins-raw braid-mono', v.stdout_tail);
+      pre.setAttribute('data-verify-log', 'true');
+      body.appendChild(pre);
+    }
+    box.appendChild(body);
+    return box;
+  }
+
+  function renderCompletionReinject(tr, job, detail) {
+    const reinject = (detail && detail.report_reinject) || job.report_reinject || null;
+    const history = Array.isArray(detail?.report_reinject_history)
+      ? detail.report_reinject_history
+      : [];
+    const hasCurrent = Boolean(reinject && reinject.status);
+    if (!hasCurrent && history.length === 0) return null;
+    const wrap = el('div', 'braid-completion-reinjects');
+    const buildBox = (receipt, isOld) => {
+      const box = el('div', `braid-completion-reinject${isOld ? ' is-previous' : ''}`);
+      if (isOld) box.setAttribute('data-reinject-history', 'true');
+      else box.setAttribute('data-reinject-detail', 'true');
+      box.setAttribute('data-reinject-status', receipt.status);
+      box.appendChild(el('span', 'braid-ins-k', tr.insReinjectTitle));
+      box.appendChild(el('span', 'braid-completion-v', reinjectStatusLabel(receipt, tr)));
+      if (receipt.reason) {
+        const reason = el('span', 'braid-ins-muted braid-mono', String(receipt.reason));
+        reason.setAttribute('data-reinject-reason', 'true');
+        box.appendChild(reason);
+      }
+      return box;
+    };
+    for (const old of history) if (old && old.status) wrap.appendChild(buildBox(old, true));
+    if (hasCurrent) wrap.appendChild(buildBox(reinject, false));
+    return wrap;
+  }
+
+  function renderCompletionCallbacks(tr, job, detail) {
+    const raw = detail?.callback_receipts ?? job.callback_receipts;
+    if ((raw === undefined || raw === null) && (!detail || isLiveRunning(job.status))) return null;
+    const receipts = collectCallbackReceipts(detail, job);
+    const currentSeq = Number(
+      (job.workflow && job.workflow.execution_seq) ??
+        detail?.workflow?.execution_seq ??
+        detail?.job?.workflow?.execution_seq ??
+        1
+    );
+    const currentList = Array.isArray(raw) ? raw.filter((item) => item && item.kind) : [];
+    const currentReceipts = currentList.filter(
+      (item) => Number(item.execution_seq ?? currentSeq) === currentSeq
+    );
+    const callbacks = summarizeCallbackStatus(
+      Array.isArray(raw) ? (currentReceipts.length ? currentReceipts : raw) : raw
+    );
+    const wrap = el('div', 'braid-completion-callbacks');
+    if (callbacks) {
+      const agg = el('div', 'braid-completion-callback-aggregate');
+      agg.setAttribute('data-callback-status', callbacks.status);
+      agg.appendChild(el('span', 'braid-ins-k', tr.insCallbackTitle));
+      agg.appendChild(
+        el(
+          'span',
+          `braid-completion-v ${callbackStatusTone(callbacks.status)}`,
+          callbackStatusLabel(callbacks, tr)
+        )
+      );
+      wrap.appendChild(agg);
+    } else if (!isLiveRunning(job.status)) {
+      const missing = el('div', 'braid-completion-callback-missing');
+      missing.setAttribute('data-callback-status', 'missing');
+      missing.appendChild(el('span', 'braid-ins-k', tr.insCallbackTitle));
+      missing.appendChild(el('span', 'braid-completion-v', tr.callbackMissing));
+      wrap.appendChild(missing);
+    }
+    if (receipts.length > 0) {
+      const { groups } = groupCallbackReceipts(receipts, job, currentSeq);
+      for (const [seq, items] of groups) {
+        const groupBox = el('div', 'braid-completion-callback-round');
+        groupBox.setAttribute('data-callback-round', String(seq));
+        if (groups.length > 1) {
+          groupBox.appendChild(
+            el(
+              'div',
+              'braid-completion-callback-round-title',
+              seq === currentSeq ? tr.callbackExecRound(seq) : tr.callbackPreviousRound(seq)
+            )
+          );
+        }
+        for (const item of items) {
+          const status = callbackChannelStatus(item);
+          const row = el('div', `braid-callback-channel-row is-${status}`);
+          row.setAttribute('data-callback-channel', item.kind);
+          row.setAttribute('data-callback-kind', item.kind);
+          row.setAttribute('data-callback-status', status);
+          row.setAttribute('data-callback-execution-seq', String(seq));
+          row.appendChild(el('span', 'braid-callback-kind', callbackKindLabel(item.kind, tr)));
+          row.appendChild(
+            el('span', `braid-status-chip ${callbackToneClass(status)}`, callbackLabel(status, tr))
+          );
+          const code = callbackChannelCodeText(item);
+          if (code) row.appendChild(el('span', 'braid-callback-code braid-mono', code));
+          const reason = redactExportMarkdown(item.error || '');
+          if (reason) row.appendChild(el('span', 'braid-callback-reason braid-mono', reason));
+          const det = el('details', 'braid-callback-details');
+          det.appendChild(
+            el('summary', 'braid-callback-details-summary', tr.callbackDetailsToggle)
+          );
+          const rows = el('div', 'braid-callback-detail-rows');
+          appendCompletionRow(
+            rows,
+            tr.callbackExecRound(seq),
+            String(seq),
+            'data-callback-exec-seq'
+          );
+          if (item.status_code != null) {
+            appendCompletionRow(rows, 'HTTP', `HTTP ${item.status_code}`, 'data-callback-http');
+          }
+          if (item.exit_code != null) {
+            appendCompletionRow(rows, 'Exit', `exit ${item.exit_code}`, 'data-callback-exit');
+          }
+          if (item.attempts) {
+            appendCompletionRow(
+              rows,
+              tr.callbackAttempts(item.attempts),
+              String(item.attempts),
+              'data-callback-attempts'
+            );
+          }
+          const idem = callbackIdempotencyKeyFor(job, item);
+          if (idem) {
+            appendCompletionRow(
+              rows,
+              tr.callbackIdempotencyKey,
+              idem,
+              'data-callback-idempotency-key'
+            );
+          }
+          if (item.at) appendCompletionRow(rows, tr.callbackAt, item.at, 'data-callback-at');
+          det.appendChild(rows);
+          row.appendChild(det);
+          if (status === 'unknown') {
+            const notice = el(
+              'span',
+              'braid-callback-unknown-notice',
+              tr.callbackUnknownVerifyNotice
+            );
+            notice.setAttribute('data-callback-unknown-notice', 'true');
+            row.appendChild(notice);
+          }
+          groupBox.appendChild(row);
+        }
+        wrap.appendChild(groupBox);
+      }
+    }
+    if (wrap.children.length === 0) return null;
+    return wrap;
+  }
+
+  function renderNextStep(tr) {
+    const job = st.job;
+    if (!job) return null;
+    const status = String(job.status || '');
+    const wf =
+      (job.workflow && job.workflow) ||
+      (st.detail && st.detail.workflow) ||
+      (st.detail && st.detail.job && st.detail.job.workflow) ||
+      null;
+    const wfPhase = (wf && wf.phase) || job.workflow_phase || '';
+    const seq = Number((wf && wf.execution_seq) ?? job.execution_seq ?? 1);
+    const reason = String(job.reason || '');
+    const waiting =
+      status === 'attention' && (reason === 'waiting_approval' || wfPhase === 'waiting_approval');
+    let kind;
+    let title;
+    let desc;
+    if (waiting) {
+      kind = 'waiting_approval';
+      title = tr.nextStepWaitingApprovalTitle;
+      desc = tr.nextStepWaitingApprovalDesc;
+    } else if (status === 'error' || status === 'crashed') {
+      kind = 'error';
+      title = tr.nextStepErrorTitle;
+      desc = tr.nextStepErrorDesc;
+    } else if (status === 'attention') {
+      kind = 'attention';
+      title = tr.nextStepAttentionTitle;
+      desc = tr.nextStepAttentionDesc;
+    } else if (seq > 1) {
+      kind = 'resumed';
+      title = tr.nextStepResumedTitle(seq);
+      desc = tr.nextStepResumedDesc;
+    } else {
+      return null;
+    }
+    const box = el('div', `braid-next-step is-${kind}`);
+    box.setAttribute('data-next-step', kind);
+    const head = el('div', 'braid-next-step-head');
+    head.appendChild(el('span', 'braid-next-step-label', tr.nextStepTitle));
+    head.appendChild(el('strong', 'braid-next-step-title', title));
+    box.appendChild(head);
+    box.appendChild(el('div', 'braid-next-step-desc', desc));
+    const actions = el('div', 'braid-next-step-actions');
+    const diffBtn = el('button', 'braid-mini-btn', tr.insOpenDiffBtn);
+    diffBtn.type = 'button';
+    diffBtn.setAttribute('data-action', 'open-diff');
+    diffBtn.addEventListener('click', () => {
+      if (typeof ctx.openDiffView === 'function') ctx.openDiffView();
+      else {
+        st.activeTab = 'diff';
+        if (typeof ctx.ensureDiff === 'function') void ctx.ensureDiff();
+        render();
+      }
+    });
+    actions.appendChild(diffBtn);
+    if (!isLiveRunning(status) && adapter && typeof adapter.restartJob === 'function') {
+      const retryBtn = el('button', 'braid-mini-btn', tr.insQuickRetryBtn);
+      retryBtn.type = 'button';
+      retryBtn.disabled = Boolean(st.dispatchingAction);
+      retryBtn.setAttribute('data-action', 'restart-job');
+      retryBtn.addEventListener('click', () => {
+        if (typeof ctx.handleQuickRetry === 'function') void ctx.handleQuickRetry();
+      });
+      actions.appendChild(retryBtn);
+    }
+    const alts = enabledAgentAlternatives(job.target, getEnabledAgents());
+    if (!isLiveRunning(status) && alts.length > 0) {
+      const hoBtn = el('button', 'braid-mini-btn', tr.insQuickHandoffBtn);
+      hoBtn.type = 'button';
+      hoBtn.setAttribute('data-action', 'handoff-from-summary');
+      hoBtn.addEventListener('click', () => {
+        st.showHandoffMenu = true;
+        render();
+      });
+      actions.appendChild(hoBtn);
+    }
+    box.appendChild(actions);
+    return box;
+  }
+
+  function renderCompletionSummary(tr) {
+    const job = st.job;
+    if (!job) return null;
+    const d = st.detail || {};
+    const jobData = d.job || job;
+    const wrap = el('div', 'braid-completion-summary');
+    wrap.setAttribute('data-completion-summary', 'true');
+    wrap.setAttribute('data-exec-status', String(job.status || ''));
+    const exitCode = jobExecutionExitCode(job);
+    if (exitCode !== null) wrap.setAttribute('data-exec-exit-code', String(exitCode));
+
+    const head = el('div', 'braid-completion-head');
+    head.appendChild(el('span', 'braid-completion-title', tr.insCompletionTitle));
+    head.appendChild(
+      el('span', `braid-status-chip ${statusTone(job.status)}`, formatStatusWord(job.status, tr))
+    );
+    const turn = resolveTurnInfo();
+    const turnChip = el('span', 'braid-turn-indicator', tr.insTurnChip(turn.index, turn.total));
+    turnChip.setAttribute('data-turn-indicator', `${turn.index}/${turn.total}`);
+    head.appendChild(turnChip);
+    if (exitCode !== null) {
+      const exitChip = el('span', 'braid-completion-exit', tr.insExecExitCodeValue(exitCode));
+      exitChip.setAttribute('data-exec-exit-code', String(exitCode));
+      head.appendChild(exitChip);
+    }
+    wrap.appendChild(head);
+
+    const grid = el('div', 'braid-completion-grid');
+    if (job.started_at) {
+      const dispatched = appendCompletionRow(
+        grid,
+        tr.insDispatchedAt,
+        formatTimeTag(job.started_at, tr) || job.started_at,
+        null
+      );
+      if (dispatched) {
+        dispatched.setAttribute('data-started-at', String(job.started_at));
+        dispatched.title = String(job.started_at);
+      }
+    }
+    const elapsedNode = appendCompletionRow(
+      grid,
+      tr.insElapsed,
+      formatClockDuration(job.elapsed_ms),
+      null
+    );
+    if (elapsedNode) {
+      elapsedNode.setAttribute('data-elapsed-ms', String(Number(job.elapsed_ms) || 0));
+    }
+    const fileCount = resolveTouchedFileCount();
+    const filesNode = appendCompletionRow(
+      grid,
+      tr.insChangedFiles,
+      tr.insChangedFilesCount(fileCount),
+      null
+    );
+    if (filesNode) filesNode.setAttribute('data-changed-files', String(fileCount));
+    const diffTotals = st.diff && st.diffJobId === job.id && st.diff.totals ? st.diff.totals : null;
+    if (diffTotals) {
+      const diffNode = appendCompletionRow(
+        grid,
+        tr.insDiffLines,
+        tr.insDiffTotals(Number(diffTotals.added) || 0, Number(diffTotals.removed) || 0),
+        'data-diff-totals'
+      );
+      if (diffNode) diffNode.setAttribute('data-diff-added', String(Number(diffTotals.added) || 0));
+      if (diffNode) {
+        diffNode.setAttribute('data-diff-removed', String(Number(diffTotals.removed) || 0));
+      }
+    }
+    const usage = extractUsageSummary(jobData);
+    if (usage) {
+      const total =
+        Number(jobData.usage_stats?.total_tokens) ||
+        (Number(usage.input) || 0) + (Number(usage.output) || 0);
+      if (total > 0) {
+        const tokenNode = appendCompletionRow(
+          grid,
+          tr.insTokenUsage,
+          tr.insTokensValue(formatNumberCompact(total)),
+          null
+        );
+        if (tokenNode) tokenNode.setAttribute('data-token-usage', String(total));
+      }
+    }
+    wrap.appendChild(grid);
+
+    const verifyBox = renderCompletionVerification(tr);
+    if (verifyBox) wrap.appendChild(verifyBox);
+    const reinjectBox = renderCompletionReinject(tr, job, d);
+    if (reinjectBox) wrap.appendChild(reinjectBox);
+    const callbacksBox = renderCompletionCallbacks(tr, job, d);
+    if (callbacksBox) wrap.appendChild(callbacksBox);
+    const nextStep = renderNextStep(tr);
+    if (nextStep) wrap.appendChild(nextStep);
+
+    const actions = el('div', 'braid-completion-actions');
+    const openDiff = el('button', 'braid-mini-btn', tr.insOpenDiffBtn);
+    openDiff.type = 'button';
+    openDiff.setAttribute('data-action', 'open-diff');
+    openDiff.addEventListener('click', () => {
+      if (typeof ctx.openDiffView === 'function') ctx.openDiffView();
+      else {
+        st.activeTab = 'diff';
+        if (typeof ctx.ensureDiff === 'function') void ctx.ensureDiff();
+        render();
+      }
+    });
+    actions.appendChild(openDiff);
+    if (adapter && typeof adapter.restartJob === 'function') {
+      const retryBtn = el('button', 'braid-mini-btn', tr.insQuickRetryBtn);
+      retryBtn.type = 'button';
+      retryBtn.disabled = Boolean(st.dispatchingAction);
+      retryBtn.setAttribute('data-action', 'restart-job');
+      retryBtn.addEventListener('click', () => {
+        if (typeof ctx.handleQuickRetry === 'function') void ctx.handleQuickRetry();
+      });
+      actions.appendChild(retryBtn);
+    }
+    const alts = enabledAgentAlternatives(job.target, getEnabledAgents());
+    if (alts.length > 0) {
+      const hoBtn = el('button', 'braid-mini-btn', tr.insQuickHandoffBtn);
+      hoBtn.type = 'button';
+      hoBtn.setAttribute('data-action', 'handoff-from-summary');
+      hoBtn.addEventListener('click', () => {
+        st.showHandoffMenu = true;
+        render();
+      });
+      actions.appendChild(hoBtn);
+    }
+    if (st.diffComments.length > 0) {
+      const reviewBtn = el('button', 'braid-ins-btn is-primary', tr.diffContinueWithReviewBtn);
+      reviewBtn.type = 'button';
+      reviewBtn.disabled = Boolean(st.sendingReview);
+      reviewBtn.setAttribute('data-action', 'continue-with-review');
+      reviewBtn.addEventListener('click', () => {
+        if (typeof ctx.continueWithReview === 'function') void ctx.continueWithReview();
+      });
+      actions.appendChild(reviewBtn);
+    }
+    wrap.appendChild(actions);
+    return wrap;
+  }
+
   function renderAssistantReply(tr, { absorbedFailure = false } = {}) {
     const replyText = (st.detail && st.detail.result_text) || '';
     const box = el('div', 'braid-msg-assistant');
@@ -242,9 +689,23 @@ function createInspectorConversation(ctx) {
       // A running job with recorded events must never sit on "waiting for output…".
       if (hasLiveStream()) {
         box.appendChild(renderLiveStream(st.detail.timeline, tr, isRunning, liveStreamState(tr)));
+        if (isRunning) {
+          const runningNext = renderNextStep(tr);
+          if (runningNext) box.appendChild(runningNext);
+          return box;
+        }
+        const completion = renderCompletionSummary(tr);
+        if (completion) box.appendChild(completion);
         return box;
       }
       box.appendChild(el('div', 'braid-ins-muted', tr.noReplyYet));
+      if (isRunning) {
+        const runningNext = renderNextStep(tr);
+        if (runningNext) box.appendChild(runningNext);
+        return box;
+      }
+      const completion = renderCompletionSummary(tr);
+      if (completion) box.appendChild(completion);
       return box;
     }
     // A settled delegation keeps its process fold — collapsed — above the final answer.
@@ -294,15 +755,70 @@ function createInspectorConversation(ctx) {
 
     if (!isRunning) {
       const d = st.detail || st.job;
-      const labels = [formatStatusWord(st.job.status, tr)];
-      if (d.verification) {
-        const passed =
-          d.verification_freshness === 'stale' ? tr.verifyStaleBadge : tr.verifyPassedBadge;
-        labels.push(d.verification.ok ? passed : tr.verifyFailedBadge);
+      const summary = el('div', 'braid-result-summary');
+      summary.setAttribute('data-result-summary', 'true');
+      summary.appendChild(
+        el(
+          'span',
+          `braid-status-chip ${statusTone(st.job.status)}`,
+          formatStatusWord(st.job.status, tr)
+        )
+      );
+      const verification = d.verification || st.job.verification;
+      if (verification) {
+        const stale = d.verification_freshness === 'stale';
+        const passed = stale ? tr.verifyStaleBadge : tr.verifyPassedBadge;
+        const verifyTone = !verification.ok ? 'is-error' : stale ? 'is-attention' : 'is-done';
+        const verifyChip = el(
+          'span',
+          `braid-status-chip ${verifyTone}`,
+          verification.ok ? passed : tr.verifyFailedBadge
+        );
+        verifyChip.setAttribute(
+          'data-verify-state',
+          !verification.ok ? 'fail' : stale ? 'stale' : 'pass'
+        );
+        summary.appendChild(verifyChip);
       }
-      labels.push(callbackStatusLabel(summarizeCallbackStatus(d.callback_receipts), tr));
-      labels.push(reinjectStatusLabel(d.report_reinject, tr));
-      box.appendChild(el('div', 'braid-ins-muted', labels.filter(Boolean).join(' · ')));
+      const callbacks = summarizeCallbackStatus(d.callback_receipts);
+      if (callbacks) {
+        const callbackTone =
+          callbacks.status === 'delivered'
+            ? 'is-done'
+            : callbacks.status === 'failed'
+              ? 'is-error'
+              : 'is-attention';
+        const callbackChip = el(
+          'span',
+          `braid-status-chip ${callbackTone}`,
+          callbackStatusLabel(callbacks, tr)
+        );
+        callbackChip.setAttribute('data-callback-status', callbacks.status);
+        summary.appendChild(callbackChip);
+      }
+      if (d.report_reinject && d.report_reinject.status) {
+        const reinjectTone =
+          d.report_reinject.status === 'delivered'
+            ? 'is-done'
+            : d.report_reinject.status === 'dropped'
+              ? 'is-error'
+              : 'is-attention';
+        const reinjectChip = el(
+          'span',
+          `braid-status-chip ${reinjectTone}`,
+          reinjectStatusLabel(d.report_reinject, tr)
+        );
+        reinjectChip.setAttribute('data-reinject-status', d.report_reinject.status);
+        summary.appendChild(reinjectChip);
+      }
+      box.appendChild(summary);
+    }
+
+    const completion = isRunning ? null : renderCompletionSummary(tr);
+    if (completion) box.appendChild(completion);
+    if (isRunning) {
+      const runningNext = renderNextStep(tr);
+      if (runningNext) box.appendChild(runningNext);
     }
 
     // Quiet Claude-style bottom action & token footer

@@ -18,6 +18,8 @@ function createBoardHeader(ctx) {
     sessionBadgeText,
     sessionCountEl,
     refreshBtn,
+    dispatchBtn,
+    dispatchBtnText,
     workspaceStrip,
     errorBanner,
     modelPicker,
@@ -80,12 +82,22 @@ function createBoardHeader(ctx) {
     sessionCountEl.textContent = String(
       collapseThreadedJobs(sessionJobs, groupThreads, new Set()).length
     );
+    sessionCountEl.dataset.sessionCount = sessionCountEl.textContent;
 
     refreshBtn.dataset.refreshing = String(state.manualRefreshing);
     refreshBtn.title = tr.refreshTip;
+    refreshBtn.setAttribute('aria-label', tr.refreshTip);
+    if (dispatchBtn) {
+      dispatchBtn.title = tr.dispatchTaskBtn;
+      dispatchBtn.setAttribute('aria-label', tr.dispatchTaskBtn);
+    }
+    if (dispatchBtnText && dispatchBtnText.textContent !== tr.dispatchTaskBtn) {
+      dispatchBtnText.textContent = tr.dispatchTaskBtn;
+    }
 
     workspaceStrip.textContent = formatWorkspaceLabel(state.workspace);
     workspaceStrip.title = state.workspace || '';
+    workspaceStrip.dataset.workspacePath = state.workspace || '';
     errorBanner.hidden = !state.error;
     errorBanner.textContent = state.error || '';
   }

@@ -50,6 +50,7 @@ function mountSettings(container, adapter, opts) {
     usageLedger: null,
     usageLoading: false,
     pendingRender: false,
+    searchIndex: null,
   };
 
   const mpState = {
@@ -267,11 +268,28 @@ function mountSettings(container, adapter, opts) {
       render();
     },
     destroy() {
+      if (st.destroyed) return;
       st.destroyed = true;
       mpState.destroyed = true;
       stopTheme();
       ctx.clearDelConfirm();
       ctx.destroyModelPicker();
+      if (st.searchIndex) {
+        st.searchIndex.clear();
+        st.searchIndex = null;
+      }
+      ctx.sessionSearchRef = null;
+      ctx.refModelsBtnRef = null;
+      st.config = null;
+      st.targets = null;
+      st.contracts = null;
+      st.trajectories = null;
+      st.trajJobs.clear();
+      st.trajTrees.clear();
+      st.trajLoading.clear();
+      st.selectedJobs.clear();
+      st.expandedProjs.clear();
+      st.expandedSessions.clear();
       container.textContent = '';
     },
   };
@@ -280,10 +298,14 @@ function mountSettings(container, adapter, opts) {
 function openSettingsModal(adapter, opts) {
   if (typeof document === 'undefined' || !document.body) return null;
   const host = adapter?.host || 'agy';
+  const trigger = document.activeElement;
   const overlay = el('div', 'braid-modal-overlay');
   overlay.setAttribute('data-braid-host', host);
   overlay.setAttribute('data-braid-palette', readSavedPalette());
   const dialog = el('div', 'braid-modal-dialog braid-modal-settings');
+  dialog.tabIndex = -1;
+  dialog.setAttribute('role', 'dialog');
+  dialog.setAttribute('aria-modal', 'true');
   overlay.appendChild(dialog);
   let inst = null;
   let closed = false;
@@ -295,9 +317,14 @@ function openSettingsModal(adapter, opts) {
     }
     if (inst) inst.destroy();
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    trigger?.focus?.();
   };
   const onKey = (ev) => {
-    if (ev && ev.key === 'Escape') close();
+    if (ev && ev.key === 'Escape') {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      close();
+    }
   };
   overlay.addEventListener('click', (ev) => {
     if (ev && ev.target === overlay) close();
@@ -307,5 +334,6 @@ function openSettingsModal(adapter, opts) {
   }
   document.body.appendChild(overlay);
   inst = mountSettings(dialog, adapter, Object.assign({}, opts, { onClose: close }));
+  dialog.focus?.();
   return { close };
 }
