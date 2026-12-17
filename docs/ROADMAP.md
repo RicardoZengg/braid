@@ -1,20 +1,17 @@
 # Braid 后续演进路线图（Roadmap）
 
-> 2026-12-16 更新 · 当前发布基线为 [`v1.4.5`](releases/v1.4.5.md)（在 `v1.4.4` `b89170f` 之上整合 Codex 双入口工作台、5 项可扩展性架构重构、低延迟快路径与 P0 实机验收）。
+> 2026-12-17 更新 · 当前发布基线为 [`v1.5.0`](releases/v1.5.0.md)（`fad5e40`，完成 P0 收尾、P1 工作台/派发/Diff/回调重构、P2 无障碍与三端实机验收，716 项离线测试三平台全绿并已发布 GitHub Release 与 npm）。
 
-**下一步先补齐 Codex 工作台的模型选择、推理强度和配置保存。** Antigravity（AGY）和 DSH 已支持模型选择。三端将共用选择器，并在全局工作台与会话右栏提供轻量任务派发面板。[P0-01 模型选择](#p0-01-补齐-codex-工作台模型选择) · [P1-08 轻量任务派发面板](#p1-08-轻量任务派发面板)
+**下一步已正式立项 [`v1.6.0`](#5-v160三端聚焦mcp-闭环审查深化与-loopgraph-实用化) 里程碑。** 主线聚焦日常高频使用的 **AGY / DSH / Codex 三端与 CLI/SDK**（Claude 与 Grok 在 UI 默认隐藏，仅保留底层驱动与历史记录兼容），按 4 个独立可验收 Wave 推进：
 
-**Braid 工作台体验、功能完整性与稳定性专项**已批准 16 项任务。上一轮 12 项已有本地实现和验证记录，Codex 原生挂载、真实回注与三端交互仍待验收。[上一轮开发成果](#41-上一轮开发成果) · [下一阶段开发顺序](#42-下一阶段开发顺序)
+| 阶段                                                                                       | 优先级      | 交付目标                                                                                   |
+| :----------------------------------------------------------------------------------------- | :---------- | :----------------------------------------------------------------------------------------- |
+| [Wave 1 · UI 聚焦与 MCP/三端对齐](#wave-1--ui-聚焦mcp-闭环与三端对齐)                      | P0 · 01–04  | UI 默认隐藏 Claude/Grok；补齐 MCP 工具与直调热路径；补齐 Codex 删会话同步与 DSH/AGY 收口。 |
+| [Wave 2 · 审查、Worktree 与 Handoff 深化](#wave-2--审查worktree-与-handoff-日常工作流深化) | P1 · 05–08  | 分支/轮次 Diff、工作台 Worktree 全局管理、Handoff 精简摘要、无标题会话备注与全局待办聚合。 |
+| [Wave 3 · Loop 与 Graph 实用化](#wave-3--loop-与-graph-实用化探索与落地)                   | P1 · 09–11  | 先做边界设计对齐，再落地受控验证收敛/接力环与轻量声明式 DAG（校验、路由边、子图重跑）。    |
+| [Wave 4 · 架构精简与发布门禁](#wave-4--架构精简性能复核与-v160-发版验收)                   | 发布前 · 12 | 运行 `SIMPLIFY.md` 减负核查、MCP/延迟基准、三端实机抽验与 `v1.6.0` 发版回归。              |
 
-| 阶段                                             | 优先级        | 交付目标                                                      |
-| :----------------------------------------------- | :------------ | :------------------------------------------------------------ |
-| [1 · 功能完整性与稳定性](#43-功能完整性与稳定性) | P0 · 01–04    | 补齐 Codex 设置与安装恢复，修复主题同步，完成回归和宿主联调。 |
-| [2 · 工作台布局与派发](#44-工作台布局与派发)     | P1 · 05–08    | 统一基础组件，重整全局工作台和会话右栏，交付轻量派发面板。    |
-| [3 · 会话管理与任务详情](#45-会话管理与任务详情) | P1 · 09–12    | 恢复阅读状态，串联 Diff 审查、续问、验证和投递恢复。          |
-| [4 · 性能与可用性](#46-性能与可用性)             | P1–P2 · 13–15 | 复测响应时间和内存，完成多尺寸、键盘与三端视觉验收。          |
-| [5 · 发布前检查](#47-发布前检查)                 | 发布前 · 16   | 核对文档、插件、生成产物与发布回归。                          |
-
-各阶段可拆分交付，按实际收益安排发版。`v1.5` 暂缓立项。[后续优化计划](#4-后续优化计划) · [长期架构原则](#7-长期架构原则) · [工程质量护栏](#8-工程质量护栏) · [产品边界](#9-产品边界) · [版本复核](#10-版本复核)
+各 Wave 可独立拆分支交付并先审后合并。[v1.5.0 交付记录](#4-后续优化计划) · [Backlog](#7-降级移出主线的低优先与远期探索项backlog--仅强场景时单项重启) · [长期架构原则](#8-长期架构原则) · [工程质量护栏](#9-工程质量护栏) · [产品边界](#10-产品边界) · [版本复核](#11-版本复核)
 
 ---
 
@@ -235,9 +232,17 @@
 - **Target / Host 双侧对称架构重构**：`src/agent-registry.mjs` 单源收口、`src/host-registry.mjs` 表驱动宿主派发、`src/drivers/stream-session.mjs` 共享流会话、`src/dispatch-service.mjs` 结构化派发、6 个热点核心模块拆分、三端统一 UI 桥接契约与共享 Store（`ui-bridge-contract.js` / `ui-store.js`）、下线插件侧 `flow` 入口与右侧冗余派发条、退休静态 `lineRatchet` 门禁（`dsh/client.js` 由 `594,557 B` 降至 `574,194 B`）。
 - **双端冷启动低延迟快路径与 P0 实机验收**：`repoRoot` / `gitCommonDir` / `listRepoWorktreeRoots` 纯 `fs` 快路径、Sidecar `fetchAgySessions` SWR 与 `syncDeletedAgySessions` 异步后台、Codex `context global` 预载 `primaryBoard` 与工作台并发预拉轨迹（Codex `context global` `378.1 → 44.8 ms`、Sidecar `/api/trajectories` `348–371 → 34.9 ms`）；完成三端跨宿主模型配置持久化、亮暗主题对比度与 DSH `desktop`/`headless` 漂移实测。
 
+### 已发布基线 · `v1.5.0` ✅（2026-12-17，`fad5e40`）
+
+> 详细交付记录见 [v1.5.0.md](releases/v1.5.0.md) 与下方 `§4`。GitHub Actions Release Run `49937748152` 三平台全绿，716 项离线测试（713 通过 / 0 失败 / 3 项 Windows 下 POSIX 专属跳过），已同步上线 GitHub Release 与 npm `@ricardozengg/braid@1.5.0`。
+
+- **统一视觉系统、全局工作台与窄右栏（`P1-05`–`P1-07`）**：统一状态令牌与三层按钮样式，重构左栏多工作区分组树（Workspace → Parent Session → Thread → Turn）与批量操作，完善 `300–600px` 紧凑右栏分态动作及 `subscribeSharedUi` 跨窗同步。
+- **三端共享轻量派发面板与 Codex 闭环（`P0-01`–`P0-04`、`P1-08`）**：AGY / DSH / Codex 共用 [dispatch-panel.js](../src/ui/parts/dispatch-panel.js)，补齐 Codex 工作台模型选择、推理强度、双入口缓存失效与 Windows `os error 5` 事务性恢复、暗色主题跨宿主同步及 DSH 重启幂等回注。
+- **会话/Diff/回调/性能与无障碍收口（`P1-09`–`P1-13`、`P2-14`–`P2-15`）**：A→B→A 作用域草稿持久化、>600 行 Diff 折叠按需展开、Workbench 选择性 `callback:retry`、CLI 冷启动懒加载优化（`braid status` p50 `-21.1%`）、全键盘与焦点还原、6 套场景真机浏览器 0 溢出验收，并退休机械 `lineRatchet` 与 `dsh/client.js` 静态字节硬门槛。
+
 ---
 
-## 4. 后续优化计划
+## 4. 后续优化计划（`v1.5.0` 已交付归档）
 
 ### 4.1 上一轮开发成果
 
@@ -300,24 +305,24 @@
 
 以下 16 项均已批准。各项独立交付，复用现有 CLI、MCP 和任务管理接口，三端共享 UI 与业务逻辑，宿主适配层处理能力差异。每项通过功能回归和实际入口验证后，在本节更新状态及验收记录。
 
-| 编号   | 开发任务                                                                    | 优先级 | 当前进度                                                                        |
-| :----- | :-------------------------------------------------------------------------- | :----- | :------------------------------------------------------------------------------ |
-| 01     | [补齐 Codex 模型选择、推理强度及配置保存](#p0-01-补齐-codex-工作台模型选择) | P0     | 已完成（三端跨宿主读写持久化 + AGY/DSH/Codex 隔离实测已通过）                   |
-| 02     | 补齐 Codex 宿主适配与插件安装恢复                                           | P0     | 已完成（双入口/清缓存/自动工作区/`os error 5` 就地恢复/双线程交替派发闭环通过） |
-| 03     | 修复暗色主题和跨宿主主题同步                                                | P0     | 已完成（Codex / DSH 实机亮暗切换、持久化与对比度目视通过）                      |
-| 04     | 完成全量回归、真实回注与通知验收                                            | P0     | 已完成（全量回归 + 右栏晚到回执补修 + DSH 重启回注闭环 + 三宿主能力矩阵）       |
-| 05     | 统一视觉设计规范与基础组件                                                  | P1     | 已完成（统一视觉令牌/按钮层级/焦点环 + `visualSystem` 护栏测试通过）            |
-| 06     | 重整全局工作台布局                                                          | P1     | 已完成（左侧分组导航/新建委派/空白页/批量操作状态保留 + 回归通过）              |
-| 07     | 重新设计会话右侧栏                                                          | P1     | 已完成（300–600 px 紧凑卡/分态快捷入口/跨窗口归档同步 + 回归通过）              |
-| **08** | [**新增轻量任务派发面板**](#p1-08-轻量任务派发面板)                         | **P1** | **已完成（三端共享派发面板/完整选项/防重/草稿隔离/Codex 路径校验 + 回归通过）** |
-| 09     | 优化会话树、搜索、切换和阅读位置                                            | P1     | 已完成（多字段搜索/清空按钮/A→B→A 作用域草稿与阅读状态持久化 + 回归通过）       |
-| 10     | 优化任务详情、执行时间线和完成摘要                                          | P1     | 已完成（完成摘要条/过程折叠/流式追加选区与滚动保护 + 回归通过）                 |
-| 11     | 优化 Diff 审查、追问、重试和转交体验                                        | P1     | 已完成（Diff 文件导航跳转/过期草稿恢复与清理/行级批注续问 + 回归通过）          |
-| 12     | 补齐验证、回调与失败恢复操作                                                | P1     | 已完成（多渠道回执分展/工作台+三端 `callback:retry`/审批轮次归档 + 回归通过）   |
-| 13     | 优化刷新性能、内存和长时间运行表现                                          | P1     | 已完成（CLI 懒加载 -21% p50/统一 Throttler/搜索缓存/大 Diff 折叠/防泄漏通过）   |
-| 14     | 优化空状态、加载、动效、键盘和响应式布局                                    | P2     | 已完成（搜索空态清空/离线恢复/全键盘与焦点还原/减动效/零溢出 + Codex 回归通过） |
-| 15     | AGY、DSH、Codex 三端视觉与功能验收                                          | P2     | 已完成（真实浏览器三端亮暗/360px/1280px 零溢出与交互实测 + AGY 桌面现状复核）   |
-| 16     | 更新使用文档、路线图并执行发布回归                                          | 发布前 | 已完成（`v1.5.0` 9 处版本号/README/ROADMAP/Release Notes + 全量门禁本地就绪）   |
+| 编号   | 开发任务                                                                    | 优先级 | 当前进度                                                                         |
+| :----- | :-------------------------------------------------------------------------- | :----- | :------------------------------------------------------------------------------- |
+| 01     | [补齐 Codex 模型选择、推理强度及配置保存](#p0-01-补齐-codex-工作台模型选择) | P0     | 已完成（三端跨宿主读写持久化 + AGY/DSH/Codex 隔离实测已通过）                    |
+| 02     | 补齐 Codex 宿主适配与插件安装恢复                                           | P0     | 已完成（双入口/清缓存/自动工作区/`os error 5` 就地恢复/双线程交替派发闭环通过）  |
+| 03     | 修复暗色主题和跨宿主主题同步                                                | P0     | 已完成（Codex / DSH 实机亮暗切换、持久化与对比度目视通过）                       |
+| 04     | 完成全量回归、真实回注与通知验收                                            | P0     | 已完成（全量回归 + 右栏晚到回执补修 + DSH 重启回注闭环 + 三宿主能力矩阵）        |
+| 05     | 统一视觉设计规范与基础组件                                                  | P1     | 已完成（统一视觉令牌/按钮层级/焦点环 + `visualSystem` 护栏测试通过）             |
+| 06     | 重整全局工作台布局                                                          | P1     | 已完成（左侧分组导航/新建委派/空白页/批量操作状态保留 + 回归通过）               |
+| 07     | 重新设计会话右侧栏                                                          | P1     | 已完成（300–600 px 紧凑卡/分态快捷入口/跨窗口归档同步 + 回归通过）               |
+| **08** | [**新增轻量任务派发面板**](#p1-08-轻量任务派发面板)                         | **P1** | **已完成（三端共享派发面板/完整选项/防重/草稿隔离/Codex 路径校验 + 回归通过）**  |
+| 09     | 优化会话树、搜索、切换和阅读位置                                            | P1     | 已完成（多字段搜索/清空按钮/A→B→A 作用域草稿与阅读状态持久化 + 回归通过）        |
+| 10     | 优化任务详情、执行时间线和完成摘要                                          | P1     | 已完成（完成摘要条/过程折叠/流式追加选区与滚动保护 + 回归通过）                  |
+| 11     | 优化 Diff 审查、追问、重试和转交体验                                        | P1     | 已完成（Diff 文件导航跳转/过期草稿恢复与清理/行级批注续问 + 回归通过）           |
+| 12     | 补齐验证、回调与失败恢复操作                                                | P1     | 已完成（多渠道回执分展/工作台+三端 `callback:retry`/审批轮次归档 + 回归通过）    |
+| 13     | 优化刷新性能、内存和长时间运行表现                                          | P1     | 已完成（CLI 懒加载 -21% p50/统一 Throttler/搜索缓存/大 Diff 折叠/防泄漏通过）    |
+| 14     | 优化空状态、加载、动效、键盘和响应式布局                                    | P2     | 已完成（搜索空态清空/离线恢复/全键盘与焦点还原/减动效/零溢出 + Codex 回归通过）  |
+| 15     | AGY、DSH、Codex 三端视觉与功能验收                                          | P2     | 已完成（真实浏览器三端亮暗/360px/1280px 零溢出与交互实测 + AGY 桌面现状复核）    |
+| 16     | 更新使用文档、路线图并执行发布回归                                          | 发布前 | 已发布（`v1.5.0` `fad5e40`，三平台 Release CI 全绿并上线 GitHub Release 与 npm） |
 
 ### 4.3 功能完整性与稳定性
 
@@ -430,7 +435,7 @@ Antigravity 和 DSH 已支持模型列表、默认模型保存、手动刷新和
 
 - [x] 对照[性能基准记录](#性能基准记录)，同机、同轨迹重复测量 CLI 冷启动、MCP 热查询和回注延迟，定位耗时上升的环节。（2026-12-16 同机复测：`src/commands/lifecycle.mjs` 按子命令懒加载重依赖并将 `DEFAULT_CANCEL_GRACE_MS` 下沉至 `cli-args.mjs` 后，`lifecycle.mjs` 导入耗时 `17.3 → 1.25 ms`，CLI `braid status` 冷启动 p50 **`106.914 → 84.349 ms`**（-21.1%）、p95 **`122.797 → 88.302 ms`**（-28.1%）；stdio MCP `braid_observe` 热调用 p50 **`0.685 → 0.679 ms`** / p95 **`1.050 → 1.114 ms`**；真实 Electron 宿主桌面端抽验归入 P2-15。）
 - [x] 延迟非当前工作区，确认等待期间能打开当前任务，补齐后保留选择与滚动位置。密集 SSE 事件合并刷新并保留末次更新，文本、任务状态、回执变化分别更新对应区域。断线恢复后完整对账。[工作区聚合](../src/ui/parts/workbench-workspaces.js) · [统一节流器](../src/ui/parts/ui-shared.js) · [VS Code Throttler](https://github.com/microsoft/vscode/blob/dc6e0ed014772e6a32e778abb24be0316dc4cf9b/src/vs/base/common/async.ts#L230-L280)
-- [x] 用多工作区和大量历史任务测搜索、排序、滚动、长时间线与大型 Diff 加载成本。反复打开和关闭面板，核对订阅、请求、事件监听、定时器和内存释放。记录消除的重复计算、前端产物和 MCP 声明体积，按 §8 的现有预算验收。（已接入有界 `createSearchIndexCache`、单文件 >600 行 Diff 折叠与按需展开 `[data-action="expand-diff-file-lines"]`、全组件 `destroy()` 清理闭环；40x 工作台 + 40x 右栏挂载销毁回归零泄漏见 [p1-wave4-perf-and-cleanup.test.mjs](../tests/hosts/p1-wave4-perf-and-cleanup.test.mjs)；当前观测 `dsh/client.js` 为 `762,607 B`，仅作信息观测项，不再设静态字节硬门禁。）
+- [x] 用多工作区和大量历史任务测搜索、排序、滚动、长时间线与大型 Diff 加载成本。反复打开和关闭面板，核对订阅、请求、事件监听、定时器和内存释放。记录消除的重复计算、前端产物和 MCP 声明体积，按 §9 的现有预算验收。（已接入有界 `createSearchIndexCache`、单文件 >600 行 Diff 折叠与按需展开 `[data-action="expand-diff-file-lines"]`、全组件 `destroy()` 清理闭环；40x 工作台 + 40x 右栏挂载销毁回归零泄漏见 [p1-wave4-perf-and-cleanup.test.mjs](../tests/hosts/p1-wave4-perf-and-cleanup.test.mjs)；当前观测 `dsh/client.js` 为 `762,607 B`，仅作信息观测项，不再设静态字节硬门禁。）
 
 #### P2-14 空状态、动效、键盘与响应式布局
 
@@ -459,34 +464,91 @@ Antigravity 和 DSH 已支持模型列表、默认模型保存、手动刷新和
 
 ### 4.7 发布前检查
 
-**第 16 项** 已定版为 **`v1.5.0`**（本地发布准备全部就绪，暂不 `git push` / 打 tag / `npm publish`）。
+**第 16 项** 已于 2026-12-17 正式发布 **`v1.5.0`**（`fad5e40`，GitHub Actions Release Run `49937748152` 三平台全绿，已上线 GitHub Release 与 npm `@ricardozengg/braid@1.5.0`）。
 
 - [x] 完成 P0 收尾、P1 核心开发、P2-14/P2-15 及对应回归，回填三端实测结果及宿主能力差异。
-- [x] 按 §8 运行 ESLint、Prettier、全量测试、`sync:ui`、`braid install`、`verify-release.mjs`、`npm pack --dry-run --json`、`doctor --check --offline` 与 `git diff --check`。
+- [x] 按 §9 运行 ESLint、Prettier、全量测试、`sync:ui`、`braid install`、`verify-release.mjs`、`npm pack --dry-run --json`、`doctor --check --offline` 与 `git diff --check`。
 - [x] 更新 [README.md](../README.md)、[README.zh-CN.md](../README.zh-CN.md)、路线图、性能基准、产物体积、测试记录与 [v1.5.0.md](releases/v1.5.0.md) 发布说明。
 
 ---
 
-## 5. 发布与持续集成
+## 5. `v1.6.0`：三端聚焦、MCP 闭环、审查深化与 Loop/Graph 实用化
 
-1. 2026-12-15 已核对 `package.json`、Git 标签、GitHub Release 和 npm 的 `latest`，均为 `1.4.4`。后续发版沿用这组检查。[GitHub Release](https://github.com/RicardoZengg/braid/releases/tag/v1.4.4) · [npm 包](https://www.npmjs.com/package/@ricardozengg/braid)
+> **状态：方案已批准 · 待从 Wave 1 起步推进**（2026-12-17 对齐并获批准）。主线围绕日常实际使用的 **Antigravity (`agy`) / DeepSeek Harness (`dsh`) / OpenAI Codex (`codex`) 与 CLI / `braid-flow`** 深化可靠性与闭环能力；暂不对 Claude Code / Grok Build 宿主插件投入新特性研发，并在 UI 层默认隐藏两者，保持底层驱动、配置与历史轨迹兼容。
+
+### Wave 1 · UI 聚焦、MCP 闭环与三端对齐
+
+**目标**：清理工作台视觉噪声、补齐 MCP 工具短板与只读热路径、拉齐 AGY / DSH / Codex 三端主会话生命周期治理。
+
+- [ ] **01 · UI 默认聚焦 AGY / DSH / Codex（隐藏 Claude / Grok 默认入口）**
+  - 在 [dispatch-panel.js](../src/ui/parts/dispatch-panel.js)、[settings-agents.js](../src/ui/parts/settings-agents.js)、[model-picker-view.js](../src/ui/parts/model-picker-view.js) 与 [inspector-actions.js](../src/ui/parts/inspector-actions.js) 中默认隐藏 `claude` / `grok` 入口，减少派发「更多」菜单、设置页与 Handoff 目标列表的视觉干扰；
+  - 保留底层驱动（[agent-registry.mjs](../src/agent-registry.mjs)）、配置文件与历史 `claude` / `grok` 任务记录的完整渲染及只读/续问兼容；在设置页提供按需显隐开关（如 `ui.showSecondaryAgents`，默认关闭），支持随时恢复显示。
+- [ ] **02 · MCP 核心工具闭环与 `braid_result` 直调热路径**
+  - 在 [src/mcp/tools.mjs](../src/mcp/tools.mjs) 补齐高频遗漏工具：**`braid_worktree`**（`list` / `cleanup`，让通过 `braid_send(worktree)` 创建隔离分支的宿主能全流程通过 MCP 清理，不再被迫退回 shell）与 **`braid_restart`**（失败或取消任务直接重启）；
+  - 扩展 `braid_result` 支持可选 `markdown` / `redact` 参数，并在 [src/mcp/in-process.mjs](../src/mcp/in-process.mjs) 中将只读 `braid_result` 纳入进程内直调（消除每次读取交付物的 `node` 子进程冷启动）；严格守住 `tools/list` Token/字节预算并补齐单元测试。
+- [ ] **03 · 非 Apps MCP 会话归因增强**
+  - 在 [src/mcp/braid-mcp.mjs](../src/mcp/braid-mcp.mjs) 与 [tools.mjs](../src/mcp/tools.mjs) 评估并补齐可选 `caller_session` / `caller_title` 透传（或环境上下文探测），改善通用 MCP 客户端调用 `braid_send` / `braid_continue` 时的父会话归属与侧栏隔离。
+- [ ] **04 · Codex 已删除线程同步清理与 DSH / AGY 遗留收口**
+  - 在 [src/host-session-sync.mjs](../src/host-session-sync.mjs) 补齐 `codex` 已删除会话探测（基于 Codex `state_*.sqlite` / rollout 存在性，仅在明确确认会话已删除且配置允许时回收非运行中任务，严格保持跨宿主/离线磁盘保护）；
+  - 顺带完成 `v1.5.0` 遗留的 DSH Desktop GUI 强杀断线复核与 AGY 桌面端日常边缘回归，确保三端行为矩阵完全闭合。
+
+### Wave 2 · 审查、Worktree 与 Handoff 日常工作流深化
+
+**目标**：解决多轮改动 Diff 失真、Worktree 分散管理不便与跨代理交接上下文冗长等高频日常痛点。
+
+- [ ] **05 · 分支基线与轮次视角 Diff**
+  - 扩展 [src/job-diff.mjs](../src/job-diff.mjs) 与 [diff-review.js](../src/ui/parts/diff-review.js)，支持在「工作区当前变更（vs `base_head`）」「分支合并基线（`merge-base..HEAD`）」以及可用轮次快照间切换对比，缓解多轮迭代同一仓库时历史轮次只能看当前工作区预览的失真问题。
+- [ ] **06 · 工作台 Worktree 全局视图与安全清理引导**
+  - 在工作台聚合展示当前工作区/家族下受管 Worktree 清单（分支名、路径、脏文件数、关联任务状态），支持一键清理干净 Worktree 与脏状态二次确认提示，并给出明确的非破坏性本地合并/对比命令参考（不做自动隐式 `git merge`）。
+- [ ] **07 · Handoff 精简摘要与无标题会话备注**
+  - 在 [inspector-actions.js](../src/ui/parts/inspector-actions.js) / [handoff.mjs](../src/handoff.mjs) 支持一键复制 `< 2 KiB` 结构化精简交接摘要（保留目标修改、未通过/未执行验证与待决风险）；
+  - 支持为无标题或 `__cli__` 父会话在本地记录可编辑备注标题（纯本地轨迹展示增强，不污染上游宿主数据库）。
+- [ ] **08 · 跨工作区「待处理」聚焦与通知跳转**
+  - 优化全局工作台多项目「待处理（Needs You）」聚合提示与桌面通知点击聚焦体验，支持从提醒直达对应工作区与任务详情，同时保留隐藏页零后台轮询约束。
+
+### Wave 3 · Loop 与 Graph 实用化探索与落地
+
+**目标**：基于 Braid 现有 `refine()`、`StuckDetector`、`context-window.mjs` 与声明式 `staged` 底座，探索**高回报、低维护税**的受控自治循环（Loop）与轻量有向无环图（Graph）能力。**本 Wave 涉及新控制面与持久化边界，开工前必须先按 [REVIEW.md](../REVIEW.md) 完成边界设计对齐，并严格遵守 [SIMPLIFY.md](../SIMPLIFY.md)（不重走静态 JS 词法扫描或宿主插件重型 Flow UI 老路）。**
+
+- [ ] **09 · 受控验证收敛与接力环（Bounded Loop）**
+  - **边界设计**：探索并明确 CLI / `staged` 层的受控迭代循环语义（例如 `verify-loop` / `staged` 节点级 `retry: { maxRounds, onFail }`），区分“验证失败继续修（`continue`）”“同错触发 `StuckDetector` 提前停机”“上下文接近阈值（如 `>= 80%`）自动 `handoff` 换新线程接力续跑”三大机制；
+  - **核心约束**：必须设有限预算上限（`maxRounds` / 总超时），每次迭代保留完整轮次记录与验证证据，任何中止/失败不得洗成 `done`，默认不引入常驻守护进程或隐藏循环状态。
+- [ ] **10 · 轻量声明式 DAG 与路由边（Declarative Graph）**
+  - 评估在 [src/flow/staged.mjs](../src/flow/staged.mjs) 保持向后兼容的前提下，将线性阶段模型扩展为支持轻量路由边：如条件准入（`when`）、失败跳转修复/降级分支（`onFail` / fallback edge），以及受并发池 `pools` 约束的声明式静态/动态扇出汇聚（bounded map-reduce）；
+  - 补齐 **`braid flow cancel <flow-id>`** 与 **`braid flow rerun <flow-id> --from <stage>`**（断点子图重跑：保留已完成前驱阶段输出，仅重放指定阶段及受影响下游）。
+- [ ] **11 · 零 Token 图预检与可观测拓扑（Graph Preflight & Trace）**
+  - 新增 **`braid flow validate <name|path>`**（及 `--dry-run` 预检模式）：在零 Token 消耗下静态校验阶段 DAG 无环、前驱引用存在、`verifyGate` 合法、目标模型/配置有效、提示词与路径安全；
+  - 增强 [src/flow/trace-render.mjs](../src/flow/trace-render.mjs) 与 `braid flow trace`，输出包含路由分支、重试环与各节点状态的精确 Mermaid / 文本 DAG 图谱（CLI & Markdown 复盘可直接消费）。
+
+### Wave 4 · 架构精简、性能复核与 `v1.6.0` 发版验收
+
+- [ ] **12 · `SIMPLIFY.md` 减负核查、三端实机验收与发版回归**
+  - 按 [SIMPLIFY.md](../SIMPLIFY.md) 对 `v1.6.0` 新增状态、桥接字段与控制流做一轮独立去重精简与行为等价确认；
+  - 复测 CLI 冷启动、MCP 热调用（含新增 `braid_result` 进程内直调）与 `tools/list` 字节预算，完成 AGY / DSH / Codex 三端桌面端亮暗色、360px/1280px 响应与关键交互实机抽验；
+  - 按 [CONTRIBUTING.md §6](../CONTRIBUTING.md#6-release-checklist) 完成 9 处版本号升级至 `1.6.0`、三平台离线 CI 全绿与 GitHub Release / npm 发布。
+
+---
+
+## 6. 发布与持续集成
+
+1. 2026-12-17 已核对 `package.json`、Git 标签、GitHub Release 和 npm 的 `latest`，均为 `1.5.0`（`fad5e40`，Release Run `49937748152` 三平台全绿）。后续发版沿用这组检查。[GitHub Release](https://github.com/RicardoZengg/braid/releases/tag/v1.5.0) · [npm 包](https://www.npmjs.com/package/@ricardozengg/braid)
 2. 常规 CI 在 Ubuntu / macOS 测试 Node 20 和 22，Windows 与发布流程使用 Node 22。升级 `actions/checkout` 和 `actions/setup-node` 时分别核对 Action 运行环境和 Braid 的 Node 兼容范围。[CI](../.github/workflows/ci.yml) · [Release](../.github/workflows/release.yml)
 3. `v1.3.0`（`5944666`）与 `v1.4.0`（`b3ab760`）已通过三平台矩阵。`Slice 4C` 交付时 `dsh/client.js` 为 `578,069 B`，当时上限为 `579,569 B`，`src/commands/flow.mjs` 拆为 365 行主模块和 217 行 `flow-inspect.mjs`。
 
 ---
 
-## 6. 降级移出主线的低优先与远期探索项（Backlog · 仅强场景时单项重启）
+## 7. 降级移出主线的低优先与远期探索项（Backlog · 仅强场景时单项重启）
 
-[轻量任务派发面板](#p1-08-轻量任务派发面板)已列入近期 P1，覆盖单任务派发。以下重型编排及其他探索项继续保留在远期计划。
+[轻量任务派发面板](#p1-08-轻量任务派发面板)已随 `v1.5.0` 交付；声明式 `staged` 校验、子图重跑、分支基线 Diff、Worktree 管理引导与 Handoff 精简摘要已升级纳入 [`v1.6.0`](#5-v160三端聚焦mcp-闭环审查深化与-loopgraph-实用化)。以下重型编排及其他探索项继续保留在远期计划。
 
-- **工作台重型新视图与装饰性阅读功能**：重型 Quick Composer / Flow Launcher 编排面板、双栏并排 Compare 视图、三范围 Split Diff + 文件树导航、全线程 `1 → N` 长文连续渲染、6 语言零依赖语法高亮 + 全量行号 + 长回复 TOC + 任意 `file:line` 胶囊、持久化 `1–N` 自动续问派发队列、全站大面积快捷键 / 快捷追问胶囊 / 桌面通知深链。
-- **重型 Flow 平台与自然语言建流（原旧 `v1.4`）**：函数式 JS 静态词法拓扑扫描与三源实时 Flow Page、独立 Flow Catalog 目录、8 套预设流矩阵与统一 `quick|standard|full` 开关、`debate` / `divide*` / `allowedPaths`（事后检查≠执行时写隔离）/ 自动注入 `.braid/brief.md` / 函数级阶段缓存与 `rerun`、`braid flow generate` / `improve` 与函数式全拓扑 `dry-run`（仅声明式 `staged` 校验可单独考虑）。
+- **工作台重型新视图与装饰性阅读功能**：重型 Quick Composer / Flow Launcher 编排面板、双栏并排 Compare 视图、三范围 Split Diff + 文件树导航、全线程 `1 → N` 长文连续渲染、6 语言零依赖语法高亮 + 全量行号 + 长回复 TOC + 任意 `file:line` 胶囊、持久化 `1–N` 自动续问派发队列、全站大面积快捷键 / 快捷追问胶囊。
+- **重型 Flow 平台与自然语言建流（原旧 `v1.4`）**：函数式 JS 静态词法拓扑扫描与三源实时 Flow Page（以及已下线的宿主插件侧 Flow 审批卡片）、独立 Flow Catalog 目录、8 套预设流矩阵与统一 `quick|standard|full` 开关、`debate` / `divide*` / `allowedPaths`（事后检查≠执行时写隔离）/ 自动注入 `.braid/brief.md`、`braid flow generate` / `improve` 与函数式任意 JS 拓扑静态 `dry-run`。
 - **智能自动选模与自适应编排（原旧 `v1.5`）**：`L1/L2/L3` 难度路由器、LLM 分诊、自动 fallback/失败自动升档、`agent('auto')` / `route()` 与 `braid auto` 三端入口、历史轮次 `braid fork`（需单独论证）。
-- **其他低边际收益外围项**：独立用量账本与派发前美元预算硬暂停、跨项目全局 Needs You 收件箱、Worktree 自动合并指引、自定义 `.braid/redact.json` 脱敏规则、横向接入更多原生 CLI（`opencode` / `pi` 等）、无中心 SSH/Tailscale 跨机委派与 GitHub PR 评论自动联动。
+- **未启用宿主与低边际收益外围项**：Claude Code / Grok Build 宿主插件体验扩展（UI 默认已收敛隐藏，仅维持底层驱动与配置兼容）、独立用量账本与派发前美元预算硬暂停、自定义 `.braid/redact.json` 脱敏规则、横向接入更多原生 CLI（`opencode` / `pi` 等）、无中心 SSH/Tailscale 跨机委派与 GitHub PR 评论自动联动。
 
 ---
 
-## 7. 长期架构原则
+## 8. 长期架构原则
 
 1. **原生能力优先**。由本机已认证的官方 CLI 执行任务，优先复用公开协议和宿主接口。驱动明确报告可用能力、限制与失败原因，用户能查看并覆盖编排决策。
 2. **任务全程可追踪**。从派发、启动、执行、验证到回传，主会话都能查到当前节点和下一步。续问、重试、`handoff` 和 Flow 恢复保留父任务、线程、工作区及执行轮次的关联。
@@ -497,7 +559,7 @@ Antigravity 和 DSH 已支持模型列表、默认模型保存、手动刷新和
 7. **保留用户操作上下文**。后台更新尊重用户选择的轮次、焦点、选区、滚动位置与草稿。优先显示任务和处理入口，按需展开模型、用量与原始诊断。
 8. **保持简单**。入口只负责分发，业务逻辑由职责明确的模块维护。精简时说明删掉了哪些重复状态、分支或同步工作，并给出行为等价的验证依据。[精简指南](../SIMPLIFY.md)
 
-## 8. 工程质量护栏
+## 9. 工程质量护栏
 
 以下规则对当前开发生效。数值与执行命令以 [AGENTS.md](../AGENTS.md)、[贡献指南](../CONTRIBUTING.md) 和对应检查为准。
 
@@ -506,11 +568,11 @@ Antigravity 和 DSH 已支持模型列表、默认模型保存、手动刷新和
 - **前端**。执行 `colorGuard`、`i18nParity`、`lazyInit` 与 `dsh/client.js` 零漂移校验（已全面移除机械的 `lineRatchet` 单文件行数硬棘轮与 `dsh/client.js` 静态字节数上限，避免人为拆碎高内聚部件或倒逼反可读性压缩）。设置面板、模型目录与诊断按需加载，首次完成通知应遵循已保存的偏好。[UI 护栏](../tests/hosts/ui-guardrails.test.mjs) · [零漂移检查](../tests/hosts/ui-keyed-patch-and-throttle.test.mjs)
 - **验证**。每次变更执行 `npm run lint`、`npm run format:check` 和 `npm test`。UI 或 DSH 桥接变更执行 `npm run sync:ui`，安装器、技能模板或 MCP 变更执行 `node bin/braid.mjs install`。三平台离线 CI 覆盖运行时兼容性，AGY、DSH 或 Codex 桌面端的关键界面改动还需在对应宿主实机核对交互与截图。[验证范围](../tests/README.md)
 
-## 9. 产品边界
+## 10. 产品边界
 
 Braid 负责本地委托、会话编排、监控和结果交付。模型认证与请求由官方工具负责。API 反代、模型凭据托管、侵入式 CLI Hook、强制安装独立数据库或托盘常驻服务，以及超出用户授权的自动派发与重试均在产品范围之外。宿主内的监听与补投随宿主生命周期运行。
 
-## 10. 版本复核
+## 11. 版本复核
 
 | 复核时机     | 复核内容                                                  | 调整依据                                                                       |
 | :----------- | :-------------------------------------------------------- | :----------------------------------------------------------------------------- |
