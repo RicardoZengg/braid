@@ -2,6 +2,7 @@
 function mountSettings(container, adapter, opts) {
   if (!container) throw new Error('BraidBoard.mountSettings requires a container element');
   const host = adapter?.host || 'agy';
+  const embedded = Boolean(opts && opts.embedded);
   const onClose = opts && opts.onClose;
   const onSettingsChanged = opts && opts.onSettingsChanged;
   const initialTab =
@@ -125,11 +126,13 @@ function mountSettings(container, adapter, opts) {
     const tr = t();
     root.textContent = '';
 
-    const hdr = el('header', 'braid-set-hdr');
+    const hdr = el('header', `braid-set-hdr${embedded ? ' is-embedded' : ''}`);
     const brand = el('div', 'braid-set-brand');
-    brand.appendChild(svgNode(PIXEL_BRAID_SVG));
+    if (!embedded) brand.appendChild(svgNode(PIXEL_BRAID_SVG));
     const titleWrap = el('div', '');
-    titleWrap.appendChild(el('h1', 'braid-set-title', tr.setTitle));
+    titleWrap.appendChild(
+      el('h1', 'braid-set-title', embedded ? tr.wbNavSettings || tr.setTitle : tr.setTitle)
+    );
     titleWrap.appendChild(el('div', 'braid-set-sub', tr.setSub));
     brand.appendChild(titleWrap);
     hdr.appendChild(brand);

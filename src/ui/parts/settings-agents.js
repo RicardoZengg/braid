@@ -102,7 +102,7 @@ function renderSettingsAgentsTab(ctx, tr) {
     savedSlotMap[meta.id] = savedSlot;
     row.appendChild(savedSlot);
     if (enabled && adapter?.listModels) {
-      const reload = el('button', 'braid-mini-btn', '↻');
+      const reload = el('button', 'braid-mini-btn braid-set-agent-reload', '↻');
       reload.type = 'button';
       reload.title = tr.setRefreshModelsBtn + ' · ' + meta.label;
       reload.setAttribute('aria-label', reload.title);
@@ -139,13 +139,14 @@ function renderSettingsAgentsTab(ctx, tr) {
       const slowRow = el('div', 'braid-set-agent-slow-row');
       slowRow.setAttribute('data-slow-tolerance-target', meta.id);
       const slowInfo = el('div', 'braid-set-agent-slow-info');
-      slowInfo.appendChild(el('div', 'braid-set-agent-slow-label', tr.setSlowToleranceLabel));
+      slowInfo.appendChild(el('span', 'braid-set-agent-slow-label', tr.setSlowToleranceLabel));
       const activeText = curStall
         ? curStall === 'none'
           ? tr.setSlowToleranceNoLimit
           : curStall
         : tr.setSlowToleranceDefault;
-      slowInfo.appendChild(el('div', 'braid-set-agent-slow-sub', activeText));
+      slowInfo.appendChild(el('span', 'braid-set-agent-slow-sep', '·'));
+      slowInfo.appendChild(el('span', 'braid-set-agent-slow-sub', activeText));
       slowRow.appendChild(slowInfo);
       const slowControls = el('div', 'braid-set-agent-slow-controls');
       const slowToggle = buildSettingsToggle(
@@ -155,6 +156,7 @@ function renderSettingsAgentsTab(ctx, tr) {
           void ctx.applyPatch({ defaults: { [meta.id]: { stallTimeout: next ? '10m' : null } } });
         }
       );
+      slowToggle.classList.add('is-compact');
       slowToggle.setAttribute('data-action', 'toggle-slow-tolerance');
       slowToggle.setAttribute('data-target', meta.id);
       slowControls.appendChild(slowToggle);
@@ -208,7 +210,7 @@ function renderSettingsAgentsTab(ctx, tr) {
     frag.appendChild(disabledWrap);
   }
 
-  const secondaryRow = el('div', 'braid-set-form-row');
+  const secondaryRow = el('div', 'braid-set-form-row braid-set-secondary-card');
   const secondaryInfo = el('div', 'braid-set-agent-info');
   secondaryInfo.appendChild(el('span', 'braid-set-form-label', tr.setShowSecondaryAgents));
   secondaryInfo.appendChild(el('div', 'braid-set-agent-sub', tr.setShowSecondaryAgentsDesc));

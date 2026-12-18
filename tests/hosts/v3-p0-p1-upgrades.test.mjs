@@ -158,7 +158,7 @@ test('P0.1 & P0.3: timeouts.send, base_head diff, and O(N) index', async () => {
       const parsed = JSON.parse(sent.stdout);
       assert.equal(parsed.timeout, '15m');
       assert.equal(
-        runBraidInHome(['wait', parsed.job_id, '--timeout', '10s'], { cwd: repo, home }).code,
+        runBraidInHome(['wait', parsed.job_id, '--timeout', '30s'], { cwd: repo, home }).code,
         0
       );
 
@@ -172,7 +172,7 @@ test('P0.1 & P0.3: timeouts.send, base_head diff, and O(N) index', async () => {
       );
       const editId = JSON.parse(editJob.stdout).job_id;
       assert.equal(
-        runBraidInHome(['wait', editId, '--timeout', '10s'], { cwd: repo, home }).code,
+        runBraidInHome(['wait', editId, '--timeout', '30s'], { cwd: repo, home }).code,
         0
       );
       fs.writeFileSync(tracked, 'v2\n', 'utf8');

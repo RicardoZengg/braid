@@ -165,7 +165,10 @@ test('sidecar SSE coalesces concurrent job writes into one frame with jobIds', a
       ]);
       let frame;
       try {
-        frame = await client.next(5000, (f) => Array.isArray(f.data?.jobIds));
+        frame = await client.next(
+          5000,
+          (f) => Array.isArray(f.data?.jobIds) && f.data.jobIds.length === 2 && f.data.timelineOnly
+        );
       } finally {
         stopWrite();
       }
@@ -262,6 +265,7 @@ test('sidecar SSE picks up new sibling worktrees and reference-counts watchers',
       ]);
       const writer = setInterval(() => {
         try {
+          if (hub.watcherCount() <= baseline) registerRepoTrajectory(sibling);
           fs.writeFileSync(jobFile, '{}\n');
         } catch {}
       }, 100);

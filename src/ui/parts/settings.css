@@ -65,22 +65,26 @@
 }
 
 .braid-set-cta {
-  border: none;
+  border: 1px solid var(--braid-border-strong);
   border-radius: var(--braid-radius-md);
-  padding: 7px 14px;
+  padding: 6px 12px;
   font-size: var(--braid-text-base);
-  font-weight: var(--braid-weight-semibold);
-  background: var(--braid-ink);
-  color: var(--braid-bg);
+  font-weight: var(--braid-weight-medium);
+  background: var(--braid-surface);
+  color: var(--braid-ink);
   display: inline-flex;
   align-items: center;
   gap: 6px;
   cursor: pointer;
-  transition: opacity 0.14s ease;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
 }
 
 .braid-set-cta:hover {
-  opacity: 0.88;
+  background: var(--braid-surface-hover);
+  border-color: var(--braid-ink);
 }
 
 .braid-set-cta:disabled {
@@ -176,13 +180,34 @@
 .braid-set-card {
   background: var(--braid-surface);
   border: 1px solid var(--braid-border);
-  border-radius: 12px;
-  padding: 4px 14px;
+  border-radius: 10px;
+  padding: 2px 14px;
   display: flex;
   flex-direction: column;
   min-width: 0;
   max-width: 100%;
   container-type: inline-size;
+  transition:
+    border-color 0.14s ease,
+    box-shadow 0.16s ease;
+}
+
+.braid-set-agent-card:hover {
+  border-color: var(--braid-border-strong);
+}
+
+.braid-set-agent-reload {
+  opacity: 0.32;
+  transition:
+    opacity 0.14s ease,
+    background 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.braid-set-agent-card:hover .braid-set-agent-reload,
+.braid-set-agent-card:focus-within .braid-set-agent-reload,
+.braid-set-agent-reload:focus-visible {
+  opacity: 1;
 }
 
 .braid-set-agent-card.is-disabled {
@@ -233,8 +258,8 @@
 }
 
 .braid-set-agent-model-strip {
-  border-top: 1px dashed var(--braid-border);
-  padding: 10px 0 10px 26px;
+  border-top: 1px solid var(--braid-divider);
+  padding: 9px 0 9px 28px;
   min-width: 0;
   max-width: 100%;
 }
@@ -407,9 +432,9 @@
 }
 
 .braid-set-agent-sub {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--braid-muted);
-  opacity: 0.82;
+  opacity: 0.66;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -472,6 +497,21 @@
 
 .braid-set-toggle.is-on .braid-set-toggle-knob {
   transform: translateX(16px);
+}
+
+.braid-set-toggle.is-compact {
+  width: 32px;
+  height: 18px;
+  padding: 2px;
+}
+
+.braid-set-toggle.is-compact .braid-set-toggle-knob {
+  width: 14px;
+  height: 14px;
+}
+
+.braid-set-toggle.is-compact.is-on .braid-set-toggle-knob {
+  transform: translateX(14px);
 }
 
 /* 6-Card Claude-Style Color Palette Picker (matches dsh-claude-style settings-cards.css) */
@@ -1019,35 +1059,51 @@
   }
 }
 
-/* v1.6 Wave 2 Step 09b: per-agent slow-response tolerance row. */
+/* v1.6 Wave 2 Step 09b: per-agent slow-response tolerance compact footer row. */
 .braid-set-agent-slow-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 0 0 10px 26px;
+  border-top: 1px solid var(--braid-divider);
+  padding: 7px 0 9px 28px;
   min-width: 0;
 }
 
 .braid-set-agent-slow-info {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px;
   min-width: 0;
   flex: 1 1 160px;
 }
 
 .braid-set-agent-slow-label {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   color: var(--braid-secondary);
+}
+
+.braid-set-agent-slow-sep {
+  font-size: 11px;
+  color: var(--braid-muted);
+  opacity: 0.6;
 }
 
 .braid-set-agent-slow-sub {
   font-size: 11px;
   color: var(--braid-muted);
-  opacity: 0.82;
+  opacity: 0.78;
+}
+
+.braid-set-secondary-card {
+  background: var(--braid-surface-subtle);
+  border: 1px solid var(--braid-border);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-top: 2px;
 }
 
 .braid-set-agent-slow-controls {

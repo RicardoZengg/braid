@@ -217,17 +217,16 @@ function createBoardCards(ctx) {
         );
       }
     } else if (isDone) {
-      if (!state.expanded.has(job.id)) {
-        actions.push(
-          quickActionButton(tr.cardViewDetail, 'card-view-detail', '', () =>
-            openCardDetail(job.id, rec)
-          )
-        );
-      }
       if (job.conversation_id && canContinue) {
         actions.push(
           quickActionButton(tr.cardFollowup, 'card-followup', 'is-primary', () =>
             openCardDetail(job.id, rec, followupFocusSelector(job))
+          )
+        );
+      } else if (!state.expanded.has(job.id)) {
+        actions.push(
+          quickActionButton(tr.cardViewDetail, 'card-view-detail', '', () =>
+            openCardDetail(job.id, rec)
           )
         );
       }
@@ -354,20 +353,22 @@ function createBoardCards(ctx) {
     const iconBox = el('div', 'braid-task-icon');
     const main = el('div', 'braid-task-main');
     const top = el('div', 'braid-task-top');
+    const topLeft = el('div', 'braid-task-top-left');
     const roleEl = el('span', 'braid-task-role braid-mono');
+    topLeft.append(iconBox, roleEl);
     const statusPill = el('span', 'braid-task-status');
-    top.append(roleEl, statusPill);
 
     const pillsWrap = el('div', 'braid-task-pills-row');
     const preview = el('div', 'braid-task-query-preview');
-    main.append(top, preview, pillsWrap);
 
     const right = el('div', 'braid-task-right');
     const timeEl = el('span', 'braid-time-tag');
     let statusIcon = createPixelStatusIcon('done');
-    right.append(timeEl, statusIcon);
-
-    summary.append(chevEl, iconBox, main, right);
+    statusIcon.hidden = true;
+    right.append(statusPill, timeEl, chevEl);
+    top.append(topLeft, right);
+    main.append(top, preview, pillsWrap);
+    summary.append(main);
 
     const rowInspectBtn = el('button', 'braid-row-inspect-btn');
     rowInspectBtn.type = 'button';
@@ -394,7 +395,9 @@ function createBoardCards(ctx) {
     const confirmBar = el('div', 'braid-del-confirm-bar');
     confirmBar.hidden = true;
 
-    headRow.append(summary, rowInspectBtn, rowArchiveBtn, rowDelBtn);
+    const rowHoverActions = el('div', 'braid-row-hover-actions');
+    rowHoverActions.append(rowInspectBtn, rowArchiveBtn, rowDelBtn);
+    headRow.append(summary, rowHoverActions);
     card.append(headRow, resultRow, quickRow, handoffRow, confirmBar);
 
     const rec = {

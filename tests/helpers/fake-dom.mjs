@@ -262,18 +262,35 @@ export async function withFakeBoardEnv(fn) {
       if (!this.disconnected) this.cb([{ isIntersecting }]);
     }
   };
+  const makeFakeTimer = (id) => ({
+    id,
+    unref() {
+      return this;
+    },
+    ref() {
+      return this;
+    },
+    refresh() {
+      return this;
+    },
+    [Symbol.toPrimitive]() {
+      return id;
+    },
+  });
+  const timerIdOf = (handle) =>
+    handle && typeof handle === 'object' && 'id' in handle ? handle.id : handle;
   globalThis.setTimeout = (cb, ms) => {
     const id = nextTimerId++;
     timeouts.set(id, { cb, ms });
-    return id;
+    return makeFakeTimer(id);
   };
-  globalThis.clearTimeout = (id) => timeouts.delete(id);
+  globalThis.clearTimeout = (id) => timeouts.delete(timerIdOf(id));
   globalThis.setInterval = (cb, ms) => {
     const id = nextTimerId++;
     timeouts.set(id, { cb, ms, interval: true });
-    return id;
+    return makeFakeTimer(id);
   };
-  globalThis.clearInterval = (id) => timeouts.delete(id);
+  globalThis.clearInterval = (id) => timeouts.delete(timerIdOf(id));
 
   const boardSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'ui', 'braid-board.js'), 'utf8');
   new Function(boardSrc)();

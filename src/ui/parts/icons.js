@@ -364,19 +364,16 @@ function modelFamilyFor(targetId, modelId, modelLabel) {
 }
 
 function createDisclosureEl(open, size) {
-  const px = size === 'sm' ? 14 : 16;
+  const px = size === 'sm' ? 13 : 15;
   const span = el('span', 'braid-disclosure');
   span.dataset.open = String(Boolean(open));
   span.dataset.size = size || 'md';
   span.setAttribute('aria-hidden', 'true');
   span.appendChild(
     svgNode(
-      `<svg width="${px}" height="${px}" viewBox="0 0 16 16" shape-rendering="crispEdges">` +
-        '<rect class="braid-disclosure-dot" x="2" y="7" width="2" height="2"/>' +
-        '<g fill="currentColor">' +
-        '<rect x="6" y="3" width="2" height="10"/><rect x="8" y="5" width="2" height="6"/>' +
-        '<rect x="10" y="6" width="2" height="4"/><rect x="12" y="7" width="2" height="2"/>' +
-        '</g></svg>'
+      `<svg width="${px}" height="${px}" viewBox="0 0 16 16" fill="none" aria-hidden="true">` +
+        '<path d="M6 3.75L10.25 8L6 12.25" stroke="currentColor" stroke-width="1.6" ' +
+        'stroke-linecap="round" stroke-linejoin="round"/></svg>'
     )
   );
   return span;
@@ -390,59 +387,45 @@ function createPixelStatusIcon(status) {
     wrap.title = 'Running';
     wrap.appendChild(
       svgNode(
-        '<svg width="16" height="16" viewBox="0 0 16 16" shape-rendering="crispEdges">' +
-          '<g fill="var(--braid-secondary)">' +
-          '<rect x="2" y="1" width="12" height="2"/><rect x="2" y="13" width="12" height="2"/>' +
-          '<rect x="3" y="3" width="2" height="3"/><rect x="11" y="3" width="2" height="3"/>' +
-          '<rect x="5" y="6" width="2" height="2"/><rect x="9" y="6" width="2" height="2"/>' +
-          '<rect x="5" y="8" width="2" height="2"/><rect x="9" y="8" width="2" height="2"/>' +
-          '<rect x="3" y="10" width="2" height="3"/><rect x="11" y="10" width="2" height="3"/></g>' +
-          '<g fill="#FBBC04"><rect x="7" y="5" width="2" height="2"/>' +
-          '<rect x="7" y="8" width="2" height="2"/><rect x="5" y="10" width="6" height="3"/></g></svg>'
+        '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+          '<circle cx="8" cy="8" r="5.5" stroke="#D97706" stroke-opacity="0.24" stroke-width="1.6"/>' +
+          '<path d="M8 2.5A5.5 5.5 0 0 1 13.5 8" stroke="#D97706" stroke-width="1.6" stroke-linecap="round"/></svg>'
       )
     );
     return wrap;
   }
-  const palette =
+  const spec =
     s === 'error' || s === 'crashed'
       ? {
           color: '#C8553D',
           title: 'Failed',
-          glyph:
-            '<rect x="5" y="5" width="2" height="2"/><rect x="9" y="5" width="2" height="2"/><rect x="7" y="7" width="2" height="2"/><rect x="5" y="9" width="2" height="2"/><rect x="9" y="9" width="2" height="2"/>',
+          glyph: '<path d="M5.75 5.75L10.25 10.25M10.25 5.75L5.75 10.25" stroke-width="1.5"/>',
         }
       : s === 'canceled' || s === 'cancelled'
         ? {
             color: '#6E7781',
             title: 'Canceled',
-            glyph: '<rect x="5" y="7" width="6" height="2"/>',
+            glyph: '<path d="M5.5 8H10.5" stroke-width="1.5"/>',
           }
         : s === 'attention'
           ? {
-              color: '#E3B04B',
+              color: '#D97706',
               title: 'Attention',
               glyph:
-                '<rect x="7" y="4" width="2" height="5"/><rect x="7" y="10" width="2" height="2"/>',
+                '<path d="M8 5.2V8.4" stroke-width="1.6"/>' +
+                '<circle cx="8" cy="10.7" r="0.85" fill="currentColor" stroke="none"/>',
             }
           : {
-              color: '#34A853',
+              color: '#2F855A',
               title: 'Completed',
-              glyph:
-                '<rect x="4" y="8" width="2" height="2"/><rect x="6" y="10" width="2" height="2"/>' +
-                '<rect x="8" y="7" width="2" height="3"/><rect x="10" y="5" width="2" height="2"/>',
+              glyph: '<path d="M5.2 8.2L7.1 10.1L10.9 6.1" stroke-width="1.55"/>',
             };
-  wrap.title = palette.title;
+  wrap.title = spec.title;
   wrap.appendChild(
     svgNode(
-      `<svg width="16" height="16" viewBox="0 0 16 16" shape-rendering="crispEdges">` +
-        `<rect x="4" y="2" width="8" height="12" fill="${palette.color}" fill-opacity="0.14"/>` +
-        `<rect x="2" y="4" width="12" height="8" fill="${palette.color}" fill-opacity="0.14"/>` +
-        `<g fill="${palette.color}" fill-opacity="0.85">` +
-        '<rect x="4" y="1" width="8" height="1"/><rect x="4" y="14" width="8" height="1"/>' +
-        '<rect x="1" y="4" width="1" height="8"/><rect x="14" y="4" width="1" height="8"/>' +
-        '<rect x="2" y="2" width="2" height="2"/><rect x="12" y="2" width="2" height="2"/>' +
-        '<rect x="2" y="12" width="2" height="2"/><rect x="12" y="12" width="2" height="2"/>' +
-        `</g><g fill="${palette.color}">${palette.glyph}</g></svg>`
+      `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" style="color:${spec.color}" aria-hidden="true">` +
+        `<circle cx="8" cy="8" r="6" fill="currentColor" fill-opacity="0.1" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/>` +
+        `<g stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">${spec.glyph}</g></svg>`
     )
   );
   return wrap;

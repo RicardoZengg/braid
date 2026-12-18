@@ -416,16 +416,34 @@
 .braid-model-select-effort {
   flex: none;
   margin-left: auto;
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: 10.5px;
+  font-weight: 500;
   line-height: 16px;
-  color: var(--braid-effort-accent);
+  padding: 0 6px;
+  border-radius: var(--braid-radius-sm);
+  background: var(--braid-surface-subtle);
+  color: var(--braid-secondary);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
 .braid-model-select-effort[data-inherit='true'] {
+  background: transparent;
   color: var(--braid-muted);
   font-weight: 400;
+  padding: 0 2px;
+}
+
+.braid-model-scope-badge {
+  flex: none;
+  font-size: 10px;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: var(--braid-radius-pill);
+  background: var(--braid-surface-subtle);
+  border: 1px solid var(--braid-border);
+  color: var(--braid-secondary);
+  white-space: nowrap;
 }
 
 .braid-model-select-caret {

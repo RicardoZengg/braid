@@ -129,6 +129,7 @@ test('CLI braid flow run executes a flow named "list" cleanly', async () => {
     CODEX_BIN: FAKE_FLOW_CLI,
     BRAID_HOME: cfgDir,
     BRAID_CONFIG_DIR: cfgDir,
+    BRAID_NO_UPDATE_CHECK: '1',
   };
   try {
     const flowDir = path.join(repo, '.braid', 'flows');
@@ -147,8 +148,13 @@ test('CLI braid flow run executes a flow named "list" cleanly', async () => {
     assert.equal(waitRes.code, 0, waitRes.stderr);
     assert.match(waitRes.stdout, /RAN_LIST_FLOW:hello-list/);
   } finally {
-    fs.rmSync(repo, RM_OPTS);
-    fs.rmSync(cfgDir, RM_OPTS);
+    const cleanOpts = { ...RM_OPTS, maxRetries: 15, retryDelay: 100 };
+    try {
+      fs.rmSync(repo, cleanOpts);
+    } catch {}
+    try {
+      fs.rmSync(cfgDir, cleanOpts);
+    } catch {}
   }
 });
 

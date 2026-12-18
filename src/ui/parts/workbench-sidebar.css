@@ -5,17 +5,29 @@
   min-width: 0;
   max-width: 100%;
   display: flex;
+  position: relative;
   background: var(--braid-bg);
   color: var(--braid-ink);
   overflow: hidden;
   overflow-x: hidden;
   user-select: text;
   font-family: var(--braid-font-ui);
+  container-type: inline-size;
+  container-name: braid-wb;
 }
 
-/* Unified Collapsible Left Sidebar (Claude Desktop style — replaces 50px rail + flat list) */
+.braid-wb.is-resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
+.braid-wb.is-resizing .braid-wb-sidebar {
+  transition: none;
+}
+
+/* Unified Collapsible & Resizable Left Sidebar */
 .braid-wb-sidebar {
-  width: clamp(232px, 23vw, 288px);
+  width: clamp(180px, var(--braid-wb-sidebar-w, clamp(232px, 23cqw, 280px)), min(420px, 42cqw));
   flex: none;
   min-width: 0;
   max-width: 100%;
@@ -28,7 +40,8 @@
   overflow-x: hidden;
   transition:
     width 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 0.2s ease;
+    border-color 0.2s ease,
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .braid-wb-sidebar.is-collapsed {
@@ -36,8 +49,56 @@
   border-right-color: transparent;
 }
 
-.braid-wb-sidebar.is-collapsed + .braid-wb-stage .braid-ins-topbar {
+.braid-wb-resizer {
+  position: relative;
+  width: 6px;
+  margin-left: -3px;
+  margin-right: -3px;
+  flex: none;
+  z-index: 12;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+}
+
+.braid-wb-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: transparent;
+  transition: background 0.14s ease;
+}
+
+.braid-wb-resizer:hover::after,
+.braid-wb-resizer:focus-visible::after,
+.braid-wb-resizer.is-dragging::after {
+  background: var(--braid-accent);
+}
+
+.braid-wb-resizer[data-snap='collapse']::after {
+  background: var(--braid-amber);
+}
+
+.braid-wb-sidebar.is-collapsed + .braid-wb-resizer {
+  display: none;
+}
+
+.braid-wb-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  background: color-mix(in srgb, var(--braid-shadow-base) 26%, transparent);
+}
+
+.braid-wb-sidebar.is-collapsed ~ .braid-wb-stage .braid-ins-topbar {
   padding-left: 48px;
+}
+
+.braid-wb-sidebar.is-collapsed ~ .braid-wb-stage .braid-set-hdr {
+  padding-left: 38px;
 }
 
 .braid-wb-sb-head {
@@ -718,16 +779,28 @@
   color: var(--braid-ink);
 }
 
-/* Narrow windows keep both the tree and the reading canvas usable. */
-@media (max-width: 900px) {
-  .braid-wb-sidebar {
-    width: clamp(208px, 28vw, 248px);
+/* Container-query responsive workbench: adapts smoothly when host sidebars resize. */
+@container braid-wb (max-width: 960px) {
+  .braid-wb-sidebar:not(.is-collapsed) {
+    width: clamp(180px, var(--braid-wb-sidebar-w, 224px), min(260px, 34cqw));
   }
 }
 
-@media (max-width: 720px) {
+@container braid-wb (max-width: 680px) {
   .braid-wb-sidebar {
-    width: 196px;
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 40;
+    width: min(280px, 84cqw);
+    box-shadow: 12px 0 32px color-mix(in srgb, var(--braid-shadow-base) 18%, transparent);
+  }
+  .braid-wb-sidebar.is-collapsed {
+    width: 0;
+    box-shadow: none;
+    pointer-events: none;
+  }
+  .braid-wb-resizer {
+    display: none;
   }
   .braid-wb-card-meta {
     padding-left: 10px;

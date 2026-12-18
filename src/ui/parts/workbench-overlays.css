@@ -79,10 +79,7 @@
   }
 }
 
-@media (max-width: 780px) {
-  .braid-wb-sidebar {
-    width: 224px;
-  }
+@container braid-wb (max-width: 780px) {
   .braid-ins-main {
     padding: 16px 14px 36px;
   }

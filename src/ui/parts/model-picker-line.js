@@ -310,10 +310,15 @@ function createModelPickerLine(ctx) {
     if (resolved) {
       const sources = new Set([draft?.model ? 'draft' : resolved.modelSource]);
       if (hasEfforts) sources.add(draft?.effort ? 'draft' : resolved.effortSource);
-      const label = [...sources].map(tr.modelScope).join(' / ');
-      const source = el('small', 'braid-ins-muted', label);
-      source.title = trigger.title + ' · ' + label;
-      line.appendChild(source);
+      const fullLabel = [...sources].map(tr.modelScope).join(' / ');
+      trigger.title = `${trigger.title} · ${fullLabel}`;
+      const overrides = [...sources].filter((s) => s && s !== 'global' && s !== 'builtin');
+      if (overrides.length > 0) {
+        const label = overrides.map(tr.modelScope).join(' / ');
+        const source = el('small', 'braid-ins-muted braid-model-scope-badge', label);
+        source.title = trigger.title;
+        line.appendChild(source);
+      }
     }
 
     return line;

@@ -111,10 +111,10 @@
 
 .braid-task-query-preview {
   display: -webkit-box;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
-  line-height: var(--braid-leading-tight);
-  max-height: 4.05em;
+  line-height: 1.4;
+  max-height: 2.85em;
   font-size: var(--braid-text-base);
   font-weight: var(--braid-weight-semibold);
   color: var(--braid-ink);
@@ -124,10 +124,11 @@
 }
 
 .braid-task-right {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex: none;
+  margin-left: auto;
 }
 
 .braid-time-tag {
@@ -146,7 +147,7 @@
 }
 
 .braid-pixel-hourglass {
-  animation: braid-hourglass-rock 2.2s ease-in-out infinite;
+  animation: braid-refresh-spin 1s linear infinite;
 }
 
 .braid-status-icon-wrap {
@@ -158,14 +159,41 @@
   flex: none;
 }
 
-/* Hover / Inline Delete & Inspect Buttons on Card Row */
+/* Floating hover action pill: zero horizontal space reserved until hover/focus. */
+.braid-row-hover-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface);
+  box-shadow: 0 2px 8px -2px color-mix(in srgb, var(--braid-shadow-base) 12%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+}
+
+.braid-task-card:hover .braid-row-hover-actions,
+.braid-task-card:focus-within .braid-row-hover-actions,
+.braid-row-hover-actions:has([data-archived='true']),
+.braid-row-hover-actions:has([data-confirm='true']) {
+  opacity: 1;
+  pointer-events: auto;
+}
+
 .braid-row-del-btn,
 .braid-row-inspect-btn,
 .braid-row-archive-btn {
-  height: 24px;
-  min-width: 24px;
-  padding: 0 5px;
-  border-radius: 6px;
+  position: relative;
+  height: 22px;
+  min-width: 22px;
+  padding: 0 4px;
+  border-radius: 5px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--braid-muted);
@@ -177,23 +205,10 @@
   gap: 3px;
   cursor: pointer;
   flex: none;
-  opacity: 0;
   transition:
-    opacity 0.14s ease,
     color 0.12s ease,
     background 0.12s ease,
     border-color 0.12s ease;
-}
-
-.braid-task-card:hover .braid-row-del-btn,
-.braid-task-card:focus-within .braid-row-del-btn,
-.braid-task-card:hover .braid-row-inspect-btn,
-.braid-task-card:focus-within .braid-row-inspect-btn,
-.braid-task-card:hover .braid-row-archive-btn,
-.braid-task-card:focus-within .braid-row-archive-btn,
-.braid-row-archive-btn[data-archived='true'],
-.braid-row-del-btn[data-confirm='true'] {
-  opacity: 1;
 }
 
 .braid-row-del-btn:hover {
@@ -209,14 +224,14 @@
   font-weight: 600;
 }
 
-/* P1-07 compact quick actions, result summary and handoff row */
+/* Compact quick actions, result summary and handoff row */
 .braid-task-quick-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--braid-space-2);
-  padding: var(--braid-space-2) var(--braid-space-4);
-  border-top: 1px solid var(--braid-border);
+  padding: 5px 11px;
+  border-top: 1px solid var(--braid-divider);
   flex-wrap: wrap;
   min-width: 0;
   max-width: 100%;
@@ -294,9 +309,9 @@
   display: flex;
   flex-direction: column;
   gap: var(--braid-space-1);
-  margin: 0 var(--braid-space-4) var(--braid-space-2);
-  padding: var(--braid-space-2) var(--braid-space-3);
-  border-radius: var(--braid-radius-md);
+  margin: 0 11px 7px;
+  padding: 5px 9px;
+  border-radius: 6px;
   background: var(--braid-surface-subtle);
   border-left: 2px solid var(--braid-border-strong);
   min-width: 0;

@@ -6,6 +6,8 @@
   min-width: 0;
   max-width: 100%;
   overflow-x: hidden;
+  container-type: inline-size;
+  container-name: braid-board;
 }
 
 .braid-scroll {
@@ -16,20 +18,24 @@
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
-  padding: var(--braid-space-5) 13px 28px;
+  padding: var(--braid-space-4) 12px 24px;
   display: flex;
   flex-direction: column;
-  gap: var(--braid-space-5);
+  gap: var(--braid-space-3);
 }
 
-@media (max-width: 600px) {
+@container braid-board (max-width: 480px) {
   .braid-scroll {
-    padding: var(--braid-space-3) var(--braid-space-3) 20px;
-    gap: var(--braid-space-3);
+    padding: var(--braid-space-3) 10px 20px;
+    gap: var(--braid-space-2);
   }
 }
 
-@media (max-width: 360px) {
+@container braid-board (max-width: 340px) {
+  .braid-scroll {
+    padding: var(--braid-space-2) 8px 16px;
+    gap: var(--braid-space-2);
+  }
   .braid-cap-subtitle {
     display: none;
   }
@@ -98,8 +104,8 @@
 }
 
 .braid-cap-header {
-  min-height: 38px;
-  padding: var(--braid-space-2) var(--braid-space-4);
+  min-height: 34px;
+  padding: 4px 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;

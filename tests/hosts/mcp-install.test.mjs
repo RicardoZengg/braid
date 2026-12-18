@@ -651,8 +651,13 @@ test('stdio MCP server handles initialize, tools/list, braid_send, and braid_wai
     }
   } finally {
     await mcp.close();
-    fs.rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    fs.rmSync(`${repo}-cfg`, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    const rmOpts = { recursive: true, force: true, maxRetries: 20, retryDelay: 100 };
+    try {
+      fs.rmSync(repo, rmOpts);
+    } catch {}
+    try {
+      fs.rmSync(`${repo}-cfg`, rmOpts);
+    } catch {}
   }
 });
 

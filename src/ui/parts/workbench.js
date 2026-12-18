@@ -59,10 +59,168 @@ function mountWorkbench(container, adapter) {
     if (!st.destroyed) renderSidebar();
   });
 
+  const SIDEBAR_WIDTH_KEY = 'braid.wb.sidebarWidth';
+  const SIDEBAR_MIN_W = 180;
+  const SIDEBAR_MAX_W = 420;
+  const SIDEBAR_SNAP_COLLAPSE_W = 130;
+  const DRAWER_BREAKPOINT_W = 680;
+
+  function readSavedSidebarWidth() {
+    try {
+      const raw = Number(globalThis.localStorage?.getItem?.(SIDEBAR_WIDTH_KEY));
+      if (Number.isFinite(raw) && raw >= SIDEBAR_MIN_W && raw <= SIDEBAR_MAX_W) return raw;
+    } catch {}
+    return null;
+  }
+
+  function applySidebarWidth(px) {
+    if (!root.style || typeof root.style.setProperty !== 'function') return;
+    if (px == null) {
+      root.style.removeProperty('--braid-wb-sidebar-w');
+      return;
+    }
+    root.style.setProperty('--braid-wb-sidebar-w', `${Math.round(px)}px`);
+  }
+
   const sidebar = el('aside', 'braid-wb-sidebar');
+  const resizer = el('div', 'braid-wb-resizer');
+  resizer.setAttribute('role', 'separator');
+  resizer.setAttribute('aria-orientation', 'vertical');
+  resizer.setAttribute('data-action', 'resize-sidebar');
+  resizer.tabIndex = 0;
+  const backdrop = el('div', 'braid-wb-backdrop');
+  backdrop.hidden = true;
   const stage = el('main', 'braid-wb-stage');
   root.appendChild(sidebar);
+  root.appendChild(resizer);
+  root.appendChild(backdrop);
   root.appendChild(stage);
+
+  const savedSidebarWidth = readSavedSidebarWidth();
+  if (savedSidebarWidth != null) applySidebarWidth(savedSidebarWidth);
+
+  let drawerMode = false;
+  let autoCollapsedByDrawer = false;
+  let activeDragCleanup = null;
+
+  function syncBackdrop() {
+    backdrop.hidden = !(drawerMode && !st.sidebarCollapsed);
+  }
+
+  function setSidebarCollapsed(nextCollapsed, { fromDrawerAuto = false } = {}) {
+    st.sidebarCollapsed = Boolean(nextCollapsed);
+    if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
+    else sidebar.classList.remove('is-collapsed');
+    if (!fromDrawerAuto) autoCollapsedByDrawer = false;
+    syncBackdrop();
+    renderSidebarExpandAffordance();
+    if (inspectorCtrl) inspectorCtrl.refresh();
+  }
+
+  backdrop.addEventListener('click', () => {
+    if (drawerMode && !st.sidebarCollapsed) setSidebarCollapsed(true);
+  });
+
+  function syncContainerLayout(width) {
+    if (!Number.isFinite(width) || width <= 0) return;
+    const nextDrawer = width <= DRAWER_BREAKPOINT_W;
+    if (nextDrawer === drawerMode) return;
+    drawerMode = nextDrawer;
+    if (root.dataset) root.dataset.wbDrawer = nextDrawer ? 'true' : 'false';
+    if (nextDrawer) {
+      if (!st.sidebarCollapsed) {
+        autoCollapsedByDrawer = true;
+        setSidebarCollapsed(true, { fromDrawerAuto: true });
+      } else {
+        syncBackdrop();
+      }
+    } else if (autoCollapsedByDrawer && st.sidebarCollapsed) {
+      autoCollapsedByDrawer = false;
+      setSidebarCollapsed(false, { fromDrawerAuto: true });
+    } else {
+      syncBackdrop();
+    }
+  }
+
+  let layoutObserver = null;
+  const ResizeObs = globalThis.ResizeObserver;
+  if (typeof ResizeObs === 'function') {
+    layoutObserver = new ResizeObs((entries) => {
+      const w = entries?.[0]?.contentRect?.width;
+      if (w) syncContainerLayout(w);
+    });
+    layoutObserver.observe(root);
+  }
+
+  function startSidebarResize(ev) {
+    if (drawerMode || st.sidebarCollapsed) return;
+    if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
+    if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+    if (activeDragCleanup) activeDragCleanup();
+    root.classList.add('is-resizing');
+    resizer.classList.add('is-dragging');
+    let lastWidth = null;
+    let shouldCollapse = false;
+
+    const computeWidth = (moveEv) => {
+      const rect =
+        typeof root.getBoundingClientRect === 'function' ? root.getBoundingClientRect() : null;
+      const rootLeft = rect ? rect.left : 0;
+      const rootW = rect && rect.width > 0 ? rect.width : 1200;
+      const maxW = Math.max(SIDEBAR_MIN_W, Math.min(SIDEBAR_MAX_W, Math.floor(rootW * 0.42)));
+      const raw = (moveEv?.clientX ?? 0) - rootLeft;
+      if (raw < SIDEBAR_SNAP_COLLAPSE_W) return { collapse: true, width: SIDEBAR_MIN_W };
+      return { collapse: false, width: Math.max(SIDEBAR_MIN_W, Math.min(maxW, raw)) };
+    };
+
+    const onMove = (moveEv) => {
+      const res = computeWidth(moveEv);
+      shouldCollapse = res.collapse;
+      if (resizer.dataset) resizer.dataset.snap = res.collapse ? 'collapse' : '';
+      if (!res.collapse) {
+        lastWidth = res.width;
+        applySidebarWidth(res.width);
+      }
+    };
+
+    const finish = () => {
+      if (activeDragCleanup) activeDragCleanup();
+      if (shouldCollapse) {
+        setSidebarCollapsed(true);
+      } else if (lastWidth != null) {
+        try {
+          globalThis.localStorage?.setItem?.(SIDEBAR_WIDTH_KEY, String(Math.round(lastWidth)));
+        } catch {}
+      }
+    };
+
+    const doc = typeof document !== 'undefined' ? document : null;
+    if (doc && typeof doc.addEventListener === 'function') {
+      doc.addEventListener('pointermove', onMove);
+      doc.addEventListener('pointerup', finish);
+      doc.addEventListener('pointercancel', finish);
+    }
+    activeDragCleanup = () => {
+      activeDragCleanup = null;
+      root.classList.remove('is-resizing');
+      resizer.classList.remove('is-dragging');
+      if (resizer.dataset) resizer.dataset.snap = '';
+      if (doc && typeof doc.removeEventListener === 'function') {
+        doc.removeEventListener('pointermove', onMove);
+        doc.removeEventListener('pointerup', finish);
+        doc.removeEventListener('pointercancel', finish);
+      }
+    };
+  }
+
+  resizer.addEventListener('pointerdown', startSidebarResize);
+  resizer.addEventListener('dblclick', () => {
+    try {
+      globalThis.localStorage?.removeItem?.(SIDEBAR_WIDTH_KEY);
+    } catch {}
+    applySidebarWidth(null);
+    if (st.sidebarCollapsed) setSidebarCollapsed(false);
+  });
 
   container.textContent = '';
   container.appendChild(root);
@@ -117,11 +275,7 @@ function mountWorkbench(container, adapter) {
   }
 
   function toggleSidebar() {
-    st.sidebarCollapsed = !st.sidebarCollapsed;
-    if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
-    else sidebar.classList.remove('is-collapsed');
-    renderSidebarExpandAffordance();
-    if (inspectorCtrl) inspectorCtrl.refresh();
+    setSidebarCollapsed(!st.sidebarCollapsed);
   }
 
   // Always-recoverable: whenever the sidebar is collapsed, every view (tasks / needs_you /
@@ -437,6 +591,7 @@ function mountWorkbench(container, adapter) {
         applyBraidAppearance(st.palette, st.themeMode, root);
       });
       settingsCtrl = mountSettings(stage, adapter, {
+        embedded: true,
         initialTab: st.settingsTab || 'agents',
         initialEnabledAgents: st.enabledAgents,
         initialUiPrefs: st.uiPrefs,
@@ -893,6 +1048,11 @@ function mountWorkbench(container, adapter) {
       if (unsubEvents) {
         unsubEvents();
         unsubEvents = null;
+      }
+      if (activeDragCleanup) activeDragCleanup();
+      if (layoutObserver) {
+        layoutObserver.disconnect();
+        layoutObserver = null;
       }
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('keydown', onKeyDown);

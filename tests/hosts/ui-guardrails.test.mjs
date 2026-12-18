@@ -429,3 +429,41 @@ test('settingsAgents: per-agent slow-response switch patches defaults', async ()
     onAgain.destroy();
   });
 });
+
+test('workbenchSidebarResize: drag width, snap-collapse, and dblclick reset', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    const calls = { settings: 0, models: 0, doctor: 0 };
+    const wb = BraidBoard.mountWorkbench(container, lazyAdapter(calls));
+    await flushMicrotasks();
+
+    const root = container.querySelector('.braid-wb');
+    const sidebar = container.querySelector('.braid-wb-sidebar');
+    const resizer = container.querySelector('[data-action="resize-sidebar"]');
+    assert.ok(root && sidebar && resizer, 'workbench renders draggable sidebar resizer');
+
+    const props = new Map();
+    root.style = {
+      setProperty: (k, v) => props.set(k, v),
+      removeProperty: (k) => props.delete(k),
+    };
+    root.getBoundingClientRect = () => ({ left: 0, width: 1200 });
+
+    resizer.emit('pointerdown', { button: 0, preventDefault() {} });
+    doc.emit('pointermove', { clientX: 320 });
+    doc.emit('pointerup', {});
+    assert.equal(props.get('--braid-wb-sidebar-w'), '320px');
+    assert.equal(globalThis.localStorage.getItem('braid.wb.sidebarWidth'), '320');
+
+    resizer.emit('pointerdown', { button: 0, preventDefault() {} });
+    doc.emit('pointermove', { clientX: 90 });
+    doc.emit('pointerup', {});
+    assert.equal(sidebar.classList.contains('is-collapsed'), true, 'dragging < 130px collapses');
+
+    resizer.emit('dblclick', {});
+    assert.equal(props.has('--braid-wb-sidebar-w'), false, 'dblclick clears custom width');
+    assert.equal(globalThis.localStorage.getItem('braid.wb.sidebarWidth'), null);
+    assert.equal(sidebar.classList.contains('is-collapsed'), false, 'dblclick restores sidebar');
+
+    wb.destroy();
+  });
+});

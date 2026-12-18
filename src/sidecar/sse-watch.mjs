@@ -138,6 +138,8 @@ export function attachDirFsWatch({
     const watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
       const name = String(filename || '');
       if (name && name.includes('.tmp-')) return;
+      // macOS FSEvents can emit the watched `jobs/` dir itself on creation inside `jobs/`.
+      if (dir !== dirKey && name === 'jobs') return;
       // `jobs/` may appear after connect; pick it up on the next root-directory event.
       if (dir === dirKey) ensureWatcher(dirKey);
       if (name) lastFile = name;
