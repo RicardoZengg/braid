@@ -546,42 +546,72 @@ function createInspectorAside(ctx) {
       if (sNode) sNode.setAttribute('data-copy-session', 'true');
     }
     card.appendChild(table);
-    if (
-      st.job.worktree_path &&
-      st.job.status !== 'running' &&
-      adapter &&
-      typeof adapter.cleanupWorktree === 'function'
-    ) {
-      const wtBtn = el('button', 'braid-ins-btn', tr.wtCleanupBtn);
-      wtBtn.type = 'button';
-      wtBtn.setAttribute('data-action', 'cleanup-worktree');
-      wtBtn.addEventListener('click', async () => {
-        const cleanup = (force) =>
-          adapter.cleanupWorktree({
-            path: st.job.worktree_path,
-            trajectoryId: activeTrajectoryId(),
-            force: Boolean(force),
-          });
-        try {
-          let res = await cleanup(false);
-          if (res && !res.ok && res.dirty) {
-            const count = res.dirty_count || 0;
-            const confirmFn =
-              typeof globalThis.confirm === 'function' ? globalThis.confirm.bind(globalThis) : null;
-            if (!confirmFn || !confirmFn(tr.wtForceConfirm(count))) return;
-            res = await cleanup(true);
+    if (st.job.worktree_path && st.job.status !== 'running') {
+      const wtBranch =
+        st.job.worktree_branch ||
+        st.job.worktree_name ||
+        st.job.worktree_path.split(/[/\\]/u).pop();
+      const wtActions = el('div', 'braid-ins-wt-actions');
+      const addCopy = (label, command, kind) => {
+        const btn = el('button', 'braid-ins-link-btn', label);
+        btn.type = 'button';
+        btn.setAttribute('data-worktree-copy', kind);
+        btn.addEventListener('click', () => {
+          void copyTextSafe(command).then((ok) => ok && showBraidToast(tr.copiedInline, 'ok'));
+        });
+        wtActions.appendChild(btn);
+      };
+      if (wtBranch) {
+        addCopy(tr.wtCopyDiff, `git diff HEAD...${wtBranch}`, 'diff');
+        addCopy(tr.wtCopyMerge, `git merge --no-ff ${wtBranch}`, 'merge');
+      }
+      if (adapter && typeof adapter.cleanupWorktree === 'function') {
+        const wtBtn = el('button', 'braid-ins-btn', tr.wtCleanupBtn);
+        wtBtn.type = 'button';
+        wtBtn.setAttribute('data-action', 'cleanup-worktree');
+        wtBtn.addEventListener('click', async () => {
+          const cleanup = (force) =>
+            adapter.cleanupWorktree({
+              path: st.job.worktree_path,
+              trajectoryId: activeTrajectoryId(),
+              force: Boolean(force),
+            });
+          try {
+            let res = await cleanup(false);
+            if (res && !res.ok && Array.isArray(res.active_jobs) && res.active_jobs.length > 0) {
+              showBraidToast(
+                `${tr.wtCleanupBlockedRunning}: ${res.active_jobs.join(', ')}`,
+                'error'
+              );
+              return;
+            }
+            if (res && !res.ok && res.dirty) {
+              const count = res.dirty_count || 0;
+              const confirmFn =
+                typeof globalThis.confirm === 'function'
+                  ? globalThis.confirm.bind(globalThis)
+                  : null;
+              if (!confirmFn || !confirmFn(tr.wtForceConfirm(count))) return;
+              res = await cleanup(true);
+            }
+            if (res && res.ok) {
+              showBraidToast(tr.wtCleanedToast, 'ok');
+              if (typeof onChanged === 'function') onChanged();
+            } else if (res && Array.isArray(res.active_jobs) && res.active_jobs.length > 0) {
+              showBraidToast(
+                `${tr.wtCleanupBlockedRunning}: ${res.active_jobs.join(', ')}`,
+                'error'
+              );
+            } else {
+              showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+            }
+          } catch (err) {
+            showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
           }
-          if (res && res.ok) {
-            showBraidToast(tr.wtCleanedToast, 'ok');
-            if (typeof onChanged === 'function') onChanged();
-          } else {
-            showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
-          }
-        } catch (err) {
-          showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
-        }
-      });
-      card.appendChild(wtBtn);
+        });
+        wtActions.appendChild(wtBtn);
+      }
+      if (wtActions.children.length > 0) card.appendChild(wtActions);
     }
     aside.appendChild(card);
     const deliveryCard = renderDeliveryCard(tr);

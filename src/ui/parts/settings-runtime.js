@@ -423,6 +423,135 @@ function renderSettingsRuntimeTab(ctx, tr) {
   }
   frag.appendChild(formCard);
 
+  // Version & Updates — cached snapshot only on render; network only on explicit Check.
+  const uInfo = st.updateInfo || null;
+  const uHdr = el('div', 'braid-set-group-hdr');
+  uHdr.appendChild(el('div', 'braid-set-group-title', tr.setUpdateGroup));
+  uHdr.appendChild(el('div', 'braid-set-group-desc', tr.setUpdateDesc));
+  frag.appendChild(uHdr);
+
+  const uCard = el('div', 'braid-set-card braid-set-form');
+  uCard.setAttribute('data-update-card', 'true');
+
+  const uHead = el('div', 'braid-set-form-row');
+  const uHeadInfo = el('div', 'braid-set-agent-info');
+  const uVersion = uInfo && uInfo.current_version ? `v${uInfo.current_version}` : '';
+  uHeadInfo.appendChild(el('span', 'braid-set-form-label', tr.setUpdateCurrent + ' ' + uVersion));
+  let uStatus = tr.setUpdateUnknown;
+  if (uInfo) {
+    if (uInfo.update_available) {
+      uStatus = tr.setUpdateAvailableLine(uInfo.current_version, uInfo.latest_version);
+    } else if (uInfo.error) {
+      uStatus = tr.setUpdateCheckError + ': ' + uInfo.error;
+    } else {
+      uStatus = tr.setUpdateUpToDate;
+    }
+    if (uInfo.checked_at) {
+      uStatus += ' · ' + tr.setUpdateLastChecked(new Date(uInfo.checked_at).toLocaleString());
+    }
+  }
+  uHeadInfo.appendChild(el('div', 'braid-set-agent-sub', uStatus));
+  uHead.appendChild(uHeadInfo);
+  const uReleases = el('a', 'braid-set-link', tr.setUpdateReleases);
+  uReleases.setAttribute(
+    'href',
+    (uInfo && uInfo.releases_url) || 'https://github.com/RicardoZengg/braid/releases'
+  );
+  uReleases.setAttribute('target', '_blank');
+  uReleases.setAttribute('rel', 'noopener noreferrer');
+  uHead.appendChild(uReleases);
+  uCard.appendChild(uHead);
+  uCard.appendChild(el('div', 'braid-set-divider'));
+
+  const bgRow = el('div', 'braid-set-form-row');
+  const bgInfo = el('div', 'braid-set-agent-info');
+  bgInfo.appendChild(el('span', 'braid-set-form-label', tr.setUpdateBackgroundLabel));
+  bgInfo.appendChild(
+    el(
+      'div',
+      'braid-set-agent-sub',
+      uInfo && uInfo.disabled_by_env ? tr.setUpdateEnvDisabledNote : tr.setUpdateBackgroundHint
+    )
+  );
+  bgRow.appendChild(bgInfo);
+  const bgToggle = buildSettingsToggle(
+    !(uInfo && uInfo.update_check_enabled === false),
+    tr.setUpdateBackgroundLabel,
+    (next) => {
+      // Optimistically reflect the switch; revert if the config write is rejected.
+      if (st.updateInfo) st.updateInfo.update_check_enabled = next;
+      void ctx.applyPatch({ updateCheck: next }).then((ok) => {
+        if (!ok && st.updateInfo) {
+          st.updateInfo.update_check_enabled = !next;
+          render();
+        }
+      });
+    }
+  );
+  bgToggle.setAttribute('data-setting-toggle', 'update-check');
+  if (uInfo && uInfo.disabled_by_env) {
+    bgToggle.disabled = true;
+    bgToggle.setAttribute('aria-disabled', 'true');
+  }
+  bgRow.appendChild(bgToggle);
+  uCard.appendChild(bgRow);
+  uCard.appendChild(el('div', 'braid-set-divider'));
+
+  const uActions = el('div', 'braid-set-form-row');
+  const checkBtn = el(
+    'button',
+    'braid-ins-btn',
+    st.updateChecking ? tr.setUpdateCheckingBtn : tr.setUpdateCheckBtn
+  );
+  checkBtn.type = 'button';
+  checkBtn.setAttribute('data-action', 'check-update');
+  checkBtn.disabled = Boolean(st.updateChecking);
+  checkBtn.addEventListener('click', () => void ctx.checkUpdate());
+  uActions.appendChild(checkBtn);
+  if (uInfo && uInfo.update_available && uInfo.can_auto_update) {
+    const applyBtn = el(
+      'button',
+      'braid-ins-btn braid-btn-primary',
+      st.updateApplying ? tr.setUpdateApplyingBtn : tr.setUpdateApplyBtn
+    );
+    applyBtn.type = 'button';
+    applyBtn.setAttribute('data-action', 'apply-update');
+    applyBtn.disabled = Boolean(st.updateApplying);
+    applyBtn.addEventListener('click', () => void ctx.applyUpdate());
+    uActions.appendChild(applyBtn);
+  }
+  uCard.appendChild(uActions);
+
+  if (st.updateApplyResult && st.updateApplyResult.restart_required) {
+    uCard.appendChild(el('div', 'braid-set-agent-sub', tr.setUpdateRestartNote));
+  }
+
+  const showDowngrade =
+    uInfo &&
+    (!uInfo.can_auto_update || (st.updateApplyResult && st.updateApplyResult.downgraded)) &&
+    (uInfo.update_available || st.updateApplyResult);
+  if (showDowngrade) {
+    const reason =
+      (st.updateApplyResult && st.updateApplyResult.reason) || uInfo.downgrade_reason || '';
+    if (reason) {
+      uCard.appendChild(el('div', 'braid-set-agent-sub', tr.setUpdateDowngradeReason(reason)));
+    }
+    if (uInfo.upgrade_command) {
+      const cmdWrap = el('div', 'braid-set-update-cmd');
+      cmdWrap.appendChild(el('code', 'braid-mono', uInfo.upgrade_command));
+      const copyBtn = el('button', 'braid-ins-btn', tr.setUpdateCopyBtn);
+      copyBtn.type = 'button';
+      copyBtn.setAttribute('data-action', 'copy-upgrade-cmd');
+      copyBtn.addEventListener('click', () => {
+        void copyTextSafe(uInfo.upgrade_command);
+        showBraidToast(tr.setUpdateCopiedToast, 'ok');
+      });
+      cmdWrap.appendChild(copyBtn);
+      uCard.appendChild(cmdWrap);
+    }
+  }
+  frag.appendChild(uCard);
+
   frag.appendChild(renderSettingsCallbacksSection(ctx, tr));
   return frag;
 }

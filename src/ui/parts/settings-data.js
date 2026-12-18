@@ -69,6 +69,11 @@ function createSettingsData(ctx) {
           applyBraidAppearance(st.palette, st.themeMode, root);
         }
         if (res.targets) st.targets = res.targets;
+        st.updateInfo = res.update || null;
+        patchSharedUi({
+          updateAvailable: Boolean(res.update && res.update.update_available),
+          latestVersion: (res.update && res.update.latest_version) || null,
+        });
       } else if (res) {
         st.loadError = res.error || res.message || t().setLoadFailed;
       }
@@ -136,6 +141,79 @@ function createSettingsData(ctx) {
       return false;
     } finally {
       st.saving = false;
+    }
+  }
+
+  function storeUpdateInfo(info) {
+    st.updateInfo = info;
+    patchSharedUi({
+      updateAvailable: Boolean(info && info.update_available),
+      latestVersion: (info && info.latest_version) || null,
+    });
+  }
+
+  async function checkUpdate() {
+    if (st.destroyed) return;
+    if (!adapter || typeof adapter.checkUpdate !== 'function') return;
+    st.updateChecking = true;
+    render();
+    try {
+      const res = await adapter.checkUpdate();
+      if (st.destroyed) return;
+      const info = res && res.update ? res.update : null;
+      if (!info) {
+        showBraidToast((res && res.error) || t().setUpdateCheckErrToast, 'error');
+        return;
+      }
+      storeUpdateInfo(info);
+      if (info.update_available) {
+        showBraidToast(t().setUpdateAvailableToast(info.latest_version), 'ok');
+      } else if (info.error) {
+        showBraidToast(t().setUpdateCheckErrToast, 'error');
+      } else {
+        showBraidToast(t().setUpdateUpToDateToast, 'ok');
+      }
+    } catch (err) {
+      if (!st.destroyed)
+        showBraidToast((err && err.message) || t().setUpdateCheckErrToast, 'error');
+    } finally {
+      st.updateChecking = false;
+      if (!st.destroyed) render();
+    }
+  }
+
+  async function applyUpdate() {
+    if (st.destroyed) return;
+    if (!adapter || typeof adapter.applyUpdate !== 'function') return;
+    st.updateApplying = true;
+    render();
+    try {
+      const version = (st.updateInfo && st.updateInfo.latest_version) || null;
+      const res = await adapter.applyUpdate({ version });
+      if (st.destroyed) return;
+      st.updateApplyResult = res || null;
+      if (res && res.ok) {
+        showBraidToast(t().setUpdateAppliedToast, 'ok');
+      } else {
+        showBraidToast(t().setUpdateApplyErrToast, 'error');
+      }
+    } catch (err) {
+      if (!st.destroyed) {
+        const downgraded = Boolean(err && (err.downgraded || err.status === 409));
+        st.updateApplyResult = {
+          ok: false,
+          downgraded,
+          error: (err && err.message) || t().setUpdateApplyErrToast,
+        };
+        if (downgraded && st.updateInfo) st.updateInfo.can_auto_update = false;
+        showBraidToast(
+          downgraded ? t().setUpdateDowngradedToast : t().setUpdateApplyErrToast,
+          downgraded ? 'info' : 'error'
+        );
+      }
+    } finally {
+      st.updateApplying = false;
+      if (!st.destroyed) render();
     }
   }
 
@@ -218,6 +296,25 @@ function createSettingsData(ctx) {
       }
     } finally {
       st.trajLoading.delete(trajId);
+      if (!st.destroyed) render();
+    }
+  }
+
+  async function loadWorktrees(opts) {
+    if (st.destroyed) return;
+    if (!adapter || typeof adapter.listWorktrees !== 'function' || st.worktreesLoading) return;
+    const silent = Boolean(opts && opts.silent && st.worktrees);
+    st.worktreesLoading = true;
+    if (!silent) render();
+    try {
+      const res = await adapter.listWorktrees({ allWorkspaces: true });
+      if (!st.destroyed && res && res.ok) {
+        st.worktrees = Array.isArray(res.worktrees) ? res.worktrees : [];
+      }
+    } catch {
+      if (!st.destroyed) st.worktrees = st.worktrees || [];
+    } finally {
+      st.worktreesLoading = false;
       if (!st.destroyed) render();
     }
   }
@@ -345,10 +442,13 @@ function createSettingsData(ctx) {
     clearDelConfirm,
     loadSettings,
     runDoctorScan,
+    checkUpdate,
+    applyUpdate,
     applyPatch,
     handleOpenConfig,
     loadTrajectories,
     loadTrajectoryJobs,
+    loadWorktrees,
     deleteTrajJobs,
     archiveTrajJobs,
     deleteWorkspaceRecord,

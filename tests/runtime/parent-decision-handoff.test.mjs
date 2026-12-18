@@ -11,6 +11,7 @@ import {
 } from '../../src/pending-decision.mjs';
 import { boundSnapshot, bytes, createActivityTracker } from '../../src/observation.mjs';
 import { buildPromptEnvelope } from '../../src/envelope.mjs';
+import { buildCompactHandoffSummary } from '../../src/handoff.mjs';
 import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
@@ -409,5 +410,111 @@ test('a settled job keeps its exit code when its deliverable raised a decision',
     assert.equal(body.status, 'done');
     assert.equal(body.pending_decision.kind, 'option');
     assert.equal(body.pending_decision.resume, 'braid continue --id settled-1');
+  });
+});
+
+test('buildCompactHandoffSummary keeps huge jobs strictly under the 2 KiB cap', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const specFile = path.join(repo, 'huge.spec.json');
+    const resultFile = path.join(repo, 'huge.result.md');
+    fs.writeFileSync(specFile, JSON.stringify({ prompt: `Implement ${'goal '.repeat(6000)}` }));
+    fs.writeFileSync(resultFile, `Conclusion line. ${'reply '.repeat(6000)}`);
+    const files = Array.from(
+      { length: 40 },
+      (_, i) => `M src/very/deep/nested/path/component-${i}/long-file-name-${i}.mjs`
+    );
+    const job = {
+      id: 'huge-1',
+      target: 'codex',
+      model: 'gpt-5.1-codex',
+      effort: 'high',
+      status: 'done',
+      conversation_id: 'conv-1',
+      spec_file: specFile,
+      result_file: resultFile,
+      workspace_delta: files,
+      verification: { ok: true, command: 'npm test', exit_code: 0 },
+      branch: 'feat/huge',
+      worktree_name: 'wt-huge',
+    };
+    const res = buildCompactHandoffSummary({ job, root: repo });
+    assert.equal(res.ok, true);
+    assert.ok(res.bytes <= 2048, `bytes=${res.bytes}`);
+    assert.equal(res.bytes, Buffer.byteLength(res.summary, 'utf8'));
+    assert.equal(res.truncated, true);
+    assert.match(res.summary, /Handoff Summary: huge-1/u);
+    assert.match(res.summary, /Verification: PASS/u);
+    assert.match(res.summary, /\(\+\d+ more\)/u);
+    assert.match(res.summary, /braid continue --id huge-1/u);
+    assert.match(res.summary, /braid handoff huge-1 --to/u);
+  });
+});
+
+test('buildCompactHandoffSummary redacts secrets from goal, reply and commands', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const specFile = path.join(repo, 'secret.spec.json');
+    const resultFile = path.join(repo, 'secret.result.md');
+    const githubToken = `ghp_${'a'.repeat(30)}`;
+    const apiKey = `sk-proj-${'b'.repeat(24)}`;
+    const awsKey = `AKIA${'C'.repeat(16)}`;
+    const bearerToken = 'd'.repeat(24);
+    fs.writeFileSync(
+      specFile,
+      JSON.stringify({ prompt: `Ship ${githubToken} and ${apiKey} safely.` })
+    );
+    fs.writeFileSync(resultFile, `Authorization: Bearer ${bearerToken}\nAWS ${awsKey}\nDone.`);
+    const job = {
+      id: 'secret-1',
+      target: 'codex',
+      status: 'done',
+      spec_file: specFile,
+      result_file: resultFile,
+      verification: { ok: true, command: `npm test --token ${apiKey}`, exit_code: 0 },
+      reason: `token leaked ${githubToken}`,
+    };
+    const res = buildCompactHandoffSummary({ job, root: repo });
+    for (const secret of [githubToken, apiKey, awsKey, bearerToken]) {
+      assert.equal(res.summary.includes(secret), false, `secret leaked: ${secret}`);
+    }
+    assert.match(res.summary, /\[REDACTED:/u);
+    assert.ok(res.bytes <= 2048);
+  });
+});
+
+test('buildCompactHandoffSummary never drops FAIL/timeout/NOT RUN verification', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const specFile = path.join(repo, 'verify.spec.json');
+    const resultFile = path.join(repo, 'verify.result.md');
+    fs.writeFileSync(specFile, JSON.stringify({ prompt: 'goal '.repeat(9000) }));
+    fs.writeFileSync(resultFile, 'brief result '.repeat(3000));
+    const base = {
+      id: 'verify-1',
+      target: 'codex',
+      status: 'error',
+      reason: 'target_error',
+      spec_file: specFile,
+      result_file: resultFile,
+      workspace_delta: Array.from({ length: 30 }, (_, i) => `src/file-${i}.mjs`),
+    };
+    const cases = [
+      [{ ok: false, timed_out: true, command: 'npm test' }, /FAIL \(timeout\)/u],
+      [{ ok: false, timed_out: false, command: 'npm test', exit_code: 1 }, /Verification: FAIL/u],
+      [undefined, /Verification: NOT RUN/u],
+    ];
+    for (const [verification, pattern] of cases) {
+      const res = buildCompactHandoffSummary({
+        job: { ...base, verification },
+        root: repo,
+        maxBytes: 512,
+      });
+      assert.ok(res.bytes <= 512, `bytes=${res.bytes}`);
+      assert.match(res.summary, pattern);
+      assert.match(res.summary, /braid continue --id verify-1/u);
+    }
+    const missing = buildCompactHandoffSummary({
+      job: { ...base, verification: undefined, verify_cmd: undefined },
+      root: repo,
+    });
+    assert.match(missing.summary, /NOT RUN \(not configured\)/u);
   });
 });

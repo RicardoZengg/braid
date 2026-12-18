@@ -543,3 +543,193 @@ test('BUG-21 degraded diff review escapes the annotation for the CLI command', a
     ctrl.destroy();
   });
 });
+
+function unifiedDiff(relPath, before, after) {
+  return (
+    `diff --git a/${relPath} b/${relPath}\n` +
+    `--- a/${relPath}\n+++ b/${relPath}\n@@ -1 +1 @@\n-${before}\n+${after}\n`
+  );
+}
+
+function modeDiff(mode) {
+  if (mode === 'branch') {
+    return {
+      ok: true,
+      is_git: true,
+      diff_mode: 'branch',
+      base_ref: 'origin/main',
+      merge_base: 'bbbbbbb',
+      base_head: 'bbbbbbb',
+      files: ['branch.txt'],
+      totals: { files: 1, added: 1, removed: 1 },
+      diff: unifiedDiff('branch.txt', 'old-branch', 'new-branch'),
+    };
+  }
+  if (mode === 'turn') {
+    return {
+      ok: true,
+      is_git: true,
+      diff_mode: 'turn',
+      base_head: '1111111',
+      end_head: '2222222',
+      shared_workspace: true,
+      attribution: 'shared_workspace_range',
+      files: ['turn.txt'],
+      totals: { files: 1, added: 1, removed: 1 },
+      diff: unifiedDiff('turn.txt', 'old-turn', 'new-turn'),
+    };
+  }
+  return {
+    ok: true,
+    is_git: true,
+    diff_mode: 'workspace',
+    base_head: 'aaaaaaa',
+    files: ['workspace.txt'],
+    totals: { files: 1, added: 1, removed: 1 },
+    diff: unifiedDiff('workspace.txt', 'old-workspace', 'new-workspace'),
+  };
+}
+
+function diffModeAdapter(calls, responses = modeDiff) {
+  const job = {
+    id: 'diff-mode-job',
+    target: 'codex',
+    status: 'done',
+    model: 'sol',
+    prompt_preview: 'Diff modes',
+    started_at: '2026-12-06T01:00:00Z',
+    finished_at: '2026-12-06T01:01:00Z',
+  };
+  return {
+    job,
+    adapter: {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/repo' }),
+      fetchDetail: async (id) => ({
+        ok: true,
+        job_id: id,
+        job,
+        prompt: 'Diff modes',
+        result_text: '',
+      }),
+      fetchDiff: async (id, opts = {}) => {
+        const mode = opts.mode || 'workspace';
+        calls.push({ id, mode });
+        return responses(mode);
+      },
+    },
+  };
+}
+
+test('diff mode bar switches modes, isolates cache buckets and keeps draft comments', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc }) => {
+    const calls = [];
+    const { job, adapter } = diffModeAdapter(calls);
+    const modal = BraidBoard.openInspector({ job, adapter, initialTab: 'diff' });
+    await flushMicrotasks();
+    const overlay = doc.body.querySelector('.braid-modal-overlay');
+    assert.ok(overlay);
+    assert.ok(overlay.querySelector('[data-diff-mode-bar]'), 'mode bar is always rendered');
+    assert.equal(
+      overlay.querySelector('[data-diff-mode="workspace"]').getAttribute('aria-pressed'),
+      'true'
+    );
+    assert.match(collectText(overlay), /工作区/u);
+    assert.match(collectText(overlay), /workspace\.txt/u);
+    assert.deepEqual(calls, [{ id: 'diff-mode-job', mode: 'workspace' }]);
+
+    // Inline review comments survive mode switches; they are never cleared by a bucket change.
+    overlay.querySelector('[data-diff-comment-line]').click();
+    const ta = overlay.querySelector('textarea.braid-diff-comment-ta');
+    ta.value = 'check this line';
+    ta.emit('input', { target: ta });
+    overlay.querySelector('.braid-diff-comment-actions').querySelector('.is-primary').click();
+    assert.equal(overlay.querySelectorAll('.braid-diff-comment-saved').length, 1);
+
+    calls.length = 0;
+    overlay.querySelector('[data-diff-mode="branch"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(calls, [{ id: 'diff-mode-job', mode: 'branch' }]);
+    assert.equal(
+      overlay.querySelector('[data-diff-mode="branch"]').getAttribute('aria-pressed'),
+      'true'
+    );
+    assert.equal(
+      overlay.querySelector('[data-diff-mode="workspace"]').getAttribute('aria-pressed'),
+      'false'
+    );
+    assert.match(collectText(overlay), /branch\.txt/u);
+    assert.equal(
+      overlay.querySelector('[data-diff-draft-stale="true"]'),
+      null,
+      'a draft from another mode is not flagged stale'
+    );
+
+    calls.length = 0;
+    overlay.querySelector('[data-diff-mode="workspace"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(calls, [], 'workspace cache bucket must not return the branch payload');
+    assert.match(collectText(overlay), /workspace\.txt/u);
+    assert.equal(overlay.querySelectorAll('.braid-diff-comment-saved').length, 1);
+
+    calls.length = 0;
+    overlay.querySelector('[data-diff-mode="turn"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(calls, [{ id: 'diff-mode-job', mode: 'turn' }]);
+    assert.match(collectText(overlay), /共享工作区|shared workspace/iu);
+    assert.match(collectText(overlay), /turn\.txt/u);
+    modal.close();
+  });
+});
+
+test('diff mode bar survives unavailable ranges and explains why', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc }) => {
+    const calls = [];
+    const { job, adapter } = diffModeAdapter(calls, (mode) => {
+      if (mode === 'turn') {
+        return {
+          ok: true,
+          is_git: true,
+          diff_mode: 'turn',
+          base_head: '1111111',
+          end_head: '1111111',
+          shared_workspace: true,
+          attribution: 'shared_workspace_range',
+          unavailable_reason: 'no_commits_in_turn',
+          files: [],
+          file_stats: [],
+          totals: { files: 0, added: 0, removed: 0 },
+          diff: '',
+          truncated: false,
+        };
+      }
+      return {
+        ok: true,
+        is_git: true,
+        diff_mode: mode,
+        base_ref: null,
+        merge_base: null,
+        base_head: null,
+        unavailable_reason: 'no_base_branch',
+        files: [],
+        file_stats: [],
+        totals: { files: 0, added: 0, removed: 0 },
+        diff: '',
+        truncated: false,
+      };
+    });
+    const modal = BraidBoard.openInspector({ job, adapter, initialTab: 'diff' });
+    await flushMicrotasks();
+    const overlay = doc.body.querySelector('.braid-modal-overlay');
+    assert.ok(overlay.querySelector('[data-diff-mode-bar]'));
+    assert.match(collectText(overlay), /未找到可用的基线分支/u);
+    assert.ok(overlay.querySelector('[data-diff-unavailable="no_base_branch"]'));
+
+    overlay.querySelector('[data-diff-mode="turn"]').click();
+    await flushMicrotasks();
+    assert.ok(overlay.querySelector('[data-diff-mode-bar]'), 'mode bar must stay to switch back');
+    assert.match(collectText(overlay), /没有产生新的提交/u);
+    assert.ok(overlay.querySelector('[data-diff-unavailable="no_commits_in_turn"]'));
+    modal.close();
+  });
+});

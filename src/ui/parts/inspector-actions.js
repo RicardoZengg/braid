@@ -400,6 +400,36 @@ function createInspectorActions(ctx) {
     return wrap;
   }
 
+  async function copyHandoffSummary() {
+    if (!st.job || st.copyingHandoff) return;
+    const tr = t();
+    if (!adapter || typeof adapter.handoffSummary !== 'function') {
+      showBraidToast(tr.handoffSummaryFailedToast || tr.diffReviewErrToast, 'error');
+      return;
+    }
+    const targetJobId = st.job.id;
+    st.copyingHandoff = true;
+    render();
+    try {
+      const res = await adapter.handoffSummary(targetJobId, {
+        trajectoryId: activeTrajectoryId(),
+      });
+      const summary = res && res.ok && typeof res.summary === 'string' ? res.summary : '';
+      if (!summary) {
+        showBraidToast((res && res.error) || tr.handoffSummaryFailedToast, 'error');
+        return;
+      }
+      const ok = await copyTextSafe(summary);
+      if (ok) showBraidToast(tr.handoffSummaryCopiedToast, 'ok');
+      else showBraidToast(tr.handoffSummaryFailedToast, 'error');
+    } catch (err) {
+      showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
+    } finally {
+      st.copyingHandoff = false;
+      if (!st.destroyed && st.job && st.job.id === targetJobId) render();
+    }
+  }
+
   return {
     handleArchiveToggle,
     triggerHandoffTo,
@@ -410,5 +440,6 @@ function createInspectorActions(ctx) {
     attachReviewCommentsToFollowup,
     continueWithReview,
     renderQuickFollowupBar,
+    copyHandoffSummary,
   };
 }

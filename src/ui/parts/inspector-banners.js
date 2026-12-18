@@ -270,12 +270,36 @@ function createInspectorBanners(ctx) {
     const out = [];
     const reconnecting = renderReconnectingNotice(st.job, st.detail, tr);
     if (reconnecting) out.push(reconnecting);
-    const stalled = renderStalledStrip(st.job, st.detail, tr, {
-      onViewLog: () => openTab('trace'),
-      onCancelRetry: () => void cancelAndRetryStalled(tr),
-      onHandoff: openHandoff,
-    });
-    if (stalled) out.push(stalled);
+    // A quiet remote LLM is legitimately thinking: show a calm note, never the harsh stall strip.
+    const slowSignal =
+      (st.job && st.job.stall_signal) ||
+      (st.detail && st.detail.progress && st.detail.progress.stall_signal) ||
+      null;
+    if (slowSignal && slowSignal.kind === 'slow_thinking') {
+      const note = el('div', 'braid-live-notice is-slow');
+      note.setAttribute('data-live-notice', 'slow-thinking');
+      note.appendChild(el('span', 'braid-live-notice-dot'));
+      const copy = el('div', 'braid-live-notice-copy');
+      copy.appendChild(el('strong', 'braid-live-notice-title', tr.liveStateSlowThinking));
+      if (typeof tr.liveSlowThinkingNotice === 'function') {
+        copy.appendChild(
+          el(
+            'span',
+            'braid-live-notice-text',
+            tr.liveSlowThinkingNotice(slowSignal.silence_seconds)
+          )
+        );
+      }
+      note.appendChild(copy);
+      out.push(note);
+    } else {
+      const stalled = renderStalledStrip(st.job, st.detail, tr, {
+        onViewLog: () => openTab('trace'),
+        onCancelRetry: () => void cancelAndRetryStalled(tr),
+        onHandoff: openHandoff,
+      });
+      if (stalled) out.push(stalled);
+    }
     const ctxWin = resolveContextWindow(st.job, st.detail);
     if (ctxWin && ctxWin.suggest_handoff && !st.asideOpen) {
       const meter = renderContextWatermarkBar(ctxWin, tr, {

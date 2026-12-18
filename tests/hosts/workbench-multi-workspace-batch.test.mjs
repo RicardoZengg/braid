@@ -1,6 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
+import { ROOT_DIR } from '../helpers/paths.mjs';
+import { withTempWorkspace } from '../helpers/sidebar.mjs';
+import { workspaceTrajectoryDir } from '../../src/config.mjs';
+import { updateState } from '../../src/job-store.mjs';
+import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
+import {
+  buildSessionTree,
+  normalizeSessionNote,
+  readSessionNotes,
+  saveSessionNote,
+} from '../../src/session-tree.mjs';
 
 const CLOUD = '/repo/dsjgch-cloud';
 const BACKEND = '/repo/dsjgch-cloud/gchgz-backend';
@@ -877,5 +892,407 @@ test('P1-07 sidebar: state actions, scroll preservation and cross-window archive
 
     wb.destroy();
     sb.destroy();
+  });
+});
+
+test('settings worktrees load lazily and confirm risky cleanup inline', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    const calls = { list: 0, cleanup: [] };
+    let worktrees = [
+      {
+        name: 'clean-wt',
+        path: '/repo/alpha/.braid/worktrees/clean-wt',
+        branch: 'braid/clean-wt',
+        repo_root: '/repo/alpha',
+        trajectory_id: 'traj-alpha',
+        exists: true,
+        dirty: false,
+        dirty_count: 0,
+        job_count: 2,
+        running_count: 0,
+        merge_diff_cmd: 'git diff HEAD...braid/clean-wt',
+        merge_cmd: 'git merge --no-ff braid/clean-wt',
+      },
+      {
+        name: 'dirty-wt',
+        path: '/repo/beta/.braid/worktrees/dirty-wt',
+        branch: 'braid/dirty-wt',
+        repo_root: '/repo/beta',
+        trajectory_id: 'traj-beta',
+        exists: true,
+        dirty: true,
+        dirty_count: 3,
+        job_count: 1,
+        running_count: 0,
+      },
+      {
+        name: 'running-wt',
+        path: '/repo/alpha/.braid/worktrees/running-wt',
+        branch: 'braid/running-wt',
+        repo_root: '/repo/alpha',
+        trajectory_id: 'traj-alpha',
+        exists: true,
+        dirty: false,
+        dirty_count: 0,
+        job_count: 4,
+        running_count: 1,
+        running_job_ids: ['live-1'],
+      },
+      {
+        name: 'missing-wt',
+        path: '/repo/alpha/.braid/worktrees/missing-wt',
+        branch: 'braid/missing-wt',
+        repo_root: '/repo/alpha',
+        trajectory_id: null,
+        exists: false,
+        dirty: false,
+        dirty_count: 0,
+        job_count: 0,
+        running_count: 0,
+      },
+    ];
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: CLOUD, sessionId: 'sess-cloud' }),
+      getSettings: async () => ({ ok: true, config: { ui: {} }, enabled_agents: {} }),
+      listModels: async () => ({ ok: true, targets: {}, defaults: {} }),
+      listTrajectories: async () => ({ ok: true, trajectories: [] }),
+      listWorktrees: async () => {
+        calls.list += 1;
+        return { ok: true, worktrees };
+      },
+      cleanupWorktree: async (opts) => {
+        calls.cleanup.push(opts);
+        if (opts.name === 'running-wt') return { ok: false, active_jobs: ['live-1'] };
+        if (opts.name === 'dirty-wt' && !opts.force) {
+          return { ok: false, dirty: true, dirty_count: 3 };
+        }
+        if (opts.name === 'clean-wt') {
+          worktrees = worktrees.filter((item) => item.name !== 'clean-wt');
+        }
+        return { ok: true };
+      },
+    };
+
+    const settings = BraidBoard.mountSettings(container, adapter);
+    await flushMicrotasks();
+    assert.equal(calls.list, 0, 'agents tab must not fetch worktrees');
+    assert.equal(container.querySelector('[data-settings-worktrees]'), null);
+
+    container.querySelector('[data-settings-tab="sessions"]').click();
+    await flushMicrotasks();
+    assert.equal(calls.list, 1, 'opening sessions fetches the worktree inventory');
+    const card = container.querySelector('[data-settings-worktrees]');
+    assert.ok(card, 'managed worktrees card renders');
+    assert.equal(container.querySelectorAll('[data-worktree-name]').length, 4);
+
+    const clean = container.querySelector('[data-worktree-name="clean-wt"]');
+    assert.match(collectText(clean), /braid\/clean-wt/u);
+    assert.match(collectText(clean), /alpha/u, 'multi-repo inventory shows the project short name');
+    assert.equal(clean.querySelector('[data-worktree-status="clean"]').textContent, '干净');
+    assert.equal(clean.querySelector('.braid-set-wt-path').title.length > 0, true);
+
+    const missing = container.querySelector('[data-worktree-name="missing-wt"]');
+    assert.equal(missing.querySelector('[data-worktree-status="missing"]').textContent, '目录缺失');
+    const running = container.querySelector('[data-worktree-name="running-wt"]');
+    assert.equal(
+      running.querySelector('[data-worktree-status="running"]').textContent,
+      '运行中任务 (1)'
+    );
+    const runningBtn = running.querySelector('[data-worktree-cleanup]');
+    assert.equal(runningBtn.disabled, true);
+    assert.equal(runningBtn.dataset.cleanupBlocked, 'running');
+    runningBtn.click();
+    await flushMicrotasks();
+    assert.equal(calls.cleanup.length, 0, 'disabled running cleanup never reaches the adapter');
+
+    clean.querySelector('[data-worktree-copy="diff"]').click();
+    await flushMicrotasks();
+    assert.ok(doc.copied.includes('git diff HEAD...braid/clean-wt'));
+    clean.querySelector('[data-worktree-cleanup]').click();
+    await flushMicrotasks();
+    assert.deepEqual(calls.cleanup[0], {
+      name: 'clean-wt',
+      path: '/repo/alpha/.braid/worktrees/clean-wt',
+      trajectoryId: 'traj-alpha',
+      force: false,
+    });
+    assert.equal(container.querySelector('[data-worktree-name="clean-wt"]'), null);
+
+    const dirty = container.querySelector('[data-worktree-name="dirty-wt"]');
+    dirty.querySelector('[data-worktree-cleanup]').click();
+    await flushMicrotasks();
+    assert.equal(calls.cleanup.at(-1).force, false);
+    const strip = container.querySelector('[data-worktree-force-confirm="dirty-wt"]');
+    assert.ok(strip, 'dirty cleanup reveals the inline force confirmation');
+    assert.match(collectText(strip), /3 处未提交改动/u);
+    container.querySelector('[data-worktree-force-confirm-btn="dirty-wt"]').click();
+    await flushMicrotasks();
+    assert.equal(calls.cleanup.at(-1).force, true);
+    assert.equal(container.querySelector('[data-worktree-force-confirm="dirty-wt"]'), null);
+    settings.destroy();
+  });
+});
+
+test('session-notes.json persists locally, clamps, clears and busts the board etag', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const trajDir = workspaceTrajectoryDir(repo);
+    fs.mkdirSync(trajDir, { recursive: true });
+    const file = path.join(trajDir, 'session-notes.json');
+    assert.equal(saveSessionNote(trajDir, 'agy:sess-note-1', 'Line one\nLine two\t!').ok, true);
+    assert.equal(fs.existsSync(file), true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {
+      'agy:sess-note-1': 'Line one Line two !',
+    });
+    assert.deepEqual(readSessionNotes(trajDir), { 'agy:sess-note-1': 'Line one Line two !' });
+    const savedLong = saveSessionNote(trajDir, 'agy:sess-note-1', '\u754c'.repeat(100));
+    assert.equal(savedLong.ok, true);
+    assert.equal(Array.from(savedLong.note).length, 80);
+    for (const bad of ['', 'x'.repeat(257), 'a\0b']) {
+      assert.equal(saveSessionNote(trajDir, bad, 'x').ok, false);
+    }
+    assert.equal(normalizeSessionNote(null), '');
+    assert.equal(saveSessionNote(trajDir, 'agy:sess-note-1', null).ok, true);
+    assert.equal('agy:sess-note-1' in readSessionNotes(trajDir), false);
+
+    const jobs = [
+      {
+        id: 'j1',
+        target: 'codex',
+        status: 'done',
+        caller_host: 'agy',
+        caller_session_id: 's1',
+        caller_session_title: 'Host Title',
+        started_at: new Date(Date.now() - 60_000).toISOString(),
+      },
+    ];
+    const withNote = buildSessionTree(jobs, {
+      sessionNotes: { 'agy:s1': 'Local Note' },
+    });
+    const noteNode = withNote.sessions.find((s) => s.key === 'agy:s1');
+    assert.equal(noteNode.title, 'Local Note');
+    assert.equal(noteNode.note, 'Local Note');
+    assert.equal(noteNode.original_title, 'Host Title');
+    assert.equal(noteNode.title_source, 'note');
+    const hostOnly = buildSessionTree(jobs, {});
+    const hostNode = hostOnly.sessions.find((s) => s.key === 'agy:s1');
+    assert.equal(hostNode.title, 'Host Title');
+    assert.equal(hostNode.note, null);
+    assert.equal(hostNode.original_title, 'Host Title');
+    const cliNote = buildSessionTree(
+      [{ id: 'c1', target: 'codex', status: 'done', caller_host: 'cli' }],
+      { sessionNotes: { __cli__: 'CLI note' } }
+    );
+    assert.equal(cliNote.sessions.find((s) => s.key === '__cli__').title, 'CLI note');
+
+    updateState((st) => {
+      st.jobs.push({
+        id: 'note-job-1',
+        target: 'codex',
+        status: 'done',
+        cwd: repo,
+        caller_host: 'agy',
+        caller_session_id: 'sess-note-1',
+        caller_session_title: 'Host Title',
+        started_at: new Date(Date.now() - 60_000).toISOString(),
+      });
+    }, repo);
+    const before = listWorkspaceBoard(repo);
+    const beforeNode = before.session_tree.sessions.find((s) => s.key === 'agy:sess-note-1');
+    assert.equal(beforeNode.title, 'Host Title');
+    assert.equal(beforeNode.note, null);
+    saveSessionNote(workspaceTrajectoryDir(repo), 'agy:sess-note-1', 'Local title');
+    const after = listWorkspaceBoard(repo);
+    const afterNode = after.session_tree.sessions.find((s) => s.key === 'agy:sess-note-1');
+    assert.equal(afterNode.title, 'Local title');
+    assert.equal(afterNode.note, 'Local title');
+    assert.equal(afterNode.original_title, 'Host Title');
+    assert.equal(after.session_notes['agy:sess-note-1'], 'Local title');
+    assert.notEqual(after.etag, before.etag);
+    saveSessionNote(workspaceTrajectoryDir(repo), 'agy:sess-note-1', '');
+    const cleared = listWorkspaceBoard(repo);
+    assert.equal(
+      cleared.session_tree.sessions.find((s) => s.key === 'agy:sess-note-1').title,
+      'Host Title'
+    );
+    assert.notEqual(cleared.etag, after.etag);
+  });
+});
+
+test('concurrent session-note writers keep every key (trajectory lock)', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const trajDir = workspaceTrajectoryDir(repo);
+    const moduleUrl = pathToFileURL(path.join(ROOT_DIR, 'src', 'session-tree.mjs')).href;
+    const script =
+      `import { saveSessionNote } from ${JSON.stringify(moduleUrl)};` +
+      'const r = saveSessionNote(process.env.BRAID_NOTE_DIR, process.env.BRAID_NOTE_KEY, ' +
+      'process.env.BRAID_NOTE_VALUE); if (!r.ok) process.exit(2);';
+    const write = (key, note) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+          env: {
+            ...process.env,
+            BRAID_NOTE_DIR: trajDir,
+            BRAID_NOTE_KEY: key,
+            BRAID_NOTE_VALUE: note,
+          },
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        child.on('error', reject);
+        child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`worker ${code}`))));
+      });
+    await Promise.all(
+      Array.from({ length: 4 }, (_, i) => write(`agy:concurrent-${i}`, `note ${i}`))
+    );
+    const notes = readSessionNotes(trajDir);
+    for (let i = 0; i < 4; i += 1) assert.equal(notes[`agy:concurrent-${i}`], `note ${i}`);
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(path.join(trajDir, 'session-notes.json'), 'utf8')),
+      notes
+    );
+  });
+});
+
+test('workbench inline session-note edits target the owning trajectory and title', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    const { adapter, cloudJob } = createFixture();
+    const notes = {
+      'traj-cloud': { 'agy:sess-cloud': 'Cloud note' },
+      'traj-backend': { 'agy:sess-backend': 'Backend note' },
+    };
+    const calls = [];
+    const handoffCalls = [];
+    const baseBoard = adapter.fetchBoard;
+    const baseTraj = adapter.fetchTrajectoryJobs;
+    adapter.fetchBoard = async () => {
+      const board = await baseBoard();
+      return { ...board, session_notes: { ...notes['traj-cloud'] } };
+    };
+    adapter.fetchTrajectoryJobs = async (trajectoryId) => {
+      const board = await baseTraj(trajectoryId);
+      return { ...board, session_notes: { ...(notes[trajectoryId] || {}) } };
+    };
+    adapter.setSessionNote = async (payload) => {
+      calls.push(payload);
+      const traj = payload.trajectoryId || 'traj-cloud';
+      const map = notes[traj] || (notes[traj] = {});
+      if (payload.note) map[payload.sessionKey] = payload.note;
+      else delete map[payload.sessionKey];
+      return { ok: true, session_key: payload.sessionKey, note: payload.note };
+    };
+    adapter.handoffSummary = async (id, opts) => {
+      handoffCalls.push({ id, opts });
+      return { ok: true, summary: 'COMPACT HANDOFF SUMMARY', bytes: 22, truncated: false };
+    };
+
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    const cloudGroup = container.querySelector(
+      '[data-parent-session="traj-cloud::agy:sess-cloud"]'
+    );
+    const backendGroup = container.querySelector(
+      '[data-parent-session="traj-backend::agy:sess-backend"]'
+    );
+    assert.ok(cloudGroup);
+    assert.ok(backendGroup);
+    const cloudTitle = cloudGroup.querySelector('.braid-tree-sess-title');
+    assert.equal(collectText(cloudTitle), 'Cloud note');
+    assert.match(cloudTitle.title, /Cloud shell/u);
+    assert.equal(
+      cloudGroup.querySelector('[data-action="edit-session-note"]').dataset.sessionKey,
+      'agy:sess-cloud'
+    );
+
+    cloudGroup.querySelector('[data-action="edit-session-note"]').click();
+    await flushMicrotasks();
+    let input = cloudGroup.querySelector('.braid-tree-note-input');
+    assert.ok(input);
+    assert.equal(input.maxLength, 80);
+    assert.equal(input.value, 'Cloud note');
+    input.value = 'Updated note';
+    input.emit('input', { target: input });
+    input.emit('compositionstart', { target: input });
+    input.emit('keydown', { key: 'Enter', isComposing: true, target: input });
+    await flushMicrotasks();
+    assert.equal(calls.length, 0, 'IME composition Enter must not save');
+    input.emit('compositionend', { target: input });
+    input.emit('keydown', { key: 'Enter', target: input });
+    await flushMicrotasks();
+    assert.equal(calls.at(-1).sessionKey, 'agy:sess-cloud');
+    assert.equal(calls.at(-1).note, 'Updated note');
+    assert.equal(calls.at(-1).trajectoryId, 'traj-cloud');
+    const refreshedCloud = container.querySelector(
+      '[data-parent-session="traj-cloud::agy:sess-cloud"]'
+    );
+    const updatedTitle = refreshedCloud.querySelector('.braid-tree-sess-title');
+    assert.equal(collectText(updatedTitle), 'Updated note');
+    assert.match(updatedTitle.title, /Cloud shell/u);
+
+    const backendAfter = container.querySelector(
+      '[data-parent-session="traj-backend::agy:sess-backend"]'
+    );
+    backendAfter.querySelector('[data-action="edit-session-note"]').click();
+    await flushMicrotasks();
+    input = backendAfter.querySelector('.braid-tree-note-input');
+    assert.equal(input.value, 'Backend note');
+    input.value = 'Backend updated';
+    backendAfter.querySelector('[data-action="save-session-note"]').click();
+    await flushMicrotasks();
+    assert.equal(calls.at(-1).sessionKey, 'agy:sess-backend');
+    assert.equal(calls.at(-1).trajectoryId, 'traj-backend');
+    assert.equal(calls.at(-1).note, 'Backend updated');
+
+    let cloudAfter = container.querySelector('[data-parent-session="traj-cloud::agy:sess-cloud"]');
+    cloudAfter.querySelector('[data-action="edit-session-note"]').click();
+    await flushMicrotasks();
+    cloudAfter = container.querySelector('[data-parent-session="traj-cloud::agy:sess-cloud"]');
+    cloudAfter.querySelector('[data-action="clear-session-note"]').click();
+    for (let i = 0; i < 12; i += 1) await flushMicrotasks();
+    assert.equal(calls.at(-1).note, '');
+    const finalCloud = Array.from(container.querySelectorAll('[data-parent-session]')).find(
+      (node) => String(node.dataset.parentSession || '').startsWith('traj-cloud::')
+    );
+    assert.equal(collectText(finalCloud.querySelector('.braid-tree-sess-title')), 'Cloud shell');
+
+    const handoffBtn = container.querySelector('[data-action="copy-handoff-summary"]');
+    assert.ok(handoffBtn);
+    handoffBtn.click();
+    await flushMicrotasks();
+    assert.equal(handoffCalls.length, 1);
+    assert.equal(handoffCalls[0].id, cloudJob.id);
+    assert.equal(handoffCalls[0].opts.trajectoryId, 'traj-cloud');
+    assert.ok(doc.copied.some((text) => text.includes('COMPACT HANDOFF SUMMARY')));
+    assert.ok(collectText(doc.body).includes('已复制精简交接摘要'));
+    wb.destroy();
+  });
+});
+
+test('cross-workspace needs-you rises by latest attention time and badges projects', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, cloudJob, backendJob } = createFixture();
+    cloudJob.status = 'error';
+    backendJob.status = 'error';
+    cloudJob.finished_at = '2026-12-06T01:10:00Z';
+    backendJob.finished_at = '2026-12-06T02:10:00Z';
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('[data-wb-nav="needs_you"]').click();
+    await flushMicrotasks();
+    const groups = container.querySelectorAll('.braid-tree-ws');
+    assert.equal(groups.length, 2);
+    assert.equal(
+      groups[0].dataset.workspaceGroup,
+      'traj-backend',
+      'the most recently blocked/failed project rises to the top'
+    );
+    assert.equal(groups[1].dataset.workspaceGroup, 'traj-cloud');
+    for (const card of container.querySelectorAll('.braid-wb-card')) {
+      assert.ok(
+        card.querySelector('.braid-wb-card-ws'),
+        'every cross-workspace card shows a project badge'
+      );
+    }
+    wb.destroy();
   });
 });

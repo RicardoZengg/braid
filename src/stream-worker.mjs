@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createParser, excerpt, boundSnapshot } from './observation.mjs';
-import { stallWarnThresholdMs } from './pending-decision.mjs';
+import {
+  DEFAULT_TOOL_STALL_WARN_MS,
+  classifyStallSignal,
+  resolveStallThresholdMs,
+  stallWarnThresholdMs,
+} from './pending-decision.mjs';
 import { replaceFile } from './state-lock.mjs';
 import {
   isInspectionUnavailable,
@@ -244,7 +249,7 @@ function spawnTargetChild(binary, args, { cwd, env, stdinText, windowsVerbatimAr
 function createStreamLifecycle({ job, driver, session, procTracker, state }) {
   const publish = (checkOnly = false) => {
     const snapshot = session.snapshot();
-    const changed = applyStallNotice(state, snapshot, session.warn);
+    const changed = applyStallNotice(state, snapshot, session.warn, { procTracker });
     if (checkOnly && !changed) return;
     if (changed) snapshot.warnings = session.snapshot().warnings;
     state.lastPublish = Date.now();
@@ -407,6 +412,14 @@ function createStreamState() {
     stallAnchor: null,
     stallMs: stallWarnThresholdMs(),
     toolStallMs: Number(process.env.BRAID_TOOL_STALL_WARN_MS) || 600_000,
+    stallTimeout: undefined,
+    effort: null,
+    stepIntervalsMs: [],
+    lastProgressAtMs: null,
+    lastOsProbeAt: 0,
+    lastOsProbe: null,
+    lastStallSignalKey: '',
+    job: null,
     child: null,
     deadline: null,
     postCompletionTimer: null,
@@ -458,15 +471,111 @@ export function stallAnchorMs(state, snapshot) {
   return stateName === 'reconnecting' ? anchor : Math.min(anchor, state.lastActivityAt);
 }
 
+// The base (thinking) window comes from `resolveStallThresholdMs` once the worker knows its
+// per-job `stallTimeout` / `effort` / observed pace; plain `state` objects (unit tests) keep the
+// static `state.stallMs` fallback.
+function resolveStateStallMs(state) {
+  if (state.stallTimeout !== undefined) {
+    return resolveStallThresholdMs({
+      stallTimeout: state.stallTimeout,
+      effort: state.effort || null,
+      observedStepIntervalsMs: state.stepIntervalsMs || [],
+    });
+  }
+  return state.stallMs;
+}
+
+// Ring buffer of the last 8 intervals between consecutive effective-progress timestamps.
+function recordStepInterval(state, snapshot) {
+  if (!Array.isArray(state.stepIntervalsMs)) return;
+  const progressMs = Date.parse(snapshot?.last_progress_at || '');
+  if (!Number.isFinite(progressMs)) return;
+  if (state.lastProgressAtMs === null || state.lastProgressAtMs === undefined) {
+    state.lastProgressAtMs = progressMs;
+    return;
+  }
+  if (progressMs > state.lastProgressAtMs) {
+    const delta = progressMs - state.lastProgressAtMs;
+    if (delta > 0) {
+      state.stepIntervalsMs.push(delta);
+      if (state.stepIntervalsMs.length > 8) state.stepIntervalsMs.shift();
+    }
+    state.lastProgressAtMs = progressMs;
+  } else if (progressMs < state.lastProgressAtMs) {
+    state.lastProgressAtMs = progressMs;
+  }
+}
+
+// Zero-subprocess OS probe: `process.kill(pid, 0)` plus the descendant count already tracked by
+// `procTracker`. Throttled to one probe per minute while blocked; never runs during progress.
+function maybeProbeOs(state, procTracker) {
+  const now = Date.now();
+  if (now - (state.lastOsProbeAt || 0) < 60_000) return;
+  state.lastOsProbeAt = now;
+  const pid = state.child?.pid;
+  let alive = true;
+  if (pid) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      alive = err?.code === 'ESRCH' ? false : true;
+    }
+  }
+  let descendantCount;
+  try {
+    descendantCount = procTracker?.getKnown?.().length ?? 0;
+  } catch {
+    descendantCount = 0;
+  }
+  state.lastOsProbe = {
+    alive,
+    descendant_count: descendantCount,
+    probed_at: new Date().toISOString(),
+  };
+}
+
 // 只标记对外快照，保留驱动的原始状态和两条时钟。持续重连共用同一个进度锚点。
-export function applyStallNotice(state, snapshot, warn) {
+export function applyStallNotice(state, snapshot, warn, extra = {}) {
+  recordStepInterval(state, snapshot);
   const anchor = stallAnchorMs(state, snapshot);
-  const threshold = activeStallThreshold(snapshot, state.stallMs, state.toolStallMs);
+  const baseThreshold = resolveStateStallMs(state);
+  const threshold = activeStallThreshold(snapshot, baseThreshold, state.toolStallMs);
   const blocked = threshold > 0 && Date.now() - anchor >= threshold && !state.stopping;
   const previous = state.stallAnchor;
   state.stallAnchor = blocked ? anchor : null;
+
+  // Classify against the driver's own live state (a blocked reconnect must still read
+  // `reconnecting` for the reconnect-loop layer) before `stalled` masks it for display.
+  const reconnecting = snapshot?.live_state === 'reconnecting';
+  const stuck = Boolean(snapshot?.stuck_notice);
+  if (blocked) maybeProbeOs(state, extra.procTracker);
+  else state.lastOsProbe = null;
+
+  if (blocked || reconnecting || stuck) {
+    snapshot.stall_signal = classifyStallSignal({
+      job: state.job || { stall_timeout: state.stallTimeout, effort: state.effort },
+      snapshot,
+      effectiveStallMs: baseThreshold,
+      toolStallMs: state.toolStallMs ?? DEFAULT_TOOL_STALL_WARN_MS,
+      osProbe: state.lastOsProbe,
+      now: Date.now(),
+    });
+  } else {
+    snapshot.stall_signal = null;
+  }
   if (blocked) snapshot.live_state = 'stalled';
-  if (state.stallAnchor === previous) return false;
+  if (Array.isArray(state.stepIntervalsMs) && state.stepIntervalsMs.length > 0) {
+    snapshot.step_intervals_ms = state.stepIntervalsMs.slice(-8);
+  }
+
+  const signal = snapshot.stall_signal;
+  const signalKey = signal
+    ? `${signal.kind}:${signal.severity}:${signal.os_probe?.probed_at || ''}`
+    : '';
+  const signalChanged = signalKey !== state.lastStallSignalKey;
+  state.lastStallSignalKey = signalKey;
+
+  if (state.stallAnchor === previous && !signalChanged) return false;
   if (blocked)
     warn(`No effective progress for ${Math.round(threshold / 1000)}s (advisory stall notice).`);
   return true;
@@ -552,6 +661,9 @@ export async function runStreaming(opts) {
   const session = driver.createStreamSession({ onConversation: conversation });
   const state = createStreamState();
   state.postCompletionGraceMs = resolvePostCompletionGraceMs(opts);
+  state.stallTimeout = opts.stallTimeout ?? job.stall_timeout ?? null;
+  state.effort = opts.effort || job.effort || null;
+  state.job = job;
   const procTracker = createDescendantTracker(() => state.child?.pid);
   const life = createStreamLifecycle({ job, driver, session, procTracker, state });
   const ctx = { state, session, procTracker, ...life };

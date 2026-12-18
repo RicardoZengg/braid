@@ -10,7 +10,7 @@ import {
   resolveEnvelopeResponseLanguage,
 } from './envelope.mjs';
 import { getDriver } from './drivers/index.mjs';
-import { captureGitBaseline, collectGitManifest } from './flow/git-delta.mjs';
+import { captureGitBaseline, collectGitManifest, gitHeadSha } from './flow/git-delta.mjs';
 import { atomicJSON, runStreaming } from './stream-worker.mjs';
 import { formatVerificationFooter, runWorkspaceVerification } from './verify-runner.mjs';
 import {
@@ -67,7 +67,20 @@ function resolveRequiredTargetBinary(driver) {
   return binary;
 }
 
-function buildLaunchBaseMeta(opts, { driver, effectivePermissions, resolvedCfg, attr, id }) {
+/** CLI `--stall-timeout` > `defaults.<target>.stallTimeout` > `timeouts.stall` > null (builtin). */
+export function resolveStallTimeout({ cliValue, config, target }) {
+  if (cliValue !== undefined && cliValue !== null) return cliValue;
+  const perTarget = config?.defaults?.[target]?.stallTimeout;
+  if (perTarget !== undefined && perTarget !== null) return perTarget;
+  const global = config?.timeouts?.stall;
+  if (global !== undefined && global !== null) return global;
+  return null;
+}
+
+function buildLaunchBaseMeta(
+  opts,
+  { driver, effectivePermissions, resolvedCfg, attr, id, stallTimeout }
+) {
   const { readonly, raw, timeout, cwd, verifyCmd, worktreeMeta } = opts;
   return {
     readonly: Boolean(readonly),
@@ -78,6 +91,7 @@ function buildLaunchBaseMeta(opts, { driver, effectivePermissions, resolvedCfg, 
     model_inherit: resolvedCfg.model === null,
     effort_inherit: !driver.capabilities?.effortEncodedInModel && resolvedCfg.effort === null,
     timeout,
+    stall_timeout: stallTimeout || null,
     cwd,
     ...(verifyCmd ? { verify_cmd: String(verifyCmd).trim() } : {}),
     ...(worktreeMeta
@@ -128,6 +142,11 @@ export function launchDetachedJob(opts) {
   const binary = resolveRequiredTargetBinary(driver);
   const effectivePermissions = permissions || resolveEffectivePermissions(config, driver.id);
   const resolvedCfg = resolveJobModelAndEffort({ driver, model, effort, config, prior });
+  const resolvedStallTimeout = resolveStallTimeout({
+    cliValue: opts.stallTimeout,
+    config,
+    target: driver.id,
+  });
   const id = jobId || makeJobId(driver.id);
   const paths = buildJobArtifactPaths(path.join(workspaceStateDir(root), 'jobs'), id);
   const attr = buildCallerAttribution(opts, prior, flowMeta);
@@ -137,6 +156,7 @@ export function launchDetachedJob(opts) {
     resolvedCfg,
     attr,
     id,
+    stallTimeout: resolvedStallTimeout,
   });
   const spec = {
     id,
@@ -230,6 +250,7 @@ function buildCompletionPatch({
   runResult,
   branch,
   gitBaseline,
+  endHead,
   verification,
   delta,
 }) {
@@ -239,6 +260,7 @@ function buildCompletionPatch({
     native: runResult.native,
     ...(branch ? { branch } : {}),
     ...(gitBaseline?.head ? { base_head: gitBaseline.head } : {}),
+    ...(endHead ? { end_head: endHead } : {}),
     ...(verification ? { verification } : {}),
     ...(delta.length ? { workspace_delta: delta.slice(0, 50) } : {}),
     ...(runResult.payload?.usage ? { usage: runResult.payload.usage } : {}),
@@ -274,11 +296,13 @@ async function finalizeCompletedWorkerJob({
   const hasWarnings = baseWarnings || Boolean(verification && !verification.ok);
   logWorkerCompletion(driver, spec, runResult, started);
 
+  const endHead = gitHeadSha(spec.cwd);
   const patch = buildCompletionPatch({
     hasWarnings,
     runResult,
     branch,
     gitBaseline,
+    endHead,
     verification,
     delta,
   });
@@ -376,6 +400,8 @@ export async function cmdWorker(jobId) {
         env: buildWorkerTargetEnv(spec),
         job,
         budget: resolveSendBudgetMs(spec.timeout),
+        stallTimeout: job.stall_timeout,
+        effort: spec.effort || job.effort,
         signal,
         update: (fields) => updateJob(jobId, fields, root),
         conversation: rememberSession,

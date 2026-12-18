@@ -443,7 +443,8 @@ export function buildBoardJsBundle() {
     `const BraidBoard = (function () {\n${body}\n` +
     'return { mount, mountSettings, mountWorkbench, mountDispatchPicker, ' +
     'openDispatchPanel, openInspector, renderFormattedMarkdown, ' +
-    'createControlAdapter, createSseSubscriber, createUiStore };\n' +
+    'createControlAdapter, createSseSubscriber, createUiStore, ' +
+    'sharedUiListenerCount: () => sharedUiStore.listenerCount() };\n' +
     `})();\n\n${BOARD_FOOTER}`
   );
 }

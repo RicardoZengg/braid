@@ -162,6 +162,7 @@ window.__ModuleLoader__.load({
       'callback:retry',
       'send',
       'worktree:cleanup',
+      'session:note',
       'config',
       'settings:patch',
       'trajectory:delete',
@@ -188,9 +189,13 @@ window.__ModuleLoader__.load({
           (data && typeof data === 'object' && (data.error || data.message)) ||
           `Braid API request failed (HTTP ${res.status})`;
         const err = new Error(msg);
+        err.status = res.status;
         if (data && typeof data === 'object' && data.dirty) {
           err.dirty = true;
           err.dirty_count = data.dirty_count || 0;
+        }
+        if (data && typeof data === 'object' && Array.isArray(data.active_jobs)) {
+          err.active_jobs = data.active_jobs;
         }
         throw err;
       }
@@ -275,6 +280,12 @@ window.__ModuleLoader__.load({
       const writeInvoke = (action, payload) => {
         const t = (payload && payload.trajectoryId) || undefined;
         const ws = payload && typeof payload.workspace === 'string' && payload.workspace.trim();
+        // Version checks/updates are global: usable from Settings before any task is pinned.
+        if (action === 'update:check' || action === 'update:apply') {
+          return postCtl(getSid(), Object.assign({ action }, payload || {}), {
+            allowSessionless: true,
+          });
+        }
         if (!hasPin() && !t && !ws) {
           return { ok: false, error: 'Open a conversation session to change tasks.' };
         }

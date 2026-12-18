@@ -12,6 +12,19 @@ function createInspectorConversation(ctx) {
     onSelectJobId,
   } = ctx;
 
+  function buildCopyHandoffSummaryBtn(tr, className) {
+    if (!st.job || isLiveRunning(st.job.status)) return null;
+    const btn = el('button', className || 'braid-ghost-btn', tr.handoffSummaryBtn);
+    btn.type = 'button';
+    btn.disabled = Boolean(st.copyingHandoff);
+    btn.setAttribute('data-action', 'copy-handoff-summary');
+    btn.title = tr.handoffSummaryTip || tr.handoffSummaryBtn;
+    btn.addEventListener('click', () => {
+      if (typeof ctx.copyHandoffSummary === 'function') void ctx.copyHandoffSummary();
+    });
+    return btn;
+  }
+
   function buildTurnStrip(tr) {
     const turns = st.detail && Array.isArray(st.detail.thread_turns) ? st.detail.thread_turns : [];
     if (turns.length <= 1) return null;
@@ -642,6 +655,8 @@ function createInspectorConversation(ctx) {
       }
     });
     actions.appendChild(openDiff);
+    const handoffSummaryBtn = buildCopyHandoffSummaryBtn(tr, 'braid-mini-btn');
+    if (handoffSummaryBtn) actions.appendChild(handoffSummaryBtn);
     if (adapter && typeof adapter.restartJob === 'function') {
       const retryBtn = el('button', 'braid-mini-btn', tr.insQuickRetryBtn);
       retryBtn.type = 'button';
@@ -868,6 +883,9 @@ function createInspectorConversation(ctx) {
       if (ok) showBraidToast(tr.insExportMdToast || tr.copiedInline, 'ok');
     });
     acts.appendChild(mdBtn);
+
+    const handoffSummaryBtn = buildCopyHandoffSummaryBtn(tr, 'braid-ghost-btn');
+    if (handoffSummaryBtn) acts.appendChild(handoffSummaryBtn);
 
     if (st.job.status !== 'running') {
       const contBtn = el('button', 'braid-ghost-btn', tr.continueCopy);

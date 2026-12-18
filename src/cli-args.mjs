@@ -135,6 +135,7 @@ const VALUE_FLAGS = new Set([
   '--model',
   '--effort',
   '--timeout',
+  '--stall-timeout',
   '--wait-timeout',
   '--prompt',
   '--prompt-file',
@@ -206,6 +207,7 @@ const VALUE_FLAG_ALIASES = {
   '--prompt-file': 'promptFile',
   '--job': 'id',
   '--older-than': 'olderThan',
+  '--stall-timeout': 'stallTimeout',
   '--wait-timeout': 'waitTimeout',
   '--caller-host': 'callerHost',
   '--caller-session': 'callerSession',
@@ -352,6 +354,15 @@ export function validateSendTimeout(rawTimeout, fallback = DEFAULT_SEND_TIMEOUT)
   }
 }
 
+/** `--stall-timeout`: `null` when unset, `'none'` for unlimited, else a validated duration. */
+export function parseOptionalStallTimeout(raw) {
+  if (raw === undefined || raw === null) return null;
+  const value = String(raw).trim();
+  if (!value) return null;
+  if (isUnlimitedTimeout(value)) return UNLIMITED_TIMEOUT;
+  return parseValidSendTimeout(value);
+}
+
 export function pickExplicitPermission(opts, fallback = null) {
   if (opts.restricted) return 'restricted';
   if (opts.unrestricted) return 'unrestricted';
@@ -367,23 +378,25 @@ export function printHelp() {
     '  braid send --to <agy|codex|claude|dsh|grok> [--readonly|--writable]',
     '    [--restricted|--unrestricted] [--worktree [name]] [--mirror-env] [--verify <cmd>]',
     '    [--wait] [--raw] [--model <id>] [--effort <low|medium|high|xhigh|max>]',
-    '    [--timeout <dur>] [--wait-timeout <dur|none>] [--config <path>]',
+    '    [--timeout <dur>] [--wait-timeout <dur|none>] [--stall-timeout <dur|none>]',
+    '    [--config <path>]',
     '    [--caller-host <host>] [--caller-session <id>] [--caller-title <title>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
     '  braid ask  --to <agy|codex|claude|dsh|grok> [--restricted|--unrestricted]',
     '    [--model <id>] [--effort <lvl>] [--timeout <dur>] [--config <path>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
     '  braid continue (--id <job-id> | --last [--to <target>]) [--wait]',
-    '    [--wait-timeout <dur|none>] [--restricted|--unrestricted] [--timeout <dur>]',
-    '    [--model <id>] [--effort <lvl>]',
+    '    [--wait-timeout <dur|none>] [--stall-timeout <dur|none>]',
+    '    [--restricted|--unrestricted] [--timeout <dur>] [--model <id>] [--effort <lvl>]',
     '    [--caller-host <host>] [--caller-session <id>] [--caller-title <title>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
-    '  braid wait [<job-id>...] [--timeout <dur>] [--fail-fast]',
+    '  braid wait [<job-id>...] [--timeout <dur>] [--stall-timeout <dur|none>] [--fail-fast]',
     '  braid observe [<job-id>]',
     '  braid result [<job-id>] [--markdown] [--redact]',
     '  braid cancel <job-id>',
     '  braid callback retry <job-id> <webhook|command> [--config <path>]',
-    '  braid restart <job-id> [--wait] [--wait-timeout <dur|none>] [--timeout <dur>]',
+    '  braid restart <job-id> [--wait] [--wait-timeout <dur|none>] [--stall-timeout <dur|none>]',
+    '    [--timeout <dur>]',
     '  braid handoff <job-id> --to <agy|codex|claude|dsh|grok> [--prompt <note>]',
     '    [--readonly|--writable] [--model <id>] [--effort <lvl>] [--timeout <dur>]',
     '    [--wait] [--wait-timeout <dur|none>] [--json]',
@@ -403,6 +416,7 @@ export function printHelp() {
     '  braid config [--init [--global | --workspace | --trajectory] [--force]]',
     '    [--config <path>] [--json]',
     '  braid doctor [--check] [--ping] [--fix [--dry-run]] [--offline] [--json]',
+    '  braid update [--check] [--json]',
     '  braid usage [--days <n>] [--all] [--json]',
     '  braid prune [--older-than <dur>] [--all --empty-workspaces | --trajectory <id>]',
     '    [--force] [--dry-run] [--json]',

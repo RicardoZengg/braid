@@ -18,6 +18,114 @@ function createWorkbenchThreads(ctx) {
   const wsSigs = new Map();
   // Thread rows only carry the head id, so the live fields come from the merged job list.
   let jobsById = new Map();
+  let noteEditor = null;
+
+  function childOfClass(box, className) {
+    for (const child of Array.from(box.children || [])) {
+      if (
+        String(child.className || '')
+          .split(/\s+/u)
+          .includes(className)
+      )
+        return child;
+    }
+    return null;
+  }
+
+  function closeSessionNoteEditor() {
+    noteEditor = null;
+    onRerender();
+  }
+
+  async function commitSessionNote(sess, rawValue) {
+    if (!noteEditor || noteEditor.key !== sess.key) return;
+    const adapter = ctx.adapter;
+    if (!adapter || typeof adapter.setSessionNote !== 'function') {
+      closeSessionNoteEditor();
+      return;
+    }
+    const tr = t();
+    const sessionKey = sess.raw_key || sess.key;
+    const note = String(rawValue ?? '');
+    try {
+      const res = await adapter.setSessionNote({
+        sessionKey,
+        note,
+        trajectoryId: sess.trajectory_id || undefined,
+      });
+      if (!res || res.ok === false) {
+        showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+        return;
+      }
+      noteEditor = null;
+      showBraidToast(note.trim() ? tr.sessionNoteSavedToast : tr.sessionNoteClearedToast, 'ok');
+      onRerender();
+      if (typeof ctx.onRefresh === 'function') ctx.onRefresh();
+    } catch (err) {
+      showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
+    }
+  }
+
+  function buildSessionNoteEditor(tr, group) {
+    const sess = group.sess;
+    const rawKey = sess.raw_key || sess.key || '';
+    const row = el('div', 'braid-tree-note-editor');
+    row.setAttribute('data-session-note-editor', rawKey);
+    const input = el('input', 'braid-tree-note-input');
+    input.type = 'text';
+    input.maxLength = 80;
+    input.setAttribute('maxlength', '80');
+    input.value = (noteEditor && noteEditor.value) || '';
+    input.placeholder = tr.sessionNotePlaceholder;
+    input.setAttribute('aria-label', tr.sessionNoteEditTip);
+    let composing = false;
+    input.addEventListener('compositionstart', () => {
+      composing = true;
+    });
+    input.addEventListener('compositionend', () => {
+      composing = false;
+    });
+    bindImeInput(input, (ev) => {
+      if (!noteEditor) return;
+      noteEditor.value = String((ev && ev.target && ev.target.value) ?? input.value ?? '');
+    });
+    input.addEventListener('keydown', (ev) => {
+      if (!ev) return;
+      if (ev.isComposing || ev.keyCode === 229 || composing) return;
+      if (ev.key === 'Enter') {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        void commitSessionNote(sess, input.value);
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        closeSessionNoteEditor();
+      }
+    });
+    row.appendChild(input);
+    const actions = el('div', 'braid-tree-note-actions');
+    const saveBtn = el('button', 'braid-mini-btn is-primary', tr.sessionNoteSave);
+    saveBtn.type = 'button';
+    saveBtn.setAttribute('data-action', 'save-session-note');
+    saveBtn.addEventListener('click', (ev) => {
+      ev?.stopPropagation?.();
+      void commitSessionNote(sess, input.value);
+    });
+    actions.appendChild(saveBtn);
+    if (sess.note) {
+      const clearBtn = el('button', 'braid-mini-btn', tr.sessionNoteClear);
+      clearBtn.type = 'button';
+      clearBtn.setAttribute('data-action', 'clear-session-note');
+      clearBtn.addEventListener('click', (ev) => {
+        ev?.stopPropagation?.();
+        void commitSessionNote(sess, '');
+      });
+      actions.appendChild(clearBtn);
+    }
+    row.appendChild(actions);
+    row.addEventListener('click', (ev) => ev?.stopPropagation?.());
+    return row;
+  }
 
   function headJobOf(thread) {
     return jobsById.get(thread.head_job_id) || null;
@@ -93,11 +201,18 @@ function createWorkbenchThreads(ctx) {
 
   function buildSessionHeader(tr, group, isOpen) {
     const sess = group.sess;
-    const sHdr = el('button', 'braid-tree-sess-hdr');
-    sHdr.type = 'button';
+    const sHdr = el('div', 'braid-tree-sess-hdr');
+    sHdr.setAttribute('role', 'button');
+    sHdr.setAttribute('tabindex', '0');
+    sHdr.setAttribute('aria-expanded', String(isOpen));
     sHdr.appendChild(el('span', 'braid-tree-chev', isOpen ? '▾' : '▸'));
     const tSpan = el('span', 'braid-tree-sess-title', group.title);
-    tSpan.title = group.title;
+    if (sess.note) {
+      tSpan.title = sess.original_title ? `${sess.note} · ${sess.original_title}` : sess.note;
+      tSpan.setAttribute('data-note-source', 'note');
+    } else {
+      tSpan.title = group.title;
+    }
     sHdr.appendChild(tSpan);
     const wsPath = sess.workspace || group.workspace || '';
     if (wsPath) {
@@ -111,8 +226,41 @@ function createWorkbenchThreads(ctx) {
         el('span', 'braid-tree-host-tag braid-mono', String(sess.host).toUpperCase())
       );
     }
+    const rawKey = sess.raw_key || sess.key || '';
+    const editBtn = el('button', 'braid-tree-sess-edit', '✎');
+    editBtn.type = 'button';
+    editBtn.setAttribute('data-action', 'edit-session-note');
+    editBtn.setAttribute('data-session-key', String(rawKey));
+    editBtn.setAttribute('aria-label', tr.sessionNoteEditTip);
+    editBtn.title = tr.sessionNoteEditTip;
+    if (noteEditor && noteEditor.key === sess.key) editBtn.classList.add('is-active');
+    editBtn.addEventListener('click', (ev) => {
+      ev?.stopPropagation?.();
+      ev?.preventDefault?.();
+      if (noteEditor && noteEditor.key === sess.key) {
+        closeSessionNoteEditor();
+        return;
+      }
+      noteEditor = {
+        key: sess.key,
+        rawKey,
+        trajectoryId: sess.trajectory_id || null,
+        value: sess.note || '',
+      };
+      onRerender();
+    });
+    sHdr.appendChild(editBtn);
     sHdr.appendChild(el('span', 'braid-tree-sess-count', String(group.threads.length)));
     sHdr.addEventListener('click', () => {
+      if (st.collapsedSessions.has(sess.key)) st.collapsedSessions.delete(sess.key);
+      else st.collapsedSessions.add(sess.key);
+      onRerender();
+    });
+    sHdr.addEventListener('keydown', (ev) => {
+      if (!ev || ev.target !== sHdr) return;
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
       if (st.collapsedSessions.has(sess.key)) st.collapsedSessions.delete(sess.key);
       else st.collapsedSessions.add(sess.key);
       onRerender();
@@ -123,6 +271,7 @@ function createWorkbenchThreads(ctx) {
   function paintSessionGroup(box, group, tr) {
     const sess = group.sess;
     const isOpen = !st.collapsedSessions.has(sess.key) || Boolean(st.searchQuery);
+    const editing = Boolean(noteEditor && noteEditor.key === sess.key);
     const sig = [
       st.lang,
       group.title,
@@ -131,6 +280,11 @@ function createWorkbenchThreads(ctx) {
       sess.host || '',
       group.threads.length,
       isOpen ? 1 : 0,
+      sess.note || '',
+      sess.original_title || '',
+      sess.raw_key || '',
+      sess.trajectory_id || '',
+      editing ? 1 : 0,
     ].join('|');
     if (groupSigs.get(sess.key) !== sig) {
       groupSigs.set(sess.key, sig);
@@ -140,7 +294,20 @@ function createWorkbenchThreads(ctx) {
       else box.appendChild(next);
     }
     box.className = `braid-tree-sess${sess.is_current ? ' is-current' : ''}`;
-    let kids = box.children[1];
+    box.setAttribute('data-session-note', sess.note || '');
+    box.setAttribute('data-raw-session-key', sess.raw_key || sess.key || '');
+    box.setAttribute('data-session-trajectory', sess.trajectory_id || '');
+    let editor = childOfClass(box, 'braid-tree-note-editor');
+    if (editing && !editor) {
+      editor = buildSessionNoteEditor(tr, group);
+      const children = childOfClass(box, 'braid-tree-children');
+      box.insertBefore(editor, children || null);
+      const input = editor.querySelector?.('.braid-tree-note-input');
+      if (input) focusSafe(input);
+    } else if (!editing && editor) {
+      box.removeChild(editor);
+    }
+    let kids = childOfClass(box, 'braid-tree-children');
     if (!isOpen) {
       if (kids && kids.parentNode) kids.parentNode.removeChild(kids);
       return;
@@ -218,6 +385,11 @@ function createWorkbenchThreads(ctx) {
     if (wsPath) {
       const wsHint = el('span', 'braid-wb-card-ws braid-mono', formatWorkspaceLabel(wsPath));
       wsHint.title = wsPath;
+      mLeft.appendChild(wsHint);
+    } else if (thread.ws_label) {
+      // A cross-workspace card whose root was stripped still needs a project badge.
+      const wsHint = el('span', 'braid-wb-card-ws braid-mono', thread.ws_label);
+      wsHint.title = thread.ws_label;
       mLeft.appendChild(wsHint);
     }
     if (thread.turn_count > 1) {
@@ -471,10 +643,20 @@ function createWorkbenchThreads(ctx) {
     cardRefs.clear();
     groupSigs.clear();
     wsSigs.clear();
+    noteEditor = null;
+  }
+
+  function scrollCardIntoView(jobId) {
+    const ref = cardRefs.get(jobId);
+    const card = ref && ref.card;
+    if (card && typeof card.scrollIntoView === 'function') {
+      card.scrollIntoView({ block: 'nearest' });
+    }
   }
 
   return {
     paintTree,
+    scrollCardIntoView,
     reset,
     destroy() {
       reset();

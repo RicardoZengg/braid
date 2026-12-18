@@ -39,6 +39,9 @@ function mountSettings(container, adapter, opts) {
     contracts: null,
     trajectories: null,
     trajectoriesLoading: false,
+    worktrees: null,
+    worktreesLoading: false,
+    worktreeForceConfirm: null,
     sessionTitles: {},
     currentSessionId:
       (adapter && adapter.getInitialState && adapter.getInitialState()?.sessionId) || null,
@@ -57,6 +60,10 @@ function mountSettings(container, adapter, opts) {
     usageLoading: false,
     pendingRender: false,
     searchIndex: null,
+    updateInfo: null,
+    updateChecking: false,
+    updateApplying: false,
+    updateApplyResult: null,
   };
 
   const mpState = {
@@ -192,6 +199,7 @@ function mountSettings(container, adapter, opts) {
             silent: Boolean(st.trajectories),
             refreshExpanded: Boolean(st.trajectories),
           });
+          void ctx.loadWorktrees();
         }
         if (
           def.id === 'runtime' &&
@@ -245,7 +253,10 @@ function mountSettings(container, adapter, opts) {
     if (!st.destroyed && st.activeTab === 'runtime') render();
   });
   render();
-  if (st.activeTab === 'sessions') void ctx.loadTrajectories();
+  if (st.activeTab === 'sessions') {
+    void ctx.loadTrajectories();
+    void ctx.loadWorktrees();
+  }
   void ctx.loadSettings(false).then((res) => {
     if (!st.destroyed && !(res && res.targets)) void ctx.loadSettings(true);
   });
@@ -270,6 +281,7 @@ function mountSettings(container, adapter, opts) {
           silent: Boolean(st.trajectories),
           refreshExpanded: Boolean(st.trajectories),
         });
+        void ctx.loadWorktrees();
       }
       render();
     },
@@ -290,6 +302,8 @@ function mountSettings(container, adapter, opts) {
       st.targets = null;
       st.contracts = null;
       st.trajectories = null;
+      st.worktrees = null;
+      st.worktreeForceConfirm = null;
       st.trajJobs.clear();
       st.trajTrees.clear();
       st.trajLoading.clear();

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
+import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 import { ROOT_DIR } from '../helpers/paths.mjs';
 
 const PARTS_DIR = path.join(ROOT_DIR, 'src', 'ui', 'parts');
@@ -303,4 +303,129 @@ test('visualSystem: tokens.css defines button hierarchy, focus ring, and status 
   ]) {
     assert.ok(tokensCss.includes(needle), `tokens.css should declare ${needle}`);
   }
+});
+
+// Wave 2 Step 09: the Version & Updates card renders version, toggle, check button, and the
+// honest downgrade command for a non-auto-updatable install.
+test('settingsUpdateCard: renders version, toggle, check and downgrade command', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const update = {
+      current_version: '1.5.0',
+      latest_version: '1.6.0',
+      update_available: true,
+      checked_at: '2026-12-18T00:00:00Z',
+      error: null,
+      update_check_enabled: true,
+      disabled_by_env: false,
+      releases_url: 'https://github.com/RicardoZengg/braid/releases',
+      install_mode: 'local-git',
+      can_auto_update: false,
+      downgrade_reason: 'git-checkout',
+      upgrade_command: 'git pull && npm run sync:ui && node bin/braid.mjs install',
+    };
+    const adapter = {
+      host: 'agy',
+      getSettings: async () => ({
+        ok: true,
+        config: { ui: {} },
+        enabled_agents: {},
+        update,
+      }),
+      listModels: async () => ({ ok: true, targets: {}, defaults: {} }),
+      checkUpdate: async () => ({ ok: true, update }),
+      applyUpdate: async () => ({
+        ok: false,
+        downgraded: true,
+        reason: 'git-checkout',
+        upgrade_command: update.upgrade_command,
+      }),
+    };
+    const inst = BraidBoard.mountSettings(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('[data-settings-tab="runtime"]').click();
+    await flushMicrotasks();
+
+    const card = container.querySelector('[data-update-card="true"]');
+    assert.ok(card, 'the Version & Updates card must render');
+    assert.ok(container.querySelector('[data-setting-toggle="update-check"]'));
+    assert.ok(container.querySelector('[data-action="check-update"]'));
+    assert.equal(container.querySelector('[data-action="apply-update"]'), null);
+    const text = collectText(card);
+    assert.match(text, /1\.6\.0/u);
+    assert.match(text, /git pull/u);
+    assert.ok(container.querySelector('[data-action="copy-upgrade-cmd"]'));
+    inst.destroy();
+  });
+});
+
+// Wave 2 Step 09b: a per-agent slow-response tolerance switch lives under each model picker.
+test('settingsAgents: per-agent slow-response switch patches defaults', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const patches = [];
+    const makeAdapter = (defaults) => ({
+      host: 'agy',
+      getSettings: async () => ({
+        ok: true,
+        config: defaults ? { defaults } : {},
+        enabled_agents: {},
+      }),
+      listModels: async () => ({ ok: true, targets: {}, defaults: {} }),
+      patchSettings: async (patch) => {
+        patches.push(patch);
+        return { ok: true, config: {}, enabled_agents: {} };
+      },
+    });
+
+    // Default OFF: an understated toggle, no preset selector.
+    const off = BraidBoard.mountSettings(container, makeAdapter(null), { initialTab: 'agents' });
+    await flushMicrotasks();
+    const offRow = container.querySelector('[data-slow-tolerance-target="codex"]');
+    assert.ok(offRow, 'per-agent slow-response row must render');
+    const offToggle = offRow.querySelector('[data-action="toggle-slow-tolerance"]');
+    assert.ok(offToggle);
+    assert.equal(offToggle.getAttribute('aria-checked'), 'false');
+    assert.equal(offRow.querySelectorAll('[data-stall-preset]').length, 0);
+    offToggle.click();
+    await flushMicrotasks();
+    assert.deepEqual(patches[0], { defaults: { codex: { stallTimeout: '10m' } } });
+    off.destroy();
+
+    // ON: 5m / 10m / 15m / none presets, each patching the per-target value.
+    const on = BraidBoard.mountSettings(
+      container,
+      makeAdapter({ codex: { stallTimeout: '10m' } }),
+      { initialTab: 'agents' }
+    );
+    await flushMicrotasks();
+    const onRow = container.querySelector('[data-slow-tolerance-target="codex"]');
+    assert.equal(
+      onRow.querySelector('[data-action="toggle-slow-tolerance"]').getAttribute('aria-checked'),
+      'true'
+    );
+    const presets = [...onRow.querySelectorAll('[data-stall-preset]')].map((b) =>
+      b.getAttribute('data-stall-preset')
+    );
+    assert.deepEqual(presets, ['5m', '10m', '15m', 'none']);
+    onRow.querySelector('[data-stall-preset="15m"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(patches[patches.length - 1], { defaults: { codex: { stallTimeout: '15m' } } });
+    on.destroy();
+
+    // Toggling OFF clears the override back to the builtin default.
+    const onAgain = BraidBoard.mountSettings(
+      container,
+      makeAdapter({ codex: { stallTimeout: '10m' } }),
+      { initialTab: 'agents' }
+    );
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const againRow = container.querySelector('[data-slow-tolerance-target="codex"]');
+    assert.ok(againRow, 'the slow-response row must render on a fresh mount');
+    const againToggle = againRow.querySelector('[data-action="toggle-slow-tolerance"]');
+    assert.ok(againToggle);
+    againToggle.click();
+    await flushMicrotasks();
+    assert.deepEqual(patches[patches.length - 1], { defaults: { codex: { stallTimeout: null } } });
+    onAgain.destroy();
+  });
 });

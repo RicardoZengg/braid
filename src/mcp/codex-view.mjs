@@ -97,6 +97,18 @@ function button(label, type = 'button') {
 function adapterFor(run, overrides) {
   const base = {
     deleteJobs: (payload) => run('delete', payload),
+    listWorktrees: (o) =>
+      run('worktree:list', {
+        allWorkspaces: Boolean(o && o.allWorkspaces),
+        trajectoryId: o && o.trajectoryId,
+      }),
+    cleanupWorktree: (o) =>
+      run('worktree:cleanup', {
+        name: (o && o.name) || undefined,
+        path: (o && o.path) || undefined,
+        force: Boolean(o && o.force),
+        trajectoryId: o && o.trajectoryId,
+      }),
     ...overrides,
   };
   if (typeof BraidBoard.createControlAdapter === 'function') {
@@ -111,6 +123,9 @@ function adapterFor(run, overrides) {
     runDoctor: () => run('doctor'),
     fetchDetail: (id, opts) => run('detail', { ...opts, id }),
     fetchDiff: (id, opts) => run('diff', { ...opts, id }),
+    exportMarkdown: (id, opts) => run('export-markdown', { ...opts, id }),
+    handoffSummary: (id, opts) => run('handoff-summary', { ...opts, id }),
+    setSessionNote: (payload) => run('session:note', payload),
     continueJob: (payload) => run('continue', payload),
     handoffJob: (payload) => run('handoff', payload),
     cancelJob: (id, opts) => run('cancel', { ...opts, id }),

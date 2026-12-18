@@ -137,6 +137,9 @@
         err.dirty = true;
         err.dirty_count = data.dirty_count || 0;
       }
+      if (data && typeof data === 'object' && Array.isArray(data.active_jobs)) {
+        err.active_jobs = data.active_jobs;
+      }
       throw err;
     }
     return data || {};
@@ -181,6 +184,8 @@
         if (p.full) q.set('full', '1');
         if (Number(p.sinceOffset) > 0) q.set('sinceOffset', String(p.sinceOffset));
         if (p.timelineOnly) q.set('timelineOnly', '1');
+      } else if (action === 'diff' && p.mode) {
+        q.set('mode', p.mode);
       } else if (action === 'export-markdown' && p.includeThread === false) {
         q.set('includeThread', '0');
       }

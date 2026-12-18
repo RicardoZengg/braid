@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import {
   DEFAULT_SEND_TIMEOUT,
   die,
@@ -14,23 +15,29 @@ import { getDriver } from './drivers/index.mjs';
 import { sh, stripDeliverableFooter } from './envelope.mjs';
 import { readTail } from './job-diagnostics.mjs';
 import {
+  extractWorkspaceDeltaPaths,
   jobLaunchContinuity,
   liveJobStatus,
   loadTrajectoryJobs,
   lookupJob,
   repoRoot,
+  stripWorkspaceDeltaPrefix,
 } from './job-store.mjs';
 import { launchDetachedJob } from './job-worker.mjs';
 import { excerpt } from './observation.mjs';
 import { readTextRetry } from './state-lock.mjs';
 import { resolveBoardWorkspace } from './sidebar-state.mjs';
 import { waitForSingleJob } from './commands/lifecycle.mjs';
+import { splitPromptEnvelope, stripMarkdownPreview } from './board-cache.mjs';
+import { redactSensitiveText } from './guardrails.mjs';
 
 const MAX_ORIG_PROMPT_BYTES = 2048;
 const MAX_PREV_RESULT_BYTES = 4096;
 const MAX_DIFF_STAT_BYTES = 2048;
 const MAX_HANDOFF_NOTE_BYTES = 4096;
 const WAIT_TEARDOWN_GRACE_MS = 30_000;
+const COMPACT_HANDOFF_MAX_BYTES = 2048;
+const COMPACT_HANDOFF_TEXT_CAP = 2000;
 
 function readSpecPrompt(job) {
   if (!job?.spec_file || !fs.existsSync(job.spec_file)) return '';
@@ -62,6 +69,235 @@ function readHandoffDiffStat(job, root) {
     return job.workspace_delta.slice(0, 30).join('\n');
   }
   return '';
+}
+
+function clipUtf8(raw, maxBytes) {
+  const text = String(raw ?? '');
+  const limit = Math.max(0, Math.floor(maxBytes));
+  if (limit === 0) return '';
+  if (Buffer.byteLength(text, 'utf8') <= limit) return text;
+  const ellipsis = '…';
+  const ellipsisBytes = Buffer.byteLength(ellipsis, 'utf8');
+  if (limit <= ellipsisBytes) {
+    let clipped = '';
+    let used = 0;
+    for (const char of text) {
+      const size = Buffer.byteLength(char, 'utf8');
+      if (used + size > limit) break;
+      clipped += char;
+      used += size;
+    }
+    return clipped;
+  }
+  const budget = limit - ellipsisBytes;
+  let clipped = '';
+  let used = 0;
+  for (const char of text) {
+    const size = Buffer.byteLength(char, 'utf8');
+    if (used + size > budget) break;
+    clipped += char;
+    used += size;
+  }
+  return clipped ? `${clipped}${ellipsis}` : '';
+}
+
+function compactRedact(raw) {
+  return redactSensitiveText(String(raw ?? ''));
+}
+
+function compactVerification(job) {
+  const verification = job?.verification;
+  if (!verification) {
+    const configured = String(job?.verify_cmd || '').trim();
+    return configured
+      ? `NOT RUN — ${clipUtf8(compactRedact(configured), 120)}`
+      : 'NOT RUN (not configured)';
+  }
+  const status = verification.ok ? 'PASS' : verification.timed_out ? 'FAIL (timeout)' : 'FAIL';
+  const command = String(verification.command || job?.verify_cmd || '').trim();
+  const exit =
+    !verification.timed_out && verification.exit_code != null
+      ? ` (exit ${verification.exit_code})`
+      : '';
+  return command
+    ? `${status} — ${clipUtf8(compactRedact(command), 120)}${exit}`
+    : `${status}${exit}`;
+}
+
+function compactGoal(job) {
+  const prompt = readSpecPrompt(job);
+  const raw = prompt || String(job?.prompt_preview || job?.prompt || '');
+  if (!raw.trim()) return '';
+  const { clean } = splitPromptEnvelope(raw);
+  return compactRedact(stripMarkdownPreview(clean || raw))
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+function compactConclusion(job, root) {
+  const file = job?.result_file
+    ? path.isAbsolute(job.result_file) || !root
+      ? job.result_file
+      : path.join(root, job.result_file)
+    : '';
+  if (!file || !fs.existsSync(file)) return '';
+  try {
+    const raw = stripDeliverableFooter(readTextRetry(file).slice(0, 65536)).trim();
+    return compactRedact(stripMarkdownPreview(raw)).replace(/\s+/gu, ' ').trim();
+  } catch {
+    return '';
+  }
+}
+
+function compactChangedFiles(job) {
+  const files = [];
+  const add = (entry) => {
+    const clean = compactRedact(entry)
+      .replace(/[\r\n\t]+/gu, ' ')
+      .trim();
+    if (clean && !files.includes(clean)) files.push(clean);
+  };
+  const normalized = extractWorkspaceDeltaPaths(job);
+  if (normalized.length) {
+    for (const file of normalized) add(file);
+    return files;
+  }
+  if (Array.isArray(job?.workspace_delta)) {
+    for (const entry of job.workspace_delta) {
+      add(typeof entry === 'string' ? stripWorkspaceDeltaPrefix(entry) : entry?.path || '');
+    }
+  }
+  return files;
+}
+
+function compactRisks(job, status) {
+  const parts = [];
+  const reason = String(job?.reason || '').trim();
+  if (reason) parts.push(`reason=${clipUtf8(compactRedact(reason), 100)}`);
+  const certainty = String(job?.failure_certainty || '').trim();
+  if (certainty) parts.push(`certainty=${clipUtf8(compactRedact(certainty), 60)}`);
+  if (job?.warnings) parts.push('warnings=yes');
+  if (job?.verification && !job.verification.ok) parts.push('verification failed');
+  if (!job?.verification) parts.push('verification not run');
+  if (
+    !reason &&
+    (status === 'error' || status === 'crashed' || status === 'attention' || status === 'canceled')
+  ) {
+    parts.push(`status=${status}`);
+  }
+  return parts.join('; ');
+}
+
+/**
+ * A redacted handoff summary bounded to `maxBytes` (default 2 KiB). The mandatory block (job
+ * metadata + verification + risks + next command) is never trimmed; goal / conclusion / changed
+ * files are trimmed first until the strict UTF-8 byte cap holds.
+ */
+export function buildCompactHandoffSummary({ job, root = null, maxBytes = 2048 } = {}) {
+  const limit =
+    Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
+      ? Math.floor(Number(maxBytes))
+      : COMPACT_HANDOFF_MAX_BYTES;
+  const status = liveJobStatus(job);
+  const id = compactRedact(job?.id || 'unknown');
+  const target = clipUtf8(compactRedact(job?.target || 'unknown'), 40);
+  const model = clipUtf8(compactRedact(job?.model || 'default'), 80);
+  const effort = clipUtf8(compactRedact(job?.effort || 'default'), 40);
+  const header = [
+    `# Handoff Summary: ${clipUtf8(id, 120)}`,
+    `Target: ${target} · Model: ${model} · Effort: ${effort} · Status: ${status}`,
+  ];
+  const branch = String(job?.branch || job?.worktree_branch || '').trim();
+  const worktree = String(job?.worktree_name || job?.worktree_path || '').trim();
+  const placement = [];
+  if (branch) placement.push(`Branch: ${clipUtf8(compactRedact(branch), 100)}`);
+  if (worktree) placement.push(`Worktree: ${clipUtf8(compactRedact(worktree), 100)}`);
+  if (placement.length) header.push(placement.join(' · '));
+  const verificationLine = `Verification: ${compactVerification(job)}`;
+  const risks = compactRisks(job, status);
+  const riskLine = risks ? `Risks: ${risks}` : '';
+  const idHint = clipUtf8(id, 120);
+  const nextLine = `Next: braid continue --id ${idHint} | braid handoff ${idHint} --to <target>`;
+  const goal = compactGoal(job);
+  const conclusion = compactConclusion(job, root);
+  const files = compactChangedFiles(job);
+  const goalBytes = Buffer.byteLength(goal, 'utf8');
+  const conclusionBytes = Buffer.byteLength(conclusion, 'utf8');
+  const fileLines = files.map((file) => `- ${clipUtf8(file, 120)}`);
+  const fileBytes = Buffer.byteLength(fileLines.join('\n'), 'utf8');
+
+  const renderFiles = (budget) => {
+    if (!files.length || budget <= 0) return '';
+    const shown = [];
+    let used = 0;
+    for (let i = 0; i < files.length; i += 1) {
+      const remaining = files.length - i - 1;
+      const line = `${shown.length ? '\n' : ''}${fileLines[i]}`;
+      const suffix = remaining > 0 ? `\n(+${remaining} more)` : '';
+      if (used + Buffer.byteLength(line, 'utf8') + Buffer.byteLength(suffix, 'utf8') > budget) {
+        break;
+      }
+      shown.push(fileLines[i]);
+      used += Buffer.byteLength(line, 'utf8');
+    }
+    if (!shown.length) {
+      const marker = `(+${files.length} more)`;
+      return Buffer.byteLength(marker, 'utf8') <= budget ? marker : '';
+    }
+    const remaining = files.length - shown.length;
+    return remaining > 0 ? `${shown.join('\n')}\n(+${remaining} more)` : shown.join('\n');
+  };
+
+  const render = (goalCap, conclusionCap, fileBudget) => {
+    const lines = [...header, verificationLine];
+    if (riskLine) lines.push(riskLine);
+    const goalText = goalCap > 0 ? clipUtf8(goal, goalCap) : '';
+    if (goalText) lines.push(`Goal: ${goalText}`);
+    if (fileBudget > 0 && files.length) {
+      const rendered = renderFiles(fileBudget);
+      if (rendered) lines.push(`Changed files (${files.length}):\n${rendered}`);
+    }
+    const conclusionText = conclusionCap > 0 ? clipUtf8(conclusion, conclusionCap) : '';
+    if (conclusionText) lines.push(`Conclusion: ${conclusionText}`);
+    lines.push(nextLine);
+    return redactSensitiveText(lines.join('\n'));
+  };
+
+  let goalCap = Math.min(goalBytes, COMPACT_HANDOFF_TEXT_CAP);
+  let conclusionCap = Math.min(conclusionBytes, COMPACT_HANDOFF_TEXT_CAP);
+  let fileBudget = Math.min(fileBytes, COMPACT_HANDOFF_TEXT_CAP);
+  let truncated = goalBytes > goalCap || conclusionBytes > conclusionCap || fileBytes > fileBudget;
+  let summary = render(goalCap, conclusionCap, fileBudget);
+  let guard = 0;
+  while (Buffer.byteLength(summary, 'utf8') > limit && guard < 80) {
+    guard += 1;
+    truncated = true;
+    if (goalCap >= conclusionCap && goalCap >= fileBudget && goalCap > 0) {
+      goalCap = Math.floor(goalCap / 2);
+    } else if (conclusionCap >= fileBudget && conclusionCap > 0) {
+      conclusionCap = Math.floor(conclusionCap / 2);
+    } else if (fileBudget > 0) {
+      fileBudget = Math.floor(fileBudget / 2);
+    } else {
+      break;
+    }
+    summary = render(goalCap, conclusionCap, fileBudget);
+  }
+  if (Buffer.byteLength(summary, 'utf8') > limit) {
+    // Even the mandatory block is over an extremely small caller-supplied cap: keep the header,
+    // verification status and resume hint as far left as possible and clip the rest.
+    const minimal = [`# Handoff Summary: ${clipUtf8(id, 80)}`, verificationLine, riskLine, nextLine]
+      .filter(Boolean)
+      .join('\n');
+    summary = clipUtf8(minimal, limit);
+    truncated = true;
+  }
+  return {
+    ok: true,
+    summary,
+    bytes: Buffer.byteLength(summary, 'utf8'),
+    truncated,
+  };
 }
 
 export function buildHandoffPrompt({ prevJob, root, note = '' }) {

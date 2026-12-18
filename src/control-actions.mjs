@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { etagMatches } from './board-cache.mjs';
 import {
   enabledAgentsMap,
@@ -23,7 +24,7 @@ import {
   resolveTrajectoryWorkspaceById,
   runEnvironmentDoctor,
 } from './job-manage.mjs';
-import { loadState, loadTrajectoryJobs, lookupJob, repoRoot } from './job-store.mjs';
+import { liveJobStatus, loadState, loadTrajectoryJobs, lookupJob, repoRoot } from './job-store.mjs';
 import { discoverAllModelsAsync } from './model-catalog.mjs';
 import {
   cancelBoardJob,
@@ -32,12 +33,20 @@ import {
   resolveBoardWorkspace,
 } from './sidebar-state.mjs';
 import { dispatchSend, formatSendJsonPayload } from './dispatch-service.mjs';
-import { launchHandoffJob } from './handoff.mjs';
+import { buildCompactHandoffSummary, launchHandoffJob } from './handoff.mjs';
 import { dispatchJobCallbacks } from './job-callbacks.mjs';
 import { collectUsageLedger } from './usage-ledger.mjs';
 import { discoverAllTargetsAsync } from './targets.mjs';
 import { continueJobFromControl, restartJobFromControl } from './sidecar/exec-actions.mjs';
 import { cleanupManagedWorktree, listManagedWorktrees } from './worktree.mjs';
+import { isInSameRepoFamily, resolveFamilyTrajectories } from './repo-family.mjs';
+import { saveSessionNote } from './session-tree.mjs';
+import {
+  applyBraidUpdate,
+  checkForUpdate,
+  detectInstallMode,
+  readCachedUpdateSnapshot,
+} from './update-check.mjs';
 
 export const GLOBAL_CONTROL_ACTIONS = new Set([
   'settings:get',
@@ -49,6 +58,9 @@ export const GLOBAL_CONTROL_ACTIONS = new Set([
   'doctor',
   'usage',
   'open-config',
+  'worktree:list',
+  'update:check',
+  'update:apply',
 ]);
 
 const TARGETS_CACHE_TTL_MS = 30_000;
@@ -157,7 +169,7 @@ function shouldIsolateTrajectory(workspace, trajDir, action) {
   }
 }
 
-async function handleSettingsGet(workspace, payload) {
+async function handleSettingsGet(workspace, payload, currentHost = 'agy') {
   const opts = { workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null };
   const loaded = loadEffectiveConfig(opts);
   const body = {
@@ -166,6 +178,8 @@ async function handleSettingsGet(workspace, payload) {
     overrides: loaded.overrides,
     enabled_agents: enabledAgentsMap(loaded.config),
     config_path: globalConfigFilePath(),
+    // Cached snapshot only: opening Settings must never hit the network.
+    update: readCachedUpdateSnapshot({ config: loaded.config, currentHost }),
   };
   if (payload?.includeTargets) body.targets = await getCachedTargetsAsync();
   return { ok: true, status: 200, body };
@@ -463,16 +477,135 @@ async function handleCallbackRetry({ workspace, trajectoryDir, payload }) {
   return { ok: true, status: 200, body: { ok: true, receipt, job: latest } };
 }
 
+// The worktree bucket is keyed by the main repo, so one inventory read per repo root is enough.
+// Jobs from every trajectory in the repo family are correlated by path or managed name.
+function buildWorktreeInventory(workspaceRoot) {
+  const res = listManagedWorktrees(workspaceRoot);
+  if (!res.ok) return res;
+  const family = resolveFamilyTrajectories(res.repo_root).map((entry) => ({
+    entry,
+    trajectoryId: path.basename(entry.trajectory_dir),
+    jobs: loadTrajectoryJobs(entry.trajectory_dir),
+  }));
+  const worktrees = res.worktrees.map((wt) => {
+    const owner = family.find(
+      ({ entry }) =>
+        (entry.workspace_root && isSameDirPath(entry.workspace_root, wt.path)) ||
+        entry.worktree_name === wt.name
+    );
+    const matched = [];
+    for (const item of family) {
+      for (const job of item.jobs) {
+        if (
+          (job.worktree_path && isSameDirPath(job.worktree_path, wt.path)) ||
+          job.worktree_name === wt.name
+        ) {
+          matched.push({ job, trajectoryId: item.trajectoryId });
+        }
+      }
+    }
+    let latest = null;
+    for (const item of matched) {
+      const at = item.job.finished_at || item.job.started_at || '';
+      if (!latest || String(at) > String(latest.at)) latest = { ...item, at };
+    }
+    const running = matched.filter(({ job }) => liveJobStatus(job) === 'running');
+    const ownerId = owner?.trajectoryId || null;
+    return {
+      ...wt,
+      repo_root: res.repo_root,
+      trajectory_id:
+        latest?.trajectoryId || (ownerId && resolveTrajectoryDirById(ownerId) ? ownerId : null),
+      job_count: matched.length,
+      running_count: running.length,
+      running_job_ids: running.map(({ job }) => job.id),
+      latest_job_id: latest?.job.id || null,
+      latest_job_status: latest ? liveJobStatus(latest.job) : null,
+      latest_job_at: latest?.at || null,
+      merge_diff_cmd: `git diff HEAD...${wt.branch}`,
+      merge_cmd: `git merge --no-ff ${wt.branch}`,
+    };
+  });
+  return { ...res, worktrees };
+}
+
+function handleWorktreeList({ workspace, payload }) {
+  if (payload?.allWorkspaces === true) {
+    const roots = [];
+    const worktrees = [];
+    for (const traj of listAllTrajectories()) {
+      if (!traj?.workspace_root || traj.workspace_exists === false) continue;
+      let root;
+      try {
+        root = repoRoot(traj.workspace_root);
+      } catch {
+        continue;
+      }
+      if (roots.some((known) => isSameDirPath(known, root))) continue;
+      const inventory = buildWorktreeInventory(root);
+      if (!inventory.ok) continue;
+      // A linked worktree has its own `repoRoot()` but shares the main repo's managed bucket.
+      if (roots.some((known) => isSameDirPath(known, inventory.repo_root))) continue;
+      roots.push(inventory.repo_root);
+      worktrees.push(...inventory.worktrees);
+    }
+    return { ok: true, status: 200, body: { ok: true, worktrees } };
+  }
+  let ws = workspace;
+  if (payload?.trajectoryId) {
+    const scope = resolveControlWorkspace({ trajectoryId: String(payload.trajectoryId) });
+    if (!scope.ok) {
+      return { ok: false, status: 404, body: { ok: false, error: scope.error } };
+    }
+    if (scope.workspace) ws = scope.workspace;
+  }
+  if (!ws) {
+    return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };
+  }
+  const inventory = buildWorktreeInventory(resolveBoardWorkspace(ws));
+  if (!inventory.ok) {
+    return { ok: false, status: 400, body: inventory };
+  }
+  return {
+    ok: true,
+    status: 200,
+    body: { ok: true, repo_root: inventory.repo_root, worktrees: inventory.worktrees },
+  };
+}
+
 function handleWorktreeCleanup({ workspace, payload }) {
-  if (!workspace) {
+  let ws = workspace;
+  const traj = String(payload?.trajectoryId || '').trim();
+  if (traj) {
+    const scope = resolveControlWorkspace({ trajectoryId: traj });
+    if (!scope.ok) {
+      return { ok: false, status: 404, body: { ok: false, error: scope.error } };
+    }
+    if (scope.workspace) {
+      // Never clean another project's bucket through a forged trajectory id.
+      if (ws && !isInSameRepoFamily(ws, repoRoot(ws), repoRoot(scope.workspace))) {
+        return {
+          ok: false,
+          status: 400,
+          body: { ok: false, error: 'trajectoryId does not belong to the workspace repo family.' },
+        };
+      }
+      ws = scope.workspace;
+    }
+  }
+  if (!ws) {
     return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };
   }
   const res = cleanupManagedWorktree(
-    resolveBoardWorkspace(workspace),
+    resolveBoardWorkspace(ws),
     payload?.name || payload?.path || '',
     { force: Boolean(payload?.force) }
   );
-  return { ok: res.ok, status: res.ok ? 200 : res.dirty ? 409 : 400, body: res };
+  // `force` may discard edits but never kills running work: a blocked job is a conflict, not a
+  // bad request, so the UI can offer an explicit follow-up instead of silently retrying.
+  const blocked =
+    !res.ok && (res.dirty || (Array.isArray(res.active_jobs) && res.active_jobs.length > 0));
+  return { ok: res.ok, status: res.ok ? 200 : blocked ? 409 : 400, body: res };
 }
 
 function handleTrajectoriesList({ workspace, liveTitles, currentHost }) {
@@ -502,6 +635,117 @@ function handleTrajectoryDelete({ workspace, payload }) {
   return { ok: res.ok, status: res.status || (res.ok ? 200 : 400), body: res };
 }
 
+function buildHandoffSummaryForControl(workspace, jobId, trajectoryDir) {
+  const id = String(jobId || '').trim();
+  if (!id) return { ok: false, error: 'Missing job id' };
+  let found = null;
+  if (trajectoryDir) {
+    const job = loadTrajectoryJobs(trajectoryDir).find((entry) => entry?.id === id) || null;
+    if (job) found = { job, root: job.cwd || workspace || trajectoryDir };
+  } else {
+    const root = repoRoot(resolveBoardWorkspace(workspace || process.cwd()));
+    found = lookupJob(id, root);
+  }
+  if (!found?.job) return { ok: false, error: `Job "${id}" not found.` };
+  const summary = buildCompactHandoffSummary({
+    job: found.job,
+    root: found.root || found.job.cwd || workspace || null,
+  });
+  return {
+    ok: true,
+    job_id: found.job.id,
+    summary: summary.summary,
+    bytes: summary.bytes,
+    truncated: summary.truncated,
+  };
+}
+
+function handleSessionNoteAction({ workspace, trajectoryDir, payload }) {
+  const p = payload || {};
+  const sessionKey = typeof p.sessionKey === 'string' ? p.sessionKey : '';
+  if (!sessionKey.trim()) {
+    return { ok: false, status: 400, body: { ok: false, error: 'Missing sessionKey.' } };
+  }
+  let targetTrajDir = trajectoryDir;
+  if (!targetTrajDir) {
+    const trajId = String(p.trajectoryId || '').trim();
+    if (trajId) {
+      const scope = resolveControlWorkspace({ trajectoryId: trajId, action: 'session:note' });
+      if (!scope.ok) {
+        return { ok: false, status: 404, body: { ok: false, error: scope.error } };
+      }
+      targetTrajDir =
+        scope.trajectoryDir ||
+        (scope.workspace ? workspaceTrajectoryDir(repoRoot(scope.workspace)) : null);
+    }
+  }
+  if (!targetTrajDir) {
+    if (!workspace) {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, error: 'Missing workspace or trajectoryId.' },
+      };
+    }
+    targetTrajDir = workspaceTrajectoryDir(repoRoot(resolveBoardWorkspace(workspace)));
+  }
+  if (!targetTrajDir) {
+    return {
+      ok: false,
+      status: 400,
+      body: { ok: false, error: 'Could not resolve the owning trajectory.' },
+    };
+  }
+  const res = saveSessionNote(targetTrajDir, sessionKey, p.note);
+  if (!res.ok) return { ok: false, status: 400, body: res };
+  return {
+    ok: true,
+    status: 200,
+    body: { ok: true, session_key: res.session_key, note: res.note },
+  };
+}
+
+// Running/queued jobs across every trajectory must block an in-place auto-update.
+function collectRunningJobs() {
+  const running = [];
+  for (const traj of listAllTrajectories()) {
+    const dir = traj?.trajectory_dir;
+    if (!dir) continue;
+    for (const job of loadTrajectoryJobs(dir)) {
+      const status = liveJobStatus(job);
+      if (status === 'running' || job.status === 'queued') {
+        running.push({ id: job.id, status, trajectory_dir: dir });
+      }
+    }
+  }
+  return running;
+}
+
+async function handleUpdateCheck({ workspace, currentHost }) {
+  const loaded = loadEffectiveConfig({
+    workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null,
+  });
+  const info = await checkForUpdate({
+    force: true,
+    ignoreConfigDisable: true,
+    timeoutMs: 4000,
+    config: loaded.config,
+  });
+  const mode = detectInstallMode({ currentHost, targetVersion: info.latest_version });
+  return { ok: true, status: 200, body: { ok: true, update: { ...info, ...mode } } };
+}
+
+async function handleUpdateApply({ payload, currentHost }) {
+  const targetVersion =
+    payload?.version || readCachedUpdateSnapshot({ currentHost }).latest_version;
+  const res = await applyBraidUpdate({
+    targetVersion,
+    currentHost,
+    listRunningJobs: collectRunningJobs,
+  });
+  return { ok: res.ok, status: res.ok ? 200 : res.downgraded ? 409 : 400, body: res };
+}
+
 const CONTROL_ACTION_HANDLERS = {
   list: handleListAction,
   'trajectory:jobs': handleListAction,
@@ -516,7 +760,7 @@ const CONTROL_ACTION_HANDLERS = {
     ),
   diff: ({ workspace, trajectoryDir, payload }) =>
     handleJobLookupAction(workspace, payload, (ws, id) =>
-      readJobWorkspaceDiff(ws, id, { trajectoryDir })
+      readJobWorkspaceDiff(ws, id, { trajectoryDir, mode: payload?.mode })
     ),
   'export-markdown': ({ workspace, trajectoryDir, payload }) =>
     handleJobLookupAction(workspace, payload, (ws, id, p) =>
@@ -525,6 +769,11 @@ const CONTROL_ACTION_HANDLERS = {
         trajectoryDir,
       })
     ),
+  'handoff-summary': ({ workspace, trajectoryDir, payload }) =>
+    handleJobLookupAction(workspace, payload, (ws, id) =>
+      buildHandoffSummaryForControl(ws, id, trajectoryDir)
+    ),
+  'session:note': handleSessionNoteAction,
   cancel: handleCancelAction,
   delete: ({ workspace, trajectoryDir, payload }) =>
     handleDelete(workspace, payload, trajectoryDir),
@@ -537,18 +786,15 @@ const CONTROL_ACTION_HANDLERS = {
     restartJobFromControl({ workspace, trajectoryDir, payload }),
   handoff: handleHandoffAction,
   'callback:retry': handleCallbackRetry,
-  'worktree:list': ({ workspace }) => {
-    if (!workspace) {
-      return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };
-    }
-    const res = listManagedWorktrees(resolveBoardWorkspace(workspace));
-    return { ok: res.ok, status: 200, body: res };
-  },
+  'worktree:list': handleWorktreeList,
   'worktree:cleanup': handleWorktreeCleanup,
   models: ({ workspace, payload }) => handleModels(workspace, payload),
   config: ({ workspace, payload }) => handleConfigSet(workspace, payload),
-  'settings:get': ({ workspace, payload }) => handleSettingsGet(workspace, payload),
+  'settings:get': ({ workspace, payload, currentHost }) =>
+    handleSettingsGet(workspace, payload, currentHost),
   'settings:patch': ({ workspace, payload }) => handleSettingsPatch(workspace, payload),
+  'update:check': handleUpdateCheck,
+  'update:apply': handleUpdateApply,
   'trajectories:list': handleTrajectoriesList,
   'trajectory:delete': handleTrajectoryDelete,
   doctor: ({ workspace }) => ({

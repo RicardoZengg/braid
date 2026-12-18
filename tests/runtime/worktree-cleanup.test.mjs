@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { jobLaunchContinuity, workspaceStateDir } from '../../src/job-store.mjs';
+import { executeControlAction } from '../../src/control-actions.mjs';
 import {
   cleanupManagedWorktree,
   createManagedWorktree,
@@ -25,6 +26,15 @@ function initCommittedRepo(repo) {
   fs.writeFileSync(path.join(repo, 'README.md'), 'init\n', 'utf8');
   git(repo, ['add', 'README.md']);
   git(repo, ['commit', '-m', 'init']);
+}
+
+function writeTrajectoryJobs(repo, jobs) {
+  const stateDir = workspaceStateDir(repo);
+  fs.writeFileSync(
+    path.join(stateDir, 'state.json'),
+    JSON.stringify({ workspace_root: repo, jobs })
+  );
+  return stateDir;
 }
 
 test('BUG-19 cleanup from inside the worktree removes it and deletes its branch', async () => {
@@ -170,4 +180,148 @@ test('BUG-19 worktree and --verify continuity is inherited unless readonly', () 
   });
   assert.deepEqual(jobLaunchContinuity({ verify_cmd: 'npm test', readonly: true }), {});
   assert.deepEqual(jobLaunchContinuity(null), {});
+});
+
+test('worktree:list returns an empty inventory for a repo without managed worktrees', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    initCommittedRepo(repo);
+    const res = await executeControlAction({ action: 'worktree:list', workspace: repo });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    assert.deepEqual(res.body.worktrees, []);
+    assert.ok(res.body.repo_root, 'single workspace lists its repo root');
+  });
+});
+
+test('worktree:list correlates family jobs and merge commands for all scopes', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    initCommittedRepo(repo);
+    const wt = createManagedWorktree(repo, { name: 'inventory-wt' });
+    const stateDir = writeTrajectoryJobs(repo, [
+      {
+        id: 'done-inventory',
+        target: 'codex',
+        status: 'done',
+        cwd: repo,
+        started_at: '2026-12-06T01:00:00Z',
+        finished_at: '2026-12-06T02:00:00Z',
+        worktree_path: wt.path,
+        worktree_name: wt.name,
+      },
+      {
+        id: 'running-inventory',
+        target: 'codex',
+        status: 'running',
+        cwd: repo,
+        pid: process.pid,
+        started_at: '2026-12-06T03:00:00Z',
+        worktree_name: wt.name,
+      },
+    ]);
+    const trajectoryId = path.basename(stateDir);
+
+    for (const opts of [
+      { action: 'worktree:list', workspace: repo },
+      { action: 'worktree:list', payload: { trajectoryId } },
+    ]) {
+      const res = await executeControlAction(opts);
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      const item = res.body.worktrees.find((entry) => entry.name === 'inventory-wt');
+      assert.ok(item, 'managed worktree must be listed');
+      assert.equal(item.job_count, 2);
+      assert.equal(item.running_count, 1);
+      assert.deepEqual(item.running_job_ids, ['running-inventory']);
+      assert.equal(item.latest_job_id, 'running-inventory');
+      assert.equal(item.latest_job_status, 'running');
+      assert.equal(item.latest_job_at, '2026-12-06T03:00:00Z');
+      assert.equal(item.trajectory_id, trajectoryId);
+      assert.equal(item.merge_diff_cmd, 'git diff HEAD...braid/inventory-wt');
+      assert.equal(item.merge_cmd, 'git merge --no-ff braid/inventory-wt');
+    }
+
+    // A linked worktree also owns a trajectory dir; allWorkspaces must still dedupe its repo root.
+    const wtStateDir = workspaceStateDir(wt.path);
+    fs.writeFileSync(
+      path.join(wtStateDir, 'state.json'),
+      JSON.stringify({ workspace_root: wt.path, jobs: [] })
+    );
+    const all = await executeControlAction({
+      action: 'worktree:list',
+      payload: { allWorkspaces: true },
+    });
+    assert.equal(all.status, 200);
+    assert.equal(all.body.ok, true);
+    assert.equal(all.body.worktrees.length, 1);
+    assert.equal(all.body.worktrees[0].name, 'inventory-wt');
+    assert.ok(all.body.worktrees[0].repo_root);
+  });
+});
+
+test('worktree:cleanup removes a clean non-active workspace worktree by trajectoryId', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    initCommittedRepo(repo);
+    const wt = createManagedWorktree(repo, { name: 'clean-nonactive' });
+    const stateDir = writeTrajectoryJobs(repo, []);
+    const res = await executeControlAction({
+      action: 'worktree:cleanup',
+      payload: { name: wt.name, trajectoryId: path.basename(stateDir), force: false },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.ok, true);
+    assert.equal(fs.existsSync(wt.path), false);
+  });
+});
+
+test('worktree:cleanup rejects dirty worktrees with 409 until force is explicit', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    initCommittedRepo(repo);
+    const wt = createManagedWorktree(repo, { name: 'dirty-action' });
+    fs.writeFileSync(path.join(wt.path, 'dirty.txt'), 'uncommitted\n', 'utf8');
+
+    const refused = await executeControlAction({
+      action: 'worktree:cleanup',
+      workspace: repo,
+      payload: { name: wt.name, force: false },
+    });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.dirty, true);
+    assert.ok(fs.existsSync(wt.path));
+
+    const forced = await executeControlAction({
+      action: 'worktree:cleanup',
+      workspace: repo,
+      payload: { name: wt.name, force: true },
+    });
+    assert.equal(forced.status, 200, JSON.stringify(forced.body));
+    assert.equal(fs.existsSync(wt.path), false);
+  });
+});
+
+test('worktree:cleanup blocks running jobs with 409 even when force is sent', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    initCommittedRepo(repo);
+    const wt = createManagedWorktree(repo, { name: 'busy-action' });
+    writeTrajectoryJobs(repo, [
+      {
+        id: 'running-action',
+        target: 'codex',
+        status: 'running',
+        cwd: repo,
+        pid: process.pid,
+        started_at: new Date().toISOString(),
+        worktree_path: wt.path,
+        worktree_name: wt.name,
+      },
+    ]);
+
+    const res = await executeControlAction({
+      action: 'worktree:cleanup',
+      workspace: repo,
+      payload: { name: wt.name, force: true },
+    });
+    assert.equal(res.status, 409);
+    assert.equal(res.body.ok, false);
+    assert.deepEqual(res.body.active_jobs, ['running-action']);
+    assert.ok(fs.existsSync(wt.path), 'running worktree must survive forced cleanup');
+  });
 });

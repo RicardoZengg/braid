@@ -1,8 +1,8 @@
 /* Shared Parent-Session Tree Presentation Helpers (Workbench + Settings + Narrow Pane) */
 function formatParentSessionTitle(sessionNode, tr) {
   if (!sessionNode) return tr.sessLegacyOrigin;
-  if (sessionNode.kind === 'cli') return tr.sessCliOrigin;
   if (sessionNode.title) return sessionNode.title;
+  if (sessionNode.kind === 'cli') return tr.sessCliOrigin;
   const hostUpper = sessionNode.host ? String(sessionNode.host).toUpperCase() : '';
   if (sessionNode.kind === 'session') {
     const shortId = String(sessionNode.session_id || '').slice(0, 8) || '?';
@@ -12,11 +12,21 @@ function formatParentSessionTitle(sessionNode, tr) {
   return tr.sessLegacyOrigin;
 }
 
-function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
+function cleanClientSessionNote(raw) {
+  if (typeof raw !== 'string') return '';
+  const text = raw
+    .replace(/[\p{Cc}]+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return text ? Array.from(text).slice(0, 80).join('').trim() : '';
+}
+
+function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId, sessionNotes) {
   const list = Array.isArray(jobs) ? jobs : [];
   const byId = new Map(list.map((j) => [j.id, j]));
   const sessionMap = new Map();
   const titles = sessionTitles && typeof sessionTitles === 'object' ? sessionTitles : {};
+  const notes = sessionNotes && typeof sessionNotes === 'object' ? sessionNotes : {};
 
   for (const job of list) {
     const rc = job.root_caller && typeof job.root_caller === 'object' ? job.root_caller : null;
@@ -46,12 +56,16 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
     let sNode = sessionMap.get(key);
     if (!sNode) {
       const liveTitle = (sid && (titles[key] || titles[sid])) || snap || null;
+      const localNote = cleanClientSessionNote(notes[key]);
       sNode = {
         key,
         kind,
         host,
         session_id: sid,
-        title: liveTitle,
+        title: localNote || liveTitle,
+        original_title: liveTitle || null,
+        note: localNote || null,
+        title_source: localNote ? 'note' : 'none',
         is_current: Boolean(job.caller_match || (currentSessionId && sid === currentSessionId)),
         latest_at: '',
         buckets: new Map(),
@@ -127,6 +141,9 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
       host: node.host,
       session_id: node.session_id,
       title: node.title,
+      original_title: node.original_title || null,
+      note: node.note || null,
+      title_source: node.title_source || 'none',
       is_current: node.is_current,
       latest_at: node.latest_at,
       threads,
@@ -139,16 +156,39 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId) {
   return { sessions, stats };
 }
 
+function applySessionNotesToTree(tree, sessionNotes) {
+  if (!tree || !Array.isArray(tree.sessions)) return tree;
+  const notes = sessionNotes && typeof sessionNotes === 'object' ? sessionNotes : {};
+  return {
+    ...tree,
+    sessions: tree.sessions.map((sess) => {
+      if (sess && sess.note) return sess;
+      const note = cleanClientSessionNote(notes[sess && sess.key]);
+      if (!note) return sess;
+      return {
+        ...sess,
+        original_title:
+          sess.original_title !== undefined ? sess.original_title : sess.title || null,
+        note,
+        title: note,
+        title_source: 'note',
+      };
+    }),
+  };
+}
+
 function resolveSessionTree(board, fallbackJobs) {
+  const notes = (board && board.session_notes) || {};
   // The server already groups sessions and threads; only a legacy payload lacks session_tree.
   if (board && board.session_tree && Array.isArray(board.session_tree.sessions)) {
-    return board.session_tree;
+    return applySessionNotesToTree(board.session_tree, notes);
   }
   const jobs = (board && Array.isArray(board.jobs) ? board.jobs : fallbackJobs) || [];
   return buildClientSessionTreeFallback(
     jobs,
     (board && (board.session_titles || board.host_sessions)) || {},
-    (board && board.caller_session_id) || null
+    (board && board.caller_session_id) || null,
+    notes
   );
 }
 

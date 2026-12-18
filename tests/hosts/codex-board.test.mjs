@@ -15,6 +15,13 @@ import {
 } from '../helpers/fake-dom.mjs';
 import { resolveHostSessions } from '../../src/host-sessions.mjs';
 import { appCaller, readAppResource } from '../../src/mcp/codex-app.mjs';
+import { boardAction } from '../../src/codex-board.mjs';
+import { workspaceStateDir } from '../../src/job-store.mjs';
+import { workspaceTrajectoryDir } from '../../src/config.mjs';
+import { readSessionNotes } from '../../src/session-tree.mjs';
+import { createManagedWorktree } from '../../src/worktree.mjs';
+import { withTempWorkspace } from '../helpers/sidebar.mjs';
+import { RELEASES_PAGE_URL } from '../../src/update-check.mjs';
 
 test('Codex board isolates threads, restores workspace and follows archive', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-codex-ui-'));
@@ -181,6 +188,8 @@ async function checkSettings(board) {
   assert.equal((await board('global', 'settings:patch', { patch })).ok, true);
   const settings = await board('global', 'settings:get', { includeTargets: true });
   assert.equal(settings.config.ui.theme, 'dark');
+  assert.ok(settings.update, 'settings:get carries the cached update snapshot');
+  assert.equal(settings.update.releases_url, RELEASES_PAGE_URL);
   assert.equal((await board('global', 'list')).ui.theme, 'dark');
   assert.equal(settings.enabled_agents.grok, false);
   assert.ok(settings.targets.codex.installed);
@@ -633,4 +642,180 @@ test('Codex thread falls back when restore fails and blocks duplicate submits', 
   } finally {
     harness.teardown();
   }
+});
+
+test('Codex board routes worktree inventory and strict cleanup without checkTargets', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    spawnSync('git', ['config', 'user.email', 'test@braid.local'], { cwd: repo });
+    spawnSync('git', ['config', 'user.name', 'Braid Test'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'README.md'), 'init\n', 'utf8');
+    spawnSync('git', ['add', 'README.md'], { cwd: repo });
+    spawnSync('git', ['commit', '-m', 'init'], { cwd: repo });
+
+    const wt = createManagedWorktree(repo, { name: 'codex-wt' });
+    const stateDir = workspaceStateDir(repo);
+    fs.writeFileSync(
+      path.join(stateDir, 'state.json'),
+      JSON.stringify({
+        workspace_root: repo,
+        jobs: [
+          {
+            id: 'codex-worktree-running',
+            target: 'codex',
+            status: 'running',
+            cwd: repo,
+            pid: process.pid,
+            started_at: new Date().toISOString(),
+            worktree_path: wt.path,
+            worktree_name: wt.name,
+          },
+        ],
+      })
+    );
+    const trajectoryId = path.basename(stateDir);
+
+    const globalList = await boardAction(
+      { surface: 'global', action: 'worktree:list', payload: { allWorkspaces: true } },
+      null
+    );
+    assert.equal(globalList.ok, true);
+    const globalItem = globalList.worktrees.find((item) => item.name === 'codex-wt');
+    assert.ok(globalItem, 'global allWorkspaces inventory includes the managed worktree');
+    assert.equal(globalItem.job_count, 1);
+    assert.equal(globalItem.running_count, 1);
+    assert.equal(globalItem.trajectory_id, trajectoryId);
+    assert.equal(globalItem.merge_cmd, 'git merge --no-ff braid/codex-wt');
+
+    const threadPayload = { sessionId: 'thread-codex-wt', workspace: repo };
+    const threadList = await boardAction(
+      { surface: 'thread', action: 'worktree:list', payload: threadPayload },
+      'thread-codex-wt'
+    );
+    assert.equal(threadList.ok, true);
+    assert.equal(threadList.worktrees[0].name, 'codex-wt');
+
+    await assert.rejects(
+      boardAction(
+        { surface: 'global', action: 'worktree:cleanup', payload: { name: wt.name, force: true } },
+        null
+      ),
+      /Choose a workspace/u
+    );
+    await assert.rejects(
+      boardAction(
+        {
+          surface: 'global',
+          action: 'worktree:cleanup',
+          payload: { trajectoryId: 'missing-trajectory', name: wt.name, force: true },
+        },
+        null
+      ),
+      /Unknown or invalid trajectoryId/u
+    );
+
+    for (const listed of [
+      await boardAction(
+        {
+          surface: 'global',
+          action: 'worktree:cleanup',
+          payload: { trajectoryId, name: wt.name, force: true },
+        },
+        null
+      ),
+      await boardAction(
+        {
+          surface: 'thread',
+          action: 'worktree:cleanup',
+          payload: { ...threadPayload, name: wt.name, force: true },
+        },
+        'thread-codex-wt'
+      ),
+    ]) {
+      assert.equal(listed.ok, false);
+      assert.deepEqual(listed.active_jobs, ['codex-worktree-running']);
+      assert.ok(fs.existsSync(wt.path), 'running worktree survives force cleanup');
+    }
+  });
+});
+
+test('Codex board routes handoff summary and scoped session notes', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const stateDir = workspaceStateDir(repo);
+    fs.writeFileSync(
+      path.join(stateDir, 'state.json'),
+      JSON.stringify({
+        workspace_root: repo,
+        jobs: [
+          {
+            id: 'codex-note-1',
+            target: 'codex',
+            status: 'done',
+            cwd: repo,
+            caller_host: 'cli',
+            started_at: '2026-12-01T00:00:00Z',
+            prompt_preview: 'Ship the session note marker',
+            verification: { ok: true, command: 'npm test', exit_code: 0 },
+          },
+        ],
+      })
+    );
+    const trajectoryId = path.basename(stateDir);
+
+    const summary = await boardAction(
+      {
+        surface: 'global',
+        action: 'handoff-summary',
+        payload: { trajectoryId, id: 'codex-note-1' },
+      },
+      null
+    );
+    assert.equal(summary.ok, true);
+    assert.equal(summary.job_id, 'codex-note-1');
+    assert.match(summary.summary, /Verification: PASS/u);
+    assert.match(summary.summary, /braid continue --id codex-note-1/u);
+    assert.ok(summary.bytes <= 2048);
+
+    const saved = await boardAction(
+      {
+        surface: 'global',
+        action: 'session:note',
+        payload: { trajectoryId, sessionKey: '__cli__', note: 'Global note' },
+      },
+      null
+    );
+    assert.deepEqual(saved, { ok: true, session_key: '__cli__', note: 'Global note' });
+    assert.equal(readSessionNotes(workspaceTrajectoryDir(repo)).__cli__, 'Global note');
+
+    const threadSaved = await boardAction(
+      {
+        surface: 'thread',
+        action: 'session:note',
+        payload: {
+          sessionId: 'thread-codex-note',
+          workspace: repo,
+          sessionKey: 'agy:sess-thread',
+          note: 'Thread note',
+        },
+      },
+      'thread-codex-note'
+    );
+    assert.deepEqual(threadSaved, {
+      ok: true,
+      session_key: 'agy:sess-thread',
+      note: 'Thread note',
+    });
+    assert.equal(readSessionNotes(workspaceTrajectoryDir(repo))['agy:sess-thread'], 'Thread note');
+
+    await assert.rejects(
+      boardAction(
+        {
+          surface: 'global',
+          action: 'session:note',
+          payload: { trajectoryId: 'missing-trajectory', sessionKey: '__cli__', note: 'x' },
+        },
+        null
+      ),
+      /Unknown or invalid trajectoryId/u
+    );
+  });
 });

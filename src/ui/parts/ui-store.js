@@ -30,6 +30,7 @@ function createUiStore(initialState) {
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
+    listenerCount: () => listeners.size,
   };
 }
 
@@ -63,7 +64,10 @@ const sharedUiStore = createUiStore({
   themeMode: null,
   workspace: '',
   selectedJobId: null,
+  focusJob: null,
   drafts: {},
+  updateAvailable: false,
+  latestVersion: null,
 });
 
 function writeSavedLang(lang) {

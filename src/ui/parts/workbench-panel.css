@@ -150,6 +150,14 @@ button.braid-ins-touched-item {
   font-weight: 500;
 }
 
+.braid-ins-wt-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+}
+
 .braid-ins-trunc-bar {
   display: flex;
   align-items: center;

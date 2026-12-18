@@ -6,14 +6,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import {
+  applyBraidUpdate,
   checkForUpdate,
   compareSemver,
   consumeCachedUpdateNotice,
   DEFAULT_UPDATE_URL,
+  detectInstallMode,
   detectStaleConfigOverrides,
   PACKAGE_VERSION,
+  readCachedUpdateSnapshot,
   readUpdateCache,
+  RELEASES_PAGE_URL,
 } from '../../src/update-check.mjs';
+import { executeControlAction } from '../../src/control-actions.mjs';
+import { boardAction } from '../../src/codex-board.mjs';
 import { BRAID_BIN, FAKE_FILES, MCP_SERVER, ROOT_DIR } from '../helpers/paths.mjs';
 
 const FAKE_AGY = FAKE_FILES.agy;
@@ -359,4 +365,404 @@ test('doctor, send, and MCP surface update notices and stale legacy config overr
     server.close();
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+function withEnv(vars, fn) {
+  const saved = {};
+  for (const key of Object.keys(vars)) {
+    saved[key] = process.env[key];
+    if (vars[key] === undefined) delete process.env[key];
+    else process.env[key] = vars[key];
+  }
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      for (const key of Object.keys(saved)) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+    });
+}
+
+test('RELEASES_PAGE_URL is static and never inherited from remote payloads', async () => {
+  assert.equal(RELEASES_PAGE_URL, 'https://github.com/RicardoZengg/braid/releases');
+  const { base, home } = makeTempEnv();
+  const remote = await startPayloadServer({
+    tag_name: 'v9.9.9',
+    releases_url: 'https://evil.example/steal',
+    html_url: 'https://evil.example/',
+  });
+  try {
+    const result = await checkForUpdate({
+      url: remote.url,
+      cachePath: path.join(home, 'r.json'),
+    });
+    assert.equal(result.latest_version, '9.9.9');
+    assert.equal(result.releases_url, RELEASES_PAGE_URL);
+    assert.doesNotMatch(JSON.stringify(result), /evil\.example/u);
+  } finally {
+    remote.server.close();
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('ignoreConfigDisable bypasses config.updateCheck but honors the env hard-stop', async () => {
+  const { base, home } = makeTempEnv();
+  const remote = await startPayloadServer({ tag_name: 'v9.9.9' });
+  const cachePath = path.join(home, 'u.json');
+  try {
+    await withEnv({ BRAID_NO_UPDATE_CHECK: undefined }, async () => {
+      const blocked = await checkForUpdate({
+        url: remote.url,
+        cachePath,
+        config: { updateCheck: false },
+      });
+      assert.equal(blocked.skipped, true);
+      assert.equal(blocked.reason, 'disabled');
+
+      const forced = await checkForUpdate({
+        url: remote.url,
+        cachePath,
+        force: true,
+        ignoreConfigDisable: true,
+        config: { updateCheck: false },
+      });
+      assert.equal(forced.ok, true);
+      assert.equal(forced.update_available, true);
+    });
+    await withEnv({ BRAID_NO_UPDATE_CHECK: '1' }, async () => {
+      const envBlocked = await checkForUpdate({
+        url: remote.url,
+        cachePath,
+        force: true,
+        ignoreConfigDisable: true,
+        config: { updateCheck: true },
+      });
+      assert.equal(envBlocked.skipped, true);
+      assert.equal(envBlocked.reason, 'disabled');
+    });
+  } finally {
+    remote.server.close();
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('_update_check respects updateCheck:false even from the detached probe', async () => {
+  const { base, home, repo } = makeTempEnv();
+  let hits = 0;
+  const { server, url } = await startJsonServer((_req, res) => {
+    hits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ tag_name: 'v9.9.9' }));
+  });
+  try {
+    const env = { ...process.env, BRAID_HOME: home, BRAID_UPDATE_URL: url };
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ updateCheck: false }));
+    const off = await runBraidAsync(['_update_check'], { cwd: repo, env });
+    assert.equal(off.status, 0, off.stderr);
+    assert.equal(hits, 0, 'updateCheck:false must suppress the probe before any network call');
+
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({}));
+    const on = await runBraidAsync(['_update_check'], { cwd: repo, env });
+    assert.equal(on.status, 0, on.stderr);
+    assert.equal(hits, 1);
+  } finally {
+    server.close();
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('detectInstallMode covers all six install surfaces in priority order', () => {
+  const { base, repo } = makeTempEnv();
+  const plain = path.join(base, 'plain');
+  fs.mkdirSync(plain);
+  const writable = () => {};
+  const readonly = () => {
+    throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+  };
+  try {
+    const git = detectInstallMode({ currentHost: 'agy', repoRoot: repo });
+    assert.equal(git.install_mode, 'local-git');
+    assert.equal(git.can_auto_update, false);
+    assert.equal(git.downgrade_reason, 'git-checkout');
+    assert.match(git.upgrade_command, /git pull && npm run sync:ui/u);
+
+    const codexRemote = detectInstallMode({
+      currentHost: 'codex',
+      repoRoot: '/home/u/.codex/plugins/cache/braid/abc123',
+      existsSync: () => false,
+      targetVersion: '2.0.0',
+    });
+    assert.equal(codexRemote.install_mode, 'codex-remote-cache');
+    assert.equal(codexRemote.downgrade_reason, 'codex-remote-plugin');
+
+    const codexLocal = detectInstallMode({
+      currentHost: 'codex',
+      repoRoot: plain,
+      existsSync: () => false,
+      targetVersion: '2.0.0',
+    });
+    assert.equal(codexLocal.install_mode, 'codex-local-marketplace');
+    assert.equal(codexLocal.downgrade_reason, 'codex-local-plugin');
+    assert.match(codexLocal.upgrade_command, /@2\.0\.0/u);
+
+    const dshRemote = detectInstallMode({
+      currentHost: 'dsh',
+      repoRoot: '/home/u/.dsh/profiles/p1/node_modules/braid',
+      existsSync: () => false,
+    });
+    assert.equal(dshRemote.install_mode, 'dsh-remote-plugin');
+    assert.equal(dshRemote.downgrade_reason, 'dsh-inprocess-plugin');
+
+    const dshLocal = detectInstallMode({
+      currentHost: 'dsh',
+      repoRoot: plain,
+      existsSync: () => false,
+    });
+    assert.equal(dshLocal.install_mode, 'dsh-local-path');
+    assert.equal(dshLocal.downgrade_reason, 'dsh-inprocess-plugin');
+
+    const npmWritable = detectInstallMode({
+      currentHost: 'agy',
+      repoRoot: plain,
+      existsSync: () => false,
+      accessSync: writable,
+    });
+    assert.equal(npmWritable.install_mode, 'global-npm');
+    assert.equal(npmWritable.can_auto_update, true);
+    assert.equal(npmWritable.downgrade_reason, null);
+    assert.match(npmWritable.upgrade_command, /braid install --host agy/u);
+
+    const npmReadonly = detectInstallMode({
+      currentHost: 'agy',
+      repoRoot: plain,
+      existsSync: () => false,
+      accessSync: readonly,
+    });
+    assert.equal(npmReadonly.install_mode, 'global-npm');
+    assert.equal(npmReadonly.can_auto_update, false);
+    assert.equal(npmReadonly.downgrade_reason, 'readonly-prefix');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('applyBraidUpdate installs the locked version and reinstalls a writable host', async () => {
+  const { base } = makeTempEnv();
+  const plain = path.join(base, 'plain');
+  fs.mkdirSync(plain);
+  const calls = [];
+  const runCommand = async (cmd, args) => {
+    calls.push({ cmd, args });
+    return { ok: true, code: 0 };
+  };
+  try {
+    const res = await applyBraidUpdate({
+      targetVersion: 'v2.0.0',
+      currentHost: 'agy',
+      repoRoot: plain,
+      existsSync: () => false,
+      accessSync: () => {},
+      listRunningJobs: () => [],
+      runCommand,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.applied, true);
+    assert.equal(res.target_version, '2.0.0');
+    assert.equal(res.host, 'agy');
+    assert.equal(res.restart_required, true);
+    assert.equal(res.releases_url, RELEASES_PAGE_URL);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0].args, ['install', '-g', '@ricardozengg/braid@2.0.0']);
+    assert.deepEqual(calls[1].args.slice(1), ['install', '--host', 'agy']);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('applyBraidUpdate downgrades honestly across every blocked mode', async () => {
+  const { base, repo } = makeTempEnv();
+  const plain = path.join(base, 'plain');
+  fs.mkdirSync(plain);
+  const runCommand = async () => {
+    throw new Error('runCommand must not run when downgraded');
+  };
+  const readonly = () => {
+    throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+  };
+  try {
+    const running = await applyBraidUpdate({
+      targetVersion: '2.0.0',
+      currentHost: 'agy',
+      repoRoot: plain,
+      existsSync: () => false,
+      accessSync: () => {},
+      listRunningJobs: () => [{ id: 'j1', status: 'running' }],
+      runCommand,
+    });
+    assert.equal(running.downgraded, true);
+    assert.equal(running.reason, 'running-jobs');
+    assert.equal(running.running_jobs[0].id, 'j1');
+
+    const git = await applyBraidUpdate({
+      targetVersion: '2.0.0',
+      currentHost: 'agy',
+      repoRoot: repo,
+      listRunningJobs: () => [],
+      runCommand,
+    });
+    assert.equal(git.downgraded, true);
+    assert.equal(git.reason, 'git-checkout');
+
+    const codex = await applyBraidUpdate({
+      targetVersion: '2.0.0',
+      currentHost: 'codex',
+      repoRoot: '/home/u/.codex/plugins/cache/braid/x',
+      existsSync: () => false,
+      listRunningJobs: () => [],
+      runCommand,
+    });
+    assert.equal(codex.downgraded, true);
+    assert.equal(codex.reason, 'codex-remote-plugin');
+
+    const dsh = await applyBraidUpdate({
+      targetVersion: '2.0.0',
+      currentHost: 'dsh',
+      repoRoot: '/home/u/.dsh/profiles/p1/node_modules/braid',
+      existsSync: () => false,
+      listRunningJobs: () => [],
+      runCommand,
+    });
+    assert.equal(dsh.downgraded, true);
+    assert.equal(dsh.install_mode, 'dsh-remote-plugin');
+
+    const prefixed = await applyBraidUpdate({
+      targetVersion: '2.0.0',
+      currentHost: 'agy',
+      repoRoot: plain,
+      existsSync: () => false,
+      accessSync: readonly,
+      listRunningJobs: () => [],
+      runCommand,
+    });
+    assert.equal(prefixed.downgraded, true);
+    assert.equal(prefixed.reason, 'readonly-prefix');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('applyBraidUpdate rejects malformed target versions', async () => {
+  for (const bad of ['', 'latest', '1.2', '1.2.x', '1.2.3.exe']) {
+    const res = await applyBraidUpdate({ targetVersion: bad, currentHost: 'agy' });
+    assert.equal(res.ok, false);
+    assert.equal(res.applied, false);
+    assert.equal(res.error, 'Invalid target version.');
+  }
+});
+
+test('applyBraidUpdate maps a permission error on the npm step to readonly-prefix', async () => {
+  const { base } = makeTempEnv();
+  const plain = path.join(base, 'plain');
+  fs.mkdirSync(plain);
+  try {
+    const res = await applyBraidUpdate({
+      targetVersion: '2.0.0',
+      currentHost: 'agy',
+      repoRoot: plain,
+      existsSync: () => false,
+      accessSync: () => {},
+      listRunningJobs: () => [],
+      runCommand: async () => ({
+        ok: false,
+        error: Object.assign(new Error('permission denied'), { code: 'EACCES' }),
+      }),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.downgraded, true);
+    assert.equal(res.reason, 'readonly-prefix');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('settings:get returns a cached update snapshot with zero network', async () => {
+  const { base, home } = makeTempEnv();
+  const cachePath = path.join(home, 'update-check.json');
+  fs.writeFileSync(
+    cachePath,
+    JSON.stringify({ checkedAt: new Date().toISOString(), latestVersion: '99.0.0', error: null })
+  );
+  const savedFetch = globalThis.fetch;
+  let fetched = 0;
+  try {
+    await withEnv({ BRAID_HOME: home, BRAID_NO_UPDATE_CHECK: undefined }, async () => {
+      globalThis.fetch = async () => {
+        fetched += 1;
+        throw new Error('network is forbidden on settings:get');
+      };
+      const snapshot = readCachedUpdateSnapshot({ cachePath });
+      assert.equal(snapshot.latest_version, '99.0.0');
+      assert.equal(snapshot.update_available, true);
+      assert.equal(snapshot.releases_url, RELEASES_PAGE_URL);
+
+      const res = await executeControlAction({
+        action: 'settings:get',
+        currentHost: 'agy',
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.body.update.releases_url, RELEASES_PAGE_URL);
+      assert.equal(res.body.update.latest_version, '99.0.0');
+      assert.equal(res.body.update.update_available, true);
+      assert.equal(fetched, 0, 'settings:get must never fetch the network');
+    });
+  } finally {
+    globalThis.fetch = savedFetch;
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('update:check works through control actions on the AGY and Codex surfaces', async () => {
+  const { base, home } = makeTempEnv();
+  const remote = await startPayloadServer({ tag_name: 'v99.0.0' });
+  try {
+    await withEnv(
+      {
+        BRAID_HOME: home,
+        BRAID_UPDATE_URL: remote.url,
+        BRAID_NO_UPDATE_CHECK: undefined,
+      },
+      async () => {
+        const agy = await executeControlAction({ action: 'update:check', currentHost: 'agy' });
+        assert.equal(agy.ok, true);
+        assert.equal(agy.status, 200);
+        assert.equal(agy.body.update.update_available, true);
+        assert.equal(agy.body.update.releases_url, RELEASES_PAGE_URL);
+
+        const codex = await boardAction({
+          surface: 'global',
+          action: 'update:check',
+          payload: {},
+        });
+        assert.equal(codex.ok, true);
+        assert.equal(codex.update.update_available, true);
+        assert.equal(codex.update.releases_url, RELEASES_PAGE_URL);
+      }
+    );
+  } finally {
+    remote.server.close();
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('update:apply downgrades (409) on an immutable install without running commands', async () => {
+  const res = await executeControlAction({
+    action: 'update:apply',
+    payload: { version: '99.0.0' },
+    currentHost: 'agy',
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.status, 409);
+  assert.equal(res.body.downgraded, true);
+  assert.ok(['git-checkout', 'running-jobs', 'readonly-prefix'].includes(res.body.reason));
 });

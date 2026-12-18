@@ -8,6 +8,48 @@
   overflow-x: hidden;
 }
 
+.braid-diff-mode-bar {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--braid-border);
+  border-radius: var(--braid-radius-md);
+  background: var(--braid-surface-subtle);
+  max-width: 100%;
+}
+
+.braid-diff-mode-btn {
+  border: 1px solid transparent;
+  border-radius: var(--braid-radius-sm);
+  padding: 3px 9px;
+  background: transparent;
+  color: var(--braid-secondary);
+  font-size: var(--braid-text-xs);
+  cursor: pointer;
+}
+
+.braid-diff-mode-btn:hover {
+  color: var(--braid-ink);
+  background: var(--braid-surface);
+}
+
+.braid-diff-mode-btn.is-active {
+  border-color: var(--braid-accent-border);
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+  font-weight: var(--braid-weight-semibold);
+}
+
+.braid-diff-attribution {
+  border-left: 2px solid var(--braid-border-strong);
+  padding: 2px 0 2px 8px;
+  color: var(--braid-muted);
+  font-size: var(--braid-text-xs);
+}
+
 .braid-diff-summary {
   display: flex;
   align-items: center;

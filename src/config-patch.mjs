@@ -11,8 +11,9 @@ export const CONFIG_SET_DEFAULT_KEYS = new Set([
   'askEffort',
   'provider',
   'permissions',
+  'stallTimeout',
 ]);
-export const TIMEOUT_KEYS = new Set(['send', 'ask']);
+export const TIMEOUT_KEYS = new Set(['send', 'ask', 'stall']);
 export const UI_PREF_KEYS = new Set([
   'lang',
   'palette',
@@ -226,7 +227,18 @@ export function applyTargetGroupPatch(next, patch, group, allowedKeys) {
     }
     for (const [k, v] of Object.entries(vals)) {
       if (allowedKeys && !allowedKeys.has(k)) throw new Error(`invalid ${group} key "${k}"`);
-      setSparseGroupKey(next, group, target, k, v);
+      let value = v;
+      // Per-agent slow-response window: `none` / finite duration, `null` clears (deleted below).
+      if (group === 'defaults' && k === 'stallTimeout' && v !== null) {
+        try {
+          value = parseValidSendTimeout(v);
+        } catch (err) {
+          throw new Error(`invalid defaults.${target}.stallTimeout "${v}": ${err.message}`, {
+            cause: err,
+          });
+        }
+      }
+      setSparseGroupKey(next, group, target, k, value);
     }
   }
 }
@@ -258,10 +270,10 @@ export function applyCallbacksPatch(next, patch) {
   else delete next.callbacks;
 }
 
-// `send` may be `none` (no wall clock); `ask` stays finite. Returns the normalized value.
+// `send`/`stall` may be `none` (no wall clock / disabled); `ask` stays finite.
 function validateTimeout(k, v) {
   try {
-    return k === 'send'
+    return k === 'send' || k === 'stall'
       ? parseValidSendTimeout(v)
       : parseFiniteTimeout(v, undefined, { label: 'timeout' });
   } catch (err) {

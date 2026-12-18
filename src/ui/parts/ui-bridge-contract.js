@@ -39,9 +39,10 @@ function createControlAdapter(config) {
       }
       return rd('detail', b);
     },
-    fetchDiff: (id, o) => rd('diff', withTraj({ id }, o)),
+    fetchDiff: (id, o) => rd('diff', withTraj({ id, mode: o && o.mode }, o)),
     exportMarkdown: (id, o) =>
       rd('export-markdown', withTraj({ id, includeThread: !(o && o.includeThread === false) }, o)),
+    handoffSummary: (id, o) => rd('handoff-summary', withTraj({ id }, o)),
     runDoctor: (o) => gr('doctor', o || {}),
     fetchUsage(o) {
       const p = o || {};
@@ -128,6 +129,10 @@ function createControlAdapter(config) {
       );
     },
     sendJob: (o) => wr('send', Object.assign({}, o || {})),
+    setSessionNote: (o) =>
+      wr('session:note', withTraj({ sessionKey: o && o.sessionKey, note: o && o.note }, o)),
+    listWorktrees: (o) =>
+      gr('worktree:list', withTraj({ allWorkspaces: Boolean(o && o.allWorkspaces) }, o)),
     async cleanupWorktree(o) {
       const p = o || {};
       try {
@@ -139,12 +144,16 @@ function createControlAdapter(config) {
           )
         );
       } catch (e) {
-        return {
+        const out = {
           ok: false,
           dirty: Boolean(e && e.dirty),
           dirty_count: (e && e.dirty_count) || 0,
           error: (e && e.message) || 'Worktree cleanup failed.',
         };
+        if (Array.isArray(e && e.active_jobs) && e.active_jobs.length > 0) {
+          out.active_jobs = e.active_jobs;
+        }
+        return out;
       }
     },
     listModels(o) {
@@ -159,6 +168,8 @@ function createControlAdapter(config) {
     },
     getSettings: (o) => gr('settings:get', { includeTargets: Boolean(o && o.includeTargets) }),
     patchSettings: (patch) => gw('settings:patch', { patch }),
+    checkUpdate: () => wr('update:check', {}),
+    applyUpdate: (o) => wr('update:apply', o || {}),
   };
 
   if (cfg.overrides && typeof cfg.overrides === 'object') Object.assign(adapter, cfg.overrides);

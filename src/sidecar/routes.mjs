@@ -245,6 +245,7 @@ async function serveJobOrDiffGet(res, url, wsParam, trajParam, workspaceFallback
     trajectoryDir: resolved.trajectoryDir,
     payload: {
       id: url.searchParams.get('id') || '',
+      mode: url.searchParams.get('mode') || undefined,
       full: parseBoolParam(url.searchParams.get('full')),
       includeThread: url.searchParams.get('includeThread') !== '0',
       sinceOffset: Number(url.searchParams.get('sinceOffset') || 0),
@@ -416,6 +417,7 @@ const MUTATING_CTL_ACTIONS = new Set([
   ...Object.values(POST_ROUTE_ACTIONS),
   'send',
   'callback:retry',
+  'session:note',
 ]);
 
 function notifySidecarMutation(sseHub, action, workspace, trajectoryDir) {

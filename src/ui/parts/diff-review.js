@@ -105,7 +105,15 @@ function computeDiffSignature(diffObj) {
     h ^= text.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
-  return `${diffObj.base_head || ''}:${text.length}:${(h >>> 0).toString(16)}`;
+  const mode = diffObj.diff_mode || 'workspace';
+  return `${mode}:${diffObj.base_head || ''}:${text.length}:${(h >>> 0).toString(16)}`;
+}
+
+function diffSignatureMode(signature) {
+  const text = String(signature || '');
+  const sep = text.indexOf(':');
+  const head = sep === -1 ? '' : text.slice(0, sep);
+  return head === 'workspace' || head === 'branch' || head === 'turn' ? head : 'workspace';
 }
 
 function annotateDiffSectionLines(lines) {
@@ -168,10 +176,38 @@ function renderInteractiveDiffTab({
   trajectoryId,
   root,
   render,
+  ensureDiff,
   onContinueLaunched,
   emitCmd,
 }) {
   const wrap = el('div', 'braid-ins-diff');
+  const modeBar = el('div', 'braid-diff-mode-bar');
+  modeBar.setAttribute('data-diff-mode-bar', 'true');
+  modeBar.setAttribute('aria-label', tr.diffModeBarLabel);
+  const modes = [
+    { id: 'workspace', label: tr.diffModeWorkspace },
+    { id: 'branch', label: tr.diffModeBranch },
+    { id: 'turn', label: tr.diffModeTurn },
+  ];
+  for (const item of modes) {
+    const active = st.diffMode === item.id;
+    const btn = el('button', `braid-diff-mode-btn${active ? ' is-active' : ''}`, item.label);
+    btn.type = 'button';
+    btn.setAttribute('data-diff-mode', item.id);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.addEventListener('click', () => {
+      if (st.diffMode === item.id) return;
+      st.diffMode = item.id;
+      st.diffStamp = '';
+      st.diffSeq += 1;
+      st.diffInFlightKey = '';
+      st.diffFocusFile = '';
+      if (typeof ensureDiff === 'function') void ensureDiff();
+      render();
+    });
+    modeBar.appendChild(btn);
+  }
+  wrap.appendChild(modeBar);
   if (st.diffLoading) {
     wrap.appendChild(el('div', 'braid-ins-muted', tr.insDiffLoading));
     return wrap;
@@ -184,6 +220,19 @@ function renderInteractiveDiffTab({
   }
   if (d.ok === false && d.error) {
     wrap.appendChild(el('div', 'braid-ins-notice', String(d.error)));
+    return wrap;
+  }
+  if (d.unavailable_reason) {
+    const reasonText =
+      {
+        no_base_branch: tr.diffUnavailableNoBaseBranch,
+        missing_commit_range: tr.diffUnavailableMissingCommitRange,
+        commit_not_found: tr.diffUnavailableCommitNotFound,
+        no_commits_in_turn: tr.diffUnavailableNoCommitsInTurn,
+      }[d.unavailable_reason] || emptyMsg;
+    const notice = el('div', 'braid-ins-notice braid-diff-unavailable', reasonText);
+    notice.setAttribute('data-diff-unavailable', d.unavailable_reason);
+    wrap.appendChild(notice);
     return wrap;
   }
   if (!d.is_git) {
@@ -235,6 +284,9 @@ function renderInteractiveDiffTab({
   summary.appendChild(el('span', 'braid-diff-hint', tr.diffReviewHint));
   wrap.appendChild(summary);
   if (d.truncated) wrap.appendChild(el('div', 'braid-ins-notice', tr.insDiffTruncated));
+  if (d.diff_mode === 'turn' && d.shared_workspace) {
+    wrap.appendChild(el('div', 'braid-diff-attribution', tr.diffSharedWorkspaceNotice));
+  }
 
   if (!Array.isArray(st.diffComments)) st.diffComments = [];
   const currentSig = computeDiffSignature(d);
@@ -242,13 +294,22 @@ function renderInteractiveDiffTab({
   const hasDraftedDiff =
     st.diffComments.length > 0 || Boolean(String(st.activeCommentDraft || '').trim());
   const isStaleDraft = Boolean(
-    hasDraftedDiff && st.diffDraftSignature && currentSig && st.diffDraftSignature !== currentSig
+    hasDraftedDiff &&
+    st.diffDraftSignature &&
+    currentSig &&
+    st.diffDraftSignature !== currentSig &&
+    diffSignatureMode(st.diffDraftSignature) === diffSignatureMode(currentSig)
   );
   const persistDiffDraft = (sigOverride) => {
     if (!st.job || !st.job.id) return;
     const hasNow =
       st.diffComments.length > 0 || Boolean(String(st.activeCommentDraft || '').trim());
-    const nextSig = hasNow ? sigOverride || st.diffDraftSignature || currentSig : '';
+    const sameModeSignature =
+      st.diffDraftSignature &&
+      diffSignatureMode(st.diffDraftSignature) === diffSignatureMode(currentSig)
+        ? st.diffDraftSignature
+        : currentSig;
+    const nextSig = hasNow ? sigOverride || sameModeSignature : '';
     st.diffDraftSignature = nextSig;
     st.diffDraftBaseHead = hasNow ? st.diffDraftBaseHead || d.base_head || '' : '';
     if (!draftKey) return;

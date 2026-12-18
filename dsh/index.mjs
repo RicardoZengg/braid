@@ -245,6 +245,7 @@ const PUSH_CONTROL_ACTIONS = new Set([
   'handoff',
   'callback:retry',
   'worktree:cleanup',
+  'session:note',
   'settings:patch',
   'config',
 ]);

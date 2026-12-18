@@ -25,9 +25,12 @@ import { discoverAllModels, MODEL_TARGETS } from '../model-catalog.mjs';
 import { die } from '../cli-args.mjs';
 import { repoRoot } from '../job-store.mjs';
 import {
+  applyBraidUpdate,
   checkForUpdate,
   detectStaleConfigOverrides,
+  detectInstallMode,
   formatUpdateStatusLine,
+  RELEASES_PAGE_URL,
 } from '../update-check.mjs';
 
 function pingTarget(targetId, binary, config) {
@@ -197,6 +200,12 @@ export async function cmdDoctor(opts) {
     printDoctorTargetBlock(id, info, contractCheck?.contracts?.[id], pings[id]);
   }
   process.stdout.write(`\n  update   ${formatUpdateStatusLine(updateInfo)}\n`);
+  if (updateInfo.update_available) {
+    const currentHost = opts.host || process.env.BRAID_HOST || 'agy';
+    const mode = detectInstallMode({ currentHost, targetVersion: updateInfo.latest_version });
+    process.stdout.write(`           upgrade:  ${mode.upgrade_command}\n`);
+    process.stdout.write(`           releases: ${RELEASES_PAGE_URL}\n`);
+  }
   const kb = (hygiene.trajectory_bytes / 1024).toFixed(1);
   process.stdout.write(
     `  hygiene  jobs=${hygiene.jobs.total} (running=${hygiene.jobs.running}, ` +
@@ -207,6 +216,79 @@ export async function cmdDoctor(opts) {
   printStaleOverridesWarning(staleOverrides);
   if (!dshDrift.ok) process.stdout.write(`\n${formatDshConfigDriftLines(dshDrift).join('\n')}\n`);
   if (fixReport) printDoctorFixes(fixReport);
+}
+
+export async function cmdUpdate(opts = {}) {
+  const { config } = loadEffectiveConfig({ explicitConfigPath: opts.config });
+  const currentHost = opts.host || process.env.BRAID_HOST || 'agy';
+  const info = await checkForUpdate({
+    force: true,
+    ignoreConfigDisable: true,
+    timeoutMs: 4000,
+    config,
+  });
+  const mode = detectInstallMode({ currentHost, targetVersion: info.latest_version });
+  const snapshot = {
+    current_version: info.current_version,
+    latest_version: info.latest_version,
+    update_available: info.update_available,
+    install_mode: mode.install_mode,
+    can_auto_update: mode.can_auto_update,
+    upgrade_command: mode.upgrade_command,
+    releases_url: RELEASES_PAGE_URL,
+    ...(info.error ? { error: info.error } : {}),
+  };
+  if (opts.check) {
+    if (opts.json) {
+      process.stdout.write(JSON.stringify({ ok: info.ok, ...snapshot }, null, 2) + '\n');
+      return;
+    }
+    process.stdout.write(`braid update — current v${snapshot.current_version}\n`);
+    process.stdout.write(`  latest:   ${snapshot.latest_version || '(unknown)'}\n`);
+    const status = snapshot.update_available
+      ? 'update available'
+      : info.ok
+        ? 'up to date'
+        : info.error || 'check failed';
+    process.stdout.write(`  status:   ${status}\n`);
+    process.stdout.write(`  mode:     ${snapshot.install_mode}\n`);
+    process.stdout.write(`  upgrade:  ${snapshot.upgrade_command}\n`);
+    process.stdout.write(`  releases: ${snapshot.releases_url}\n`);
+    return;
+  }
+  if (!info.ok || !info.update_available) {
+    if (opts.json) {
+      process.stdout.write(
+        JSON.stringify({ ok: info.ok, applied: false, ...snapshot }, null, 2) + '\n'
+      );
+      return;
+    }
+    process.stdout.write(
+      info.ok
+        ? `braid is up to date (v${snapshot.current_version}).\n`
+        : `update check failed: ${info.error || 'offline'}\n`
+    );
+    return;
+  }
+  const res = await applyBraidUpdate({ targetVersion: info.latest_version, currentHost });
+  if (opts.json) {
+    process.stdout.write(JSON.stringify({ ...snapshot, ...res }, null, 2) + '\n');
+    return;
+  }
+  if (res.ok) {
+    process.stdout.write(
+      `Updated braid ${res.previous_version} -> ${res.target_version} (${res.host}).\n` +
+        'Restart your host to load the new version.\n'
+    );
+    return;
+  }
+  if (res.downgraded) {
+    process.stdout.write(`Automatic update unavailable (${res.reason}).\n`);
+    process.stdout.write(`Run manually:\n  ${res.upgrade_command}\n`);
+    process.stdout.write(`Releases: ${RELEASES_PAGE_URL}\n`);
+    return;
+  }
+  process.stdout.write(`Update failed: ${res.error || 'unknown error'}\n`);
 }
 
 function resolveInitConfigPath(opts, root) {

@@ -48,6 +48,7 @@ function createInspectorController(container, opts) {
     fullLoading: false,
     diff: null,
     diffJobId: null,
+    diffMode: 'workspace',
     diffStamp: '',
     diffRev: 0,
     diffSeq: 0,
@@ -77,6 +78,7 @@ function createInspectorController(container, opts) {
     autoDiffKey: '',
     diffInFlightKey: '',
     exportingMd: false,
+    copyingHandoff: false,
     dispatchingAction: false,
     deleteConfirm: false,
     deleteTimer: null,
@@ -184,7 +186,8 @@ function createInspectorController(container, opts) {
       activeTrajectoryId() ||
       (st.job && (st.job.workspace_root || st.job._workspace_root || st.job.cwd)) ||
       '';
-    return `${scope}::${jobId}::${stamp}`;
+    const mode = st.diffMode;
+    return `${scope}::${jobId}:${mode}:${stamp}`;
   }
 
   function rememberDiff(cacheKey, res) {
@@ -288,7 +291,10 @@ function createInspectorController(container, opts) {
     st.diffInFlightKey = cacheKey;
     const seq = (st.diffSeq += 1);
     try {
-      const res = await adapter.fetchDiff(jobId, { trajectoryId: activeTrajectoryId() });
+      const res = await adapter.fetchDiff(jobId, {
+        trajectoryId: activeTrajectoryId(),
+        mode: st.diffMode,
+      });
       if (seq !== st.diffSeq) return;
       if (st.destroyed || !st.job || st.job.id !== jobId) return;
       st.diff = res;
@@ -493,6 +499,7 @@ function createInspectorController(container, opts) {
         st.detailStamp = '';
         st.diff = null;
         st.diffJobId = null;
+        st.diffMode = 'workspace';
         st.diffStamp = '';
         st.rawReply = false;
         st.rawDiagOpen = false;
@@ -500,6 +507,7 @@ function createInspectorController(container, opts) {
         st.promptExpanded = false;
         st.showRetryMenu = false;
         st.showHandoffMenu = false;
+        st.copyingHandoff = false;
         st.execExpanded = false;
         st.expandedBursts.clear();
         st.collapsedDiffFiles.clear();

@@ -198,6 +198,8 @@ function createWorkbenchSidebar(ctx) {
   const threads = createWorkbenchThreads({
     st,
     t,
+    adapter,
+    onRefresh: () => void refreshBoard(),
     selectJob,
     onRerender: () => renderSidebar(),
     onNewDelegation: openDispatchModal,
@@ -250,7 +252,15 @@ function createWorkbenchSidebar(ctx) {
   }
 
   function systemNavItemDefs(tr) {
-    return [{ id: 'settings', label: tr.wbNavSettings, icon: SLIDERS_GLYPH_SVG, count: null }];
+    return [
+      {
+        id: 'settings',
+        label: tr.wbNavSettings,
+        icon: SLIDERS_GLYPH_SVG,
+        count: null,
+        updateBadge: Boolean(st.updateAvailable),
+      },
+    ];
   }
 
   function paintNavItem(node, item) {
@@ -271,15 +281,25 @@ function createWorkbenchSidebar(ctx) {
         node.removeChild(refs.badge);
         refs.badge = null;
       }
-      return;
+    } else {
+      if (!refs.badge) {
+        refs.badge = el('span', 'braid-wb-nav-badge');
+        node.appendChild(refs.badge);
+      }
+      refs.badge.className = `braid-wb-nav-badge${urgent ? ' is-urgent' : ''}`;
+      const text = String(item.count);
+      if (refs.badge.textContent !== text) refs.badge.textContent = text;
     }
-    if (!refs.badge) {
-      refs.badge = el('span', 'braid-wb-nav-badge');
-      node.appendChild(refs.badge);
+    if (item.updateBadge) {
+      if (!refs.updateBadge) {
+        refs.updateBadge = el('span', 'braid-wb-nav-update-dot');
+        refs.updateBadge.setAttribute('data-update-badge', 'true');
+        node.appendChild(refs.updateBadge);
+      }
+    } else if (refs.updateBadge) {
+      node.removeChild(refs.updateBadge);
+      refs.updateBadge = null;
     }
-    refs.badge.className = `braid-wb-nav-badge${urgent ? ' is-urgent' : ''}`;
-    const text = String(item.count);
-    if (refs.badge.textContent !== text) refs.badge.textContent = text;
   }
 
   function buildNavItem(tr, item) {
@@ -295,7 +315,7 @@ function createWorkbenchSidebar(ctx) {
       st.userPickedNav = true;
       switchNav(item.id);
     });
-    navRefs.set(item.id, { label, badge: null });
+    navRefs.set(item.id, { label, badge: null, updateBadge: null });
     paintNavItem(btn, item);
     return btn;
   }
@@ -637,6 +657,7 @@ function createWorkbenchSidebar(ctx) {
 
   return {
     render: renderSidebar,
+    scrollCardIntoView: (jobId) => threads.scrollCardIntoView(jobId),
     resetScroll: () => {
       if (sidebarSkeleton) sidebarSkeleton.scroll.scrollTop = 0;
     },

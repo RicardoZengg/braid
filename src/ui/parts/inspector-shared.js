@@ -72,6 +72,9 @@ function playBraidChime(mode) {
   } catch {}
 }
 
+// Monotonic so a click always reads as a fresh focus request, even for the same job.
+let focusJobSeq = 0;
+
 function notifyBraidJobFinished(job, uiPrefs, tr) {
   if (!job || !uiPrefs) return;
   const sound = uiPrefs.soundOnFinish || 'off';
@@ -80,12 +83,39 @@ function notifyBraidJobFinished(job, uiPrefs, tr) {
     try {
       if (Notification.permission === 'granted') {
         const isDone = job.status === 'done';
+        const isNeedsYou =
+          job.status === 'error' ||
+          job.status === 'crashed' ||
+          job.status === 'attention' ||
+          job.workflow_phase === 'waiting_approval';
         const title = isDone
           ? tr.notifyDoneTitle(job.target || 'agent')
           : tr.notifyErrTitle(job.target || 'agent');
-        new Notification(title, {
-          body: (job.prompt_preview || job.id || '').slice(0, 120),
-        });
+        const wsPath = job.workspace_root || job._workspace_root || job.workspace || '';
+        const wsLabel = job.ws_label || (wsPath ? formatWorkspaceLabel(wsPath) : '');
+        const preview = (job.prompt_preview || job.id || '').slice(0, 120);
+        // A cross-workspace notification must say which project finished.
+        const body = wsLabel ? `${wsLabel} · ${preview}` : preview;
+        const notif = new Notification(title, { body, tag: job.id || undefined });
+        notif.onclick = () => {
+          try {
+            if (typeof window !== 'undefined' && typeof window.focus === 'function') window.focus();
+          } catch {}
+          try {
+            patchSharedUi({
+              focusJob: {
+                jobId: job.id,
+                trajectoryId: job._trajectory_id || job.trajectory_id || null,
+                workspace: job.workspace_root || job._workspace_root || job.workspace || null,
+                nav: isNeedsYou ? 'needs_you' : null,
+                seq: ++focusJobSeq,
+              },
+            });
+          } catch {}
+          try {
+            if (typeof notif.close === 'function') notif.close();
+          } catch {}
+        };
       }
     } catch {}
   }

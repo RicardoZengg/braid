@@ -254,7 +254,15 @@ function checkTargets({ trajectoryDir, jobFilter }, payload) {
   }
 }
 
-const SETTINGS_ACTIONS = new Set(['models', 'settings:get', 'settings:patch', 'config', 'doctor']);
+const SETTINGS_ACTIONS = new Set([
+  'models',
+  'settings:get',
+  'settings:patch',
+  'config',
+  'doctor',
+  'update:check',
+  'update:apply',
+]);
 
 function validateDispatchCwd(raw) {
   if (typeof raw !== 'string') throw new Error('Invalid cwd');
@@ -342,6 +350,30 @@ async function handleGlobalSend(payload) {
   return response.body;
 }
 
+async function handleWorktreeAction({ surface, action, payload, sessionId, threadScope }) {
+  const p = payload || {};
+  if (surface !== 'thread' && action === 'worktree:list' && p.allWorkspaces === true) {
+    const response = await executeControlAction({
+      action,
+      currentHost: 'codex',
+      payload: p,
+    });
+    return response.body;
+  }
+  // Worktree cleanup never goes through `checkTargets`: it has no job id, and the control action
+  // itself enforces the repo bucket plus running-job protection even when `force` is true.
+  const scope = threadScope || resolveGlobal(p);
+  const response = await executeControlAction({
+    action,
+    workspace: scope.workspace,
+    trajectoryDir: scope.trajectoryDir,
+    currentHost: 'codex',
+    sessionId,
+    payload: p,
+  });
+  return response.body;
+}
+
 export async function boardAction({ surface, action, payload = {} }, sessionId) {
   const thread = surface === 'thread';
   if (!thread && surface !== 'global') throw new Error('Unknown Braid surface.');
@@ -365,6 +397,27 @@ export async function boardAction({ surface, action, payload = {} }, sessionId) 
   }
   if (thread && action === 'send') return handleThreadSend(threadScope, sessionId, payload);
   if (!thread && action === 'send') return handleGlobalSend(payload);
+  if (action === 'worktree:list' || action === 'worktree:cleanup') {
+    return handleWorktreeAction({
+      surface: thread ? 'thread' : 'global',
+      action,
+      payload,
+      sessionId,
+      threadScope,
+    });
+  }
+  if (action === 'session:note') {
+    const scope = threadScope || resolveGlobal(payload);
+    const response = await executeControlAction({
+      action,
+      workspace: scope.workspace,
+      trajectoryDir: scope.trajectoryDir,
+      currentHost: 'codex',
+      sessionId,
+      payload,
+    });
+    return response.body;
+  }
   return workspaceAction(
     threadScope || resolveGlobal(payload),
     action,
@@ -399,7 +452,17 @@ async function workspaceAction(scope, action, payload, sessionId) {
       timelineOnly: payload.timelineOnly,
     });
   }
-  const allowed = ['diff', 'continue', 'restart', 'handoff', 'cancel', 'delete', 'callback:retry'];
+  const allowed = [
+    'diff',
+    'export-markdown',
+    'handoff-summary',
+    'continue',
+    'restart',
+    'handoff',
+    'cancel',
+    'delete',
+    'callback:retry',
+  ];
   if (!sessionId) allowed.push('archive');
   if (!allowed.includes(action)) throw new Error('Unknown board action.');
   const args =
@@ -407,6 +470,7 @@ async function workspaceAction(scope, action, payload, sessionId) {
       ? payload
       : {
           id: payload.id,
+          mode: payload.mode,
           prompt: payload.prompt,
           to: payload.to,
           timeout: payload.timeout,

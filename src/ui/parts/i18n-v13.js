@@ -578,3 +578,183 @@ Object.assign(I18N.en, {
     `${name} is unavailable (disabled or not installed) — pick another agent.`,
   dispatchTargetBlocked: 'The draft target is unavailable; pick a visible, available agent first.',
 });
+
+/* v1.6 Wave 2: workspace / branch-baseline / turn commit-range diff modes. */
+Object.assign(I18N.zh, {
+  diffModeWorkspace: '工作区',
+  diffModeBranch: '分支基线',
+  diffModeTurn: '本轮提交',
+  diffModeBarLabel: 'Diff 范围',
+  diffUnavailableNoBaseBranch:
+    '未找到可用的基线分支（origin/HEAD、origin/main、main 等），无法计算分支基线 Diff。',
+  diffUnavailableMissingCommitRange: '任务记录缺少 base_head 或 end_head，无法查看本轮提交 Diff。',
+  diffUnavailableCommitNotFound:
+    '任务的 base_head 或 end_head 提交已不可达（可能已被 GC），无法查看本轮提交 Diff。',
+  diffUnavailableNoCommitsInTurn: '本轮执行没有产生新的提交。',
+  diffSharedWorkspaceNotice:
+    '当前在共享工作区执行：这里展示的是 base..end 提交范围，可能包含其他并发提交。',
+});
+
+Object.assign(I18N.en, {
+  diffModeWorkspace: 'Workspace',
+  diffModeBranch: 'Branch',
+  diffModeTurn: 'Turn',
+  diffModeBarLabel: 'Diff scope',
+  diffUnavailableNoBaseBranch:
+    'No usable base branch found (origin/HEAD, origin/main, main, …), so the branch baseline diff is unavailable.',
+  diffUnavailableMissingCommitRange:
+    'This job is missing base_head or end_head, so the turn commit range is unavailable.',
+  diffUnavailableCommitNotFound:
+    'The job’s base_head or end_head commit is no longer reachable (possibly garbage-collected).',
+  diffUnavailableNoCommitsInTurn: 'This turn produced no new commits.',
+  diffSharedWorkspaceNotice:
+    'Running in a shared workspace: this shows the base..end commit range and may include concurrent commits.',
+});
+
+/* v1.6 Wave 2 Step 06: global worktree inventory and non-destructive merge guidance. */
+Object.assign(I18N.zh, {
+  wtSectionTitle: '受管 Worktree',
+  wtSectionCount: (n) => `${n} 个`,
+  wtRefresh: '刷新 Worktree',
+  wtLoading: '加载 Worktree…',
+  wtEmpty: '暂无受管 Worktree。',
+  wtStatusClean: '干净',
+  wtStatusDirty: (n) => `有 ${n} 处未提交改动`,
+  wtStatusRunning: (n) => `运行中任务 (${n})`,
+  wtStatusMissing: '目录缺失',
+  wtJobCount: (n) => `${n} 个任务`,
+  wtCopyDiff: '复制 diff 命令',
+  wtCopyMerge: '复制 merge 命令',
+  wtCleanupBlockedRunning: '运行中的任务阻止清理',
+  wtCleanupHint: '仅删除本地 Worktree 与 braid/ 分支，不会自动合并',
+  wtForceWarning: (n) => `该 Worktree 有 ${n} 处未提交改动，强制清理将丢弃这些改动。`,
+  wtForceConfirmBtn: '确认强制清理',
+  wtCancelBtn: '取消',
+});
+
+Object.assign(I18N.en, {
+  wtSectionTitle: 'Managed worktrees',
+  wtSectionCount: (n) => `${n}`,
+  wtRefresh: 'Refresh worktrees',
+  wtLoading: 'Loading worktrees…',
+  wtEmpty: 'No managed worktrees.',
+  wtStatusClean: 'Clean',
+  wtStatusDirty: (n) => `${n} uncommitted change(s)`,
+  wtStatusRunning: (n) => `${n} running task(s)`,
+  wtStatusMissing: 'Missing directory',
+  wtJobCount: (n) => `${n} task(s)`,
+  wtCopyDiff: 'Copy diff command',
+  wtCopyMerge: 'Copy merge command',
+  wtCleanupBlockedRunning: 'Running tasks block cleanup',
+  wtCleanupHint: 'Removes only the local worktree and braid/ branch; never merges automatically',
+  wtForceWarning: (n) =>
+    `This worktree has ${n} uncommitted change(s). Forcing cleanup discards them.`,
+  wtForceConfirmBtn: 'Force cleanup',
+  wtCancelBtn: 'Cancel',
+});
+
+/* v1.6 Wave 2 Step 07: compact handoff summary + local session notes. */
+Object.assign(I18N.zh, {
+  handoffSummaryBtn: '复制交接摘要',
+  handoffSummaryTip: '复制 ≤ 2 KiB 脱敏交接摘要（保留验证状态与下一步）',
+  handoffSummaryCopiedToast: '已复制精简交接摘要',
+  handoffSummaryFailedToast: '无法生成交接摘要',
+  sessionNoteEditTip: '编辑本地会话备注（仅保存在本机轨迹）',
+  sessionNotePlaceholder: '会话备注（最多 80 字）',
+  sessionNoteSave: '保存',
+  sessionNoteClear: '清除',
+  sessionNoteSavedToast: '已保存会话备注',
+  sessionNoteClearedToast: '已清除会话备注',
+});
+
+Object.assign(I18N.en, {
+  handoffSummaryBtn: 'Copy handoff summary',
+  handoffSummaryTip: 'Copy a redacted ≤ 2 KiB handoff summary (verification + next step)',
+  handoffSummaryCopiedToast: 'Copied compact handoff summary',
+  handoffSummaryFailedToast: 'Could not build handoff summary',
+  sessionNoteEditTip: 'Edit local session note (stored in this trajectory only)',
+  sessionNotePlaceholder: 'Session note (max 80 chars)',
+  sessionNoteSave: 'Save',
+  sessionNoteClear: 'Clear',
+  sessionNoteSavedToast: 'Session note saved',
+  sessionNoteClearedToast: 'Session note cleared',
+});
+
+/* v1.6 Wave 2 Step 09: version & update awareness in Settings. */
+Object.assign(I18N.zh, {
+  setUpdateGroup: '版本与更新',
+  setUpdateDesc: '查看当前版本、检查更新，并在合适时一键升级。',
+  setUpdateCurrent: '当前版本',
+  setUpdateUnknown: '尚未检查更新',
+  setUpdateUpToDate: '已是最新版本',
+  setUpdateAvailableLine: (from, to) => `发现新版本 v${from} -> v${to}`,
+  setUpdateCheckError: '检查更新失败',
+  setUpdateLastChecked: (at) => `上次检查 ${at}`,
+  setUpdateBackgroundLabel: '后台自动检查更新',
+  setUpdateBackgroundHint: '定期在后台检查新版本（不会自动安装）。',
+  setUpdateEnvDisabledNote: '已通过环境变量 BRAID_NO_UPDATE_CHECK 关闭。',
+  setUpdateReleases: '查看发布说明',
+  setUpdateCheckBtn: '立即检查更新',
+  setUpdateCheckingBtn: '检查中…',
+  setUpdateApplyBtn: '立即更新',
+  setUpdateApplyingBtn: '更新中…',
+  setUpdateRestartNote: '更新完成，请重启宿主以加载新版本。',
+  setUpdateDowngradeReason: (reason) => `该安装方式不支持自动更新（${reason}），请手动执行：`,
+  setUpdateCopyBtn: '复制命令',
+  setUpdateCopiedToast: '升级命令已复制',
+  setUpdateCheckErrToast: '检查更新失败',
+  setUpdateAvailableToast: (v) => `发现新版本 v${v}`,
+  setUpdateUpToDateToast: '已是最新版本',
+  setUpdateAppliedToast: '更新成功，请重启宿主',
+  setUpdateDowngradedToast: '已保留当前版本，请按提示手动升级',
+  setUpdateApplyErrToast: '更新失败',
+});
+
+Object.assign(I18N.en, {
+  setUpdateGroup: 'Version & Updates',
+  setUpdateDesc: 'See the current version, check for updates, and upgrade in one click when safe.',
+  setUpdateCurrent: 'Current version',
+  setUpdateUnknown: 'Update not checked yet',
+  setUpdateUpToDate: 'Up to date',
+  setUpdateAvailableLine: (from, to) => `Update available v${from} -> v${to}`,
+  setUpdateCheckError: 'Update check failed',
+  setUpdateLastChecked: (at) => `Last checked ${at}`,
+  setUpdateBackgroundLabel: 'Background update checks',
+  setUpdateBackgroundHint:
+    'Periodically check for new versions in the background (never auto-installs).',
+  setUpdateEnvDisabledNote: 'Disabled by the BRAID_NO_UPDATE_CHECK environment variable.',
+  setUpdateReleases: 'View release notes',
+  setUpdateCheckBtn: 'Check now',
+  setUpdateCheckingBtn: 'Checking…',
+  setUpdateApplyBtn: 'Update now',
+  setUpdateApplyingBtn: 'Updating…',
+  setUpdateRestartNote: 'Update applied — restart your host to load the new version.',
+  setUpdateDowngradeReason: (reason) =>
+    `This install cannot auto-update (${reason}); run manually:`,
+  setUpdateCopyBtn: 'Copy command',
+  setUpdateCopiedToast: 'Upgrade command copied',
+  setUpdateCheckErrToast: 'Update check failed',
+  setUpdateAvailableToast: (v) => `New version available: v${v}`,
+  setUpdateUpToDateToast: 'You are up to date',
+  setUpdateAppliedToast: 'Updated — please restart your host',
+  setUpdateDowngradedToast: 'Kept the current version; upgrade manually as shown',
+  setUpdateApplyErrToast: 'Update failed',
+});
+
+/* v1.6 Wave 2 Step 09b: per-agent slow-response tolerance + calm slow-thinking notice. */
+Object.assign(I18N.zh, {
+  setSlowToleranceLabel: '慢响应容忍',
+  setSlowToleranceDefault: '默认 180s 无进展后提醒',
+  setSlowToleranceNoLimit: '不限时',
+  liveStateSlowThinking: '思考中（响应较慢）',
+  liveSlowThinkingNotice: (sec) => `模型仍在思考，已 ${sec}s 无新进展，可继续等待`,
+});
+
+Object.assign(I18N.en, {
+  setSlowToleranceLabel: 'Slow-response tolerance',
+  setSlowToleranceDefault: 'Default: notice after 180s without progress',
+  setSlowToleranceNoLimit: 'No limit',
+  liveStateSlowThinking: 'Thinking (slow response)',
+  liveSlowThinkingNotice: (sec) =>
+    `Still thinking — no new progress for ${sec}s; safe to keep waiting.`,
+});

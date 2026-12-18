@@ -8,6 +8,7 @@ import { queueDshReportReinject } from './dsh-report-reinject.mjs';
 import { hostSupportsReinject } from './host-registry.mjs';
 import { resolveBraidBinPath } from './installer-templates.mjs';
 import { dispatchJobCallbacks } from './job-callbacks.mjs';
+import { gitHeadSha } from './flow/git-delta.mjs';
 import {
   diagnosticPacket,
   classifyFailureCertainty,
@@ -131,7 +132,7 @@ export function releaseWorkerCwd() {
   } catch {}
 }
 
-export function recordWorkerFailure(jobId, error, root) {
+export function recordWorkerFailure(jobId, error, root, endHead = null) {
   const existing = loadState(root).jobs?.find((j) => j.id === jobId);
   if (!existing) throw error;
   const keepExplicitError = error?.reason === 'incomplete_teardown';
@@ -159,6 +160,7 @@ export function recordWorkerFailure(jobId, error, root) {
       const effectiveReason = canceled ? 'canceled' : reason;
       return {
         ...(canceled ? { status: 'canceled', reason: 'canceled' } : { status, reason }),
+        ...(endHead ? { end_head: endHead } : {}),
         // Classify against the record being patched, not a possibly stale pre-read copy.
         failure_certainty: classifyFailureCertainty(current, effectiveReason),
         ...(error.native ? { native: error.native } : {}),
@@ -317,7 +319,8 @@ export async function runWorkerLifecycle(
     finishWatch?.();
   } catch (error) {
     if (onError) await onError({ error, job, spec, root });
-    const failedJob = recordWorkerFailure(jobId, error, root);
+    const endHead = spec?.cwd ? gitHeadSha(spec.cwd) : null;
+    const failedJob = recordWorkerFailure(jobId, error, root, endHead);
     await runPostFinishHooks(failedJob, {
       root,
       explicitConfigPath: spec?.explicit_config_path || null,

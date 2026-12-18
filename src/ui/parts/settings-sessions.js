@@ -1,9 +1,178 @@
 /* Sessions (trajectories) settings tab: workspace groups, job rows and delete/archive flows. */
+function renderSettingsWorktreesCard(ctx, tr) {
+  const { st, adapter } = ctx;
+  const items = Array.isArray(st.worktrees) ? st.worktrees : [];
+  const multiRepo = new Set(items.map((item) => item.repo_root).filter(Boolean)).size > 1;
+  const card = el('section', 'braid-set-card braid-set-worktrees');
+  card.setAttribute('data-settings-worktrees', 'true');
+
+  const hdr = el('div', 'braid-set-wt-hdr');
+  const titleWrap = el('div', 'braid-set-wt-title-wrap');
+  titleWrap.appendChild(el('span', 'braid-set-wt-title', tr.wtSectionTitle));
+  titleWrap.appendChild(el('span', 'braid-set-pill is-neutral', tr.wtSectionCount(items.length)));
+  hdr.appendChild(titleWrap);
+  const refreshBtn = el('button', 'braid-mini-btn', `↻ ${tr.wtRefresh}`);
+  refreshBtn.type = 'button';
+  refreshBtn.setAttribute('data-action', 'settings-refresh-worktrees');
+  refreshBtn.title = tr.wtRefresh;
+  refreshBtn.disabled = Boolean(st.worktreesLoading);
+  refreshBtn.addEventListener('click', () => void ctx.loadWorktrees());
+  hdr.appendChild(refreshBtn);
+  card.appendChild(hdr);
+
+  if (st.worktreesLoading && !st.worktrees) {
+    card.appendChild(el('div', 'braid-ins-muted braid-set-wt-empty', tr.wtLoading));
+    return card;
+  }
+  if (items.length === 0) {
+    card.appendChild(el('div', 'braid-set-wt-empty', tr.wtEmpty));
+    return card;
+  }
+
+  async function runCleanup(item, force) {
+    if (!adapter || typeof adapter.cleanupWorktree !== 'function') return;
+    let res;
+    try {
+      res = await adapter.cleanupWorktree({
+        name: item.name,
+        path: item.path,
+        trajectoryId: item.trajectory_id || undefined,
+        force: Boolean(force),
+      });
+    } catch (err) {
+      res = { ok: false, error: (err && err.message) || tr.diffReviewErrToast };
+    }
+    if (res && res.ok) {
+      st.worktreeForceConfirm = null;
+      showBraidToast(tr.wtCleanedToast, 'ok');
+      await ctx.loadWorktrees({ silent: true });
+      return;
+    }
+    const activeJobs = Array.isArray(res && res.active_jobs) ? res.active_jobs : [];
+    if (activeJobs.length > 0) {
+      showBraidToast(`${tr.wtCleanupBlockedRunning}: ${activeJobs.join(', ')}`, 'error');
+      return;
+    }
+    if (!force && res && res.dirty) {
+      st.worktreeForceConfirm = item.name;
+      ctx.render();
+      return;
+    }
+    showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+  }
+
+  const list = el('div', 'braid-set-wt-list');
+  for (const item of items) {
+    const running = Number(item.running_count) || 0;
+    const dirty = Boolean(item.dirty);
+    let status = { code: 'clean', label: tr.wtStatusClean, tone: 'is-ok' };
+    if (item.exists === false) {
+      status = { code: 'missing', label: tr.wtStatusMissing, tone: 'is-warn' };
+    } else if (running > 0) {
+      status = { code: 'running', label: tr.wtStatusRunning(running), tone: 'is-warn' };
+    } else if (dirty) {
+      status = {
+        code: 'dirty',
+        label: tr.wtStatusDirty(Number(item.dirty_count) || 0),
+        tone: 'is-warn',
+      };
+    }
+
+    const row = el('div', 'braid-set-wt-item');
+    row.setAttribute('data-worktree-name', item.name);
+    const main = el('div', 'braid-set-wt-main');
+    main.appendChild(
+      el('span', 'braid-set-wt-branch braid-mono', item.branch || `braid/${item.name}`)
+    );
+    const badge = el('span', `braid-set-pill ${status.tone}`, status.label);
+    badge.setAttribute('data-worktree-status', status.code);
+    main.appendChild(badge);
+    main.appendChild(el('span', 'braid-ins-muted', tr.wtJobCount(Number(item.job_count) || 0)));
+    row.appendChild(main);
+
+    const meta = el('div', 'braid-set-wt-meta');
+    if (multiRepo && item.repo_root) {
+      meta.appendChild(
+        el(
+          'span',
+          'braid-set-wt-project',
+          projectShortName(item.repo_root, tr.setProjShortFallback)
+        )
+      );
+    }
+    const pathNode = el('span', 'braid-set-wt-path braid-mono', item.path || '');
+    pathNode.title = item.path || '';
+    meta.appendChild(pathNode);
+    row.appendChild(meta);
+
+    const actions = el('div', 'braid-set-wt-actions');
+    const addCopy = (kind, label, command) => {
+      const btn = el('button', 'braid-mini-btn', label);
+      btn.type = 'button';
+      btn.setAttribute('data-worktree-copy', kind);
+      btn.title = command;
+      btn.addEventListener('click', () => {
+        void copyTextSafe(command).then((ok) => ok && showBraidToast(tr.copiedInline, 'ok'));
+      });
+      actions.appendChild(btn);
+    };
+    addCopy(
+      'diff',
+      tr.wtCopyDiff,
+      item.merge_diff_cmd || `git diff HEAD...${item.branch || `braid/${item.name}`}`
+    );
+    addCopy(
+      'merge',
+      tr.wtCopyMerge,
+      item.merge_cmd || `git merge --no-ff ${item.branch || `braid/${item.name}`}`
+    );
+    const cleanupBtn = el('button', 'braid-mini-btn', tr.wtCleanupBtn);
+    cleanupBtn.type = 'button';
+    cleanupBtn.setAttribute('data-worktree-cleanup', item.name);
+    if (running > 0) {
+      cleanupBtn.disabled = true;
+      cleanupBtn.setAttribute('data-cleanup-blocked', 'running');
+      cleanupBtn.title = tr.wtCleanupBlockedRunning;
+    } else {
+      cleanupBtn.title = tr.wtCleanupHint;
+      cleanupBtn.addEventListener('click', () => void runCleanup(item, false));
+    }
+    actions.appendChild(cleanupBtn);
+    row.appendChild(actions);
+
+    if (st.worktreeForceConfirm === item.name && item.exists !== false) {
+      const strip = el('div', 'braid-set-wt-confirm');
+      strip.setAttribute('data-worktree-force-confirm', item.name);
+      strip.setAttribute('role', 'alert');
+      strip.appendChild(
+        el('span', 'braid-set-wt-confirm-text', tr.wtForceWarning(Number(item.dirty_count) || 0))
+      );
+      const forceBtn = el('button', 'braid-mini-btn is-danger', tr.wtForceConfirmBtn);
+      forceBtn.type = 'button';
+      forceBtn.setAttribute('data-worktree-force-confirm-btn', item.name);
+      forceBtn.addEventListener('click', () => void runCleanup(item, true));
+      const cancelBtn = el('button', 'braid-mini-btn', tr.wtCancelBtn);
+      cancelBtn.type = 'button';
+      cancelBtn.setAttribute('data-worktree-force-cancel', item.name);
+      cancelBtn.addEventListener('click', () => {
+        st.worktreeForceConfirm = null;
+        ctx.render();
+      });
+      strip.append(forceBtn, cancelBtn);
+      row.appendChild(strip);
+    }
+    list.appendChild(row);
+  }
+  card.appendChild(list);
+  return card;
+}
+
 function renderSettingsSessionsTab(ctx, tr) {
   const { st, adapter } = ctx;
   const render = () => ctx.render();
 
   const frag = el('div', 'braid-set-section');
+  frag.appendChild(renderSettingsWorktreesCard(ctx, tr));
   if (st.trajectoriesLoading && !st.trajectories) {
     frag.appendChild(el('div', 'braid-ins-muted', tr.setSessionsLoading));
     return frag;

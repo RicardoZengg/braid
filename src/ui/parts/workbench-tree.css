@@ -121,3 +121,67 @@
   outline: var(--braid-focus-ring-width) solid var(--braid-focus-ring-strong);
   outline-offset: 2px;
 }
+
+/* Local session-note editing: a discreet header affordance plus one compact inline row. */
+.braid-tree-sess-edit {
+  flex: none;
+  border: none;
+  border-radius: var(--braid-radius-xs);
+  background: transparent;
+  color: var(--braid-muted);
+  padding: 0 4px;
+  font-size: var(--braid-text-xs);
+  line-height: var(--braid-leading-normal);
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.braid-tree-sess-edit:hover,
+.braid-tree-sess-edit.is-active {
+  opacity: 1;
+  color: var(--braid-ink);
+  background: var(--braid-surface-hover);
+}
+
+.braid-tree-sess-edit:focus-visible {
+  outline: var(--braid-focus-ring-width) solid var(--braid-focus-ring-strong);
+  outline-offset: 2px;
+}
+
+.braid-tree-note-editor {
+  display: flex;
+  align-items: center;
+  gap: var(--braid-space-2);
+  min-width: 0;
+  padding: 2px var(--braid-space-3) 4px 24px;
+}
+
+.braid-tree-note-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 1px solid var(--braid-border-strong);
+  border-radius: var(--braid-radius-sm);
+  background: var(--braid-surface);
+  color: var(--braid-ink);
+  font-size: var(--braid-text-xs);
+  line-height: var(--braid-leading-normal);
+  padding: 3px 6px;
+}
+
+.braid-tree-note-input:focus-visible {
+  outline: var(--braid-focus-ring-width) solid var(--braid-focus-ring-strong);
+  outline-offset: 1px;
+}
+
+.braid-tree-note-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.braid-tree-note-actions .braid-mini-btn {
+  padding: 2px 6px;
+  font-size: var(--braid-text-xs);
+  line-height: var(--braid-leading-normal);
+}

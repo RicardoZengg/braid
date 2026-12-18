@@ -32,7 +32,12 @@ const SUBCOMMAND_HANDLERS = {
   install: async (opts) => (await import('./commands/admin.mjs')).cmdInstall(opts),
   uninstall: async (opts) => (await import('./commands/admin.mjs')).cmdUninstall(opts),
   ui: async (opts) => (await import('./commands/admin.mjs')).cmdUi(opts),
-  _update_check: async () => (await import('./update-check.mjs')).checkForUpdate(),
+  update: async (opts) => (await import('./commands/admin.mjs')).cmdUpdate(opts),
+  _update_check: async () => {
+    // Respect `updateCheck: false` even when the detached MCP/background probe triggers this.
+    const { config } = (await import('./config.mjs')).loadEffectiveConfig();
+    return (await import('./update-check.mjs')).checkForUpdate({ config });
+  },
   _worker: async (opts) => (await import('./job-worker.mjs')).cmdWorker(opts._[0]),
   _flow_worker: async (opts) => (await import('./commands/flow.mjs')).cmdFlowWorker(opts._[0]),
 };

@@ -12,6 +12,7 @@ import {
   die,
   durationToMs,
   parseFiniteTimeout,
+  parseOptionalStallTimeout,
   parseWaitTimeoutOverride,
   pickExplicitPermission,
   readTaskPrompt,
@@ -49,6 +50,14 @@ function resolveWaitOverride(opts) {
     return parseWaitTimeoutOverride(opts.waitTimeout);
   } catch (err) {
     die(err.message);
+  }
+}
+
+function resolveStallTimeoutFlag(opts) {
+  try {
+    return parseOptionalStallTimeout(opts.stallTimeout);
+  } catch (err) {
+    die(formatCliSendError(err.message));
   }
 }
 
@@ -107,6 +116,7 @@ export async function cmdSend(opts) {
   if (!opts.to) die('`send` requires `--to <agy|codex|claude|dsh|grok>`');
   validatePermissionsFlags(opts);
   const waitOverride = resolveWaitOverride(opts);
+  const stallTimeout = resolveStallTimeoutFlag(opts);
   const prompt = readTaskPrompt(opts);
   const dispatched = runDispatchOrDie(
     () =>
@@ -122,6 +132,7 @@ export async function cmdSend(opts) {
         model: opts.model,
         effort: opts.effort,
         timeout: opts.timeout,
+        stallTimeout,
         worktree: opts.worktree,
         mirrorEnv: Boolean(opts.mirrorEnv),
         verifyCmd: opts.verify || null,
@@ -393,6 +404,7 @@ export async function cmdAsk(opts) {
 export async function cmdContinue(opts) {
   validatePermissionsFlags(opts);
   const waitOverride = resolveWaitOverride(opts);
+  const stallTimeout = resolveStallTimeoutFlag(opts);
   const { record, prev, root, jobRoot, timeout, detail } = runDispatchOrDie(
     () =>
       dispatchContinue({
@@ -408,6 +420,7 @@ export async function cmdContinue(opts) {
         model: opts.model,
         effort: opts.effort,
         timeout: opts.timeout,
+        stallTimeout,
         callerHost: opts.callerHost || null,
         callerSessionId: opts.callerSession || null,
         callerSessionTitle: opts.callerTitle || null,
@@ -442,6 +455,7 @@ export async function cmdContinue(opts) {
 export async function cmdRestart(opts) {
   validatePermissionsFlags(opts);
   const waitOverride = resolveWaitOverride(opts);
+  const stallTimeout = resolveStallTimeoutFlag(opts);
   const { record, prev, root, timeout, detail } = runDispatchOrDie(
     () =>
       dispatchRestart({
@@ -452,6 +466,7 @@ export async function cmdRestart(opts) {
         model: opts.model,
         effort: opts.effort,
         timeout: opts.timeout,
+        stallTimeout,
       }),
     'restart failed'
   );

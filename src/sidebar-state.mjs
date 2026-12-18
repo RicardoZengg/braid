@@ -26,6 +26,7 @@ import {
   collectFlowChildIds,
   collectThreadJobIds,
   deriveProjectKey,
+  readSessionNotes,
 } from './session-tree.mjs';
 import {
   buildBoardJobItem,
@@ -117,10 +118,24 @@ export function listWorkspaceBoard(
     liveTitles,
     currentHost,
   });
+  const noteDirs = [];
+  const addNoteDir = (dir) => {
+    if (dir && !noteDirs.includes(dir)) noteDirs.push(dir);
+  };
+  addNoteDir(primaryDir);
+  for (const item of allFamilyEntries) addNoteDir(item.entry?.trajectory_dir);
+  const sessionNotes = {};
+  for (const dir of noteDirs) {
+    const notes = readSessionNotes(dir);
+    for (const [key, note] of Object.entries(notes)) {
+      if (!(key in sessionNotes)) sessionNotes[key] = note;
+    }
+  }
   const sessionTree = buildSessionTree(jobs, {
     hostSessionsByKey: resolved.byKey,
     currentSessionId: normalizedCaller,
     currentHost,
+    sessionNotes,
   });
   const board = {
     workspace,
@@ -132,6 +147,7 @@ export function listWorkspaceBoard(
     updated_at: new Date().toISOString(),
     session_titles: resolved.flat,
     host_sessions: resolved.byKey,
+    session_notes: sessionNotes,
     session_tree: sessionTree,
     jobs,
   };

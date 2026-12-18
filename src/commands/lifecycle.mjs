@@ -5,6 +5,7 @@ import {
   durationToMs,
   isUnlimitedTimeout,
   JOB_EXIT_CODES,
+  parseOptionalStallTimeout,
 } from '../cli-args.mjs';
 import { fileExistsRetry, readTextRetry } from '../state-lock.mjs';
 import {
@@ -103,11 +104,38 @@ function readProgressSnapshot(job) {
   }
 }
 
-async function awaitJobSettlement({ targetId, findTarget, sig, deadline, pollMs, job, status }) {
+async function awaitJobSettlement({
+  targetId,
+  findTarget,
+  sig,
+  deadline,
+  pollMs,
+  job,
+  status,
+  ownsWorker = false,
+  stallMs,
+}) {
   const { jobWatchPaths, watchWait } = await import('../watch-wait.mjs');
   const { findWaitEarlyExit } = await import('../pending-decision.mjs');
   const pausedForApproval = () => job?.workflow?.phase === 'waiting_approval';
   let earlyExit = null;
+  let lastAdvisoryAnchor = null;
+  // At most one calm advisory per silence anchor: an early exit here would close the Windows Job
+  // Object and kill the still-working target, so we just keep waiting.
+  const maybeLogAdvisory = (snapshot, signal) => {
+    if (!signal) return;
+    if (signal.kind !== 'slow_thinking' && signal.kind !== 'waiting_tool') return;
+    if (signal.severity === 'hard') return;
+    const anchorTs =
+      snapshot?.last_progress_at || job?.execution_started_at || job?.started_at || '';
+    const anchorKey = `${anchorTs}:${signal.kind}`;
+    if (anchorKey === lastAdvisoryAnchor) return;
+    lastAdvisoryAnchor = anchorKey;
+    process.stderr.write(
+      `[braid] ${signal.kind}: no effective progress for ${signal.silence_seconds}s ` +
+        '(continuing wait to keep Windows worker alive)\n'
+    );
+  };
   while (status === 'running') {
     const limit = sig?.state.deadline ?? deadline;
     if (limit - Date.now() <= 0) break;
@@ -125,7 +153,9 @@ async function awaitJobSettlement({ targetId, findTarget, sig, deadline, pollMs,
         if (status !== 'running' || pausedForApproval()) return true;
         // Progress files live under `jobs/`, which the trajectory watcher never sees, so this
         // rides the poll heartbeat instead of a filesystem event.
-        earlyExit = findWaitEarlyExit(job, readProgressSnapshot(job));
+        const snapshot = readProgressSnapshot(job);
+        earlyExit = findWaitEarlyExit(job, snapshot, { ownsWorker, stallMs });
+        if (!earlyExit && ownsWorker) maybeLogAdvisory(snapshot, snapshot?.stall_signal);
         return Boolean(earlyExit);
       },
     });
@@ -165,6 +195,7 @@ async function writeWaitEarlyExit(job, earlyExit) {
     early_exit: true,
     early_exit_reason: earlyExit.reason,
     ...(earlyExit.decision ? { pending_decision: earlyExit.decision } : {}),
+    ...(earlyExit.stall_signal ? { stall_signal: earlyExit.stall_signal } : {}),
     hint: waitEarlyExitHint(earlyExit),
   });
   process.stdout.write(JSON.stringify(body) + '\n');
@@ -173,7 +204,7 @@ async function writeWaitEarlyExit(job, earlyExit) {
 
 export async function waitForSingleJob(
   initialId,
-  { root = repoRoot(), budget, cancelOnSignal = false } = {}
+  { root = repoRoot(), budget, cancelOnSignal = false, stallMs } = {}
 ) {
   let jobRoot = root;
   const findTarget = (lookupId) => {
@@ -190,6 +221,7 @@ export async function waitForSingleJob(
     );
   }
   const targetId = initial.id;
+  const ownsWorker = Boolean(cancelOnSignal && process.platform === 'win32');
 
   const sig = cancelOnSignal ? attachSignalCancel(targetId, () => jobRoot) : null;
   try {
@@ -205,6 +237,8 @@ export async function waitForSingleJob(
       pollMs: 200,
       job: initial,
       status: liveJobStatus(initial),
+      ownsWorker,
+      stallMs,
     });
     if (earlyExit && liveJobStatus(job) === 'running') {
       await writeWaitEarlyExit(job, earlyExit);
@@ -228,14 +262,24 @@ export async function cmdWait(opts) {
   const budget = durationToMs(timeout);
   if (!Number.isFinite(budget) || budget < 0)
     die(`invalid --timeout "${timeout}" (examples: 100s, 20m)`);
+  let stallMs;
+  if (opts.stallTimeout !== undefined) {
+    let value;
+    try {
+      value = parseOptionalStallTimeout(opts.stallTimeout);
+    } catch (err) {
+      die(`invalid --stall-timeout "${opts.stallTimeout}" (${err.message})`);
+    }
+    stallMs = value === null ? undefined : value === 'none' ? 0 : durationToMs(value);
+  }
 
   const jobRoot = repoRoot();
   const failFast = Boolean(opts.failFast);
   if (ids.length > 1) {
-    return waitForBatchJobs(ids, { root: jobRoot, budget, failFast });
+    return waitForBatchJobs(ids, { root: jobRoot, budget, failFast, stallMs });
   }
   // A single job already hands back on its first terminal state; failFast only widens batch waits.
-  return waitForSingleJob(ids[0] || null, { root: jobRoot, budget });
+  return waitForSingleJob(ids[0] || null, { root: jobRoot, budget, stallMs });
 }
 
 export async function cmdObserve(opts) {

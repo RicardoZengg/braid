@@ -89,6 +89,15 @@ function createWorkbenchWorkspaces(ctx) {
     return latest;
   }
 
+  function newestThreadStamp(threads) {
+    let latest = '';
+    for (const thread of threads || []) {
+      const stamp = String(thread.latest_at || '');
+      if (stamp > latest) latest = stamp;
+    }
+    return latest;
+  }
+
   function buildGroups(primaryBoard, trajectoryBoards) {
     const groups = new Map();
     function addGroup(board, traj) {
@@ -156,7 +165,8 @@ function createWorkbenchWorkspaces(ctx) {
           : buildClientSessionTreeFallback(
               group.jobs,
               board.session_titles,
-              primaryBoard.caller_session_id
+              primaryBoard.caller_session_id,
+              board.session_notes
             );
       const serverThreads = new Map();
       for (const s of board.session_tree?.sessions || []) {
@@ -193,6 +203,8 @@ function createWorkbenchWorkspaces(ctx) {
         });
         const sess = {
           ...node,
+          raw_key: node.key,
+          trajectory_id: group.trajectoryId || null,
           key: workspaceBoards.length > 1 ? group.key + '::' + node.key : node.key,
           ws_key: group.key,
           ws_label: group.label,
@@ -271,6 +283,12 @@ function createWorkbenchWorkspaces(ctx) {
       });
       if (threads.length) groups.push({ sess, title, threads });
     }
+    // In "Needs You" the freshest failure/blocker decides the reading order, across projects too.
+    if (st.nav === 'needs_you') {
+      groups.sort((a, b) =>
+        newestThreadStamp(b.threads).localeCompare(newestThreadStamp(a.threads))
+      );
+    }
     return groups;
   }
 
@@ -292,7 +310,26 @@ function createWorkbenchWorkspaces(ctx) {
       group.sessions.push(entry);
       group.totalThreads += entry.threads.length;
     }
-    return [...groups.values()].filter((group) => group.sessions.length);
+    const result = [...groups.values()].filter((group) => group.sessions.length);
+    if (st.nav === 'needs_you') {
+      const groupStamp = (group) =>
+        group.sessions.reduce((latest, entry) => {
+          const stamp = newestThreadStamp(entry.threads);
+          return stamp > latest ? stamp : latest;
+        }, '');
+      result.sort(
+        (a, b) =>
+          groupStamp(b).localeCompare(groupStamp(a)) ||
+          Number(b.isActive) - Number(a.isActive) ||
+          String(a.projectName || '').localeCompare(String(b.projectName || ''))
+      );
+      for (const group of result) {
+        group.sessions.sort((a, b) =>
+          newestThreadStamp(b.threads).localeCompare(newestThreadStamp(a.threads))
+        );
+      }
+    }
+    return result;
   }
 
   function bucketByTrajectory(ids) {

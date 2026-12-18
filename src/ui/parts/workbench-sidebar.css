@@ -198,6 +198,16 @@
   padding: 0 5px;
 }
 
+/* v1.6 Wave 2 Step 09: subtle update dot on the Settings nav item (cached store only). */
+.braid-wb-nav-update-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--braid-accent);
+  box-shadow: 0 0 0 2px var(--braid-accent-tint);
+}
+
 .braid-wb-search-wrap {
   margin: 0 10px 8px;
   display: flex;

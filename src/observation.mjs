@@ -122,6 +122,11 @@ export function boundSnapshot(snapshot) {
     out.decision_truncated = true;
     out.truncated = true;
   }
+  // A stall signal survives the ladder; its free-text evidence is the last thing to go.
+  if (bytes(out) + 1 > SNAPSHOT_MAX_BYTES && out.stall_signal?.evidence) {
+    delete out.stall_signal.evidence;
+    out.truncated = true;
+  }
   if (bytes(out) + 1 > SNAPSHOT_MAX_BYTES) {
     truncateTopLevelStrings(out);
   }

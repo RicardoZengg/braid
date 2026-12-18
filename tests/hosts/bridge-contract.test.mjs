@@ -14,6 +14,8 @@ const CANONICAL_ADAPTER_METHODS = [
   'fetchDetail',
   'fetchDiff',
   'exportMarkdown',
+  'handoffSummary',
+  'setSessionNote',
   'runDoctor',
   'fetchUsage',
   'listTrajectories',
@@ -27,11 +29,14 @@ const CANONICAL_ADAPTER_METHODS = [
   'restartJob',
   'handoffJob',
   'sendJob',
+  'listWorktrees',
   'cleanupWorktree',
   'listModels',
   'saveConfig',
   'getSettings',
   'patchSettings',
+  'checkUpdate',
+  'applyUpdate',
 ];
 
 function assertCanonicalAdapter(adapter, expectedHost, label) {
@@ -63,6 +68,11 @@ test('BraidBoard.createControlAdapter builds canonical methods and normalizes er
           err.dirty_count = 3;
           throw err;
         }
+        if (action === 'worktree:cleanup' && payload.name === 'busy-wt') {
+          const err = new Error('Running jobs block cleanup');
+          err.active_jobs = ['j9'];
+          throw err;
+        }
         return { ok: true, action };
       },
       overrides: { customExtra: () => 'ok' },
@@ -73,8 +83,9 @@ test('BraidBoard.createControlAdapter builds canonical methods and normalizes er
 
     await adapter.fetchBoard({ scope: 'workspace', trajectoryId: 't1' });
     await adapter.fetchDetail('j1', { full: true, sinceOffset: 42, timelineOnly: true });
-    await adapter.fetchDiff('j1', { trajectoryId: 't1' });
+    await adapter.fetchDiff('j1', { trajectoryId: 't1', mode: 'turn' });
     await adapter.exportMarkdown('j1', { includeThread: false });
+    await adapter.handoffSummary('j1', { trajectoryId: 't1' });
     await adapter.runDoctor();
     await adapter.fetchUsage({ all: true, days: 7 });
     await adapter.listTrajectories();
@@ -85,6 +96,8 @@ test('BraidBoard.createControlAdapter builds canonical methods and normalizes er
     await adapter.saveConfig({ target: 'codex', key: 'model', value: 'sol' });
     await adapter.getSettings({ includeTargets: true });
     await adapter.patchSettings({ ui: { theme: 'dark' } });
+    await adapter.listWorktrees({ allWorkspaces: true });
+    await adapter.listWorktrees({ trajectoryId: 't1' });
 
     await adapter.cancelJob('j1', { trajectoryId: 't1' });
     await adapter.deleteJobs({ id: 'j1', includeThread: true, cancelRunning: true });
@@ -93,8 +106,18 @@ test('BraidBoard.createControlAdapter builds canonical methods and normalizes er
     await adapter.restartJob({ id: 'j1', timeout: '5m' });
     await adapter.handoffJob({ id: 'j1', to: 'claude', prompt: 'take over' });
     await adapter.sendJob({ to: 'codex', prompt: 'hello', readonly: true });
+    await adapter.setSessionNote({
+      sessionKey: 'agy:s1',
+      note: 'hello',
+      trajectoryId: 't1',
+    });
 
-    const dirtyRes = await adapter.cleanupWorktree({ name: 'wt-1', force: false });
+    const dirtyRes = await adapter.cleanupWorktree({
+      name: 'wt-1',
+      path: '/repo/worktrees/wt-1',
+      force: false,
+      trajectoryId: 't1',
+    });
     assert.deepEqual(dirtyRes, {
       ok: false,
       dirty: true,
@@ -103,6 +126,14 @@ test('BraidBoard.createControlAdapter builds canonical methods and normalizes er
     });
     const forcedRes = await adapter.cleanupWorktree({ name: 'wt-1', force: true });
     assert.equal(forcedRes.ok, true);
+    const busyRes = await adapter.cleanupWorktree({ name: 'busy-wt', force: true });
+    assert.deepEqual(busyRes, {
+      ok: false,
+      dirty: false,
+      dirty_count: 0,
+      error: 'Running jobs block cleanup',
+      active_jobs: ['j9'],
+    });
 
     assert.deepEqual(
       calls.map((c) => c.action),
@@ -111,6 +142,7 @@ test('BraidBoard.createControlAdapter builds canonical methods and normalizes er
         'detail',
         'diff',
         'export-markdown',
+        'handoff-summary',
         'doctor',
         'usage',
         'trajectories:list',
@@ -121,11 +153,18 @@ test('BraidBoard.createControlAdapter builds canonical methods and normalizes er
         'config',
         'settings:get',
         'settings:patch',
+        'worktree:list',
+        'worktree:list',
       ]
     );
     assert.equal(calls[1].payload.sinceOffset, 42);
     assert.equal(calls[1].payload.timelineOnly, true);
+    assert.equal(calls[2].payload.mode, 'turn');
     assert.equal(calls[3].payload.includeThread, false);
+    assert.equal(calls[4].payload.id, 'j1');
+    assert.equal(calls[4].payload.trajectoryId, 't1');
+    assert.equal(calls.at(-2).payload.allWorkspaces, true);
+    assert.equal(calls.at(-1).payload.trajectoryId, 't1');
     assert.deepEqual(
       writes.map((c) => c.action),
       [
@@ -136,13 +175,24 @@ test('BraidBoard.createControlAdapter builds canonical methods and normalizes er
         'restart',
         'handoff',
         'send',
+        'session:note',
+        'worktree:cleanup',
         'worktree:cleanup',
         'worktree:cleanup',
       ]
     );
+    assert.deepEqual(writes[7].payload, {
+      sessionKey: 'agy:s1',
+      note: 'hello',
+      trajectoryId: 't1',
+    });
     assert.deepEqual(writes[1].payload.ids, ['j1']);
     assert.equal(writes[6].payload.to, 'codex');
     assert.equal(writes[6].payload.prompt, 'hello');
+    assert.equal(writes[8].payload.path, '/repo/worktrees/wt-1');
+    assert.equal(writes[8].payload.name, 'wt-1');
+    assert.equal(writes[8].payload.force, false);
+    assert.equal(writes[8].payload.trajectoryId, 't1');
   });
 });
 
@@ -318,9 +368,17 @@ test('AGY sidecar-bridge routes GET reads, legacy POST writes, and /api/ctl send
     await captured.getSettings({ includeTargets: true });
     await captured.saveConfig({ target: 'codex', key: 'model', value: 'sol' });
     await captured.patchSettings({ ui: { theme: 'dark' } });
-    await captured.cleanupWorktree({ name: 'wt-1', force: false });
+    await captured.cleanupWorktree({
+      name: 'wt-1',
+      path: '/repo/worktrees/wt-1',
+      force: false,
+      trajectoryId: 'traj-1',
+    });
+    await captured.fetchDiff('job-1', { mode: 'branch' });
+    await captured.listWorktrees({ allWorkspaces: true });
+    await captured.listWorktrees({ trajectoryId: 'traj-1' });
 
-    assert.equal(requests.length, 7);
+    assert.equal(requests.length, 10);
     for (const req of requests) {
       assert.equal(req.opts.headers['X-Sidecar-Token'], 'tok123');
     }
@@ -340,6 +398,16 @@ test('AGY sidecar-bridge routes GET reads, legacy POST writes, and /api/ctl send
     assert.equal(requests[5].url, '/api/settings');
     assert.equal(requests[6].method, 'POST');
     assert.equal(requests[6].url, '/api/worktree/cleanup');
+    assert.equal(requests[6].body.trajectoryId, 'traj-1');
+    assert.equal(requests[6].body.path, '/repo/worktrees/wt-1');
+    assert.equal(requests[7].method, 'GET');
+    assert.match(requests[7].url, /^\/api\/diff\?/u);
+    assert.match(requests[7].url, /(?:[?&])mode=branch(?:&|$)/u);
+    assert.equal(requests[8].method, 'POST');
+    assert.equal(requests[8].url, '/api/ctl');
+    assert.equal(requests[8].body.action, 'worktree:list');
+    assert.equal(requests[8].body.allWorkspaces, true);
+    assert.equal(requests[9].body.trajectoryId, 'traj-1');
   });
 });
 
@@ -394,15 +462,29 @@ test('DSH client-bridge exposes canonical adapter methods including sendJob', as
     await captured.fetchBoard({ scope: 'workspace' });
     queue.push({ status: 200, body: { ok: true, job_id: 'codex-1' } });
     await captured.sendJob({ to: 'codex', prompt: 'from dsh', readonly: true });
+    queue.push({ status: 200, body: { ok: true, diff: '', files: [] } });
+    await captured.fetchDiff('job-1', { mode: 'branch' });
+    queue.push({ status: 200, body: { ok: true, worktrees: [] } });
+    await captured.listWorktrees({ allWorkspaces: true });
     queue.push({ status: 409, body: { ok: false, dirty: true, dirty_count: 2, error: 'dirty' } });
-    const dirty = await captured.cleanupWorktree({ name: 'wt-a' });
+    const dirty = await captured.cleanupWorktree({
+      name: 'wt-a',
+      path: '/repo/worktrees/wt-a',
+      trajectoryId: 'traj-dsh',
+    });
     assert.equal(dirty.dirty, true);
     assert.equal(dirty.dirty_count, 2);
 
     assert.equal(bodies[1].action, 'send');
     assert.equal(bodies[1].sessionId, 'sess-dsh');
     assert.equal(bodies[1].trajectoryId, 'traj-dsh');
-    assert.equal(bodies[2].action, 'worktree:cleanup');
+    assert.equal(bodies[2].action, 'diff');
+    assert.equal(bodies[2].mode, 'branch');
+    assert.equal(bodies[3].action, 'worktree:list');
+    assert.equal(bodies[3].allWorkspaces, true);
+    assert.equal(bodies[4].action, 'worktree:cleanup');
+    assert.equal(bodies[4].trajectoryId, 'traj-dsh');
+    assert.equal(bodies[4].path, '/repo/worktrees/wt-a');
   } finally {
     delete globalThis.__braidCap;
     Object.assign(globalThis, saved);
@@ -479,11 +561,26 @@ test('Codex view exposes canonical adapter methods via createControlAdapter', as
   await captured.getSettings({ includeTargets: false });
   await captured.saveConfig({ target: 'codex', key: 'model', value: 'sol' });
   await captured.patchSettings({ ui: { theme: 'dark' } });
-  await captured.cleanupWorktree({ name: 'wt-1' });
+  await captured.listWorktrees({ allWorkspaces: true });
+  await captured.cleanupWorktree({ name: 'wt-1', force: true, trajectoryId: 'traj-1' });
+  await captured.fetchDiff('job-1', { mode: 'branch' });
   assert.deepEqual(
     rpcCalls.slice(1).map((c) => c.action),
-    ['send', 'models', 'settings:get', 'config', 'settings:patch', 'worktree:cleanup']
+    [
+      'send',
+      'models',
+      'settings:get',
+      'config',
+      'settings:patch',
+      'worktree:list',
+      'worktree:cleanup',
+      'diff',
+    ]
   );
+  assert.equal(rpcCalls.at(-1).payload.mode, 'branch');
+  const cleanupCall = rpcCalls.find((call) => call.action === 'worktree:cleanup');
+  assert.equal(cleanupCall.payload.trajectoryId, 'traj-1');
+  assert.equal(cleanupCall.payload.force, true);
   listeners.get('message')?.({
     source: parentWin,
     data: { jsonrpc: '2.0', id: 99, method: 'ui/resource-teardown' },
@@ -533,6 +630,12 @@ test('Sidecar POST /api/ctl enforces auth, dispatches actions, keeps legacy rout
       const trajRes = await post({ action: 'trajectories:list', workspace: repo });
       assert.equal(trajRes.status, 200);
       assert.ok(Array.isArray((await trajRes.json()).trajectories));
+
+      const worktreesRes = await post({ action: 'worktree:list', allWorkspaces: true });
+      assert.equal(worktreesRes.status, 200);
+      const worktreesJson = await worktreesRes.json();
+      assert.equal(worktreesJson.ok, true);
+      assert.ok(Array.isArray(worktreesJson.worktrees));
 
       // Legacy GET /api/board stays 100% compatible.
       const legacy = await fetch(`${sidecar.url}/api/board`);

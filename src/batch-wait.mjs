@@ -161,7 +161,7 @@ export function buildBatchRunningSummary(entries) {
  * A batch is blocked as soon as one member needs a human (`attention` / staged approval), and
  * `--fail-fast` widens that to any hard failure. Otherwise the caller waits for allSettled.
  */
-export function findEarlyExitTrigger(entries, failFast = false) {
+export function findEarlyExitTrigger(entries, failFast = false, stallMs) {
   if (!entries.some((e) => e.status === 'running')) return null;
   const waiting = entries.filter((e) => e.job?.workflow?.phase === 'waiting_approval');
   const attention = entries.filter((e) => e.status === 'attention');
@@ -182,7 +182,7 @@ export function findEarlyExitTrigger(entries, failFast = false) {
   // caller attaches the progress `snapshot`, so nothing here touches the filesystem.
   const blocked = entries
     .filter((e) => e.status === 'running' && e.snapshot)
-    .map((e) => ({ entry: e, hit: findWaitEarlyExit(e.job, e.snapshot) }))
+    .map((e) => ({ entry: e, hit: findWaitEarlyExit(e.job, e.snapshot, { stallMs }) }))
     .filter((x) => x.hit);
   if (!blocked.length) return null;
   return {
@@ -272,7 +272,10 @@ function writeSettledBatchDeliverables(entries) {
   process.exitCode = computeBatchExitCode(entries.map((e) => e.status));
 }
 
-export async function waitForBatchJobs(ids, { root, budget, pollMs = 200, failFast = false }) {
+export async function waitForBatchJobs(
+  ids,
+  { root, budget, pollMs = 200, failFast = false, stallMs }
+) {
   const rootsById = new Map();
   const readInitial = () =>
     readBatchEntries(ids, rootsById, root, (id) => `no job "${id}" in this repository`);
@@ -304,17 +307,17 @@ export async function waitForBatchJobs(ids, { root, budget, pollMs = 200, failFa
         entries = readActive();
         return (
           !entries.some((e) => e.status === 'running') ||
-          Boolean(findEarlyExitTrigger(probe(entries), failFast))
+          Boolean(findEarlyExitTrigger(probe(entries), failFast, stallMs))
         );
       },
     });
-    earlyExit = findEarlyExitTrigger(probe(entries), failFast);
+    earlyExit = findEarlyExitTrigger(probe(entries), failFast, stallMs);
     if (earlyExit) break;
   }
 
   if (entries.some((e) => e.status === 'running')) {
     entries = readActive();
-    earlyExit = findEarlyExitTrigger(probe(entries), failFast);
+    earlyExit = findEarlyExitTrigger(probe(entries), failFast, stallMs);
     if (earlyExit) {
       process.stdout.write(JSON.stringify(buildBatchEarlyExitSummary(entries, earlyExit)) + '\n');
       process.exitCode = earlyExit.exitCode;

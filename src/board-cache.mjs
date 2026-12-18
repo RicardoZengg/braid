@@ -388,6 +388,7 @@ export function computeBoardEtag(board) {
     board?.enabled_agents || null,
     board?.ui || null,
     board?.session_titles || null,
+    board?.session_notes || null,
     jobs,
   ]);
   return createHash('sha256').update(payload).digest('hex').slice(0, 16);

@@ -129,6 +129,55 @@ function renderSettingsAgentsTab(ctx, tr) {
       slotMap[meta.id] = modelStrip;
       card.appendChild(modelStrip);
     }
+    if (enabled) {
+      const curStall =
+        (st.config &&
+          st.config.defaults &&
+          st.config.defaults[meta.id] &&
+          st.config.defaults[meta.id].stallTimeout) ||
+        null;
+      const slowRow = el('div', 'braid-set-agent-slow-row');
+      slowRow.setAttribute('data-slow-tolerance-target', meta.id);
+      const slowInfo = el('div', 'braid-set-agent-slow-info');
+      slowInfo.appendChild(el('div', 'braid-set-agent-slow-label', tr.setSlowToleranceLabel));
+      const activeText = curStall
+        ? curStall === 'none'
+          ? tr.setSlowToleranceNoLimit
+          : curStall
+        : tr.setSlowToleranceDefault;
+      slowInfo.appendChild(el('div', 'braid-set-agent-slow-sub', activeText));
+      slowRow.appendChild(slowInfo);
+      const slowControls = el('div', 'braid-set-agent-slow-controls');
+      const slowToggle = buildSettingsToggle(
+        Boolean(curStall),
+        tr.setSlowToleranceLabel,
+        (next) => {
+          void ctx.applyPatch({ defaults: { [meta.id]: { stallTimeout: next ? '10m' : null } } });
+        }
+      );
+      slowToggle.setAttribute('data-action', 'toggle-slow-tolerance');
+      slowToggle.setAttribute('data-target', meta.id);
+      slowControls.appendChild(slowToggle);
+      if (curStall) {
+        const seg = el('div', 'braid-set-slow-seg');
+        for (const preset of ['5m', '10m', '15m', 'none']) {
+          const presets = el(
+            'button',
+            `braid-set-slow-seg-btn${curStall === preset ? ' is-active' : ''}`,
+            preset === 'none' ? tr.setSlowToleranceNoLimit : preset
+          );
+          presets.type = 'button';
+          presets.setAttribute('data-stall-preset', preset);
+          presets.addEventListener('click', () => {
+            void ctx.applyPatch({ defaults: { [meta.id]: { stallTimeout: preset } } });
+          });
+          seg.appendChild(presets);
+        }
+        slowControls.appendChild(seg);
+      }
+      slowRow.appendChild(slowControls);
+      card.appendChild(slowRow);
+    }
     (enabled ? enabledWrap : disabledWrap).appendChild(card);
   }
 

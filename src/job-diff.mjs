@@ -148,9 +148,27 @@ function listUntrackedFiles(root, files) {
   return new Set(res.out.split('\0').filter(Boolean));
 }
 
-function appendUntrackedDiffChunks(diff, root, files, covered) {
+function listAllUntrackedFiles(root) {
+  const res = sh(
+    'git',
+    [
+      '--no-optional-locks',
+      '-c',
+      'core.quotepath=false',
+      'ls-files',
+      '--others',
+      '--exclude-standard',
+      '-z',
+    ],
+    { cwd: root }
+  );
+  if (res.code !== 0) return [];
+  return res.out.split('\0').filter(Boolean);
+}
+
+function appendUntrackedDiffChunks(diff, root, files, covered, knownUntracked = null) {
   const candidates = files.filter((file) => !covered.has(file));
-  const untracked = listUntrackedFiles(root, candidates);
+  const untracked = knownUntracked || listUntrackedFiles(root, candidates);
   let out = diff;
   for (const f of candidates) {
     if (!untracked.has(f)) continue;
@@ -189,7 +207,174 @@ function parseUnifiedDiffStats(diffText) {
   };
 }
 
-export function readJobWorkspaceDiff(workspaceInput, jobId, { trajectoryDir = null } = {}) {
+function normalizeDiffMode(mode) {
+  const value = typeof mode === 'string' ? mode.trim() : '';
+  return value === 'branch' || value === 'turn' ? value : 'workspace';
+}
+
+function isGitWorkTree(root) {
+  return (
+    sh('git', ['--no-optional-locks', 'rev-parse', '--is-inside-work-tree'], { cwd: root }).out ===
+    'true'
+  );
+}
+
+function resolveCommit(root, ref) {
+  const res = sh(
+    'git',
+    ['--no-optional-locks', 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`],
+    { cwd: root }
+  );
+  return res.code === 0 && res.out ? res.out.trim() : null;
+}
+
+function commitExists(root, sha) {
+  if (!sha) return false;
+  return (
+    sh('git', ['--no-optional-locks', 'cat-file', '-e', `${sha}^{commit}`], { cwd: root }).code ===
+    0
+  );
+}
+
+function mergeBaseFor(root, ref) {
+  const res = sh('git', ['--no-optional-locks', 'merge-base', ref, 'HEAD'], { cwd: root });
+  return res.code === 0 && res.out ? res.out.split(/\r?\n/u)[0].trim() : null;
+}
+
+function resolveBranchBase(root) {
+  const currentHead = gitHeadSha(root);
+  const originHead = sh('git', ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], {
+    cwd: root,
+  });
+  if (originHead.code === 0 && originHead.out) {
+    const ref = originHead.out.replace(/^refs\/remotes\//u, '');
+    if (resolveCommit(root, ref)) {
+      const mergeBase = mergeBaseFor(root, ref);
+      if (mergeBase) return { baseRef: ref, mergeBase };
+    }
+  }
+  for (const ref of ['origin/main', 'origin/master', 'main', 'master']) {
+    const sha = resolveCommit(root, ref);
+    if (!sha) continue;
+    // A local main/master that is HEAD gives a HEAD..HEAD baseline; only a real upstream branch
+    // can anchor a branch diff.
+    if (!ref.startsWith('origin/') && currentHead && sha === currentHead) continue;
+    const mergeBase = mergeBaseFor(root, ref);
+    if (mergeBase) return { baseRef: ref, mergeBase };
+  }
+  return null;
+}
+
+function readBoundedGitDiff(root, args) {
+  const res = sh(
+    'git',
+    ['--no-optional-locks', '-c', 'core.quotepath=false', 'diff', '--no-ext-diff', ...args, '--'],
+    { cwd: root }
+  );
+  if (res.code !== 0 || !res.out) return '';
+  const bounded = excerpt(res.out, MAX_DIFF_VIEW_BYTES);
+  return bounded.truncated ? `${bounded.text}\n... [diff truncated]` : bounded.text;
+}
+
+function emptyBranchDiff(root, job, isGit) {
+  return {
+    is_git: isGit,
+    branch: job.branch || gitBranch(root) || null,
+    base_head: null,
+    base_ref: null,
+    merge_base: null,
+    diff_scope: 'branch_vs_merge_base',
+    unavailable_reason: 'no_base_branch',
+    files: [],
+    file_stats: [],
+    totals: { files: 0, added: 0, removed: 0 },
+    diff: '',
+    truncated: false,
+  };
+}
+
+function readBranchModeDiff(root, job) {
+  const isGit = isGitWorkTree(root);
+  const base = resolveBranchBase(root);
+  if (!base) return emptyBranchDiff(root, job, isGit);
+  let diff = readBoundedGitDiff(root, [base.mergeBase]);
+  const initialStats = parseUnifiedDiffStats(diff);
+  const covered = new Set(initialStats.fileStats.map((file) => file.path));
+  let truncated = diff.includes('... [diff truncated]');
+  if (!truncated) {
+    const untracked = listAllUntrackedFiles(root);
+    const appended = appendUntrackedDiffChunks(diff, root, untracked, covered, new Set(untracked));
+    diff = appended.diff;
+    truncated = appended.truncated;
+  }
+  const parsed = parseUnifiedDiffStats(diff);
+  return {
+    is_git: isGit,
+    branch: job.branch || gitBranch(root) || null,
+    base_ref: base.baseRef,
+    merge_base: base.mergeBase,
+    base_head: base.mergeBase,
+    diff_scope: 'branch_vs_merge_base',
+    files: parsed.fileStats.map((file) => file.path),
+    file_stats: parsed.fileStats,
+    totals: parsed.totals,
+    diff,
+    truncated,
+  };
+}
+
+function emptyTurnDiff(job, isGit, unavailableReason) {
+  return {
+    is_git: isGit,
+    branch: job.branch || null,
+    base_head: job.base_head || null,
+    end_head: job.end_head || null,
+    diff_scope: 'turn_commit_range',
+    unavailable_reason: unavailableReason,
+    shared_workspace: !job.worktree_path,
+    attribution: job.worktree_path ? 'isolated_worktree' : 'shared_workspace_range',
+    files: [],
+    file_stats: [],
+    totals: { files: 0, added: 0, removed: 0 },
+    diff: '',
+    truncated: false,
+  };
+}
+
+function readTurnModeDiff(root, job) {
+  const isGit = isGitWorkTree(root);
+  const baseHead = job.base_head ? String(job.base_head).trim() : '';
+  const endHead = job.end_head ? String(job.end_head).trim() : '';
+  if (!baseHead || !endHead) {
+    return emptyTurnDiff(job, isGit, 'missing_commit_range');
+  }
+  if (!commitExists(root, baseHead) || !commitExists(root, endHead)) {
+    return emptyTurnDiff(job, isGit, 'commit_not_found');
+  }
+  if (baseHead === endHead) return emptyTurnDiff(job, isGit, 'no_commits_in_turn');
+  const diff = readBoundedGitDiff(root, [`${baseHead}..${endHead}`]);
+  const parsed = parseUnifiedDiffStats(diff);
+  return {
+    is_git: isGit,
+    branch: job.branch || gitBranch(root) || null,
+    base_head: baseHead,
+    end_head: endHead,
+    diff_scope: 'turn_commit_range',
+    shared_workspace: !job.worktree_path,
+    attribution: job.worktree_path ? 'isolated_worktree' : 'shared_workspace_range',
+    files: parsed.fileStats.map((file) => file.path),
+    file_stats: parsed.fileStats,
+    totals: parsed.totals,
+    diff,
+    truncated: diff.includes('... [diff truncated]'),
+  };
+}
+
+export function readJobWorkspaceDiff(
+  workspaceInput,
+  jobId,
+  { trajectoryDir = null, mode = 'workspace' } = {}
+) {
   const workspace = resolveTargetWorkspace(workspaceInput, trajectoryDir);
   const id = typeof jobId === 'string' ? jobId.trim() : '';
   if (!id) return { ok: false, workspace, job_id: null, error: 'Job ID is required.' };
@@ -206,6 +391,27 @@ export function readJobWorkspaceDiff(workspaceInput, jobId, { trajectoryDir = nu
   const job = found.job;
   const cwd = job.cwd || workspace;
   const root = repoRoot(cwd);
+  const diffMode = normalizeDiffMode(mode);
+  if (diffMode === 'branch') {
+    return {
+      ok: true,
+      workspace,
+      job_id: job.id,
+      diff_mode: 'branch',
+      end_head: job.end_head || null,
+      ...readBranchModeDiff(root, job),
+    };
+  }
+  if (diffMode === 'turn') {
+    return {
+      ok: true,
+      workspace,
+      job_id: job.id,
+      ...readTurnModeDiff(root, job),
+      diff_mode: 'turn',
+      end_head: job.end_head || null,
+    };
+  }
   const files = collectJobCandidateFiles(job, root);
   const liveHead = gitHeadSha(root);
   let baseHead = liveHead;
@@ -234,6 +440,8 @@ export function readJobWorkspaceDiff(workspaceInput, jobId, { trajectoryDir = nu
     is_git: Boolean(baseHead),
     branch,
     base_head: baseHead,
+    diff_mode: 'workspace',
+    end_head: job.end_head || null,
     // Historical turns have no snapshot: the preview is always the live workspace vs base.
     diff_scope: 'workspace_vs_base',
     files,

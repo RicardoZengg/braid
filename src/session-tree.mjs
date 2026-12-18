@@ -2,6 +2,85 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeParentSessionKey, normalizeHostId } from './host-sessions.mjs';
 import { gitCommonDir } from './repo-family.mjs';
+import { readTextRetry, withStateLock } from './state-lock.mjs';
+import { atomicJSON } from './stream-worker.mjs';
+
+const SESSION_NOTES_FILE = 'session-notes.json';
+const SESSION_KEY_MAX_CHARS = 256;
+const SESSION_NOTE_MAX_CHARS = 80;
+
+function normalizeSessionKey(raw) {
+  if (typeof raw !== 'string') return '';
+  const key = raw.trim();
+  if (!key || key.length > SESSION_KEY_MAX_CHARS || key.includes('\0')) return '';
+  return key;
+}
+
+export function normalizeSessionNote(raw) {
+  if (raw === null || raw === undefined) return '';
+  const text = String(raw)
+    .replace(/[\p{Cc}]+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  if (!text) return '';
+  return Array.from(text).slice(0, SESSION_NOTE_MAX_CHARS).join('').trim();
+}
+
+function sessionNotesPath(trajectoryDir) {
+  const dir = typeof trajectoryDir === 'string' ? trajectoryDir.trim() : '';
+  return dir ? path.join(dir, SESSION_NOTES_FILE) : '';
+}
+
+/** Trajectory-local note map `{ [parentSessionKey]: note }`; never touches a host database. */
+export function readSessionNotes(trajectoryDir) {
+  const file = sessionNotesPath(trajectoryDir);
+  if (!file) return {};
+  let raw;
+  try {
+    raw = readTextRetry(file);
+  } catch {
+    return {};
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  const notes = {};
+  for (const [rawKey, rawNote] of Object.entries(parsed)) {
+    const key = normalizeSessionKey(rawKey);
+    const note = normalizeSessionNote(rawNote);
+    if (key && note) notes[key] = note;
+  }
+  return notes;
+}
+
+/** Atomically upsert or delete one local note under the trajectory's session-notes lock. */
+export function saveSessionNote(trajectoryDir, sessionKey, note) {
+  const dir = typeof trajectoryDir === 'string' ? trajectoryDir.trim() : '';
+  if (!dir) return { ok: false, error: 'Missing trajectory directory.' };
+  const key = normalizeSessionKey(sessionKey);
+  if (!key) return { ok: false, error: 'Invalid session key.' };
+  const clean = normalizeSessionNote(note);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Unable to create trajectory directory.' };
+  }
+  try {
+    withStateLock(path.join(dir, 'session-notes.lock'), () => {
+      const notes = readSessionNotes(dir);
+      if (clean) notes[key] = clean;
+      else delete notes[key];
+      atomicJSON(sessionNotesPath(dir), notes);
+    });
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Unable to save session note.' };
+  }
+  return { ok: true, session_key: key, note: clean };
+}
 
 export function classifyWorktreePath(rawPath) {
   const p = typeof rawPath === 'string' ? rawPath.trim() : '';
@@ -188,13 +267,16 @@ function summarizeSessionNode(node, stats) {
   stats.running += runningCount;
   stats.active += activeCount;
   stats.archived += archivedCount;
+  const localNote = normalizeSessionNote(node.note);
   return {
     key: node.key,
     kind: node.kind,
     host: node.host,
     session_id: node.session_id,
-    title: node.title,
-    title_source: node.title_source,
+    title: localNote || node.title,
+    title_source: localNote ? 'note' : node.title_source,
+    original_title: node.original_title ?? null,
+    note: localNote || null,
     is_current: node.is_current,
     latest_at: node.latest_at,
     running_count: runningCount,
@@ -207,11 +289,12 @@ function summarizeSessionNode(node, stats) {
 
 export function buildSessionTree(
   jobs,
-  { hostSessionsByKey = {}, currentSessionId = null, currentHost = null } = {}
+  { hostSessionsByKey = {}, currentSessionId = null, currentHost = null, sessionNotes = {} } = {}
 ) {
   const list = Array.isArray(jobs) ? jobs : [];
   const sessionMap = new Map();
   const threadKeyOf = buildThreadKeyResolver(list);
+  const notes = sessionNotes && typeof sessionNotes === 'object' ? sessionNotes : {};
 
   for (const job of list) {
     const parent = classifyParentSession(job, hostSessionsByKey, currentSessionId, currentHost);
@@ -231,6 +314,16 @@ export function buildSessionTree(
     const tKey = threadKeyOf(job);
     if (!sNode.threadBuckets.has(tKey)) sNode.threadBuckets.set(tKey, []);
     sNode.threadBuckets.get(tKey).push(job);
+  }
+
+  for (const node of sessionMap.values()) {
+    const localNote = normalizeSessionNote(notes[node.key]);
+    node.original_title = node.title || null;
+    node.note = localNote || null;
+    if (localNote) {
+      node.title = localNote;
+      node.title_source = 'note';
+    }
   }
 
   const stats = { total: list.length, active: 0, archived: 0, running: 0, attention: 0 };

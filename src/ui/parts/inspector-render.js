@@ -96,6 +96,7 @@ function createInspectorRender(ctx) {
       st.detailRev,
       st.diffStamp,
       st.diffRev,
+      st.diffMode,
       st.diffLoading ? 1 : 0,
       st.diffComments.length,
       st.activeCommentKey || '',
@@ -137,6 +138,7 @@ function createInspectorRender(ctx) {
       trajectoryId: activeTrajectoryId(),
       root,
       render,
+      ensureDiff,
       emitCmd,
       onContinueLaunched: (newJobId) => {
         if (typeof onChanged === 'function') onChanged(newJobId);

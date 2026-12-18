@@ -317,3 +317,335 @@ test('P2-14 reduced motion, responsive CSS and localized diff summaries stay int
   assert.match(i18n.__I18N.zh.diffCountsSummary(3, 2, 1), /新增/u);
   assert.match(i18n.__I18N.en.diffCountsSummary(3, 2, 1), /added/iu);
 });
+
+test('P2-14 notification click focuses the finished job and scrolls it into view', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc, container }) => {
+    const scrollCalls = [];
+    const createElement = doc.createElement;
+    doc.createElement = (tag) => {
+      const node = createElement(tag);
+      node.scrollIntoView = (opts) => scrollCalls.push({ node, opts });
+      return node;
+    };
+    const notices = [];
+    const previousNotification = globalThis.Notification;
+    globalThis.Notification = class {
+      static permission = 'granted';
+      constructor(title, opts) {
+        this.title = title;
+        this.opts = opts || {};
+        notices.push(this);
+      }
+      close() {
+        this.closed = true;
+      }
+    };
+    const cloudJob = {
+      id: 'cloud-1',
+      target: 'agy',
+      status: 'error',
+      model: 'gemini-4-neon',
+      effort: 'low',
+      caller_host: 'agy',
+      caller_session_id: 'sess-cloud',
+      caller_session_title: 'Cloud session',
+      prompt_preview: 'Cloud job failed',
+      workspace_root: '/repo/cloud',
+      started_at: '2026-12-06T00:50:00Z',
+      finished_at: '2026-12-06T01:00:00Z',
+    };
+    const backendJob = {
+      id: 'backend-1',
+      target: 'agy',
+      status: 'running',
+      model: 'gemini-4-neon',
+      effort: 'low',
+      caller_host: 'agy',
+      caller_session_id: 'sess-backend',
+      caller_session_title: 'Backend session',
+      prompt_preview: 'Backend job',
+      workspace_root: '/repo/backend',
+      started_at: '2026-12-06T02:00:00Z',
+    };
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/repo/cloud', sessionId: 'sess-cloud' }),
+      fetchBoard: async () => ({
+        workspace: '/repo/cloud',
+        trajectory_id: 'traj-cloud',
+        project: { name: 'cloud' },
+        session_titles: {},
+        jobs: [{ ...cloudJob }],
+        ui: { notifyOnFinish: true },
+      }),
+      listTrajectories: async () => ({
+        ok: true,
+        trajectories: [
+          { id: 'traj-cloud', workspace_root: '/repo/cloud', is_active: true, total: 1 },
+          { id: 'traj-backend', workspace_root: '/repo/backend', is_active: false, total: 1 },
+        ],
+      }),
+      fetchTrajectoryJobs: async (id) =>
+        id === 'traj-backend'
+          ? {
+              ok: true,
+              workspace: '/repo/backend',
+              project: { name: 'backend' },
+              jobs: [{ ...backendJob }],
+            }
+          : {
+              ok: true,
+              workspace: '/repo/cloud',
+              project: { name: 'cloud' },
+              jobs: [{ ...cloudJob }],
+            },
+      fetchDetail: async (id) => ({
+        ok: true,
+        job_id: id,
+        job: id === backendJob.id ? backendJob : cloudJob,
+        prompt: 'p',
+        result_text: '',
+      }),
+      fetchDiff: async () => ({ ok: true, is_git: true, files: [], diff: '' }),
+    };
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      // Collapse the backend session while it renders under the tasks view.
+      const backendSess = container.querySelector(
+        '[data-parent-session="traj-backend::agy:sess-backend"]'
+      );
+      assert.ok(backendSess);
+      backendSess.querySelector('.braid-tree-sess-hdr').click();
+      await flushMicrotasks();
+      assert.equal(
+        container
+          .querySelector('[data-parent-session="traj-backend::agy:sess-backend"]')
+          .querySelectorAll('.braid-wb-card').length,
+        0,
+        'backend session is collapsed'
+      );
+      // running -> error raises one notification with a click handler.
+      backendJob.status = 'error';
+      wb.refresh();
+      await flushMicrotasks();
+      assert.equal(
+        notices.length,
+        1,
+        'a job that finished running raises exactly one notification'
+      );
+      assert.match(notices[0].opts.body, /backend/iu, 'the body names the project');
+      assert.equal(notices[0].opts.tag, backendJob.id);
+
+      const windowCalls = [];
+      const prevWindow = globalThis.window;
+      globalThis.window = { focus: () => windowCalls.push('focus') };
+      notices[0].onclick();
+      globalThis.window = prevWindow;
+      await flushMicrotasks();
+
+      assert.equal(windowCalls.length, 1, 'clicking the notification focuses the window');
+      assert.equal(notices[0].closed, true, 'clicking closes the notification');
+      assert.equal(
+        container.querySelector('[data-wb-nav="needs_you"]').getAttribute('aria-selected'),
+        'true',
+        'clicking switches to the needs-you tab'
+      );
+      const selected = container.querySelector('.braid-wb-card.is-selected');
+      assert.equal(selected.dataset.jobId, backendJob.id, 'the finished job is selected');
+      assert.equal(
+        container
+          .querySelector('[data-parent-session="traj-backend::agy:sess-backend"]')
+          .querySelectorAll('.braid-wb-card').length,
+        1,
+        'the collapsed session is expanded'
+      );
+      assert.ok(
+        scrollCalls.some((call) => call.opts && call.opts.block === 'nearest'),
+        'the focused card is scrolled into view'
+      );
+    } finally {
+      if (previousNotification === undefined) delete globalThis.Notification;
+      else globalThis.Notification = previousNotification;
+      wb.destroy();
+    }
+  });
+});
+
+test('P2-14 hidden tab queues focusJob offline and resolves it on reveal', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc, container }) => {
+    let includeFocus = true;
+    let listCalls = 0;
+    let boardCalls = 0;
+    const other = {
+      id: 'other-1',
+      target: 'agy',
+      status: 'done',
+      model: 'gemini-4-neon',
+      effort: 'low',
+      caller_host: 'agy',
+      caller_session_id: 'sess-other',
+      prompt_preview: 'Other job',
+      started_at: '2026-12-06T00:00:00Z',
+      finished_at: '2026-12-06T00:10:00Z',
+    };
+    const focusJob = {
+      id: 'focus-1',
+      target: 'agy',
+      status: 'running',
+      model: 'gemini-4-neon',
+      effort: 'low',
+      caller_host: 'agy',
+      caller_session_id: 'sess-focus',
+      prompt_preview: 'Focus me',
+      started_at: '2026-12-06T02:00:00Z',
+    };
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/repo/ws', sessionId: 'sess-other' }),
+      fetchBoard: async () => {
+        boardCalls += 1;
+        const jobs = includeFocus ? [other, focusJob] : [other];
+        return {
+          workspace: '/repo/ws',
+          trajectory_id: 'traj-ws',
+          project: { name: 'ws' },
+          session_titles: {},
+          jobs: jobs.map((job) => ({ ...job })),
+          ui: { notifyOnFinish: true },
+        };
+      },
+      listTrajectories: async () => {
+        listCalls += 1;
+        return {
+          ok: true,
+          trajectories: [{ id: 'traj-ws', workspace_root: '/repo/ws', is_active: true, total: 1 }],
+        };
+      },
+      fetchTrajectoryJobs: async () => ({ ok: true, workspace: '/repo/ws', jobs: [] }),
+      fetchDetail: async (id) => ({
+        ok: true,
+        job_id: id,
+        job: id === focusJob.id ? focusJob : other,
+        prompt: 'p',
+        result_text: '',
+      }),
+      fetchDiff: async () => ({ ok: true, is_git: true, files: [], diff: '' }),
+    };
+    const notices = [];
+    const previousNotification = globalThis.Notification;
+    globalThis.Notification = class {
+      static permission = 'granted';
+      constructor(title, opts) {
+        this.title = title;
+        this.opts = opts || {};
+        notices.push(this);
+      }
+      close() {
+        this.closed = true;
+      }
+    };
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      // Raise the notification while the job is visible, then unload it from the board.
+      focusJob.status = 'error';
+      wb.refresh();
+      await flushMicrotasks();
+      assert.equal(notices.length, 1, 'the finished job raised one notification');
+      includeFocus = false;
+      wb.refresh();
+      await flushMicrotasks();
+      assert.equal(
+        container.querySelectorAll('.braid-wb-card[data-job-id="focus-1"]').length,
+        0,
+        'the focus job is no longer loaded'
+      );
+
+      // Hide the tab, then click the notification: it must only queue, never fetch.
+      doc.hidden = true;
+      doc.emit('visibilitychange');
+      const listBefore = listCalls;
+      const boardBefore = boardCalls;
+      notices[0].onclick();
+      await flushMicrotasks();
+      assert.equal(listCalls, listBefore, 'no listTrajectories calls while hidden');
+      assert.equal(boardCalls, boardBefore, 'no fetchBoard calls while hidden');
+      assert.equal(
+        container.querySelectorAll('.braid-wb-card[data-job-id="focus-1"]').length,
+        0,
+        'the unloaded job stays absent while hidden'
+      );
+
+      // Reveal the tab: the reveal refresh lands the job and the queued focus resolves.
+      includeFocus = true;
+      doc.hidden = false;
+      doc.emit('visibilitychange');
+      await flushMicrotasks();
+      await flushMicrotasks();
+      const selected = container.querySelector('.braid-wb-card.is-selected');
+      assert.ok(selected, 'a card is selected after reveal');
+      assert.equal(selected.dataset.jobId, 'focus-1', 'the queued focus job is selected on reveal');
+    } finally {
+      if (previousNotification === undefined) delete globalThis.Notification;
+      else globalThis.Notification = previousNotification;
+      wb.destroy();
+    }
+  });
+});
+
+test('P2-14 40x workbench mount/destroy leaks no shared store or document listeners', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc, container, timeouts, observers }) => {
+    const makeAdapter = () => ({
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/repo/braid', sessionId: 'sess-leak' }),
+      fetchBoard: async () => ({
+        workspace: '/repo/braid',
+        jobs: [
+          {
+            id: 'leak-1',
+            target: 'agy',
+            status: 'running',
+            model: 'v4.1-flash',
+            effort: 'low',
+            caller_host: 'agy',
+            caller_session_id: 'sess-leak',
+            prompt_preview: 'Leak check',
+            started_at: '2026-12-06T00:00:00Z',
+          },
+        ],
+      }),
+      fetchDetail: async (id) => ({
+        ok: true,
+        job_id: id,
+        job: { id, target: 'agy', status: 'running' },
+        prompt: 'p',
+        result_text: '',
+      }),
+      fetchDiff: async () => ({ ok: true, is_git: true, files: [], diff: '' }),
+    });
+    const events = ['visibilitychange', 'keydown'];
+    const listenersBefore = events.map((event) => doc.listenerCount(event));
+    const sharedBefore = BraidBoard.sharedUiListenerCount();
+    for (let i = 0; i < 40; i += 1) {
+      const wb = BraidBoard.mountWorkbench(container, makeAdapter());
+      await flushMicrotasks();
+      wb.destroy();
+    }
+    assert.deepEqual(
+      events.map((event) => doc.listenerCount(event)),
+      listenersBefore
+    );
+    assert.equal(
+      BraidBoard.sharedUiListenerCount(),
+      sharedBefore,
+      'no shared store subscribers leak'
+    );
+    assert.equal(timeouts.size, 0, 'no timers leak');
+    assert.equal(
+      observers.every((observer) => observer.disconnected),
+      true,
+      'every visibility observer is disconnected'
+    );
+  });
+});
