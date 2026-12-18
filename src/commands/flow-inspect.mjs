@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  DEFAULT_CANCEL_GRACE_MS,
   DEFAULT_FLOW_TIMEOUT,
   die,
   readTaskPrompt,
@@ -10,15 +11,17 @@ import {
   validateSendTimeout,
 } from '../cli-args.mjs';
 import { formatStandingInstructions } from '../envelope.mjs';
-import { repairArtifact } from '../flow/checkpoint.mjs';
+import { cancelStagedWorkflowCheckpoint, repairArtifact } from '../flow/checkpoint.mjs';
 import { FlowError } from '../flow/errors.mjs';
 import { listFlows } from '../flow/loader.mjs';
-import { resumeStagedFlowWorker } from '../flow/staged-runner.mjs';
+import { rerunStagedFlowWorker, resumeStagedFlowWorker } from '../flow/staged-runner.mjs';
+import { renderDagText } from '../flow/trace-render.mjs';
+import { validateFlowFile } from '../flow/validate.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
-import { lookupJob, liveJobStatus, repoRoot } from '../job-store.mjs';
+import { lookupJob, liveJobStatus, repoRoot, updateState } from '../job-store.mjs';
 import { isProcessIdentityAlive } from '../process-tree.mjs';
 import { isInSameRepoFamily } from '../repo-family.mjs';
-import { waitForSingleJob } from './lifecycle.mjs';
+import { cancelJobTree, settleFlowDescendants, waitForSingleJob } from './lifecycle.mjs';
 
 export const WAIT_TEARDOWN_GRACE_MS = 30_000;
 
@@ -223,6 +226,98 @@ export async function cmdFlowApproveOrResume(opts, first) {
   process.stdout.write(`Workflow ${flowId} resumed (${res.approved_stage || 'running'}).\n`);
 }
 
+/** `braid flow cancel <flow-id> [--json]`: cancel the checkpoint, then the live worker tree. */
+export async function cmdFlowCancel(opts) {
+  const flowId = opts._[1] || opts.id;
+  if (!flowId) die('`flow cancel` requires `<flow-id>`');
+  const cwdRoot = repoRoot(process.cwd());
+  const found = lookupJob(flowId, cwdRoot);
+  if (!found?.job) {
+    throw new FlowError('unknown_flow', {
+      why: `Flow job "${flowId}" not found.`,
+      expected: 'an existing flow id',
+      nextSteps: ['braid flow list'],
+    });
+  }
+  const targetRoot = found.root;
+  // Bump the checkpoint first so a late worker write can never land on the canceled record.
+  const canceled = cancelStagedWorkflowCheckpoint(flowId, targetRoot);
+  if (canceled.was_running) {
+    cancelJobTree(flowId, targetRoot);
+    await settleFlowDescendants(flowId, targetRoot, DEFAULT_CANCEL_GRACE_MS);
+    // Give the flow worker a moment to publish its canceled report before returning.
+    const deadline = Date.now() + DEFAULT_CANCEL_GRACE_MS;
+    while (Date.now() < deadline) {
+      const current = lookupJob(flowId, targetRoot)?.job;
+      if (!current || liveJobStatus(current) !== 'running') break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    // If the worker exited as `staged_superseded` after the seq bump, finalize the job row
+    // so it settles as `canceled` rather than appearing `crashed`.
+    updateState((state) => {
+      const current = (state.jobs || []).find((j) => j.id === flowId);
+      if (!current) return;
+      if (liveJobStatus(current) !== 'running' && current.status === 'running') {
+        current.status = 'canceled';
+        current.reason = 'canceled';
+        current.finished_at = new Date().toISOString();
+      }
+    }, targetRoot);
+  }
+  const finalStatus = canceled.already_terminal ? canceled.status : 'canceled';
+  if (opts.json) {
+    process.stdout.write(
+      JSON.stringify({
+        ok: true,
+        flow_id: flowId,
+        status: finalStatus,
+        was_running: canceled.was_running,
+        ...(canceled.already_terminal ? { already_terminal: true } : {}),
+        execution_seq: canceled.execution_seq,
+      }) + '\n'
+    );
+    return;
+  }
+  process.stdout.write(
+    canceled.already_terminal
+      ? `Workflow ${flowId} is already ${finalStatus}.\n`
+      : `Workflow ${flowId} canceled.\n`
+  );
+}
+
+/** `braid flow rerun <flow-id> --from <stage> [--wait] [--json]`: rerun downstream stages only. */
+export async function cmdFlowRerun(opts) {
+  const flowId = opts._[1] || opts.id;
+  if (!flowId) die('`flow rerun` requires `<flow-id>`');
+  if (!opts.from) die('`flow rerun` requires `--from <stage>`');
+  const cwdRoot = repoRoot(process.cwd());
+  const res = rerunStagedFlowWorker(flowId, cwdRoot, { fromStageKey: opts.from });
+  if (!res.ok) {
+    const why = res.error || `Failed to rerun workflow ${flowId}`;
+    if (/not found/iu.test(why)) {
+      throw new FlowError('unknown_flow', {
+        why,
+        expected: 'an existing flow id',
+        nextSteps: ['braid flow list'],
+      });
+    }
+    die(why);
+  }
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(res) + '\n');
+    return;
+  }
+  if (opts.wait) {
+    const foundJob = lookupJob(flowId, cwdRoot)?.job;
+    const waitTimeout = opts.timeout || foundJob?.timeout || DEFAULT_FLOW_TIMEOUT;
+    const budget = resolveWaitBudgetMs(waitTimeout, WAIT_TEARDOWN_GRACE_MS);
+    return waitForSingleJob(flowId, { root: cwdRoot, budget, cancelOnSignal: true });
+  }
+  process.stdout.write(
+    `Workflow ${flowId} rerun from stage "${res.from_stage}" (execution ${res.execution_seq}).\n`
+  );
+}
+
 /** `braid flow repair <artifact> <base-checksum>`: re-read, re-hash, re-verify one artifact. */
 export function cmdFlowRepair(opts) {
   const artifact = opts._[1];
@@ -261,4 +356,49 @@ export function reportFlowStarted(created, resolved, timeout, opts) {
     `Flow ${created.id} started (flow=${resolved.name}, timeout=${timeout}).\n` +
       `Collect with: braid wait ${created.id}\n`
   );
+}
+
+/** `braid flow validate <name|path> [--config <path>] [--json]`: zero-token static check. */
+export async function cmdFlowValidate(opts) {
+  const specifier = opts._[1];
+  if (!specifier) die('`flow validate` requires `<flow-name-or-path.mjs>`');
+  const workspaceRoot = repoRoot(process.cwd());
+  const explicitConfigPath = opts.config ? path.resolve(process.cwd(), opts.config) : null;
+  const result = await validateFlowFile(specifier, { workspaceRoot, explicitConfigPath });
+
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+  } else {
+    const lines = [];
+    const name = result.name || specifier;
+    const kind = result.kind || 'unknown';
+    lines.push(`Flow ${name} (${kind}): ${result.ok ? 'VALID' : 'INVALID'}`);
+    if (result.kind === 'staged') {
+      if (result.stage_count !== undefined) {
+        lines.push(`Stages: ${result.stage_count} · Tasks: ${result.task_count}`);
+      }
+      if (result.definition_hash) lines.push(`Definition hash: ${result.definition_hash}`);
+      if (result.targets?.length) {
+        lines.push('Targets:');
+        for (const t of result.targets) {
+          const notes = [t.enabled ? null : 'disabled', t.binary_found ? null : 'binary missing'];
+          const suffix = notes.filter(Boolean).length
+            ? ` (${notes.filter(Boolean).join(', ')})`
+            : '';
+          lines.push(`  - ${t.id}${suffix}`);
+        }
+      }
+      if (result.stages?.length) lines.push('', renderDagText({ stages: result.stages }));
+    } else if (result.kind === 'functional') {
+      lines.push(`Note: ${result.note}`);
+    }
+    for (const w of result.warnings || []) {
+      lines.push(`warning [${w.code}]${w.target ? ` ${w.target}` : ''}: ${w.message}`);
+    }
+    for (const e of result.errors || []) {
+      lines.push(`error [${e.code}]${e.target ? ` ${e.target}` : ''}: ${e.message}`);
+    }
+    process.stdout.write(lines.join('\n') + '\n');
+  }
+  if (!result.ok) process.exitCode = 1;
 }

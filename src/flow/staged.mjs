@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
+import { parseFiniteTimeout } from '../cli-args.mjs';
 import { getDriver } from '../drivers/index.mjs';
 import { FlowError } from './errors.mjs';
 import { validateSchemaDefinition } from './schema.mjs';
 
 const KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/u;
+// A bounded loop: at most five rounds per declarative task before it hard-fails.
+export const MAX_TASK_RETRY_ROUNDS = 5;
 const TERMINAL_BAD = new Set(['failed', 'error', 'crashed', 'canceled', 'attention']);
 const MANIFEST_PATH_FIELDS = new Set([
   'output',
@@ -55,6 +58,77 @@ function normalizeTaskInputs(rawInputs, key, priorStageTasks) {
   return inputs;
 }
 
+// `retry` is attached only when configured, so flows without it keep the exact same hash.
+function normalizeTaskRetry(rawTask, key) {
+  const raw = rawTask.retry;
+  if (raw === undefined || raw === null) return undefined;
+  const fail = (why, expected) => {
+    throw new FlowError('invalid_stage:retry', {
+      why,
+      expected,
+      nextSteps: ['fix the task retry block'],
+    });
+  };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    fail(`Task "${key}" retry must be an object.`, 'a retry object');
+  }
+  const maxRounds = raw.maxRounds;
+  if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > MAX_TASK_RETRY_ROUNDS) {
+    fail(
+      `Task "${key}" retry.maxRounds must be an integer 1..${MAX_TASK_RETRY_ROUNDS}.`,
+      `an integer 1..${MAX_TASK_RETRY_ROUNDS}`
+    );
+  }
+  const onFail = raw.onFail === undefined ? 'continue' : raw.onFail;
+  if (onFail !== 'continue' && onFail !== 'handoff') {
+    fail(`Task "${key}" retry.onFail must be "continue" or "handoff".`, '"continue" or "handoff"');
+  }
+  let handoffContextPercent = null;
+  if (raw.handoffContextPercent !== undefined && raw.handoffContextPercent !== null) {
+    const pct = raw.handoffContextPercent;
+    if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 50 || pct > 99) {
+      fail(
+        `Task "${key}" retry.handoffContextPercent must be a finite number 50..99.`,
+        'a number 50..99'
+      );
+    }
+    handoffContextPercent = pct;
+  }
+  let handoffTo = null;
+  if (raw.handoffTo !== undefined && raw.handoffTo !== null) {
+    if (typeof raw.handoffTo !== 'string' || !raw.handoffTo.trim()) {
+      fail(`Task "${key}" retry.handoffTo must be a target id.`, 'agy|codex|claude|dsh|grok');
+    }
+    try {
+      handoffTo = getDriver(String(raw.handoffTo).trim()).id;
+    } catch (err) {
+      fail(`Task "${key}" retry.handoffTo: ${err?.message || 'unknown target'}.`, 'a known target');
+    }
+  }
+  // A retry loop with no wall clock could spin forever: require a finite, explicit timeout.
+  if (maxRounds > 1) {
+    if (rawTask.timeout === undefined || rawTask.timeout === null) {
+      throw new FlowError('invalid_stage:retry_timeout', {
+        why: `Task "${key}" enables retry (maxRounds ${maxRounds}) but has no explicit timeout.`,
+        expected: 'a finite timeout such as "2m"',
+        nextSteps: ['add a finite `timeout` to the retrying task'],
+      });
+    }
+    try {
+      parseFiniteTimeout(rawTask.timeout, undefined, {
+        label: `task "${key}" retry timeout`,
+      });
+    } catch (err) {
+      throw new FlowError('invalid_stage:retry_timeout', {
+        why: err?.message || `Task "${key}" has an invalid retry timeout.`,
+        expected: 'a finite duration such as "2m"',
+        nextSteps: ['set `timeout` to a finite duration'],
+      });
+    }
+  }
+  return { maxRounds, onFail, handoffContextPercent, handoffTo };
+}
+
 function normalizeTask(rawTask, stageIdx, priorStageTasks) {
   if (!rawTask || typeof rawTask !== 'object' || Array.isArray(rawTask)) {
     throw new FlowError('invalid_stage:task', {
@@ -77,7 +151,7 @@ function normalizeTask(rawTask, stageIdx, priorStageTasks) {
   validateSchemaDefinition(schema);
   const verify =
     typeof rawTask.verify === 'string' && rawTask.verify.trim() ? rawTask.verify.trim() : null;
-  return {
+  const normalized = {
     key,
     target: driver.id,
     model: rawTask.model || null,
@@ -92,6 +166,9 @@ function normalizeTask(rawTask, stageIdx, priorStageTasks) {
     schema,
     inputs: normalizeTaskInputs(rawTask.inputs, key, priorStageTasks),
   };
+  const retry = normalizeTaskRetry(rawTask, key);
+  if (retry) normalized.retry = retry;
+  return normalized;
 }
 
 function normalizePools(rawPools) {
@@ -110,6 +187,97 @@ function normalizePools(rawPools) {
     pools[key] = n;
   }
   return pools;
+}
+
+function normalizeStageDependsOn(raw, key, priorStageTasks) {
+  const fail = (why) => {
+    throw new FlowError('invalid_stage:depends_on', {
+      why,
+      expected: 'an array of stage keys declared earlier in `stages`',
+      nextSteps: ['set dependsOn to [] for a root stage or list earlier stage keys'],
+    });
+  };
+  if (!Array.isArray(raw)) fail(`Stage "${key}" dependsOn must be an array of stage keys.`);
+  const out = [];
+  for (const dep of raw) {
+    const depKey = typeof dep === 'string' ? dep.trim() : '';
+    if (!depKey || !KEY_RE.test(depKey)) {
+      fail(`Stage "${key}" dependsOn has an invalid stage key "${dep}".`);
+    }
+    if (!priorStageTasks.has(depKey)) {
+      fail(`Stage "${key}" dependsOn references unknown or forward stage "${depKey}".`);
+    }
+    if (!out.includes(depKey)) out.push(depKey);
+  }
+  return out;
+}
+
+function normalizeStageWhen(raw, key, priorStageTasks) {
+  const fail = (why) => {
+    throw new FlowError('invalid_stage:when', {
+      why,
+      expected: 'when = { stage, task?, status, match? } referencing an earlier stage',
+      nextSteps: ['fix the when predicate to reference an earlier stage'],
+    });
+  };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    fail(`Stage "${key}" when must be an object.`);
+  }
+  const stageKey = typeof raw.stage === 'string' ? raw.stage.trim() : '';
+  if (!stageKey || !priorStageTasks.has(stageKey)) {
+    fail(`Stage "${key}" when.stage must reference an earlier stage.`);
+  }
+  if (raw.status !== 'done' && raw.status !== 'failed' && raw.status !== 'skipped') {
+    fail(`Stage "${key}" when.status must be "done", "failed" or "skipped".`);
+  }
+  let task = null;
+  if (raw.task !== undefined && raw.task !== null) {
+    const taskKey = typeof raw.task === 'string' ? raw.task.trim() : '';
+    if (!taskKey || !priorStageTasks.get(stageKey).has(taskKey)) {
+      fail(`Stage "${key}" when.task must be a task declared in stage "${stageKey}".`);
+    }
+    task = taskKey;
+  }
+  let match = null;
+  if (raw.match !== undefined && raw.match !== null) {
+    if (typeof raw.match !== 'string' || !raw.match) {
+      fail(`Stage "${key}" when.match must be a non-empty string.`);
+    }
+    match = raw.match;
+  }
+  return {
+    stage: stageKey,
+    status: raw.status,
+    ...(task ? { task } : {}),
+    ...(match ? { match } : {}),
+  };
+}
+
+// Second pass: onFail.goto must point strictly forward so a fallback can never form a cycle.
+function attachStageOnFail(rawStages, stages) {
+  const indexByKey = new Map(stages.map((stage, i) => [stage.key, i]));
+  for (let i = 0; i < stages.length; i += 1) {
+    const rawOnFail = rawStages[i]?.onFail;
+    if (rawOnFail === undefined || rawOnFail === null) continue;
+    const fail = (why) => {
+      throw new FlowError('invalid_stage:on_fail', {
+        why,
+        expected: 'onFail.goto set to a stage declared later in `stages`',
+        nextSteps: ['point goto at a later stage or remove onFail'],
+      });
+    };
+    if (typeof rawOnFail !== 'object' || Array.isArray(rawOnFail)) {
+      fail(`Stage "${stages[i].key}" onFail must be an object with a goto target.`);
+    }
+    const goto = typeof rawOnFail.goto === 'string' ? rawOnFail.goto.trim() : '';
+    const targetIdx = goto && indexByKey.has(goto) ? indexByKey.get(goto) : -1;
+    if (targetIdx <= i) {
+      fail(
+        `Stage "${stages[i].key}" onFail.goto "${rawOnFail.goto}" must reference a later stage.`
+      );
+    }
+    stages[i].onFail = { goto };
+  }
 }
 
 function manifestPathProblem(value) {
@@ -212,13 +380,18 @@ export function validateStagedWorkflowDefinition(raw) {
       taskKeys.add(task.key);
       tasks.push(task);
     }
-    priorStageTasks.set(key, taskKeys);
     const stage = {
       key,
       title: typeof rs.title === 'string' && rs.title.trim() ? rs.title.trim() : key,
       requiresApproval: Boolean(rs.requiresApproval),
       tasks,
     };
+    if (rs.dependsOn !== undefined) {
+      stage.dependsOn = normalizeStageDependsOn(rs.dependsOn, key, priorStageTasks);
+    }
+    if (rs.when !== undefined) {
+      stage.when = normalizeStageWhen(rs.when, key, priorStageTasks);
+    }
     if (rs.verifyGate !== undefined) {
       if (rs.verifyGate !== 'required') {
         throw new FlowError('invalid_stage_key:verify_gate', {
@@ -229,22 +402,91 @@ export function validateStagedWorkflowDefinition(raw) {
       }
       stage.verifyGate = 'required';
     }
+    priorStageTasks.set(key, taskKeys);
     stages.push(stage);
   }
+  attachStageOnFail(raw.stages, stages);
   const canonical = JSON.stringify({ stages, pools });
   const definitionHash = createHash('sha256').update(canonical).digest('hex').slice(0, 16);
   return { stages, pools, definitionHash };
 }
 
-export function renderStageTaskPrompt(task, basePrompt, stageOutputs, prevStageKey = null) {
+/** The dependencies a stage actually honors: explicit `dependsOn`, else the previous stage. */
+export function effectiveStageDependencies(def, stageIndex) {
+  const stage = def.stages[stageIndex];
+  if (Array.isArray(stage?.dependsOn)) return stage.dependsOn;
+  return stageIndex > 0 ? [def.stages[stageIndex - 1].key] : [];
+}
+
+/**
+ * Ordered stage keys affected by rerunning `fromStageKey`: itself plus every transitive downstream
+ * stage linked by dependsOn, when.stage, task inputs, or an affected stage's onFail.goto.
+ */
+export function computeAffectedStages(def, fromStageKey) {
+  const start = def.stages.findIndex((s) => s.key === fromStageKey);
+  if (start === -1) {
+    throw new FlowError('unknown_stage', {
+      why: `Unknown stage "${fromStageKey}".`,
+      expected: 'a stage key declared in the workflow',
+      nextSteps: ['braid flow trace <flow-id>'],
+    });
+  }
+  const affected = new Set([fromStageKey]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i < def.stages.length; i += 1) {
+      const stage = def.stages[i];
+      if (affected.has(stage.key)) continue;
+      const deps = new Set(effectiveStageDependencies(def, i));
+      if (stage.when?.stage) deps.add(stage.when.stage);
+      for (const task of stage.tasks || []) {
+        for (const inp of task.inputs || []) deps.add(inp.stageKey);
+      }
+      let hit = [...deps].some((dep) => affected.has(dep));
+      if (!hit) {
+        for (const affectedKey of affected) {
+          const affectedStage = def.stages.find((s) => s.key === affectedKey);
+          if (affectedStage?.onFail?.goto === stage.key) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (hit) {
+        affected.add(stage.key);
+        changed = true;
+      }
+    }
+  }
+  return def.stages.filter((s) => affected.has(s.key)).map((s) => s.key);
+}
+
+export function renderStageTaskPrompt(
+  task,
+  basePrompt,
+  stageOutputs,
+  prevStageKey = null,
+  skippedStages = null
+) {
+  const skipped =
+    skippedStages === null || skippedStages === undefined
+      ? null
+      : skippedStages instanceof Set
+        ? skippedStages
+        : new Set(skippedStages);
+  const isSkipped = (key) => Boolean(skipped && skipped.has(key));
   let out = String(task.prompt || '');
   out = out.replaceAll('{{prompt}}', String(basePrompt || ''));
-  if (prevStageKey && stageOutputs[prevStageKey] !== undefined) {
+  if (prevStageKey && isSkipped(prevStageKey)) {
+    out = out.replaceAll('{{prev}}', '');
+  } else if (prevStageKey && stageOutputs[prevStageKey] !== undefined) {
     out = out.replaceAll('{{prev}}', JSON.stringify(stageOutputs[prevStageKey], null, 2));
   }
   out = out.replace(
     /\{\{stages\.([a-zA-Z0-9_-]+)(?:\.([a-zA-Z0-9_-]+))?\}\}/gu,
     (full, sKey, tKey) => {
+      if (isSkipped(sKey)) return '';
       const stageVal = stageOutputs[sKey];
       if (stageVal === undefined) return full;
       if (!tKey) return JSON.stringify(stageVal, null, 2);
@@ -254,6 +496,7 @@ export function renderStageTaskPrompt(task, basePrompt, stageOutputs, prevStageK
     }
   );
   for (const inp of task.inputs || []) {
+    if (isSkipped(inp.stageKey)) continue;
     const stageVal = stageOutputs[inp.stageKey];
     if (stageVal === undefined) {
       throw new FlowError('invalid_stage_output:missing', {
@@ -283,6 +526,19 @@ function applySingleTaskObservation(taskDef, tState, obs) {
   // 完成标记可能先于验证证据到达。只补读同一子任务的证据，避免重复处理产物。
   if (obs.status === 'done' && 'verification' in obs) {
     tState.verification = obs.verification || null;
+  }
+  // A retryable task whose verification failed must stay open so the runner's bounded retry
+  // evaluator can pick another round or record a terminal failure.
+  if (
+    obs.status === 'done' &&
+    taskDef.retry &&
+    taskDef.retry.maxRounds > 1 &&
+    taskDef.verify &&
+    obs.verification?.ok === false
+  ) {
+    tState.phase = 'running';
+    tState.error = null;
+    return;
   }
   if (tState.phase === 'done') return;
   if (obs.status === 'done') {
@@ -316,10 +572,146 @@ function applyTaskObservations(def, next, observations) {
   }
 }
 
+// Lowercase, collapse whitespace and normalize volatile digits (hex, hashes, timestamps) so
+// two identical failures fingerprint identically across rounds.
+function normalizeSignatureText(text, limit = 240) {
+  return String(text ?? '')
+    .toLowerCase()
+    .replace(/\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?/gu, '<ts>')
+    .replace(/\b\d{10,13}\b/gu, '<ts>')
+    .replace(/0x[0-9a-f]+/gu, '<hex>')
+    .replace(/\b[0-9a-f]{7,40}\b/gu, '<hash>')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, limit);
+}
+
+/** Deterministic, compact fingerprint of one failed observation (verification/stuck/status). */
+export function normalizeRetryErrorSignature(obs) {
+  if (!obs || typeof obs !== 'object') return '';
+  const verification = obs.verification;
+  if (verification && verification.ok === false) {
+    const command = normalizeSignatureText(verification.command);
+    const exit = verification.exit_code !== undefined ? verification.exit_code : '';
+    const excerpt = normalizeSignatureText(
+      verification.stdout_tail ||
+        verification.output ||
+        verification.error ||
+        verification.stderr ||
+        ''
+    );
+    return `verify:${command}:exit=${exit}:${excerpt}`;
+  }
+  const notice = obs.stuck_notice;
+  if (notice) {
+    const raw =
+      notice.summary ||
+      notice.reason ||
+      `${notice.pattern || ''} ${notice.count || ''} ${notice.tool || ''}`;
+    const summary = normalizeSignatureText(raw);
+    return `stuck:${summary}`;
+  }
+  const status = normalizeSignatureText(obs.status);
+  const detail = normalizeSignatureText(obs.error || obs.reason || '');
+  return `error:${status}:${detail}`;
+}
+
+/**
+ * Return the trusted context-window percent only when the snapshot is complete and sane.
+ * Missing, partial or implausible telemetry yields `null` — never a guess or an estimate.
+ */
+export function readTrustedContextPercent(job, progressSnapshot = null) {
+  const cw = progressSnapshot?.context_window || job?.context_window;
+  if (!cw || typeof cw !== 'object') return null;
+  const percent = Number(cw.percent);
+  const used = Number(cw.used_tokens);
+  const limit = Number(cw.limit_tokens);
+  if (!Number.isFinite(percent) || percent < 0) return null;
+  if (!Number.isFinite(used) || used <= 0) return null;
+  if (!Number.isFinite(limit) || limit <= 0) return null;
+  return percent;
+}
+
+function boundedErrorSummary(obs) {
+  let raw = '';
+  if (obs.verification && obs.verification.ok === false) {
+    raw = obs.verification.stdout_tail || obs.verification.error || '';
+  }
+  if (!raw) raw = obs.error || obs.reason || '';
+  return String(raw).replace(/\s+/gu, ' ').trim().slice(0, 300);
+}
+
+/**
+ * Pure decision for one finished round of a declarative retrying task: retry (and how) or stop.
+ * Returns `null` when there is no retry configured, no retry round left, or the round succeeded.
+ */
+export function evaluateTaskRetryDecision(taskDef, tState, obs, { contextPercent = null } = {}) {
+  if (!taskDef?.retry || taskDef.retry.maxRounds <= 1) return null;
+  const verifyFailed =
+    obs.status === 'done' && Boolean(taskDef.verify) && obs.verification?.ok === false;
+  const taskFailed = ['error', 'crashed', 'attention', 'canceled'].includes(obs.status);
+  if (!verifyFailed && !taskFailed) return null;
+
+  const attempts = Array.isArray(tState?.attempts) ? tState.attempts : [];
+  const currentRound = Math.max(1, Number(tState?.round) || attempts.length + 1);
+  const errorSig = normalizeRetryErrorSignature(obs);
+  const attempt = {
+    round: currentRound,
+    job_id: obs.job_id || tState?.job_id || null,
+    target: obs.target || tState?.active_target || taskDef.target,
+    mode: tState?.retry_mode || 'initial',
+    status: obs.status,
+    verify_ok: obs.verification ? Boolean(obs.verification.ok) : null,
+    error_sig: errorSig,
+    error: boundedErrorSummary(obs),
+    ...(contextPercent !== null ? { context_percent: contextPercent } : {}),
+    finished_at: obs.finished_at || new Date().toISOString(),
+  };
+  const stop = (stop_reason) => ({ action: 'stop', stop_reason, attempt });
+
+  if (obs.status === 'canceled') return stop('canceled');
+  if (obs.stuck_notice) return stop('stuck_detector');
+  if (errorSig && attempts.some((prev) => prev && prev.error_sig === errorSig)) {
+    return stop('duplicate_error');
+  }
+  if (currentRound >= taskDef.retry.maxRounds) return stop('max_rounds_reached');
+
+  const handoffTarget = taskDef.retry.handoffTo || taskDef.target;
+  let mode;
+  let target;
+  let reason;
+  if (taskDef.retry.onFail === 'handoff') {
+    mode = 'handoff';
+    target = handoffTarget;
+    reason = 'on_fail_handoff';
+  } else if (
+    taskDef.retry.handoffContextPercent !== null &&
+    contextPercent !== null &&
+    contextPercent >= taskDef.retry.handoffContextPercent
+  ) {
+    mode = 'handoff';
+    target = handoffTarget;
+    reason = 'context_watermark';
+  } else if (obs.conversation_id) {
+    mode = 'continue';
+    target = taskDef.target;
+    reason = 'continue_fix';
+  } else {
+    mode = 'handoff';
+    target = handoffTarget;
+    reason = 'no_conversation_handoff';
+  }
+  return { action: 'retry', next_round: currentRound + 1, mode, target, reason, attempt };
+}
+
 function findUnmetVerification(def, wf, gateStageKey) {
   let missing = null;
   for (const stage of def.stages) {
     if (stage.key === gateStageKey) break;
+    const sState = wf.stages?.find((s) => s.key === stage.key);
+    // A skipped or fallback-recovered branch contributes no evidence and must not block a gate.
+    if (sState?.phase === 'skipped') continue;
+    if (sState?.phase === 'failed' && sState.fallback_routed === true) continue;
     for (const task of stage.tasks) {
       if (!task.verify) continue;
       const tState = wf.tasks[taskSlotKey(stage.key, task.key)];
@@ -392,6 +784,29 @@ function selectPoolBoundedDispatches(stageDef, next) {
   return toDispatch;
 }
 
+function markStageSkipped(stageDef, sState, next, reason) {
+  sState.phase = 'skipped';
+  sState.skipped_reason = reason;
+  sState.error = null;
+  for (const taskDef of stageDef.tasks) {
+    const tState = next.tasks[taskSlotKey(stageDef.key, taskDef.key)];
+    if (!tState) continue;
+    tState.phase = 'skipped';
+    tState.error = null;
+  }
+}
+
+function evaluateStageWhen(when, wf, stageOutputs) {
+  const refPhase = when.task
+    ? wf.tasks?.[taskSlotKey(when.stage, when.task)]?.phase
+    : wf.stages.find((s) => s.key === when.stage)?.phase;
+  if (refPhase !== when.status) return false;
+  if (when.match === undefined || when.match === null) return true;
+  const value = when.task ? stageOutputs?.[when.stage]?.[when.task] : stageOutputs?.[when.stage];
+  const text = typeof value === 'string' ? value : JSON.stringify(value ?? '');
+  return text.includes(when.match);
+}
+
 /**
  * Pure reducer advancing a staged workflow snapshot against child task observations.
  * Stages execute strictly sequentially; tasks within a stage run concurrently up to pool limits.
@@ -399,10 +814,43 @@ function selectPoolBoundedDispatches(stageDef, next) {
 export function reduceStagedWorkflow(def, snapshot, observations = {}, options = {}) {
   const next = JSON.parse(JSON.stringify(snapshot));
   applyTaskObservations(def, next, observations);
+  const stageOutputs = options.stageOutputs || {};
 
-  for (const stageDef of def.stages) {
+  for (let i = 0; i < def.stages.length; i += 1) {
+    const stageDef = def.stages[i];
     const sState = next.stages.find((s) => s.key === stageDef.key);
-    if (!sState || sState.phase === 'done') continue;
+    if (!sState) continue;
+    if (sState.phase === 'done' || sState.phase === 'skipped') continue;
+
+    if (sState.phase === 'failed') {
+      // A fallback-routed failure was already recovered; keep it failed and move past it.
+      if (stageDef.onFail?.goto && sState.fallback_routed === true) continue;
+      next.phase = 'failed';
+      next.waiting_stage = null;
+      next.error = sState.error || next.error || null;
+      return { next, toDispatch: [], enteredApproval: null };
+    }
+
+    let upstreamBlocked = false;
+    for (const depKey of effectiveStageDependencies(def, i)) {
+      const depStage = next.stages.find((s) => s.key === depKey);
+      if (depStage?.phase !== 'failed') continue;
+      const depDef = def.stages.find((s) => s.key === depKey);
+      const handled =
+        stageDef.key === depDef?.onFail?.goto ||
+        (stageDef.when?.stage === depKey && stageDef.when.status === 'failed');
+      if (!handled) {
+        markStageSkipped(stageDef, sState, next, 'upstream_failed:' + depKey);
+        upstreamBlocked = true;
+        break;
+      }
+    }
+    if (upstreamBlocked) continue;
+
+    if (stageDef.when && !evaluateStageWhen(stageDef.when, next, stageOutputs)) {
+      markStageSkipped(stageDef, sState, next, 'when_unmet');
+      continue;
+    }
 
     if (stageDef.verifyGate === 'required') {
       const gate = checkVerificationGate(def, next, sState, options.verificationExpired);
@@ -419,6 +867,33 @@ export function reduceStagedWorkflow(def, snapshot, observations = {}, options =
     const taskStates = stageDef.tasks.map((t) => next.tasks[taskSlotKey(stageDef.key, t.key)]);
     const failedTask = taskStates.find((t) => t.phase === 'failed' || t.phase === 'attention');
     if (failedTask) {
+      if (failedTask.phase === 'failed' && stageDef.onFail?.goto) {
+        sState.phase = 'failed';
+        sState.error = failedTask.error || 'stage task failed';
+        sState.fallback_target = stageDef.onFail.goto;
+        sState.fallback_routed = true;
+        if (!Array.isArray(next.recovered_via_fallback)) next.recovered_via_fallback = [];
+        if (!next.recovered_via_fallback.some((r) => r.from === stageDef.key)) {
+          next.recovered_via_fallback.push({
+            from: stageDef.key,
+            to: stageDef.onFail.goto,
+            error: sState.error,
+          });
+        }
+        const gotoIdx = def.stages.findIndex((s) => s.key === stageDef.onFail.goto);
+        for (let j = i + 1; j < gotoIdx; j += 1) {
+          const intermediate = next.stages.find((s) => s.key === def.stages[j].key);
+          if (intermediate?.phase === 'pending') {
+            markStageSkipped(
+              def.stages[j],
+              intermediate,
+              next,
+              'on_fail_goto:' + stageDef.onFail.goto
+            );
+          }
+        }
+        continue;
+      }
       sState.phase = failedTask.phase === 'attention' ? 'attention' : 'failed';
       sState.error = failedTask.error || 'stage task failed';
       next.phase = sState.phase;

@@ -37,9 +37,12 @@ import {
 import { cancelFlowDescendants, settleFlowDescendants, waitForSingleJob } from './lifecycle.mjs';
 import {
   cmdFlowApproveOrResume,
+  cmdFlowCancel,
   cmdFlowList,
   cmdFlowRepair,
+  cmdFlowRerun,
   cmdFlowSpawn,
+  cmdFlowValidate,
   formatFlowOutput,
   reportFlowStarted,
   WAIT_TEARDOWN_GRACE_MS,
@@ -312,7 +315,11 @@ function validateFlowLaunchOptions(opts, first) {
   validatePermissionsFlags(opts);
   const specifier = first === 'run' || first === 'start' ? opts._[1] : first;
   if (!specifier) {
-    die('`flow` requires `<flow-name-or-path.mjs>`, `list`, `trace [<id>]`, or `spawn <worker>`');
+    die(
+      '`flow` requires `<flow-name-or-path.mjs>`, or a subcommand ' +
+        '(`list`, `validate`, `trace`, `spawn`, `approve`, `resume`, `cancel`, `rerun`, ' +
+        '`repair`, `init`)'
+    );
   }
   return specifier;
 }
@@ -321,10 +328,13 @@ async function dispatchFlow(opts) {
   const first = opts._[0] || '';
   if (first === 'init') return runFlowInitCommand(opts);
   if (first === 'list') return cmdFlowList(opts);
+  if (first === 'validate') return cmdFlowValidate(opts);
   if (first === 'trace') return runFlowTraceCommand(opts, opts._[1]);
   if (first === 'spawn') return cmdFlowSpawn(opts, opts._[1]);
   if (first === 'repair') return cmdFlowRepair(opts);
   if (first === 'approve' || first === 'resume') return cmdFlowApproveOrResume(opts, first);
+  if (first === 'cancel') return cmdFlowCancel(opts);
+  if (first === 'rerun') return cmdFlowRerun(opts);
 
   const specifier = validateFlowLaunchOptions(opts, first);
   const cwd = process.cwd();

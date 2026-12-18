@@ -134,6 +134,8 @@ export function normalizeStep(raw) {
     durationMs: computeStepDurationMs(raw),
     verdict: raw.verdict || null,
     summary: raw.summary ? String(raw.summary).trim() : '',
+    ...(raw.round !== undefined ? { round: raw.round } : {}),
+    ...(raw.retryMode ? { retryMode: String(raw.retryMode) } : {}),
   };
 }
 
@@ -257,6 +259,145 @@ export function summarizeTrace(traceData) {
   };
 }
 
+const DAG_STATUS_BADGES = {
+  done: 'DONE',
+  skipped: 'SKIPPED',
+  failed: 'FAILED',
+  attention: 'ATTENTION',
+  canceled: 'CANCELED',
+  running: 'RUNNING',
+  waiting_approval: 'WAITING',
+};
+
+const DAG_STATUS_ICONS = {
+  done: '✓',
+  skipped: '↷',
+  failed: '✗',
+  attention: '!',
+  canceled: '⊘',
+  waiting_approval: '⏸',
+};
+
+/**
+ * Pure static/dynamic snapshot of a staged DAG. `wf` is the live `job.workflow` snapshot when
+ * present; omitting it yields a `planned` preview with no observed rounds.
+ */
+export function buildStagedGraphSnapshot(def, wf = null) {
+  const stages = (def?.stages || []).map((s, i) => {
+    const dependsOn = Array.isArray(s.dependsOn)
+      ? [...s.dependsOn]
+      : i > 0
+        ? [def.stages[i - 1].key]
+        : [];
+    const st = wf?.stages?.find((x) => x.key === s.key);
+    let maxRetryRounds = 1;
+    let observedRounds = 0;
+    for (const t of s.tasks || []) {
+      maxRetryRounds = Math.max(maxRetryRounds, t.retry?.maxRounds || 1);
+      const tState = wf?.tasks?.[`${s.key}/${t.key}`];
+      const attempts = Array.isArray(tState?.attempts) ? tState.attempts.length : 0;
+      observedRounds = Math.max(observedRounds, attempts, Number(tState?.round) || 0);
+    }
+    return {
+      key: s.key,
+      title: s.title,
+      phase: st?.phase || (wf ? 'pending' : 'planned'),
+      dependsOn,
+      ...(s.when ? { when: s.when } : {}),
+      ...(s.onFail ? { onFail: s.onFail } : {}),
+      ...(st?.skipped_reason ? { skippedReason: st.skipped_reason } : {}),
+      ...(st?.fallback_target ? { fallbackTarget: st.fallback_target } : {}),
+      ...(maxRetryRounds > 1 ? { maxRetryRounds } : {}),
+      ...(observedRounds > 1 ? { rounds: observedRounds } : {}),
+    };
+  });
+  return {
+    stages,
+    recoveredViaFallback: Array.isArray(wf?.recovered_via_fallback)
+      ? wf.recovered_via_fallback
+      : [],
+  };
+}
+
+/** Top-down Mermaid DAG: branch/join edges, `when` gates, `onFail` fallbacks and retry loops. */
+export function renderDagMermaid(graph, groups = []) {
+  const stages = Array.isArray(graph?.stages) ? graph.stages : [];
+  const idByKey = new Map(stages.map((s, i) => [s.key, `st_${i}`]));
+  const lines = ['```mermaid', 'flowchart TD'];
+  stages.forEach((stage, i) => {
+    const id = `st_${i}`;
+    const group = groups.find((g) => g.name === stage.key);
+    const badge = DAG_STATUS_BADGES[stage.phase] || '';
+    const head = `${stage.title || stage.key}${badge ? ` · ${badge}` : ''}`;
+    const meta = [];
+    if (group) meta.push(`${group.models.join(' ↔ ')} · ${formatDuration(group.durationMs)}`);
+    if (stage.rounds > 1) meta.push(`${stage.rounds} rounds`);
+    else if (stage.maxRetryRounds > 1 && stage.phase === 'planned') {
+      meta.push(`retry <=${stage.maxRetryRounds}`);
+    }
+    lines.push(`  ${id}["${escapeMermaid([head, ...meta].join('<br/>'))}"]`);
+  });
+  for (const stage of stages) {
+    const cur = idByKey.get(stage.key);
+    for (const depKey of stage.dependsOn || []) {
+      const dep = idByKey.get(depKey);
+      if (!dep) continue;
+      if (stage.when && stage.when.stage === depKey) {
+        const label = escapeMermaid(`when: ${stage.when.stage}.${stage.when.status}`);
+        lines.push(`  ${dep} -. "${label}" .-> ${cur}`);
+      } else {
+        lines.push(`  ${dep} --> ${cur}`);
+      }
+    }
+    if (stage.when && !(stage.dependsOn || []).includes(stage.when.stage)) {
+      const whenSrc = idByKey.get(stage.when.stage);
+      if (whenSrc) {
+        const label = escapeMermaid(`when: ${stage.when.stage}.${stage.when.status}`);
+        lines.push(`  ${whenSrc} -. "${label}" .-> ${cur}`);
+      }
+    }
+    if (stage.onFail?.goto) {
+      const target = idByKey.get(stage.onFail.goto);
+      if (target) {
+        const label = stage.fallbackTarget === stage.onFail.goto ? 'onFail (taken)' : 'onFail';
+        lines.push(`  ${cur} -. "${label}" .-> ${target}`);
+      }
+    }
+    if (stage.rounds > 1) {
+      lines.push(`  ${cur} -. "retry (${stage.rounds} rounds)" .-> ${cur}`);
+    } else if (stage.maxRetryRounds > 1 && stage.phase === 'planned') {
+      lines.push(`  ${cur} -. "retry (<=${stage.maxRetryRounds})" .-> ${cur}`);
+    }
+  }
+  lines.push('```');
+  return lines.join('\n');
+}
+
+/** Compact one-line-per-stage plain-text DAG view for terminal output. */
+export function renderDagText(graph, groups = []) {
+  const stages = Array.isArray(graph?.stages) ? graph.stages : [];
+  const lines = stages.map((stage) => {
+    const icon = DAG_STATUS_ICONS[stage.phase] || '•';
+    const parts = [`${icon} ${stage.key}`, `[${stage.phase}]`];
+    if (Array.isArray(stage.dependsOn) && stage.dependsOn.length) {
+      parts.push(`after [${stage.dependsOn.join(', ')}]`);
+    }
+    if (stage.when) parts.push(`when(${stage.when.stage}.${stage.when.status})`);
+    if (stage.skippedReason) parts.push(`skip: ${stage.skippedReason}`);
+    if (stage.onFail?.goto) parts.push(`onFail -> ${stage.onFail.goto}`);
+    if (stage.rounds > 1) parts.push(`${stage.rounds} rounds`);
+    else if (stage.maxRetryRounds > 1) parts.push(`retry <=${stage.maxRetryRounds}`);
+    const group = groups.find((g) => g.name === stage.key);
+    if (group) parts.push(formatDuration(group.durationMs));
+    return parts.join(' · ');
+  });
+  const recovered = Array.isArray(graph?.recoveredViaFallback) ? graph.recoveredViaFallback : [];
+  if (recovered.length) {
+    lines.push(`Fallback recovery: ${recovered.map((r) => `${r.from} -> ${r.to}`).join(', ')}`);
+  }
+  return lines.join('\n');
+}
+
 function formatStepOutcome(step) {
   const note = cleanCell(step.summary, OUTCOME_MAX_CHARS);
   if (step.verdict) {
@@ -294,12 +435,34 @@ function renderMermaidLines(groups) {
   return lines.join('\n');
 }
 
+function isNonLinearGraph(graph) {
+  const stages = Array.isArray(graph?.stages) ? graph.stages : [];
+  if (Array.isArray(graph?.recoveredViaFallback) && graph.recoveredViaFallback.length > 0) {
+    return true;
+  }
+  return stages.some((stage, i) => {
+    const deps = Array.isArray(stage.dependsOn) ? stage.dependsOn : [];
+    const linearDep =
+      i === 0 ? deps.length === 0 : deps.length === 1 && deps[0] === stages[i - 1].key;
+    return (
+      !linearDep ||
+      Boolean(stage.when) ||
+      Boolean(stage.onFail) ||
+      stage.phase === 'skipped' ||
+      stage.rounds > 1 ||
+      stage.maxRetryRounds > 1
+    );
+  });
+}
+
 export function renderTraceMarkdown(traceData) {
   const summary = summarizeTrace(traceData);
   const name = traceData?.flowName || 'flow';
   const total = formatDuration(summary.totalMs);
   const heading = `### Agent Workflow Trace (\`braid-flow: ${name}\` · \`${total}\`)`;
-  if (!summary.steps.length) {
+  const graph = traceData?.graph;
+  const hasGraph = Array.isArray(graph?.stages) && graph.stages.length > 0;
+  if (!summary.steps.length && !hasGraph) {
     return [
       TRACE_START_MARKER,
       heading,
@@ -312,31 +475,44 @@ export function renderTraceMarkdown(traceData) {
   const rows = summary.steps.map((s, idx) => {
     const share = summary.totalMs > 0 ? Math.round((s.durationMs / summary.totalMs) * 100) : 0;
     const model = shortModelLabel(s.model, s.target, s.effort);
+    const stageCell =
+      s.round !== undefined
+        ? `\`${cleanCell(s.stage, STAGE_CELL_MAX_CHARS)}\` (r${s.round})`
+        : `\`${cleanCell(s.stage, STAGE_CELL_MAX_CHARS)}\``;
     return (
-      `| ${idx + 1} | \`${cleanCell(s.stage, STAGE_CELL_MAX_CHARS)}\` ` +
+      `| ${idx + 1} | ${stageCell} ` +
       `| \`${cleanCell(model, MODEL_CELL_MAX_CHARS)}\` ` +
       `| ${formatDuration(s.durationMs)} | ${share}% | ${formatStepOutcome(s)} |`
     );
   });
 
   const stepUnit = summary.stepCount === 1 ? 'step' : 'steps';
-  return [
+  const useDagMermaid = hasGraph && (isNonLinearGraph(graph) || !summary.steps.length);
+  const mermaid = useDagMermaid
+    ? renderDagMermaid(graph, summary.groups)
+    : renderMermaidLines(summary.groups);
+  const parts = [
     TRACE_START_MARKER,
     heading,
     '',
     `> **Profile**: ${summary.conclusion}`,
     '',
-    renderMermaidLines(summary.groups),
-    '',
-    '<details>',
-    `<summary>Step-by-step timing breakdown (${summary.stepCount} ${stepUnit})</summary>`,
-    '',
-    '| # | Stage | Model | Duration | Share | Outcome |',
-    '| --- | --- | --- | ---: | ---: | --- |',
-    ...rows,
-    '</details>',
-    TRACE_END_MARKER,
-  ].join('\n');
+    mermaid,
+  ];
+  if (summary.steps.length) {
+    parts.push(
+      '',
+      '<details>',
+      `<summary>Step-by-step timing breakdown (${summary.stepCount} ${stepUnit})</summary>`,
+      '',
+      '| # | Stage | Model | Duration | Share | Outcome |',
+      '| --- | --- | --- | ---: | ---: | --- |',
+      ...rows,
+      '</details>'
+    );
+  }
+  parts.push(TRACE_END_MARKER);
+  return parts.join('\n');
 }
 
 export function upsertTraceBlock(doc, traceMarkdown) {
@@ -349,7 +525,9 @@ export function upsertTraceBlock(doc, traceMarkdown) {
 
 export function renderTraceFooter(traceData) {
   const summary = summarizeTrace(traceData);
-  if (!summary.steps.length) return '';
+  const graph = traceData?.graph;
+  const hasGraph = Array.isArray(graph?.stages) && graph.stages.length > 0;
+  if (!summary.steps.length && !hasGraph) return '';
   const name = traceData?.flowName || 'flow';
   const id = traceData?.flowId || 'unknown';
   const plainConclusion = summary.conclusion.replace(/\*\*/gu, '');
@@ -361,15 +539,20 @@ export function renderTraceFooter(traceData) {
       `| ${formatDuration(g.durationMs)} | ${g.sharePct}% | ${verdict} |`
     );
   });
-  return [
+  const lines = [
     '---',
     `[braid flow profile: ${name} | total ${formatDuration(summary.totalMs)} | ${id}]`,
     `Profile: ${plainConclusion}`,
-    '',
-    '| Stage | Models | Loops | Duration | Share | Verdict |',
-    '| --- | --- | --- | ---: | ---: | --- |',
-    ...rows,
-    '',
-    `Full diagram: \`braid flow trace ${id} --markdown\``,
-  ].join('\n');
+  ];
+  if (rows.length) {
+    lines.push(
+      '',
+      '| Stage | Models | Loops | Duration | Share | Verdict |',
+      '| --- | --- | --- | ---: | ---: | --- |',
+      ...rows
+    );
+  }
+  lines.push('', `Full diagram: \`braid flow trace ${id} --markdown\``);
+  if (hasGraph) lines.push('', renderDagText(graph, summary.groups));
+  return lines.join('\n');
 }

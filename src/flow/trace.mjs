@@ -7,6 +7,7 @@ import { liveJobStatus, loadState, lookupJob, repoRoot } from '../job-store.mjs'
 import { readTextRetry } from '../state-lock.mjs';
 import { atomicJSON } from '../stream-worker.mjs';
 import {
+  buildStagedGraphSnapshot,
   normalizeStep,
   parseIsoMs,
   renderTraceFooter,
@@ -14,8 +15,15 @@ import {
   summarizeTrace,
   upsertTraceBlock,
 } from './trace-render.mjs';
+import { validateStagedWorkflowDefinition } from './staged.mjs';
 
-export { renderTraceFooter, renderTraceMarkdown, summarizeTrace, upsertTraceBlock };
+export {
+  buildStagedGraphSnapshot,
+  renderTraceFooter,
+  renderTraceMarkdown,
+  summarizeTrace,
+  upsertTraceBlock,
+};
 
 let nextStageGroupSeq = 0;
 
@@ -214,6 +222,45 @@ export function saveFlowTrace(trace, root = repoRoot()) {
   return file;
 }
 
+function readSpecWorkflowDefinition(specFile) {
+  if (!specFile) return null;
+  try {
+    const spec = JSON.parse(fs.readFileSync(specFile, 'utf8'));
+    return spec?.workflow_definition || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Rebuild the DAG graph snapshot for a staged job from its frozen spec (or the live stage list),
+ * so `braid flow trace` always mirrors the latest workflow phase without persisting a copy.
+ */
+export function buildJobGraphSnapshot(job) {
+  if (!job?.workflow) return null;
+  const wf = job.workflow;
+  const rawDef = readSpecWorkflowDefinition(job.spec_file);
+  let def = null;
+  if (rawDef) {
+    try {
+      def = validateStagedWorkflowDefinition(rawDef);
+    } catch {
+      def = null;
+    }
+  }
+  if (!def) {
+    def = {
+      stages: (Array.isArray(wf.stages) ? wf.stages : []).map((s) => ({
+        key: s.key,
+        title: s.title || s.key,
+        tasks: [],
+      })),
+    };
+  }
+  if (!def.stages.length) return null;
+  return buildStagedGraphSnapshot(def, wf);
+}
+
 function resolveFlowRecord(flowId, root) {
   if (flowId) {
     const found = lookupJob(flowId, root);
@@ -230,22 +277,26 @@ export function loadFlowTrace(flowId, root = repoRoot()) {
   if (job.target !== 'flow') {
     die(`job "${job.id}" is a "${job.target}" job, not a flow (pass a flow-xxxx id)`);
   }
+  const graph = buildJobGraphSnapshot(job);
+  const withGraph = (payload) => ({ ...payload, ...(graph ? { graph } : {}) });
   const savedPath = traceFilePath(job.id, jobRoot);
   if (fs.existsSync(savedPath)) {
     const parsed = JSON.parse(readTextRetry(savedPath));
     const steps = mergeSpawnedFlowJobs(job.id, parsed.steps || [], jobRoot);
-    const enriched = { ...parsed, steps };
+    const enriched = withGraph({ ...parsed, steps });
     return { ...enriched, summary: summarizeTrace(enriched) };
   }
-  if (liveJobStatus(job) === 'running') {
-    const base = {
+  // Staged flows carry their DAG in `job.workflow`, so a graph is renderable before any step is
+  // written and after every rerun/cancel/skip — never depend on a `.trace.json` step existing.
+  if (liveJobStatus(job) === 'running' || graph) {
+    const base = withGraph({
       version: 1,
       flowId: job.id,
       flowName: job.model || 'flow',
       startedAt: job.started_at || null,
-      finishedAt: null,
+      finishedAt: job.finished_at || null,
       steps: [],
-    };
+    });
     return { ...base, summary: summarizeTrace(base) };
   }
   die(`trace file not found for flow "${job.id}" (${savedPath})`);

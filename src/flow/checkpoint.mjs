@@ -13,7 +13,7 @@ import {
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
 import { atomicJSON } from '../stream-worker.mjs';
 import { FlowError } from './errors.mjs';
-import { taskSlotKey } from './staged.mjs';
+import { computeAffectedStages, effectiveStageDependencies, taskSlotKey } from './staged.mjs';
 
 export function buildInitialWorkflowState(def) {
   const stages = def.stages.map((s) => ({
@@ -110,13 +110,79 @@ export function saveWorkflowCheckpoint(flowId, workflow, root, { expectedSeq = n
 }
 
 /**
+ * Cancel a staged flow checkpoint. Bumping `execution_seq` first makes any in-flight worker's
+ * next checkpoint write stale, so a late worker can never clobber the canceled record.
+ */
+export function cancelStagedWorkflowCheckpoint(flowId, root) {
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    if (!job) return { ok: false, notFound: true, error: `Flow job "${flowId}" not found.` };
+    const status = liveJobStatus(job);
+    const isPausedApproval = status === 'attention' && job.workflow?.phase === 'waiting_approval';
+    const isCancelable = status === 'running' || isPausedApproval;
+    if (!isCancelable) {
+      return {
+        ok: true,
+        already_terminal: true,
+        flow_id: flowId,
+        status,
+        workflow_phase: job.workflow?.phase || null,
+        execution_seq: job.workflow?.execution_seq || null,
+        was_running: false,
+      };
+    }
+    if (job.workflow) {
+      const wf = job.workflow;
+      wf.execution_seq = (Number(wf.execution_seq) || 1) + 1;
+      delete wf.resume_claim_token;
+      delete wf.resume_claimed_at;
+      wf.phase = 'canceled';
+      wf.waiting_stage = null;
+      wf.error = 'Canceled by user.';
+      for (const stage of wf.stages || []) {
+        if (['running', 'waiting_approval', 'claimed'].includes(stage.phase)) {
+          stage.phase = 'canceled';
+        }
+      }
+      for (const task of Object.values(wf.tasks || {})) {
+        if (['running', 'claimed'].includes(task.phase)) task.phase = 'canceled';
+      }
+    }
+    if (status !== 'running') {
+      job.status = 'canceled';
+      job.reason = 'canceled';
+      job.finished_at = new Date().toISOString();
+    }
+    return {
+      ok: true,
+      already_terminal: false,
+      flow_id: flowId,
+      status: liveJobStatus(job),
+      workflow_phase: job.workflow?.phase || null,
+      execution_seq: job.workflow?.execution_seq || null,
+      was_running: status === 'running',
+    };
+  }, root);
+}
+
+/**
  * CAS-claim a pending stage task BEFORE spawning a detached worker.
  * Pre-allocates the child job ID atomically so duplicate resume/approval can never double-dispatch.
  */
-export function claimStagedTaskIntent(flowId, stageKey, taskKey, target, root) {
+export function claimStagedTaskIntent(
+  flowId,
+  stageKey,
+  taskKey,
+  target,
+  root,
+  { expectedSeq = null } = {}
+) {
   const slot = taskSlotKey(stageKey, taskKey);
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
+    if (expectedSeq !== null && job?.workflow?.execution_seq !== expectedSeq) {
+      return { claimed: false, stale: true };
+    }
     const tState = job?.workflow?.tasks?.[slot];
     if (!tState || tState.phase !== 'pending') return { claimed: false, jobId: tState?.job_id };
     const jobId = makeJobId(target);
@@ -136,6 +202,79 @@ export function markStagedTaskRunning(flowId, stageKey, taskKey, jobId, root) {
     tState.phase = 'running';
     tState.job_id = jobId;
     return tState;
+  }, root);
+}
+
+/**
+ * CAS-claim the next bounded-retry round for a staged task. Fails stale when a newer resume
+ * already owns the record so an out-of-date evaluator can never clobber fresher state.
+ */
+export function claimStagedTaskRetry(
+  flowId,
+  stageKey,
+  taskKey,
+  target,
+  { expectedSeq = null, round, mode, previousAttempt } = {},
+  root
+) {
+  const slot = taskSlotKey(stageKey, taskKey);
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    if (expectedSeq !== null && job?.workflow?.execution_seq !== expectedSeq) {
+      return { claimed: false, stale: true };
+    }
+    const tState = job?.workflow?.tasks?.[slot];
+    if (!tState) return { claimed: false };
+    tState.attempts = Array.isArray(tState.attempts) ? tState.attempts : [];
+    if (
+      previousAttempt &&
+      typeof previousAttempt === 'object' &&
+      !(previousAttempt.job_id && tState.attempts.some((a) => a?.job_id === previousAttempt.job_id))
+    ) {
+      tState.attempts.push(previousAttempt);
+    }
+    const jobId = makeJobId(target);
+    tState.phase = 'claimed';
+    tState.job_id = jobId;
+    tState.round = round;
+    tState.retry_mode = mode;
+    tState.active_target = target;
+    tState.error = null;
+    tState.result_ref = null;
+    tState.verification = null;
+    tState.claimed_at = new Date().toISOString();
+    return { claimed: true, jobId, round, workflow: job.workflow };
+  }, root);
+}
+
+/** Record a terminal stop for a bounded-retry task: keep its evidence, mark it failed. */
+export function recordStagedTaskStop(
+  flowId,
+  stageKey,
+  taskKey,
+  { expectedSeq = null, attempt, stopReason, error } = {},
+  root
+) {
+  const slot = taskSlotKey(stageKey, taskKey);
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    if (expectedSeq !== null && job?.workflow?.execution_seq !== expectedSeq) {
+      return { ok: false, stale: true };
+    }
+    const tState = job?.workflow?.tasks?.[slot];
+    if (!tState) return { ok: false };
+    tState.attempts = Array.isArray(tState.attempts) ? tState.attempts : [];
+    if (
+      attempt &&
+      typeof attempt === 'object' &&
+      !(attempt.job_id && tState.attempts.some((a) => a?.job_id === attempt.job_id))
+    ) {
+      tState.attempts.push(attempt);
+    }
+    tState.stop_reason = stopReason;
+    tState.phase = 'failed';
+    tState.error = error || stopReason || 'task failed';
+    return { ok: true, workflow: job.workflow };
   }, root);
 }
 
@@ -375,6 +514,155 @@ export function claimStagedFlowResume(
   }, root);
 }
 
+// Rerun a staged flow from a stage: reset only the affected slice, keep earlier work intact.
+export function claimStagedFlowRerun(
+  flowId,
+  root,
+  { fromStageKey, def, claimTtlMs = RESUME_CLAIM_TTL_MS } = {}
+) {
+  let affected;
+  try {
+    affected = computeAffectedStages(def, fromStageKey);
+  } catch (err) {
+    return { ok: false, error: err?.why || err?.message || `Unknown stage "${fromStageKey}".` };
+  }
+  const affectedSet = new Set(affected);
+  return updateState((state) => {
+    const job = (state.jobs || []).find((j) => j.id === flowId);
+    const wf = job?.workflow;
+    if (!job || !wf) {
+      return { ok: false, error: `Job "${flowId}" is not a staged checkpointed workflow.` };
+    }
+    if (wf.definition_hash !== def.definitionHash) {
+      return {
+        ok: false,
+        error:
+          `Workflow definition drifted on disk (expected ${wf.definition_hash}, ` +
+          `got ${def.definitionHash}); refusing to rerun under modified stages.`,
+      };
+    }
+    if (
+      liveJobStatus(job) === 'running' ||
+      (job.status === 'running' && resumeClaimFresh(wf, Date.now(), claimTtlMs))
+    ) {
+      return {
+        ok: false,
+        running: true,
+        error: 'Flow is currently running; cancel it before rerunning.',
+      };
+    }
+    const { byId } = collectFamilyJobs(root);
+    for (const tState of Object.values(wf.tasks || {})) {
+      const child = tState?.job_id ? byId.get(tState.job_id) : null;
+      if (child && liveJobStatus(child) === 'running') {
+        return {
+          ok: false,
+          running: true,
+          error: `Child job ${tState.job_id} is still running; cancel it before rerunning.`,
+        };
+      }
+    }
+    for (let i = 0; i < def.stages.length; i += 1) {
+      const stageDef = def.stages[i];
+      if (!affectedSet.has(stageDef.key)) continue;
+      for (const depKey of effectiveStageDependencies(def, i)) {
+        if (affectedSet.has(depKey)) continue;
+        const depStage = wf.stages.find((s) => s.key === depKey);
+        const phase = depStage?.phase;
+        const notCompleted =
+          phase === 'pending' ||
+          phase === 'canceled' ||
+          phase === 'attention' ||
+          (phase === 'failed' && !depStage.fallback_routed);
+        if (notCompleted) {
+          return {
+            ok: false,
+            error:
+              `Cannot rerun from "${fromStageKey}": prerequisite stage "${depKey}" is not ` +
+              `completed (${phase}).`,
+          };
+        }
+      }
+    }
+    for (const stage of wf.stages || []) {
+      if (!affectedSet.has(stage.key)) continue;
+      stage.phase = 'pending';
+      stage.error = null;
+      stage.approved_at = null;
+      stage.approved_via = null;
+      delete stage.skipped_reason;
+      delete stage.fallback_target;
+      delete stage.fallback_routed;
+    }
+    for (const [slot, tState] of Object.entries(wf.tasks || {})) {
+      const stageKey = tState?.stage_key ?? slot.split('/')[0];
+      if (!affectedSet.has(stageKey)) continue;
+      tState.phase = 'pending';
+      tState.job_id = null;
+      tState.result_ref = null;
+      tState.error = null;
+      delete tState.verification;
+      delete tState.attempts;
+      delete tState.round;
+      delete tState.retry_mode;
+      delete tState.active_target;
+      delete tState.stop_reason;
+      delete tState.claimed_at;
+      delete tState.schema_repair_attempted;
+    }
+    delete wf.gate_blocked;
+    wf.waiting_stage = null;
+    wf.error = null;
+    if (Array.isArray(wf.recovered_via_fallback)) {
+      wf.recovered_via_fallback = wf.recovered_via_fallback.filter((r) => !affectedSet.has(r.from));
+      if (wf.recovered_via_fallback.length === 0) delete wf.recovered_via_fallback;
+    }
+    const claimToken = randomUUID();
+    const priorSeq = Number(wf.execution_seq) || 1;
+    if (Array.isArray(job.callback_receipts) && job.callback_receipts.length > 0) {
+      const archived = job.callback_receipts.map((item) =>
+        item && typeof item === 'object'
+          ? { ...item, execution_seq: item.execution_seq ?? priorSeq }
+          : item
+      );
+      const history = Array.isArray(job.callback_receipt_history)
+        ? job.callback_receipt_history
+        : [];
+      job.callback_receipt_history = [...history, ...archived].slice(-50);
+    }
+    if (job.report_reinject && job.report_reinject.status) {
+      const history = Array.isArray(job.report_reinject_history) ? job.report_reinject_history : [];
+      job.report_reinject_history = [...history, job.report_reinject].slice(-20);
+    }
+    wf.execution_seq = priorSeq + 1;
+    wf.phase = 'running';
+    wf.resume_claim_token = claimToken;
+    wf.resume_claimed_at = new Date().toISOString();
+    job.status = 'running';
+    job.pid = null;
+    job.finished_at = null;
+    job.reason = null;
+    delete job.callback_receipts;
+    delete job.callback_summary;
+    delete job.report_reinject;
+    delete job.warnings;
+    delete job.failure_certainty;
+    job.cancel_requested_at = null;
+    job.worker_identity = null;
+    job.worker_started_at = null;
+    return {
+      ok: true,
+      claimed: true,
+      claim_token: claimToken,
+      execution_seq: wf.execution_seq,
+      job,
+      from_stage: fromStageKey,
+      reset_stages: affected,
+      preserved_stages: def.stages.map((s) => s.key).filter((key) => !affectedSet.has(key)),
+    };
+  }, root);
+}
+
 /** Record the spawned PID only while the claim is still the newest generation. */
 export function attachStagedFlowResumePid(flowId, root, { claimToken, executionSeq, pid }) {
   return updateState((state) => {
@@ -425,11 +713,25 @@ export function collectChildObservations(flowId, root) {
     if (!tState.job_id) continue;
     const child = byId.get(tState.job_id);
     if (!child) continue;
+    // Progress telemetry may live in a side file; a missing/unreadable file must never throw.
+    let progress = null;
+    try {
+      if (child.progress_file && fs.existsSync(child.progress_file)) {
+        progress = JSON.parse(fs.readFileSync(child.progress_file, 'utf8'));
+      }
+    } catch {}
     obs[slot] = {
+      job_id: child.id,
       status: liveJobStatus(child),
       job: child,
       error: child.reason || null,
       result_ref: tState.result_ref || null,
+      conversation_id: child.conversation_id || null,
+      target: child.target || null,
+      finished_at: child.finished_at || null,
+      stuck_notice: child.stuck_notice || progress?.stuck_notice || null,
+      context_window: child.context_window || progress?.context_window || null,
+      progress,
     };
   }
   return obs;

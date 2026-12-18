@@ -130,6 +130,7 @@ export function parseFiniteTimeout(
 
 const VALUE_FLAGS = new Set([
   '--to',
+  '--from',
   '--id',
   '--job',
   '--model',
@@ -405,9 +406,12 @@ export function printHelp() {
     '    [--timeout <dur>] [--config <path>] [--json] (--prompt <t> | --prompt-file <p> | --stdin)',
     '    (`--restricted` propagates restricted target permissions across child harness turns)',
     '  braid flow list [--json] | trace [<id>] [--markdown|--json]',
+    '  braid flow validate <name|path> [--config <path>] [--json]',
     '  braid flow init [<template>] [<name>] [--global] [--force] [--json]',
     '  braid flow approve <flow-id> [<stage-key>] [--wait] [--json]',
     '  braid flow resume <flow-id> [--wait] [--json]',
+    '  braid flow cancel <flow-id> [--json]',
+    '  braid flow rerun <flow-id> --from <stage> [--wait] [--json]',
     '  braid flow spawn <worker> [--timeout <dur>] [--json]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
     '  braid worktree list [--json] | cleanup <name|path> [--force] [--json]',
