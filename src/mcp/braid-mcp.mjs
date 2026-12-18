@@ -40,7 +40,7 @@ function resolvePackageVersion() {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
     if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim();
   } catch {}
-  return '1.5.0';
+  return '1.6.0';
 }
 
 const BRAID_BIN = resolveBraidBin();

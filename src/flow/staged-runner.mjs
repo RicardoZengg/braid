@@ -936,27 +936,7 @@ function collectCurrentWorkflow(flowId, root) {
   return lookupJob(flowId, root)?.job?.workflow || null;
 }
 
-export function resumeStagedFlowWorker(
-  flowId,
-  workspaceRoot,
-  { approveStageKey = null, approvedVia = 'ui', spawnWorker = spawnDetachedWorkerProcess } = {}
-) {
-  const found = lookupJob(flowId, workspaceRoot);
-  if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };
-  const targetRoot = found.root;
-  // Claim before spawning: a second resume sees the claim and never starts a parent worker.
-  const claim = claimStagedFlowResume(flowId, targetRoot, { approveStageKey, approvedVia });
-  if (!claim.ok) return claim;
-  if (claim.claimed !== true) {
-    return {
-      ok: true,
-      flow_id: flowId,
-      status: 'running',
-      already_running: true,
-      approved_stage: claim.approved_stage,
-      ...(claim.already_approved ? { already_approved: true } : {}),
-    };
-  }
+function spawnClaimedFlowWorker(flowId, targetRoot, claim, spawnWorker, extra = {}) {
   const job = claim.job;
   if (job.result_file) {
     try {
@@ -987,19 +967,39 @@ export function resumeStagedFlowWorker(
     pid: child.pid,
   });
   // A newer generation took over during the spawn: drop the extra child, never adopt its PID.
-  if (!attached.stale) {
+  if (attached.stale) {
+    try {
+      signalGroup(child.pid, 'SIGTERM');
+    } catch {}
+    return { ok: true, flow_id: flowId, status: 'running', already_running: true };
+  }
+  return { ok: true, flow_id: flowId, status: 'running', pid: child.pid, ...extra };
+}
+
+export function resumeStagedFlowWorker(
+  flowId,
+  workspaceRoot,
+  { approveStageKey = null, approvedVia = 'ui', spawnWorker = spawnDetachedWorkerProcess } = {}
+) {
+  const found = lookupJob(flowId, workspaceRoot);
+  if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };
+  const targetRoot = found.root;
+  // Claim before spawning: a second resume sees the claim and never starts a parent worker.
+  const claim = claimStagedFlowResume(flowId, targetRoot, { approveStageKey, approvedVia });
+  if (!claim.ok) return claim;
+  if (claim.claimed !== true) {
     return {
       ok: true,
       flow_id: flowId,
       status: 'running',
-      pid: child.pid,
+      already_running: true,
       approved_stage: claim.approved_stage,
+      ...(claim.already_approved ? { already_approved: true } : {}),
     };
   }
-  try {
-    signalGroup(child.pid, 'SIGTERM');
-  } catch {}
-  return { ok: true, flow_id: flowId, status: 'running', already_running: true };
+  return spawnClaimedFlowWorker(flowId, targetRoot, claim, spawnWorker, {
+    approved_stage: claim.approved_stage,
+  });
 }
 
 /** Rerun a staged flow from `fromStageKey`, resetting only that stage and its downstream slice. */
@@ -1028,48 +1028,10 @@ export function rerunStagedFlowWorker(
   }
   const claim = claimStagedFlowRerun(flowId, targetRoot, { fromStageKey, def });
   if (!claim.ok) return claim;
-  const job = claim.job;
-  if (job.result_file) {
-    try {
-      fs.unlinkSync(`${job.result_file}.status.json`);
-    } catch {}
-  }
-  if (job.spec_file) {
-    try {
-      fs.unlinkSync(`${job.spec_file}.cancel`);
-    } catch {}
-  }
-  let child;
-  try {
-    child = spawnWorker(flowId, job.cwd || targetRoot, job.log_file, '_flow_worker');
-  } catch (err) {
-    const error = err?.message || 'failed to spawn flow worker';
-    releaseStagedFlowResumeClaim(flowId, targetRoot, {
-      claimToken: claim.claim_token,
-      executionSeq: claim.execution_seq,
-      error,
-    });
-    return { ok: false, error };
-  }
-  const attached = attachStagedFlowResumePid(flowId, targetRoot, {
-    claimToken: claim.claim_token,
-    executionSeq: claim.execution_seq,
-    pid: child.pid,
-  });
-  if (attached.stale) {
-    try {
-      signalGroup(child.pid, 'SIGTERM');
-    } catch {}
-    return { ok: true, flow_id: flowId, status: 'running', already_running: true };
-  }
-  return {
-    ok: true,
-    flow_id: flowId,
-    status: 'running',
-    pid: child.pid,
+  return spawnClaimedFlowWorker(flowId, targetRoot, claim, spawnWorker, {
     execution_seq: claim.execution_seq,
     from_stage: claim.from_stage,
     reset_stages: claim.reset_stages,
     preserved_stages: claim.preserved_stages,
-  };
+  });
 }

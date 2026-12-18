@@ -205,6 +205,17 @@ export function markStagedTaskRunning(flowId, stageKey, taskKey, jobId, root) {
   }, root);
 }
 
+function recordAttemptUnique(tState, attempt) {
+  tState.attempts = Array.isArray(tState.attempts) ? tState.attempts : [];
+  if (
+    attempt &&
+    typeof attempt === 'object' &&
+    !(attempt.job_id && tState.attempts.some((a) => a?.job_id === attempt.job_id))
+  ) {
+    tState.attempts.push(attempt);
+  }
+}
+
 /**
  * CAS-claim the next bounded-retry round for a staged task. Fails stale when a newer resume
  * already owns the record so an out-of-date evaluator can never clobber fresher state.
@@ -225,14 +236,7 @@ export function claimStagedTaskRetry(
     }
     const tState = job?.workflow?.tasks?.[slot];
     if (!tState) return { claimed: false };
-    tState.attempts = Array.isArray(tState.attempts) ? tState.attempts : [];
-    if (
-      previousAttempt &&
-      typeof previousAttempt === 'object' &&
-      !(previousAttempt.job_id && tState.attempts.some((a) => a?.job_id === previousAttempt.job_id))
-    ) {
-      tState.attempts.push(previousAttempt);
-    }
+    recordAttemptUnique(tState, previousAttempt);
     const jobId = makeJobId(target);
     tState.phase = 'claimed';
     tState.job_id = jobId;
@@ -263,14 +267,7 @@ export function recordStagedTaskStop(
     }
     const tState = job?.workflow?.tasks?.[slot];
     if (!tState) return { ok: false };
-    tState.attempts = Array.isArray(tState.attempts) ? tState.attempts : [];
-    if (
-      attempt &&
-      typeof attempt === 'object' &&
-      !(attempt.job_id && tState.attempts.some((a) => a?.job_id === attempt.job_id))
-    ) {
-      tState.attempts.push(attempt);
-    }
+    recordAttemptUnique(tState, attempt);
     tState.stop_reason = stopReason;
     tState.phase = 'failed';
     tState.error = error || stopReason || 'task failed';
@@ -430,6 +427,44 @@ function advanceStageApproval(wf, stageKey, approvedVia) {
   return { ok: true, stage_key: stage.key, already_approved: false };
 }
 
+/** Archive prior run delivery receipts, bump generation, and arm a fresh worker claim. */
+function armFlowResumeClaim(job, wf) {
+  const claimToken = randomUUID();
+  const priorSeq = Number(wf.execution_seq) || 1;
+  if (Array.isArray(job.callback_receipts) && job.callback_receipts.length > 0) {
+    const archived = job.callback_receipts.map((item) =>
+      item && typeof item === 'object'
+        ? { ...item, execution_seq: item.execution_seq ?? priorSeq }
+        : item
+    );
+    const history = Array.isArray(job.callback_receipt_history) ? job.callback_receipt_history : [];
+    job.callback_receipt_history = [...history, ...archived].slice(-50);
+  }
+  if (job.report_reinject && job.report_reinject.status) {
+    const history = Array.isArray(job.report_reinject_history) ? job.report_reinject_history : [];
+    job.report_reinject_history = [...history, job.report_reinject].slice(-20);
+  }
+  wf.execution_seq = priorSeq + 1;
+  wf.phase = 'running';
+  wf.resume_claim_token = claimToken;
+  wf.resume_claimed_at = new Date().toISOString();
+  job.status = 'running';
+  job.pid = null;
+  job.finished_at = null;
+  job.reason = null;
+  delete job.callback_receipts;
+  delete job.callback_summary;
+  delete job.report_reinject;
+  delete job.warnings;
+  delete job.failure_certainty;
+  // Drop the previous run's cancel request and identity so a quick cancel-after-resume
+  // passes the new worker's PID/identity check.
+  job.cancel_requested_at = null;
+  job.worker_identity = null;
+  job.worker_started_at = null;
+  return claimToken;
+}
+
 /**
  * Claim the single right to spawn the flow's parent worker, under one state lock.
  * Approval, the running re-check and the generation bump all happen atomically, so duplicate
@@ -468,41 +503,7 @@ export function claimStagedFlowResume(
         ...(alreadyApproved ? { already_approved: true } : {}),
       };
     }
-    const claimToken = randomUUID();
-    const priorSeq = Number(wf.execution_seq) || 1;
-    if (Array.isArray(job.callback_receipts) && job.callback_receipts.length > 0) {
-      const archived = job.callback_receipts.map((item) =>
-        item && typeof item === 'object'
-          ? { ...item, execution_seq: item.execution_seq ?? priorSeq }
-          : item
-      );
-      const history = Array.isArray(job.callback_receipt_history)
-        ? job.callback_receipt_history
-        : [];
-      job.callback_receipt_history = [...history, ...archived].slice(-50);
-    }
-    if (job.report_reinject && job.report_reinject.status) {
-      const history = Array.isArray(job.report_reinject_history) ? job.report_reinject_history : [];
-      job.report_reinject_history = [...history, job.report_reinject].slice(-20);
-    }
-    wf.execution_seq = (Number(wf.execution_seq) || 1) + 1;
-    wf.phase = 'running';
-    wf.resume_claim_token = claimToken;
-    wf.resume_claimed_at = new Date().toISOString();
-    job.status = 'running';
-    job.pid = null;
-    job.finished_at = null;
-    job.reason = null;
-    delete job.callback_receipts;
-    delete job.callback_summary;
-    delete job.report_reinject;
-    delete job.warnings;
-    delete job.failure_certainty;
-    // Drop the previous run's cancel request and identity so a quick cancel-after-resume
-    // passes the new worker's PID/identity check.
-    job.cancel_requested_at = null;
-    job.worker_identity = null;
-    job.worker_started_at = null;
+    const claimToken = armFlowResumeClaim(job, wf);
     return {
       ok: true,
       claimed: true,
@@ -617,39 +618,7 @@ export function claimStagedFlowRerun(
       wf.recovered_via_fallback = wf.recovered_via_fallback.filter((r) => !affectedSet.has(r.from));
       if (wf.recovered_via_fallback.length === 0) delete wf.recovered_via_fallback;
     }
-    const claimToken = randomUUID();
-    const priorSeq = Number(wf.execution_seq) || 1;
-    if (Array.isArray(job.callback_receipts) && job.callback_receipts.length > 0) {
-      const archived = job.callback_receipts.map((item) =>
-        item && typeof item === 'object'
-          ? { ...item, execution_seq: item.execution_seq ?? priorSeq }
-          : item
-      );
-      const history = Array.isArray(job.callback_receipt_history)
-        ? job.callback_receipt_history
-        : [];
-      job.callback_receipt_history = [...history, ...archived].slice(-50);
-    }
-    if (job.report_reinject && job.report_reinject.status) {
-      const history = Array.isArray(job.report_reinject_history) ? job.report_reinject_history : [];
-      job.report_reinject_history = [...history, job.report_reinject].slice(-20);
-    }
-    wf.execution_seq = priorSeq + 1;
-    wf.phase = 'running';
-    wf.resume_claim_token = claimToken;
-    wf.resume_claimed_at = new Date().toISOString();
-    job.status = 'running';
-    job.pid = null;
-    job.finished_at = null;
-    job.reason = null;
-    delete job.callback_receipts;
-    delete job.callback_summary;
-    delete job.report_reinject;
-    delete job.warnings;
-    delete job.failure_certainty;
-    job.cancel_requested_at = null;
-    job.worker_identity = null;
-    job.worker_started_at = null;
+    const claimToken = armFlowResumeClaim(job, wf);
     return {
       ok: true,
       claimed: true,
