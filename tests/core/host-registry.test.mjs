@@ -17,6 +17,7 @@ import {
 import {
   HOST_DELETED_PROBES,
   createAgyDeletedProbe,
+  createCodexDeletedProbe,
   createDshDeletedProbe,
   getHostDeletedProbeFactory,
 } from '../../src/host-session-sync.mjs';
@@ -172,9 +173,10 @@ test('HOST_DELETED_PROBES keys are valid host IDs and lookup resolves aliases', 
   }
   assert.strictEqual(getHostDeletedProbeFactory('agy'), createAgyDeletedProbe);
   assert.strictEqual(getHostDeletedProbeFactory('antigravity'), createAgyDeletedProbe);
+  assert.strictEqual(getHostDeletedProbeFactory('codex'), createCodexDeletedProbe);
+  assert.strictEqual(getHostDeletedProbeFactory('codex-cli'), createCodexDeletedProbe);
   assert.strictEqual(getHostDeletedProbeFactory('dsh'), createDshDeletedProbe);
   assert.strictEqual(getHostDeletedProbeFactory('deepseek-harness'), createDshDeletedProbe);
-  assert.equal(getHostDeletedProbeFactory('codex'), null);
   assert.equal(getHostDeletedProbeFactory('claude'), null);
   assert.equal(getHostDeletedProbeFactory('grok'), null);
   assert.equal(getHostDeletedProbeFactory('unknown'), null);

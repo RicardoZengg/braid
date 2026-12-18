@@ -356,6 +356,17 @@
   overflow-wrap: anywhere;
 }
 
+.braid-dispatch-target-notice {
+  padding: var(--braid-space-2) var(--braid-space-3);
+  border-radius: var(--braid-radius-md);
+  border: 1px solid var(--braid-border);
+  background: var(--braid-amber-tint);
+  color: var(--braid-amber-ink);
+  font-size: var(--braid-text-sm);
+  line-height: var(--braid-leading-normal);
+  overflow-wrap: anywhere;
+}
+
 .braid-dispatch-summary {
   padding: var(--braid-space-2) var(--braid-space-3);
   border-radius: var(--braid-radius-md);

@@ -45,7 +45,10 @@ function renderSettingsAgentsTab(ctx, tr) {
   const enabledWrap = el('div', 'braid-set-agent-cards');
   const disabledWrap = el('div', 'braid-set-agent-cards is-disabled-group');
   let disabledCount = 0;
-  for (const meta of SETTINGS_AGENT_META) {
+  const visibleMeta = SETTINGS_AGENT_META.filter((meta) =>
+    visibleAgentIds(st.uiPrefs).includes(meta.id)
+  );
+  for (const meta of visibleMeta) {
     const enabled = st.enabledAgents[meta.id] !== false;
     if (!enabled) disabledCount += 1;
     const tInfo = st.targets && st.targets[meta.id];
@@ -155,6 +158,23 @@ function renderSettingsAgentsTab(ctx, tr) {
     disabledWrap.hidden = disabledWrap.children.length === 0;
     frag.appendChild(disabledWrap);
   }
+
+  const secondaryRow = el('div', 'braid-set-form-row');
+  const secondaryInfo = el('div', 'braid-set-agent-info');
+  secondaryInfo.appendChild(el('span', 'braid-set-form-label', tr.setShowSecondaryAgents));
+  secondaryInfo.appendChild(el('div', 'braid-set-agent-sub', tr.setShowSecondaryAgentsDesc));
+  secondaryRow.appendChild(secondaryInfo);
+  const secondaryToggle = buildSettingsToggle(
+    showSecondaryAgentsEnabled(st.uiPrefs),
+    tr.setShowSecondaryAgents,
+    (next) => {
+      void ctx.applyPatch({ ui: { showSecondaryAgents: next } });
+    }
+  );
+  secondaryToggle.setAttribute('data-action', 'toggle-secondary-agents');
+  secondaryToggle.setAttribute('data-setting', 'showSecondaryAgents');
+  secondaryRow.appendChild(secondaryToggle);
+  frag.appendChild(secondaryRow);
 
   if (Object.keys(slotMap).length > 0) ctx.ensureModelPicker(slotMap, savedSlotMap);
   return frag;

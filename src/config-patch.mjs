@@ -24,6 +24,7 @@ export const UI_PREF_KEYS = new Set([
   'soundOnFinish',
   'hideCostWarnings',
   'responseLanguage',
+  'showSecondaryAgents',
 ]);
 export const CALLBACK_EVENT_NAMES = [
   'done',
@@ -269,6 +270,9 @@ function validateTimeout(k, v) {
 }
 
 function validateUiPref(k, v) {
+  if (k === 'showSecondaryAgents' && typeof v !== 'boolean') {
+    throw new Error('invalid ui.showSecondaryAgents (expected boolean)');
+  }
   if (k === 'theme' && !['system', 'light', 'dark'].includes(v)) {
     throw new Error('invalid ui.theme (expected system|light|dark)');
   }

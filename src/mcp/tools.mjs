@@ -10,17 +10,20 @@ const CWD_PROP = {
 };
 // Enumerated once (braid_send); the other tools point here to keep the schema small.
 const MODEL_PARAM_DESC =
-  'Model shortcut (verbatim, e.g. sol/terra/astra/luna, neon/carbon/hydrogen/opus/sonnet, ' +
+  'Model shortcut (verbatim; sol/terra/astra/luna, neon/carbon/hydrogen/opus/sonnet, ' +
   'haiku/fable, flash/pro/v4.1-flash/v4-pro, build/fast), full model ID, or <provider>/<model>. ' +
-  'Omit for braid defaults; never guess version numbers or append effort suffixes.';
+  'Never guess version numbers or append effort suffixes.';
 const MODEL_REF_DESC = 'Model shortcut or full ID; see `braid_send`.';
 const EFFORT_PARAM_DESC = 'Effort override; never append suffixes to model.';
+const CALLER_SESSION_DESC = 'Optional caller session ID.';
+const CALLER_TITLE_DESC = 'Optional caller session title.';
+const CALLER_SESSION_PROP = { type: 'string', description: CALLER_SESSION_DESC };
+const CALLER_TITLE_PROP = { type: 'string', description: CALLER_TITLE_DESC };
 
 export const TOOLS = [
   {
     name: 'braid_send',
-    description:
-      'Launch a detached background job on an external harness; collect output with `braid_wait`.',
+    description: 'Launch a detached job on an external harness; collect with `braid_wait`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -45,7 +48,7 @@ export const TOOLS = [
           enum: EFFORT_ENUM,
           description: EFFORT_PARAM_DESC,
         },
-        timeout: { type: 'string', description: 'Worker limit ("none" default, or e.g. "60m").' },
+        timeout: { type: 'string', description: 'Worker limit ("none" or e.g. "60m").' },
         worktree: {
           type: 'string',
           description: 'Worktree name or "auto".',
@@ -58,15 +61,15 @@ export const TOOLS = [
           type: 'string',
           description: 'Post-run pass/fail command.',
         },
+        caller_session: CALLER_SESSION_PROP,
+        caller_title: CALLER_TITLE_PROP,
       },
       required: ['cwd', 'to', 'prompt'],
     },
   },
   {
     name: 'braid_wait',
-    description:
-      'Block until job(s) finish or `timeout` elapses, then return status and output; ' +
-      'exit 2 = running.',
+    description: 'Block until job(s) finish or `timeout`; exit 2 = running.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -95,7 +98,7 @@ export const TOOLS = [
   },
   {
     name: 'braid_observe',
-    description: 'Return a bounded (<= 8 KiB) JSON progress snapshot without the result body.',
+    description: 'Return a bounded (<= 8 KiB) JSON progress snapshot.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -129,7 +132,9 @@ export const TOOLS = [
         },
         model: { type: 'string', description: MODEL_REF_DESC },
         effort: { type: 'string', enum: EFFORT_ENUM, description: EFFORT_PARAM_DESC },
-        timeout: { type: 'string', description: 'Worker limit ("none" default, or e.g. "60m").' },
+        timeout: { type: 'string', description: 'Worker limit ("none" or e.g. "60m").' },
+        caller_session: CALLER_SESSION_PROP,
+        caller_title: CALLER_TITLE_PROP,
       },
       required: ['cwd', 'prompt'],
     },
@@ -142,13 +147,15 @@ export const TOOLS = [
       properties: {
         cwd: CWD_PROP,
         id: { type: 'string', description: 'Completed job ID.' },
+        markdown: { type: 'boolean', description: 'true = redacted Markdown debrief.' },
+        redact: { type: 'boolean', description: 'true = redact secrets in output.' },
       },
       required: ['cwd', 'id'],
     },
   },
   {
     name: 'braid_cancel',
-    description: 'Safely cancel a running `braid` job and its descendant process group.',
+    description: 'Cancel a running job and its descendant process group.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -160,8 +167,7 @@ export const TOOLS = [
   },
   {
     name: 'braid_status',
-    description:
-      'List recorded jobs or inspect one job record; `verbose: true` returns full detail.',
+    description: 'List jobs or inspect one record; `verbose: true` for detail.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -177,8 +183,7 @@ export const TOOLS = [
   },
   {
     name: 'braid_ask',
-    description:
-      'Run a fast, synchronous, read-only foreground question against one external harness.',
+    description: 'Run a fast synchronous read-only question on one harness.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -198,8 +203,7 @@ export const TOOLS = [
   },
   {
     name: 'braid_handoff',
-    description:
-      'Hand off a finished or failed job to another harness with an assembled context packet.',
+    description: 'Hand off a finished or failed job with a context packet.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -213,14 +217,14 @@ export const TOOLS = [
         readonly: { type: 'boolean', description: 'Override read-only mode.' },
         model: { type: 'string', description: MODEL_REF_DESC },
         effort: { type: 'string', enum: EFFORT_ENUM, description: EFFORT_PARAM_DESC },
-        timeout: { type: 'string', description: 'Worker limit ("none" default, or e.g. "60m").' },
+        timeout: { type: 'string', description: 'Worker limit ("none" or e.g. "60m").' },
       },
       required: ['cwd', 'id', 'to'],
     },
   },
   {
     name: 'braid_models',
-    description: 'List discovered models, defaults, and shortcuts per harness.',
+    description: 'List models, defaults, and shortcuts per harness.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -233,6 +237,33 @@ export const TOOLS = [
         },
       },
       required: ['cwd'],
+    },
+  },
+  {
+    name: 'braid_worktree',
+    description: 'List or clean up managed Braid worktrees.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: CWD_PROP,
+        action: { type: 'string', enum: ['list', 'cleanup'], description: 'Worktree action.' },
+        name: { type: 'string', description: 'Worktree name for cleanup.' },
+        force: { type: 'boolean', description: 'true = force cleanup when idle.' },
+      },
+      required: ['cwd', 'action'],
+    },
+  },
+  {
+    name: 'braid_restart',
+    description: 'Restart a finished or failed `braid` job as a new job.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: CWD_PROP,
+        id: { type: 'string', description: 'Job ID to restart.' },
+        timeout: { type: 'string', description: 'Worker limit override.' },
+      },
+      required: ['cwd', 'id'],
     },
   },
 ];
@@ -277,8 +308,47 @@ function modelsCliArgs(args) {
   return cliArgs;
 }
 
+const SAFE_CALLER_SESSION_RE = /^[a-zA-Z0-9._:@-]{1,160}$/u;
+
+function isSafeSessionId(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..' || trimmed.includes('..')) return null;
+  return SAFE_CALLER_SESSION_RE.test(trimmed) ? trimmed : null;
+}
+
+function sanitizeCallerTitle(value) {
+  if (typeof value !== 'string') return null;
+  const cleaned = value
+    .replace(/\p{Cc}+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, 160)
+    .trim();
+  return cleaned || null;
+}
+
+// Host-supplied identity (Codex `_meta`, DSH/AGY env) always outranks caller-provided hints.
+function hasAuthoritativeCaller(env, options) {
+  return (
+    options.authoritativeCaller === true ||
+    Boolean(env?.BRAID_CALLER_SESSION_ID) ||
+    Boolean(process.env.BRAID_CALLER_SESSION_ID)
+  );
+}
+
+function appendCallerFlags(cliArgs, args, env, options) {
+  if (hasAuthoritativeCaller(env, options)) return;
+  const sessionId = isSafeSessionId(args.caller_session);
+  if (sessionId) cliArgs.push('--caller-session', sessionId);
+  if (!env?.BRAID_CALLER_SESSION_TITLE && !process.env.BRAID_CALLER_SESSION_TITLE) {
+    const title = sanitizeCallerTitle(args.caller_title);
+    if (title) cliArgs.push('--caller-title', title);
+  }
+}
+
 const TOOL_HANDLERS = {
-  async braid_send(braidBin, args, cwd, env) {
+  async braid_send(braidBin, args, cwd, env, options) {
     const cliArgs = ['send', '--to', String(args.to || ''), '--stdin', '--json'];
     if (args.readonly) cliArgs.push('--readonly');
     else if (args.readonly === false) cliArgs.push('--writable');
@@ -290,6 +360,7 @@ const TOOL_HANDLERS = {
     }
     if (args.verify) cliArgs.push('--verify', String(args.verify));
     appendCommonExecFlags(cliArgs, args);
+    appendCallerFlags(cliArgs, args, env, options);
     const res = await runCliAsync(braidBin, cliArgs, {
       cwd,
       stdinText: String(args.prompt ?? ''),
@@ -323,7 +394,7 @@ const TOOL_HANDLERS = {
     return formatTextOutcome(res, res.exitCode === 1);
   },
 
-  async braid_continue(braidBin, args, cwd, env) {
+  async braid_continue(braidBin, args, cwd, env, options) {
     const cliArgs = ['continue'];
     if (args.last) {
       cliArgs.push('--last');
@@ -333,6 +404,7 @@ const TOOL_HANDLERS = {
     }
     cliArgs.push('--stdin', '--json');
     appendCommonExecFlags(cliArgs, args);
+    appendCallerFlags(cliArgs, args, env, options);
     const res = await runCliAsync(braidBin, cliArgs, {
       cwd,
       stdinText: String(args.prompt ?? ''),
@@ -342,9 +414,65 @@ const TOOL_HANDLERS = {
   },
 
   async braid_result(braidBin, args, cwd, env) {
-    const cliArgs = args.id ? ['result', String(args.id)] : ['result'];
+    const fast = await runInProcess(braidBin, 'braid_result', args, cwd, env);
+    if (fast) return formatTextOutcome(fast, fast.exitCode !== 0 && fast.exitCode !== 5);
+    const cliArgs = [
+      'result',
+      ...(args.id ? [String(args.id)] : []),
+      ...(args.markdown === true ? ['--markdown'] : []),
+      ...(args.redact === true ? ['--redact'] : []),
+    ];
     const res = await runCliAsync(braidBin, cliArgs, { cwd, env });
     return formatTextOutcome(res, res.exitCode !== 0 && res.exitCode !== 5);
+  },
+
+  async braid_worktree(braidBin, args, cwd, env) {
+    if (args.action !== 'list' && args.action !== 'cleanup') {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'braid_worktree: `action` must be "list" or "cleanup".' }],
+      };
+    }
+    if (args.action === 'list') {
+      const fast = await runInProcess(braidBin, 'braid_worktree', args, cwd, env);
+      if (fast) return formatTextOutcome(fast, fast.exitCode !== 0);
+      const res = await runCliAsync(braidBin, ['worktree', 'list', '--json'], { cwd, env });
+      return formatTextOutcome(res, res.exitCode !== 0);
+    }
+    const name = String(args.name ?? '').trim();
+    if (!name) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'braid_worktree cleanup: `name` is required.' }],
+      };
+    }
+    const cliArgs = [
+      'worktree',
+      'cleanup',
+      name,
+      ...(args.force === true ? ['--force'] : []),
+      '--json',
+    ];
+    const res = await runCliAsync(braidBin, cliArgs, { cwd, env });
+    return formatTextOutcome(res, res.exitCode !== 0);
+  },
+
+  async braid_restart(braidBin, args, cwd, env) {
+    const id = String(args.id ?? '').trim();
+    if (!id) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'braid_restart: `id` is required.' }],
+      };
+    }
+    const cliArgs = [
+      'restart',
+      id,
+      '--json',
+      ...(args.timeout ? ['--timeout', String(args.timeout)] : []),
+    ];
+    const res = await runCliAsync(braidBin, cliArgs, { cwd, env });
+    return formatTextOutcome(res, res.exitCode !== 0);
   },
 
   async braid_cancel(braidBin, args, cwd, env) {
@@ -404,5 +532,5 @@ export async function callTool(braidBin, name, args = {}, options = {}) {
   if (!cwdCheck.ok) {
     return { isError: true, content: [{ type: 'text', text: cwdCheck.error }] };
   }
-  return handler(braidBin, args, cwdCheck.cwd, options.env || null);
+  return handler(braidBin, args, cwdCheck.cwd, options.env || null, options);
 }

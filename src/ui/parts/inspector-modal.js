@@ -64,6 +64,7 @@ function openInspector(opts) {
     adapter: opts.adapter,
     getLang: opts.getLang,
     getEnabledAgents: opts.getEnabledAgents,
+    getUiPrefs: opts.getUiPrefs,
     getParentTitle: opts.getParentTitle,
     trajectoryId: opts.trajectoryId,
     onSelectJobId: selectJobInModal,

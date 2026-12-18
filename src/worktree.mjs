@@ -3,8 +3,8 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { braidHomeDir, realpathNative } from './config.mjs';
 import { sh } from './envelope.mjs';
-import { repoRoot } from './job-store.mjs';
-import { gitCommonDir } from './repo-family.mjs';
+import { liveJobStatus, loadTrajectoryJobs, repoRoot } from './job-store.mjs';
+import { gitCommonDir, resolveFamilyTrajectories } from './repo-family.mjs';
 
 const SAFE_WT_NAME_RE = /[^a-zA-Z0-9._-]+/gu;
 const MAX_ENV_MIRROR_BYTES = 256 * 1024;
@@ -107,6 +107,24 @@ function inspectDirtyState(wtPath) {
   return { dirty: lines.length > 0, count: lines.length };
 }
 
+// `force` may discard user edits, but it must never kill work in flight: resolve the same repo
+// family the job store uses so sibling-worktree jobs are visible from any family member.
+function activeWorktreeJobIds(root, candidate, wtName) {
+  const candidateKey = normalizePathKey(candidate);
+  const ids = new Set();
+  for (const entry of resolveFamilyTrajectories(root)) {
+    for (const job of loadTrajectoryJobs(entry.trajectory_dir)) {
+      if (liveJobStatus(job) !== 'running') continue;
+      const pathMatch =
+        typeof job.worktree_path === 'string' &&
+        job.worktree_path &&
+        normalizePathKey(job.worktree_path) === candidateKey;
+      if (pathMatch || job.worktree_name === wtName) ids.add(job.id);
+    }
+  }
+  return [...ids];
+}
+
 export function createManagedWorktree(workspaceRoot, { name = null, mirrorEnv = false } = {}) {
   const { root, dir: bucketDir } = repoWorktreeBucket(workspaceRoot);
   const head = gitExec(['rev-parse', '--verify', 'HEAD'], root);
@@ -139,6 +157,15 @@ export function createManagedWorktree(workspaceRoot, { name = null, mirrorEnv = 
 
 export function listManagedWorktrees(workspaceRoot) {
   const { root, dir: bucketDir } = repoWorktreeBucket(workspaceRoot);
+  // The common case is "no managed worktrees": avoid two git spawns on a hot read path when
+  // neither the bucket nor git's worktree registry exists. Stale registries still take the
+  // full path so missing worktrees remain visible for cleanup.
+  if (!fs.existsSync(bucketDir)) {
+    const commonDir = gitCommonDir(root);
+    if (!commonDir || !fs.existsSync(path.join(commonDir, 'worktrees'))) {
+      return { ok: true, repo_root: root, bucket_dir: bucketDir, worktrees: [] };
+    }
+  }
   const rawList = gitExec(['worktree', 'list', '--porcelain'], root);
   const registered = rawList.code === 0 ? parseWorktreeListPorcelain(rawList.out) : [];
   const regByKey = new Map(registered.map((r) => [normalizePathKey(r.path), r]));
@@ -249,6 +276,16 @@ export function cleanupManagedWorktree(workspaceRoot, nameOrPath, { force = fals
     };
   }
   const wtName = path.basename(candidate);
+  const activeJobs = activeWorktreeJobIds(root, candidate, wtName);
+  if (activeJobs.length > 0) {
+    return {
+      ok: false,
+      active_jobs: activeJobs,
+      error:
+        `Cannot remove worktree "${wtName}": running job(s) still active ` +
+        `(${activeJobs.join(', ')}).`,
+    };
+  }
   if (fs.existsSync(candidate) && !force) {
     const dirtyInfo = inspectDirtyState(candidate);
     if (dirtyInfo.dirty) {

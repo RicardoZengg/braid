@@ -7,9 +7,11 @@ import {
   normalizeWhitespacePreview,
   pickLiveStateFields,
   readJsonCached,
+  readResultSummaryCached,
   resolveBoardLiveState,
   sanitizeProgressDetail,
   splitPromptEnvelope,
+  stripMarkdownPreview,
   summarizeBoardProgress,
   summarizeCallbackReceipts,
 } from './board-cache.mjs';
@@ -179,6 +181,13 @@ export function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = 
   const status = liveJobStatus(job);
   const specMeta = readCachedSpecMeta(job.spec_file);
   const progress = readJsonCached(job.progress_file);
+  const progressSummary = summarizeBoardProgress(progress);
+  // Settled cards show the lead of the finished result; running cards keep the live tail.
+  const latestText =
+    status === 'running'
+      ? progressSummary.latest_text
+      : readResultSummaryCached(job.result_file) ||
+        stripMarkdownPreview(progressSummary.latest_text);
   const { finishedAt, reason, branch, usage, workspaceDelta } = enrichTerminalFields(job, status);
   const nativeTelemetry = readNativeTelemetry(job);
   const effectiveUsage = usage || progress?.usage || nativeTelemetry?.usage || null;
@@ -204,7 +213,8 @@ export function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = 
     ...extractCallerSummary(job, specMeta, normalizedCallerSessionId),
     ...extractFlowSummary(job, familyEntry),
     prompt_preview: specMeta?.prompt_preview || '',
-    ...summarizeBoardProgress(progress),
+    ...progressSummary,
+    latest_text: latestText,
     // Both must follow the progress spread: a settled job unlinks progress.json, and its
     // terminal usage/live state would otherwise be clobbered by `null` / `'initializing'`.
     ...describeUsageTelemetry({

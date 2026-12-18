@@ -424,6 +424,7 @@ function renderSettingsSessionsTab(ctx, tr) {
                     adapter,
                     getLang: () => st.lang,
                     getEnabledAgents: () => st.enabledAgents,
+                    getUiPrefs: () => st.uiPrefs,
                     onDeleted: () => {
                       void ctx.loadTrajectoryJobs(traj.id);
                       void ctx.loadTrajectories();

@@ -27,6 +27,7 @@ export const BUILTIN_CONFIG = {
     notifyOnFinish: false,
     soundOnFinish: 'off',
     hideCostWarnings: false,
+    showSecondaryAgents: false,
   },
   callbacks: {
     webhookUrl: null,

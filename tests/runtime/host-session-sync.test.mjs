@@ -9,12 +9,16 @@ import { loadEffectiveConfig, patchGlobalConfig } from '../../src/config.mjs';
 import {
   clearHostSessionSyncCache,
   createAgyDeletedProbe,
+  createCodexDeletedProbe,
   createDshDeletedProbe,
   reconcileDeletedHostSessions,
 } from '../../src/host-session-sync.mjs';
+import { hasCodexRolloutFile } from '../../src/host-sessions.mjs';
 import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { clearRepoFamilyCaches } from '../../src/repo-family.mjs';
 import { rmTree } from '../helpers/windows.mjs';
+
+const DatabaseSync = process.getBuiltinModule?.('node:sqlite')?.DatabaseSync || null;
 
 function initRepo(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -65,6 +69,70 @@ function makeJob(id, sessionId, extra = {}) {
     root_caller: { host: 'agy', session_id: sessionId, title_snapshot: 'Session' },
     ...extra,
   };
+}
+
+function makeCodexJob(id, sessionId, extra = {}) {
+  return makeJob(id, sessionId, {
+    target: 'codex',
+    root_caller: { host: 'codex', session_id: sessionId, title_snapshot: 'Codex thread' },
+    ...extra,
+  });
+}
+
+async function withCodexSync(fn) {
+  await withSyncEnv(async (env) => {
+    const codexHome = path.join(env.home, 'codex-home');
+    fs.mkdirSync(codexHome, { recursive: true });
+    await fn({ ...env, codexHome });
+  });
+}
+
+function seedCodexThreads(codexHome, fileName, threads = []) {
+  fs.mkdirSync(codexHome, { recursive: true });
+  const db = new DatabaseSync(path.join(codexHome, fileName));
+  try {
+    db.exec(`CREATE TABLE threads (
+      id TEXT PRIMARY KEY,
+      rollout_path TEXT,
+      archived INTEGER NOT NULL DEFAULT 0,
+      archived_at INTEGER,
+      cwd TEXT,
+      title TEXT
+    )`);
+    const stmt = db.prepare(
+      'INSERT INTO threads (id, rollout_path, archived, archived_at, cwd, title) ' +
+        'VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    for (const thread of threads) {
+      stmt.run(
+        thread.id,
+        thread.rollout_path ?? null,
+        thread.archived ? 1 : 0,
+        thread.archived_at ?? null,
+        thread.cwd ?? null,
+        thread.title ?? null
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
+
+function seedRawStateDb(codexHome, fileName, sql, insert = null) {
+  fs.mkdirSync(codexHome, { recursive: true });
+  const db = new DatabaseSync(path.join(codexHome, fileName));
+  try {
+    db.exec(sql);
+    if (insert) db.exec(insert);
+  } finally {
+    db.close();
+  }
+}
+
+function writeRolloutFile(codexHome, subDir, sessionId) {
+  const dir = path.join(codexHome, subDir);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `rollout-2026-12-18T09-00-00-${sessionId}.jsonl`), '{}\n');
 }
 
 function writeJobs(workspace, jobs) {
@@ -458,6 +526,374 @@ test('dsh: reconcile only sweeps dsh conversations', async () => {
     assert.deepEqual(jobIds(parent), ['dsh-alive', 'agy-keep']);
   });
 });
+
+test('codex: a live thread (archived=0) is never deleted', { skip: !DatabaseSync }, async () => {
+  await withCodexSync(async ({ parent, codexHome }) => {
+    seedCodexThreads(codexHome, 'state_5.sqlite', [
+      { id: 'codex-live', archived: false, title: 'Live thread' },
+      { id: 'codex-other' },
+    ]);
+    writeJobs(parent, [makeCodexJob('codex-live-job', 'codex-live')]);
+
+    const probe = createCodexDeletedProbe({ codexHome });
+    assert.equal(await probe('codex-live'), false);
+    const res = await reconcileDeletedHostSessions({
+      host: 'codex',
+      workspace: parent,
+      probeDeleted: probe,
+    });
+    assert.deepEqual(res.deleted, []);
+    assert.deepEqual(jobIds(parent), ['codex-live-job']);
+  });
+});
+
+test(
+  'codex: an archived thread (archived=1) is never deleted',
+  { skip: !DatabaseSync },
+  async () => {
+    await withCodexSync(async ({ parent, codexHome }) => {
+      seedCodexThreads(codexHome, 'state_5.sqlite', [
+        {
+          id: 'codex-archived',
+          archived: true,
+          archived_at: 1_700_000_000_000,
+          title: 'Archived thread',
+        },
+        { id: 'codex-other' },
+      ]);
+      writeJobs(parent, [
+        makeCodexJob('codex-arch-job', 'codex-archived', { archived_at: nowIso() }),
+      ]);
+
+      const probe = createCodexDeletedProbe({ codexHome });
+      assert.equal(await probe('codex-archived'), false);
+      const res = await reconcileDeletedHostSessions({
+        host: 'codex',
+        workspace: parent,
+        probeDeleted: probe,
+      });
+      assert.deepEqual(res.deleted, []);
+      assert.deepEqual(jobIds(parent), ['codex-arch-job']);
+    });
+  }
+);
+
+test(
+  'codex: a confirmed deleted thread prunes idle and archived jobs but spares running ones',
+  { skip: !DatabaseSync },
+  async () => {
+    await withCodexSync(async ({ parent, codexHome }) => {
+      seedCodexThreads(codexHome, 'state_5.sqlite', [{ id: 'codex-other' }]);
+      writeJobs(parent, [
+        makeCodexJob('codex-gone-live', 'codex-gone'),
+        makeCodexJob('codex-gone-arch', 'codex-gone', { archived_at: nowIso() }),
+        makeCodexJob('codex-gone-running', 'codex-gone', {
+          status: 'running',
+          pid: process.pid,
+        }),
+        makeCodexJob('codex-alive', 'codex-other'),
+      ]);
+
+      const probe = createCodexDeletedProbe({ codexHome });
+      assert.equal(await probe('codex-gone'), true);
+      const res = await reconcileDeletedHostSessions({
+        host: 'codex',
+        workspace: parent,
+        probeDeleted: probe,
+      });
+      assert.deepEqual([...res.deleted].sort(), ['codex-gone-arch', 'codex-gone-live']);
+      assert.deepEqual(res.sessions, ['codex-gone']);
+      assert.deepEqual(jobIds(parent), ['codex-gone-running', 'codex-alive']);
+    });
+  }
+);
+
+test(
+  'codex: a surviving rollout under sessions/ or archived_sessions/ keeps the thread',
+  { skip: !DatabaseSync },
+  async () => {
+    await withCodexSync(async ({ parent, codexHome }) => {
+      seedCodexThreads(codexHome, 'state_5.sqlite', [{ id: 'codex-other' }]);
+      writeRolloutFile(codexHome, 'sessions/2026/12/18', 'codex-roll-s');
+      writeRolloutFile(codexHome, 'archived_sessions', 'codex-roll-a');
+      writeJobs(parent, [
+        makeCodexJob('codex-roll-s-job', 'codex-roll-s'),
+        makeCodexJob('codex-roll-a-job', 'codex-roll-a'),
+      ]);
+
+      assert.deepEqual(hasCodexRolloutFile('codex-roll-s', codexHome), {
+        exists: true,
+        error: false,
+      });
+      const probe = createCodexDeletedProbe({ codexHome });
+      assert.equal(await probe('codex-roll-s'), false);
+      assert.equal(await probe('codex-roll-a'), false);
+      const res = await reconcileDeletedHostSessions({
+        host: 'codex',
+        workspace: parent,
+        probeDeleted: probe,
+      });
+      assert.deepEqual(res.deleted, []);
+      assert.deepEqual(jobIds(parent), ['codex-roll-s-job', 'codex-roll-a-job']);
+    });
+  }
+);
+
+test('codex: a rollout directory scan error fails safe', { skip: !DatabaseSync }, async () => {
+  await withCodexSync(async ({ parent, codexHome }) => {
+    seedCodexThreads(codexHome, 'state_5.sqlite', [{ id: 'codex-other' }]);
+    fs.writeFileSync(path.join(codexHome, 'sessions'), 'not a directory');
+    writeJobs(parent, [makeCodexJob('codex-scan-job', 'codex-gone')]);
+
+    assert.deepEqual(hasCodexRolloutFile('codex-gone', codexHome), {
+      exists: false,
+      error: true,
+    });
+    const probe = createCodexDeletedProbe({ codexHome });
+    assert.equal(await probe('codex-gone'), false);
+    const res = await reconcileDeletedHostSessions({
+      host: 'codex',
+      workspace: parent,
+      probeDeleted: probe,
+    });
+    assert.deepEqual(res.deleted, []);
+    assert.deepEqual(jobIds(parent), ['codex-scan-job']);
+  });
+});
+
+test('codex: a missing state db is never proof of deletion', async () => {
+  await withCodexSync(async ({ parent, codexHome }) => {
+    writeJobs(parent, [makeCodexJob('codex-no-db-job', 'codex-gone')]);
+    const probe = createCodexDeletedProbe({ codexHome });
+    assert.equal(await probe('codex-gone'), false);
+    const res = await reconcileDeletedHostSessions({
+      host: 'codex',
+      workspace: parent,
+      probeDeleted: probe,
+    });
+    assert.deepEqual(res.deleted, []);
+    assert.deepEqual(jobIds(parent), ['codex-no-db-job']);
+  });
+});
+
+test(
+  'codex: unavailable sqlite API conservatively keeps jobs',
+  { skip: !DatabaseSync },
+  async () => {
+    await withCodexSync(async ({ parent, codexHome }) => {
+      seedCodexThreads(codexHome, 'state_5.sqlite', [{ id: 'codex-other' }]);
+      writeJobs(parent, [makeCodexJob('codex-null-api-job', 'codex-gone')]);
+      const probe = createCodexDeletedProbe({ codexHome, databaseSync: null });
+      assert.equal(await probe('codex-gone'), false);
+      const res = await reconcileDeletedHostSessions({
+        host: 'codex',
+        workspace: parent,
+        probeDeleted: probe,
+      });
+      assert.deepEqual(res.deleted, []);
+      assert.deepEqual(jobIds(parent), ['codex-null-api-job']);
+    });
+  }
+);
+
+test('codex: unrecognized threads schemas are never trusted', { skip: !DatabaseSync }, async () => {
+  await withCodexSync(async ({ parent, home }) => {
+    const noTableHome = path.join(home, 'codex-no-table');
+    const noIdHome = path.join(home, 'codex-no-id');
+    seedRawStateDb(noTableHome, 'state_5.sqlite', 'CREATE TABLE conversations (id TEXT)');
+    seedRawStateDb(
+      noIdHome,
+      'state_5.sqlite',
+      'CREATE TABLE threads (thread_id TEXT)',
+      "INSERT INTO threads (thread_id) VALUES ('codex-gone')"
+    );
+    writeJobs(parent, [makeCodexJob('codex-schema-job', 'codex-gone')]);
+
+    const noTableProbe = createCodexDeletedProbe({ codexHome: noTableHome });
+    assert.equal(await noTableProbe('codex-gone'), false);
+    const noIdProbe = createCodexDeletedProbe({ codexHome: noIdHome });
+    assert.equal(await noIdProbe('codex-gone'), false);
+
+    const first = await reconcileDeletedHostSessions({
+      host: 'codex',
+      workspace: parent,
+      probeDeleted: noTableProbe,
+      minIntervalMs: 0,
+    });
+    assert.deepEqual(first.deleted, []);
+    clearHostSessionSyncCache();
+    const second = await reconcileDeletedHostSessions({
+      host: 'codex',
+      workspace: parent,
+      probeDeleted: noIdProbe,
+      minIntervalMs: 0,
+    });
+    assert.deepEqual(second.deleted, []);
+    assert.deepEqual(jobIds(parent), ['codex-schema-job']);
+  });
+});
+
+test('codex: an empty threads table is never trusted', { skip: !DatabaseSync }, async () => {
+  await withCodexSync(async ({ parent, codexHome }) => {
+    seedCodexThreads(codexHome, 'state_5.sqlite', []);
+    writeJobs(parent, [makeCodexJob('codex-empty-job', 'codex-gone')]);
+    const probe = createCodexDeletedProbe({ codexHome });
+    assert.equal(await probe('codex-gone'), false);
+    const res = await reconcileDeletedHostSessions({
+      host: 'codex',
+      workspace: parent,
+      probeDeleted: probe,
+    });
+    assert.deepEqual(res.deleted, []);
+    assert.deepEqual(jobIds(parent), ['codex-empty-job']);
+  });
+});
+
+test('codex: corrupt state db bytes fail safe', { skip: !DatabaseSync }, async () => {
+  await withCodexSync(async ({ parent, codexHome }) => {
+    fs.writeFileSync(path.join(codexHome, 'state_5.sqlite'), 'not a sqlite database');
+    writeJobs(parent, [makeCodexJob('codex-corrupt-job', 'codex-gone')]);
+    const probe = createCodexDeletedProbe({ codexHome });
+    assert.equal(await probe('codex-gone'), false);
+    const res = await reconcileDeletedHostSessions({
+      host: 'codex',
+      workspace: parent,
+      probeDeleted: probe,
+    });
+    assert.deepEqual(res.deleted, []);
+    assert.deepEqual(jobIds(parent), ['codex-corrupt-job']);
+  });
+});
+
+test('codex: a locked or throwing sqlite driver fails safe', { skip: !DatabaseSync }, async () => {
+  await withCodexSync(async ({ parent, codexHome }) => {
+    fs.writeFileSync(path.join(codexHome, 'state_5.sqlite'), 'placeholder');
+    writeJobs(parent, [makeCodexJob('codex-locked-job', 'codex-gone')]);
+
+    const closed = [];
+    class PragmaLockedDb {
+      exec() {
+        throw new Error('SQLITE_BUSY: database is locked');
+      }
+      close() {
+        closed.push(true);
+      }
+    }
+    class CtorLockedDb {
+      constructor() {
+        throw new Error('SQLITE_BUSY: database is locked');
+      }
+    }
+    const pragmaProbe = createCodexDeletedProbe({ codexHome, databaseSync: PragmaLockedDb });
+    assert.equal(await pragmaProbe('codex-gone'), false);
+    assert.equal(closed.length, 1, 'a failed pragma still closes the handle');
+    const ctorProbe = createCodexDeletedProbe({ codexHome, databaseSync: CtorLockedDb });
+    assert.equal(await ctorProbe('codex-gone'), false);
+
+    const res = await reconcileDeletedHostSessions({
+      host: 'codex',
+      workspace: parent,
+      probeDeleted: pragmaProbe,
+    });
+    assert.deepEqual(res.deleted, []);
+    assert.deepEqual(jobIds(parent), ['codex-locked-job']);
+  });
+});
+
+test(
+  'codex: a thread present in an older state db is never deleted',
+  { skip: !DatabaseSync },
+  async () => {
+    await withCodexSync(async ({ parent, codexHome }) => {
+      seedCodexThreads(codexHome, 'state_4.sqlite', [{ id: 'codex-old-live' }]);
+      seedCodexThreads(codexHome, 'state_5.sqlite', [{ id: 'codex-other' }]);
+      writeJobs(parent, [makeCodexJob('codex-old-job', 'codex-old-live')]);
+      const probe = createCodexDeletedProbe({ codexHome });
+      assert.equal(await probe('codex-old-live'), false);
+      const res = await reconcileDeletedHostSessions({
+        host: 'codex',
+        workspace: parent,
+        probeDeleted: probe,
+      });
+      assert.deepEqual(res.deleted, []);
+      assert.deepEqual(jobIds(parent), ['codex-old-job']);
+    });
+  }
+);
+
+test(
+  'codex: reconciliation never touches agy, dsh or cli jobs',
+  { skip: !DatabaseSync },
+  async () => {
+    await withCodexSync(async ({ parent, codexHome }) => {
+      seedCodexThreads(codexHome, 'state_5.sqlite', [{ id: 'codex-other' }]);
+      writeJobs(parent, [
+        makeCodexJob('codex-gone-job', 'codex-gone'),
+        makeJob('agy-same-session', 'codex-gone', {
+          root_caller: { host: 'agy', session_id: 'codex-gone' },
+        }),
+        makeJob('dsh-same-session', 'codex-gone', {
+          target: 'dsh',
+          root_caller: { host: 'dsh', session_id: 'codex-gone' },
+        }),
+        makeJob('cli-keep', undefined, { root_caller: { host: 'cli' } }),
+        makeCodexJob('codex-cli-keep', '__cli__'),
+      ]);
+
+      const probe = createCodexDeletedProbe({ codexHome });
+      assert.equal(await probe('codex-gone'), true);
+      const res = await reconcileDeletedHostSessions({
+        host: 'codex',
+        workspace: parent,
+        probeDeleted: probe,
+        minIntervalMs: 0,
+      });
+      assert.deepEqual(res.deleted, ['codex-gone-job']);
+      assert.deepEqual(jobIds(parent), [
+        'agy-same-session',
+        'dsh-same-session',
+        'cli-keep',
+        'codex-cli-keep',
+      ]);
+    });
+  }
+);
+
+test(
+  'codex allWorkspaces: only opted-in workspaces are pruned',
+  { skip: !DatabaseSync },
+  async () => {
+    await withCodexSync(async ({ parent, child, codexHome }) => {
+      seedCodexThreads(codexHome, 'state_5.sqlite', [{ id: 'codex-other' }]);
+      writeJobs(parent, [
+        makeCodexJob('codex-parent-dead', 'codex-gone'),
+        makeCodexJob('codex-parent-live', 'codex-other'),
+      ]);
+      writeJobs(child, [
+        makeCodexJob('codex-child-dead', 'codex-gone'),
+        makeCodexJob('codex-child-arch', 'codex-gone', { archived_at: nowIso() }),
+        makeCodexJob('codex-child-live', 'codex-other'),
+      ]);
+      fs.mkdirSync(path.join(child, '.braid'), { recursive: true });
+      fs.writeFileSync(
+        path.join(child, '.braid', 'config.json'),
+        `${JSON.stringify({ pruneDeletedHostSessions: false })}\n`
+      );
+
+      const res = await reconcileDeletedHostSessions({
+        host: 'codex',
+        workspace: parent,
+        allWorkspaces: true,
+        probeDeleted: createCodexDeletedProbe({ codexHome }),
+        minIntervalMs: 0,
+      });
+      assert.equal(res.ok, true);
+      assert.deepEqual(res.deleted, ['codex-parent-dead']);
+      assert.deepEqual(jobIds(parent), ['codex-parent-live']);
+      assert.deepEqual(jobIds(child), ['codex-child-dead', 'codex-child-arch', 'codex-child-live']);
+    });
+  }
+);
 
 test('reconcile probes at most eight unknown sessions per scan and rotates the tail', async () => {
   await withSyncEnv(async ({ parent }) => {

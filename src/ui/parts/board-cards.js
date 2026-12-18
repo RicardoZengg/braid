@@ -306,7 +306,7 @@ function createBoardCards(ctx) {
       chips.appendChild(chip);
     }
     if (chips.children.length > 0) rec.resultRow.appendChild(chips);
-    const excerpt = job.latest_text ? String(job.latest_text).trim() : '';
+    const excerpt = cleanCardPreviewText(job.latest_text);
     if (excerpt) {
       const text = el('div', 'braid-task-result-excerpt', excerpt);
       text.title = excerpt;
@@ -323,7 +323,7 @@ function createBoardCards(ctx) {
       rec.handoffSig = '';
       return;
     }
-    const alts = enabledAgentAlternatives(job.target, state.enabledAgents);
+    const alts = enabledAgentAlternatives(job.target, state.enabledAgents, state.uiPrefs);
     const sig = JSON.stringify([state.lang, job.id, job.target || '', alts]);
     if (rec.handoffSig === sig) return;
     rec.handoffSig = sig;
@@ -395,7 +395,7 @@ function createBoardCards(ctx) {
     confirmBar.hidden = true;
 
     headRow.append(summary, rowInspectBtn, rowArchiveBtn, rowDelBtn);
-    card.append(headRow, quickRow, resultRow, handoffRow, confirmBar);
+    card.append(headRow, resultRow, quickRow, handoffRow, confirmBar);
 
     const rec = {
       card,
@@ -466,6 +466,7 @@ function createBoardCards(ctx) {
         resolveJob: (id) => state.jobs.find((j) => j.id === id) || null,
         getLang: () => state.lang,
         getEnabledAgents: () => state.enabledAgents,
+        getUiPrefs: () => state.uiPrefs,
         getParentTitle: (j) => findParentSessionTitleForJob(state.sessionTree, j, t()),
         onDeleted: () => void ctx.refresh({ force: true }),
         onChanged: () => void ctx.refresh({ force: true }),
@@ -582,7 +583,7 @@ function createBoardCards(ctx) {
       rec.pillsWrap.hidden = rec.pillsWrap.children.length === 0;
     }
 
-    const nextPreview = job.prompt_preview || job.id;
+    const nextPreview = cleanCardPreviewText(job.prompt_preview) || job.id;
     if (rec.preview.textContent !== nextPreview) rec.preview.textContent = nextPreview;
 
     if (isRunning && job.started_at) {

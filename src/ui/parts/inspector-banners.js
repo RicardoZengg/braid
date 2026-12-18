@@ -55,7 +55,16 @@ function renderRecoveryDiagnosticsFoot(failure, tr, rawOpen, onToggleRaw) {
 }
 
 function createInspectorBanners(ctx) {
-  const { st, adapter, activeTrajectoryId, render, emitCmd, getEnabledAgents, onChanged } = ctx;
+  const {
+    st,
+    adapter,
+    activeTrajectoryId,
+    render,
+    emitCmd,
+    getEnabledAgents,
+    getUiPrefs,
+    onChanged,
+  } = ctx;
 
   function renderVerificationBanner(tr) {
     const v = (st.detail && st.detail.verification) || (st.job && st.job.verification) || null;
@@ -179,7 +188,7 @@ function createInspectorBanners(ctx) {
     });
     actions.appendChild(retryBtn);
 
-    const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents());
+    const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents(), getUiPrefs());
     if (alts.length > 0) {
       const swBtn = el('button', 'braid-ins-btn', tr.recSwitchAgent);
       swBtn.type = 'button';

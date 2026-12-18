@@ -323,33 +323,34 @@ export function readTerminalObservation(job, status) {
   return boundSnapshot(snapshot);
 }
 
-function writeStoredJobDeliverable(job, status, body) {
+function formatStoredJobDeliverable(job, status, body) {
   const accessLabel = job.readonly ? 'readonly' : 'writable';
   let resumeCmd = null;
   try {
     resumeCmd = getDriver(job.target).humanResumeCommand?.(job.conversation_id) || null;
   } catch {}
-  process.stdout.write(
+  return (
     `# Job ${job.id} (target=${job.target}, ${accessLabel}, status=${status}` +
-      (job.conversation_id ? `, session=${job.conversation_id}` : '') +
-      `)\n` +
-      (resumeCmd ? `<!-- interactive_resume: ${resumeCmd} -->\n` : '') +
-      `\n`
+    (job.conversation_id ? `, session=${job.conversation_id}` : '') +
+    `)\n` +
+    (resumeCmd ? `<!-- interactive_resume: ${resumeCmd} -->\n` : '') +
+    `\n` +
+    body
   );
-  process.stdout.write(body);
-  return body.endsWith('\n');
 }
 
-function writeMissingResultDiagnostics(job, status) {
-  process.stdout.write(
+function formatMissingResultDiagnostics(job, status) {
+  return (
     `Job ${job.id} (${job.target}) finished with status ${status} and no stored result. ` +
-      `Log: ${job.log_file}\n`
+    `Log: ${job.log_file}\n` +
+    JSON.stringify(diagnosticPacket(job), null, 2) +
+    '\n' +
+    (status === 'crashed' ? `\n${CRASH_SANDBOX_HINT}\n` : '')
   );
-  process.stdout.write(JSON.stringify(diagnosticPacket(job), null, 2) + '\n');
-  if (status === 'crashed') process.stdout.write(`\n${CRASH_SANDBOX_HINT}\n`);
 }
 
-export function writeSettledJobResponse(initialJob, status, { redact = false } = {}) {
+/** Pure renderer shared by the CLI `result` command and the in-process MCP fast path. */
+export function formatSettledJobResponse(initialJob, status, { redact = false } = {}) {
   let job = initialJob;
   if (job.status === 'running') {
     try {
@@ -365,16 +366,24 @@ export function writeSettledJobResponse(initialJob, status, { redact = false } =
       if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error;
     }
   }
-  let trailingNewline = true;
-  if (body !== null) trailingNewline = writeStoredJobDeliverable(job, status, body);
-  else writeMissingResultDiagnostics(job, status);
+  const trailingNewline = body === null ? true : body.endsWith('\n');
+  const stdout =
+    body === null
+      ? formatMissingResultDiagnostics(job, status)
+      : formatStoredJobDeliverable(job, status, body);
+  let stderr = '';
   if (status === 'done' && job.warnings) {
     const tail = redact ? redactSensitiveText(readTail(job.log_file)) : readTail(job.log_file);
-    process.stderr.write(
-      `Job diagnostics (tail, up to 8192 bytes). Full log: ${job.log_file}\n${tail}\n`
-    );
+    stderr = `Job diagnostics (tail, up to 8192 bytes). Full log: ${job.log_file}\n${tail}\n`;
   }
-  return trailingNewline;
+  return { stdout, stderr, trailingNewline };
+}
+
+export function writeSettledJobResponse(initialJob, status, { redact = false } = {}) {
+  const formatted = formatSettledJobResponse(initialJob, status, { redact });
+  process.stdout.write(formatted.stdout);
+  if (formatted.stderr) process.stderr.write(formatted.stderr);
+  return formatted.trailingNewline;
 }
 
 export function renderJobResponse(

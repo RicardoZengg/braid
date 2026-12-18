@@ -54,7 +54,9 @@ export function supportsApps({ capabilities, clientInfo } = {}) {
 const compact = structuredClone(TOOLS);
 for (const tool of compact) {
   const props = tool.inputSchema.properties;
-  for (const key of ['cwd', 'id', 'to']) if (props[key]) delete props[key].description;
+  for (const key of ['cwd', 'id', 'to', 'caller_session', 'caller_title']) {
+    if (props[key]) delete props[key].description;
+  }
 }
 export const appTools = [
   ...compact,
@@ -187,13 +189,18 @@ export async function callAppTool(braidBin, params, env) {
   const surface = surfaces.find((type) => params?.name === `braid_${type}`);
   if (surface) return { content: [], structuredContent: { surface } };
   const args = params?.arguments || {};
-  if (params?.name !== 'braid_board') return callTool(braidBin, params?.name, args, { env });
+  if (params?.name !== 'braid_board') {
+    return callTool(braidBin, params?.name, args, { env, authoritativeCaller: true });
+  }
   try {
     // 本地市场包通过安装时记录的 CLI 路径加载同一套状态与操作逻辑。
     const modulePath = path.resolve(path.dirname(braidBin), '../src/codex-board.mjs');
     const { boardAction } = await import(pathToFileURL(modulePath).href);
     const data = await boardAction(args, env.BRAID_CALLER_SESSION_ID, async (input) => {
-      const result = await callTool(braidBin, 'braid_send', input, { env });
+      const result = await callTool(braidBin, 'braid_send', input, {
+        env,
+        authoritativeCaller: true,
+      });
       if (result.isError) throw new Error(result.content[0].text);
       return { ok: true, ...JSON.parse(result.content[0].text) };
     });

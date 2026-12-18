@@ -222,10 +222,11 @@ function createModelPickerView(ctx) {
     ctx.modelSection.hidden = !available;
     if (!available) return;
 
-    const enabledSig = MODEL_ORDER.map((id) =>
-      ctx.isTargetEnabled ? (ctx.isTargetEnabled(id) ? '1' : '0') : '1'
-    ).join('');
-    const sig = `${state.lang}|${state.modelsExpanded}|${state.modelsLoading}|${Boolean(state.modelsRefreshing)}|${state.modelsError}|${state.modelsNotice}|${state.modelsNoticeTone}|${state.openMenuKey || ''}|${state.modelsRenderRev}|${enabledSig}`;
+    const visibleOrder = visibleAgentIds(state.uiPrefs, MODEL_ORDER);
+    const enabledSig = visibleOrder
+      .map((id) => (ctx.isTargetEnabled ? (ctx.isTargetEnabled(id) ? '1' : '0') : '1'))
+      .join('');
+    const sig = `${state.lang}|${state.modelsExpanded}|${state.modelsLoading}|${Boolean(state.modelsRefreshing)}|${state.modelsError}|${state.modelsNotice}|${state.modelsNoticeTone}|${state.openMenuKey || ''}|${state.modelsRenderRev}|${showSecondaryAgentsEnabled(state.uiPrefs)}|${enabledSig}`;
     if (!force && sig === ctx.lastModelsSig) return;
     ctx.lastModelsSig = sig;
 
@@ -276,7 +277,7 @@ function createModelPickerView(ctx) {
     const defaults = (state.models && state.models.defaults) || {};
     const mappings = (state.models && state.models.mappings) || {};
     let rendered = 0;
-    for (const targetId of MODEL_ORDER) {
+    for (const targetId of visibleOrder) {
       if (ctx.isTargetEnabled && !ctx.isTargetEnabled(targetId)) continue;
       const info = discovered[targetId];
       if (!info) continue;

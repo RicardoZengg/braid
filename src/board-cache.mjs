@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
+import { stripDeliverableFooter } from './envelope.mjs';
 import { readJobEventTimeline } from './job-events-stream.mjs';
 import { liveJobStatus, pidAlive } from './job-store.mjs';
 import { excerpt, heartbeatAgeSeconds } from './observation.mjs';
@@ -8,17 +10,28 @@ import { readTextRetry } from './state-lock.mjs';
 
 const JSON_CACHE_LIMIT = 500;
 const LATEST_TEXT_PREVIEW_BYTES = 320;
+const RESULT_SUMMARY_READ_BYTES = 4096;
+const RESULT_SUMMARY_DEFAULT_BYTES = 220;
 const DETAIL_ACTIVITIES_MAX = 40;
 export const STALE_BUSY_THRESHOLD_MS = 15 * 60 * 1000;
 const jsonCache = new Map();
+const resultSummaryCache = new Map();
+const HTML_COMMENT_RE = /<!--[\s\S]*?(?:-->|$)/gu;
+const FENCE_LINE_RE = /^\s*(?:```|~~~)/u;
+const HEADING_LINE_RE = /^\s*#{1,6}\s+/u;
+const HORIZONTAL_RULE_LINE_RE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/u;
+const STATUS_LINE_RE = /^status\s*:/iu;
+const FOOTER_LINE_RE =
+  /^\s*(?:-{3,}\s*$|\[braid\s+(?:workspace\s+delta|verification|flow\s+profile|warning)\b)/iu;
 
 export function readBoardPreferences(workspace) {
   try {
     const { config } = loadEffectiveConfig({ workspaceRoot: workspace });
-    const { groupThreads, notifyOnFinish, soundOnFinish, palette, theme } = config.ui;
+    const { groupThreads, notifyOnFinish, soundOnFinish, palette, theme, showSecondaryAgents } =
+      config.ui;
     return {
       enabled_agents: enabledAgentsMap(config),
-      ui: { groupThreads, notifyOnFinish, soundOnFinish, palette, theme },
+      ui: { groupThreads, notifyOnFinish, soundOnFinish, palette, theme, showSecondaryAgents },
     };
   } catch {
     return { enabled_agents: enabledAgentsMap(null) };
@@ -50,6 +63,127 @@ export function readJsonCached(filePath) {
   jsonCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, value });
   if (jsonCache.size > JSON_CACHE_LIMIT) jsonCache.delete(jsonCache.keys().next().value);
   return value;
+}
+
+/** Markdown → readable single-paragraph plain text for card previews and titles. */
+export function stripMarkdownPreview(raw) {
+  const text = typeof raw === 'string' ? raw : String(raw ?? '');
+  if (!text) return '';
+  const lines = text
+    .replace(HTML_COMMENT_RE, ' ')
+    .split(/\r?\n/u)
+    .map((line) => {
+      let out = line.trim();
+      if (!out || HORIZONTAL_RULE_LINE_RE.test(out) || FENCE_LINE_RE.test(out)) return '';
+      out = out
+        .replace(/^(?:(?:>\s*)+|#{1,6}\s+|(?:[-*•]\s+|\d+[.)]\s+))+/u, '')
+        .replace(/^\[[ xX]\]\s+/u, '');
+      return out;
+    })
+    .filter(Boolean);
+  return lines
+    .join(' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+    .replace(/`([^`\n]*)`/gu, '$1')
+    .replace(/`/gu, '')
+    .replace(/\*\*(.+?)\*\*/gu, '$1')
+    .replace(/__(.+?)__/gu, '$1')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+function truncateResultPreview(text, byteLimit) {
+  const limit = Math.max(16, Math.floor(Number(byteLimit) || RESULT_SUMMARY_DEFAULT_BYTES));
+  if (!text || Buffer.byteLength(text, 'utf8') <= limit) return text;
+  const ellipsis = '…';
+  const budget = Math.max(1, limit - Buffer.byteLength(ellipsis, 'utf8'));
+  let out = '';
+  let used = 0;
+  for (const ch of text) {
+    const size = Buffer.byteLength(ch, 'utf8');
+    if (used + size > budget) break;
+    out += ch;
+    used += size;
+  }
+  const boundary = Math.max(
+    out.lastIndexOf(' '),
+    out.lastIndexOf('，'),
+    out.lastIndexOf('。'),
+    out.lastIndexOf('；'),
+    out.lastIndexOf('、'),
+    out.lastIndexOf(','),
+    out.lastIndexOf('.'),
+    out.lastIndexOf(';')
+  );
+  if (boundary >= Math.floor(out.length * 0.6)) out = out.slice(0, boundary);
+  out = out.replace(/[\s，。；、,.;:：]+$/u, '');
+  return out ? `${out}${ellipsis}` : '';
+}
+
+function cutResultFooter(raw) {
+  const lines = String(raw || '').split(/\r?\n/u);
+  const index = lines.findIndex((line) => FOOTER_LINE_RE.test(line));
+  return (index === -1 ? lines : lines.slice(0, index)).join('\n');
+}
+
+function pickResultLead(raw) {
+  const text = cutResultFooter(stripDeliverableFooter(raw));
+  const picked = [];
+  for (const line of text.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (!trimmed || HORIZONTAL_RULE_LINE_RE.test(trimmed) || FENCE_LINE_RE.test(trimmed)) continue;
+    if (HEADING_LINE_RE.test(trimmed)) continue;
+    const plain = stripMarkdownPreview(trimmed);
+    if (plain.length <= 1 || STATUS_LINE_RE.test(plain)) continue;
+    picked.push(trimmed);
+    if (picked.length >= 2) break;
+  }
+  if (picked.length > 0) return stripMarkdownPreview(picked.join(' '));
+  return stripMarkdownPreview(
+    text
+      .split(/\r?\n/u)
+      .filter((line) => !STATUS_LINE_RE.test(stripMarkdownPreview(line)))
+      .join('\n')
+  );
+}
+
+/**
+ * Lead summary of a settled job's result file: stat-cached by `(path, mtimeMs, size)`, reading at
+ * most the first 4 KiB and only until the machine footer, so a board poll never re-reads it.
+ */
+export function readResultSummaryCached(resultFile, byteLimit = RESULT_SUMMARY_DEFAULT_BYTES) {
+  if (!resultFile) return '';
+  let stat;
+  try {
+    stat = fs.statSync(resultFile);
+  } catch {
+    resultSummaryCache.delete(resultFile);
+    return '';
+  }
+  const cached = resultSummaryCache.get(resultFile);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return truncateResultPreview(cached.lead, byteLimit);
+  }
+  let lead = '';
+  try {
+    const readSize = Math.min(stat.size, RESULT_SUMMARY_READ_BYTES);
+    if (readSize > 0) {
+      const fd = fs.openSync(resultFile, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(readSize);
+        const read = fs.readSync(fd, buf, 0, readSize, 0);
+        lead = pickResultLead(new StringDecoder('utf8').write(buf.subarray(0, read)));
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch {}
+  resultSummaryCache.delete(resultFile);
+  resultSummaryCache.set(resultFile, { mtimeMs: stat.mtimeMs, size: stat.size, lead });
+  if (resultSummaryCache.size > JSON_CACHE_LIMIT) {
+    resultSummaryCache.delete(resultSummaryCache.keys().next().value);
+  }
+  return truncateResultPreview(lead, byteLimit);
 }
 
 function extractProgressText(progress) {
@@ -111,10 +245,10 @@ export function normalizeWhitespacePreview(rawPrompt, byteLimit) {
     if (/^#+\s*(?:context|background|task|goal|summary|背景|任务|目标)\s*$/iu.test(line)) {
       continue;
     }
-    const plain = line.replace(/^#+\s*/u, '').trim();
+    const plain = stripMarkdownPreview(line);
     if (plain.length > 1) return excerpt(plain, byteLimit).text;
   }
-  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
+  const collapsed = stripMarkdownPreview(cleaned);
   return collapsed ? excerpt(collapsed, byteLimit).text : '';
 }
 

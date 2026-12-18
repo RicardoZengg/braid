@@ -29,6 +29,12 @@ function mountSettings(container, adapter, opts) {
         ? opts.initialEnabledAgents
         : null
     ),
+    uiPrefs: Object.assign(
+      { showSecondaryAgents: false },
+      opts && opts.initialUiPrefs && typeof opts.initialUiPrefs === 'object'
+        ? opts.initialUiPrefs
+        : null
+    ),
     targets: null,
     contracts: null,
     trajectories: null,

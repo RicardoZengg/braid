@@ -17,6 +17,7 @@ function createInspectorController(container, opts) {
   const adapter = opts.adapter;
   const getLang = opts.getLang || (() => readSavedLang());
   const getEnabledAgents = opts.getEnabledAgents || (() => defaultEnabledAgents());
+  const getUiPrefs = opts.getUiPrefs || (() => ({}));
   const getParentTitle = opts.getParentTitle || (() => '');
   const getSidebarCollapsed = opts.getSidebarCollapsed || (() => false);
   const isSseLive = typeof opts.isSseLive === 'function' ? opts.isSseLive : () => false;
@@ -124,6 +125,7 @@ function createInspectorController(container, opts) {
     trajectoryId,
     activeTrajectoryId,
     getEnabledAgents,
+    getUiPrefs,
     getParentTitle,
     getSidebarCollapsed,
     onToggleSidebar,

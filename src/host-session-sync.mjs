@@ -6,7 +6,14 @@ import {
   workspaceConfigCandidates,
 } from './config.mjs';
 import { normalizeHostId } from './host-registry.mjs';
-import { isSafeSessionId } from './host-sessions.mjs';
+import {
+  hasCodexRolloutFile,
+  isSafeSessionId,
+  listCodexStateDbs,
+  loadDatabaseSync,
+  openCodexStateDbReadOnly,
+  resolveCodexHome,
+} from './host-sessions.mjs';
 import { deleteWorkspaceJobs, listAllTrajectories } from './job-manage.mjs';
 import { liveJobStatus, loadTrajectoryJobs } from './job-store.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
@@ -102,8 +109,51 @@ export function createDshDeletedProbe(connCtx) {
   };
 }
 
+/**
+ * Codex probe: a thread is gone only when every state DB is readable with the recognized schema,
+ * at least one DB has rows, none still lists the thread (archived rows stay listed), and no
+ * rollout file remains on disk. Any uncertainty keeps the thread.
+ */
+export function createCodexDeletedProbe({ codexHome = null, databaseSync = undefined } = {}) {
+  return async (sessionId) => {
+    try {
+      if (!isSafeSessionId(sessionId)) return false;
+      const DatabaseSync = databaseSync === undefined ? loadDatabaseSync() : databaseSync;
+      if (!DatabaseSync) return false;
+      const home = resolveCodexHome(codexHome);
+      const dbPaths = listCodexStateDbs(home);
+      if (dbPaths.length === 0) return false;
+      let trustedCount = 0;
+      for (const dbPath of dbPaths) {
+        let db;
+        try {
+          db = openCodexStateDbReadOnly(dbPath, DatabaseSync);
+          const columns = db.prepare('PRAGMA table_info(threads)').all();
+          if (!Array.isArray(columns) || !columns.some((column) => column?.name === 'id')) {
+            return false;
+          }
+          if (db.prepare('SELECT 1 FROM threads LIMIT 1').get()) trustedCount += 1;
+          if (db.prepare('SELECT 1 FROM threads WHERE id = ? LIMIT 1').get(sessionId)) return false;
+        } catch {
+          return false;
+        } finally {
+          try {
+            db?.close();
+          } catch {}
+        }
+      }
+      if (trustedCount === 0) return false;
+      const rollout = hasCodexRolloutFile(sessionId, home);
+      return !rollout.exists && !rollout.error;
+    } catch {
+      return false;
+    }
+  };
+}
+
 export const HOST_DELETED_PROBES = Object.freeze({
   agy: createAgyDeletedProbe,
+  codex: createCodexDeletedProbe,
   dsh: createDshDeletedProbe,
 });
 

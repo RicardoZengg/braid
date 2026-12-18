@@ -31,11 +31,15 @@ function createBoardHeader(ctx) {
     if (!canPatch || !state.settingsOpen) return;
     agentsTitle.textContent = tr.settingsAgentsTitle;
     agentsSub.textContent = tr.settingsAgentsSub;
-    const sig = JSON.stringify([state.lang, state.enabledAgents]);
+    const sig = JSON.stringify([
+      state.lang,
+      state.enabledAgents,
+      showSecondaryAgentsEnabled(state.uiPrefs),
+    ]);
     if (state.agentTogglesSig === sig) return;
     state.agentTogglesSig = sig;
     agentsGrid.textContent = '';
-    for (const id of AGENT_IDS) {
+    for (const id of visibleAgentIds(state.uiPrefs)) {
       const enabled = state.enabledAgents[id] !== false;
       const item = el('button', 'braid-agent-toggle');
       item.type = 'button';

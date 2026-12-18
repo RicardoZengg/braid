@@ -269,6 +269,7 @@ function createBoardDetail(ctx) {
         resolveJob: (id) => state.jobs.find((j) => j.id === id) || null,
         getLang: () => state.lang,
         getEnabledAgents: () => state.enabledAgents,
+        getUiPrefs: () => state.uiPrefs,
         getParentTitle: (j) => findParentSessionTitleForJob(state.sessionTree, j, t()),
         onDeleted: () => void ctx.refresh({ force: true }),
         onChanged: () => void ctx.refresh({ force: true }),

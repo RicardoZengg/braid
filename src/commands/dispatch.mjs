@@ -455,6 +455,25 @@ export async function cmdRestart(opts) {
       }),
     'restart failed'
   );
+  if (opts.json) {
+    return emitLaunchedJob(record, {
+      opts,
+      root,
+      timeout,
+      waitOverride,
+      detail,
+      jsonPayload: {
+        job_id: record.id,
+        restarted_from: prev.id,
+        target: record.target,
+        status: record.status,
+        readonly: record.readonly,
+        permissions: record.permissions,
+        model: record.model,
+        effort: record.effort,
+      },
+    });
+  }
   if (opts.wait) {
     return waitForLaunchedJob(record, { root, timeout, waitOverride, detail });
   }

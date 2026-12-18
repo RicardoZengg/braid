@@ -16,7 +16,7 @@ import { installForAgyHost, installForCodexHost } from '../../src/installer.mjs'
 import { TARGET_MODEL_SHORTCUTS } from '../../src/config.mjs';
 import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
 import { apply as applyDshPlugin } from '../../dsh/index.mjs';
-import { FAKE_FILES, MCP_SERVER } from '../helpers/paths.mjs';
+import { BRAID_BIN, FAKE_FILES, MCP_SERVER } from '../helpers/paths.mjs';
 import { openMcpSession, checkCodexViews } from '../helpers/mcp.mjs';
 
 const {
@@ -320,8 +320,10 @@ async function checkMarketplaceMcp(entry, dir) {
   const mcp = openMcpSession(entry, { ...process.env, BRAID_HOME: dir, BRAID_CONFIG_DIR: dir });
   try {
     const mList = await mcp.rpc('tools/list', {});
-    assert.equal(mList.result.tools.length, 10);
+    assert.equal(mList.result.tools.length, 12);
     assert.ok(mList.result.tools.some((t) => t.name === 'braid_send'));
+    assert.ok(mList.result.tools.some((t) => t.name === 'braid_worktree'));
+    assert.ok(mList.result.tools.some((t) => t.name === 'braid_restart'));
     assert.equal(
       mList.result.tools.some((t) => t.name === 'braid_flow'),
       false
@@ -412,6 +414,9 @@ test('stdio MCP server handles initialize, tools/list, braid_send, and braid_wai
     BRAID_HOME: `${repo}-cfg`,
     BRAID_CONFIG_DIR: `${repo}-cfg`,
     BRAID_CALLER_HOST: '',
+    BRAID_CALLER_SESSION_ID: '',
+    BRAID_CALLER_SESSION_TITLE: '',
+    ANTIGRAVITY_CONVERSATION_ID: '',
   });
   const { rpc } = mcp;
 
@@ -419,7 +424,7 @@ test('stdio MCP server handles initialize, tools/list, braid_send, and braid_wai
     const init = await rpc('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
-      clientInfo: { name: 'codex-mcp-client', version: '1.0.0' },
+      clientInfo: { name: 'generic-mcp-client', version: '1.0.0' },
     });
     assert.equal(init.result.serverInfo.name, 'braid');
 
@@ -434,6 +439,8 @@ test('stdio MCP server handles initialize, tools/list, braid_send, and braid_wai
     const effortEnum = sendTool.inputSchema.properties.effort.enum;
     assert.ok(effortEnum.includes('off'), 'dsh effort "off" must pass the MCP schema');
     assert.ok(effortEnum.includes('minimal'), 'grok effort "minimal" must pass the MCP schema');
+    assert.equal(sendTool.inputSchema.properties.caller_session.type, 'string');
+    assert.equal(sendTool.inputSchema.properties.caller_title.type, 'string');
     assert.equal(
       list.result.tools.some((t) => t.name === 'braid_flow'),
       false
@@ -484,11 +491,160 @@ test('stdio MCP server handles initialize, tools/list, braid_send, and braid_wai
     });
     assert.equal(emptyBatch.result.isError, true);
 
+    const readBoard = () => {
+      const prevHome = process.env.BRAID_HOME;
+      process.env.BRAID_HOME = `${repo}-cfg`;
+      try {
+        return listWorkspaceBoard(repo);
+      } finally {
+        if (prevHome === undefined) delete process.env.BRAID_HOME;
+        else process.env.BRAID_HOME = prevHome;
+      }
+    };
+
+    const attributedSend = await rpc('tools/call', {
+      name: 'braid_send',
+      arguments: {
+        cwd: repo,
+        to: 'codex',
+        readonly: true,
+        prompt: 'Non-Apps caller attribution',
+        caller_session: 'parent-mcp-1',
+        caller_title: 'Parent MCP One',
+      },
+    });
+    assert.equal(attributedSend.result.isError, false, JSON.stringify(attributedSend));
+    const attributed = JSON.parse(attributedSend.result.content[0].text);
+    await rpc('tools/call', {
+      name: 'braid_wait',
+      arguments: { cwd: repo, id: attributed.job_id, timeout: '10s' },
+    });
+    const attributedJob = readBoard().jobs.find((job) => job.id === attributed.job_id);
+    assert.ok(attributedJob, 'attributed job must be recorded');
+    assert.equal(attributedJob.caller_session_id, 'parent-mcp-1');
+    assert.equal(attributedJob.caller_session_title, 'Parent MCP One');
+
+    const continued = await rpc('tools/call', {
+      name: 'braid_continue',
+      arguments: {
+        cwd: repo,
+        id: attributed.job_id,
+        prompt: 'Continue with attribution',
+        caller_session: 'parent-mcp-2',
+        caller_title: 'Parent MCP Two',
+      },
+    });
+    assert.equal(continued.result.isError, false, JSON.stringify(continued));
+    const continuedInfo = JSON.parse(continued.result.content[0].text);
+    await rpc('tools/call', {
+      name: 'braid_wait',
+      arguments: { cwd: repo, id: continuedInfo.job_id, timeout: '10s' },
+    });
+    const continuedJob = readBoard().jobs.find((job) => job.id === continuedInfo.job_id);
+    assert.ok(continuedJob, 'continued job must be recorded');
+    assert.equal(continuedJob.caller_session_id, 'parent-mcp-2');
+    assert.equal(continuedJob.caller_session_title, 'Parent MCP Two');
+
+    for (const [callerSession, callerTitle] of [
+      ['../etc', 'bad title one'],
+      ['bad/session', 'bad title two'],
+      ['x'.repeat(161), 'bad title three'],
+    ]) {
+      const invalid = await rpc('tools/call', {
+        name: 'braid_send',
+        arguments: {
+          cwd: repo,
+          to: 'codex',
+          readonly: true,
+          prompt: 'Invalid caller session must be ignored',
+          caller_session: callerSession,
+          caller_title: callerTitle,
+        },
+      });
+      assert.equal(invalid.result.isError, false, JSON.stringify(invalid));
+      const invalidInfo = JSON.parse(invalid.result.content[0].text);
+      await rpc('tools/call', {
+        name: 'braid_wait',
+        arguments: { cwd: repo, id: invalidInfo.job_id, timeout: '10s' },
+      });
+      const invalidJob = readBoard().jobs.find((job) => job.id === invalidInfo.job_id);
+      assert.ok(invalidJob, 'invalid-id job must be recorded');
+      assert.equal(invalidJob.caller_session_id, null);
+      assert.equal(invalidJob.caller_session_title, callerTitle);
+    }
+
+    const sanitizedTitle = await rpc('tools/call', {
+      name: 'braid_send',
+      arguments: {
+        cwd: repo,
+        to: 'codex',
+        readonly: true,
+        prompt: 'Sanitized caller title',
+        caller_session: 'parent-mcp-3',
+        caller_title: '  Parent\nMCP\u0000Three  ',
+      },
+    });
+    const sanitizedInfo = JSON.parse(sanitizedTitle.result.content[0].text);
+    await rpc('tools/call', {
+      name: 'braid_wait',
+      arguments: { cwd: repo, id: sanitizedInfo.job_id, timeout: '10s' },
+    });
+    const sanitizedJob = readBoard().jobs.find((job) => job.id === sanitizedInfo.job_id);
+    assert.equal(sanitizedJob.caller_session_id, 'parent-mcp-3');
+    assert.equal(sanitizedJob.caller_session_title, 'Parent MCP Three');
+
+    const restartCall = await rpc('tools/call', {
+      name: 'braid_restart',
+      arguments: { cwd: repo, id: attributed.job_id },
+    });
+    assert.equal(restartCall.result.isError, false, JSON.stringify(restartCall));
+    const restarted = JSON.parse(restartCall.result.content[0].text);
+    assert.ok(restarted.job_id);
+    assert.equal(restarted.restarted_from, attributed.job_id);
+    assert.equal(restarted.target, 'codex');
+    assert.equal(restarted.status, 'running');
+    assert.equal(restarted.readonly, true);
+    assert.equal(typeof restarted.permissions, 'string');
+    assert.ok('model' in restarted && 'effort' in restarted);
+    await rpc('tools/call', {
+      name: 'braid_wait',
+      arguments: { cwd: repo, id: restarted.job_id, timeout: '10s' },
+    });
+
+    const cliRestart = spawnSync(
+      process.execPath,
+      [BRAID_BIN, 'restart', sendInfo2.job_id, '--json'],
+      {
+        cwd: repo,
+        encoding: 'utf8',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          BRAID_HOME: `${repo}-cfg`,
+          BRAID_CONFIG_DIR: `${repo}-cfg`,
+          CODEX_BIN: FAKE_CODEX,
+          AGY_BIN: FAKE_AGY,
+          BRAID_CALLER_HOST: '',
+          BRAID_CALLER_SESSION_ID: '',
+          BRAID_CALLER_SESSION_TITLE: '',
+          ANTIGRAVITY_CONVERSATION_ID: '',
+        },
+      }
+    );
+    assert.equal(cliRestart.status, 0, cliRestart.stderr);
+    const cliPayload = JSON.parse(cliRestart.stdout);
+    assert.deepEqual(Object.keys(restarted).sort(), Object.keys(cliPayload).sort());
+    await rpc('tools/call', {
+      name: 'braid_wait',
+      arguments: { cwd: repo, id: cliPayload.job_id, timeout: '10s' },
+    });
+
     const prevHome = process.env.BRAID_HOME;
     process.env.BRAID_HOME = `${repo}-cfg`;
     try {
       const board = listWorkspaceBoard(repo);
-      assert.equal(board.jobs[0].caller_host, 'codex-mcp-client');
+      const firstJob = board.jobs.find((job) => job.id === sendInfo.job_id);
+      assert.equal(firstJob.caller_host, 'generic-mcp-client');
     } finally {
       if (prevHome === undefined) delete process.env.BRAID_HOME;
       else process.env.BRAID_HOME = prevHome;

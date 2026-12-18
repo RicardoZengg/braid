@@ -4,8 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { createFakeNode, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
+import {
+  collectText,
+  createFakeNode,
+  flushMicrotasks,
+  withFakeBoardEnv,
+} from '../helpers/fake-dom.mjs';
 import { executeControlAction } from '../../src/control-actions.mjs';
+import { applyConfigPatch } from '../../src/config-patch.mjs';
 import { readAppResource } from '../../src/mcp/codex-app.mjs';
 
 function setupThemeGlobals(doc, { prefersDark = false } = {}) {
@@ -413,6 +419,7 @@ test('three hosts share saved defaults and theme config across reopen', async ()
       assert.equal(read.body.config.defaults.codex.model, 'gpt-6.2-terra');
       assert.equal(read.body.config.ui.theme, 'dark');
       assert.equal(read.body.config.ui.palette, 'parchment');
+      assert.equal(read.body.config.ui.showSecondaryAgents, false);
     }
   } finally {
     if (prevHome === undefined) delete process.env.BRAID_HOME;
@@ -421,4 +428,291 @@ test('three hosts share saved defaults and theme config across reopen', async ()
     else process.env.BRAID_CONFIG_DIR = prevCfg;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+const ALL_AGENTS = { agy: true, codex: true, claude: true, dsh: true, grok: true };
+
+function allAgentModels() {
+  const model = (id) => ({ models: [{ id, label: id, efforts: ['low', 'high'] }] });
+  return {
+    ok: true,
+    targets: {
+      agy: model('gemini-focus'),
+      codex: model('gpt-focus'),
+      claude: model('claude-focus'),
+      dsh: model('deepseek-focus'),
+      grok: model('grok-focus'),
+    },
+    defaults: {},
+    mappings: {},
+    effective: {},
+  };
+}
+
+test('v1.6 settings: default shows only AGY/DSH/Codex and the toggle opts in', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const patches = [];
+    let ui = { showSecondaryAgents: false };
+    const adapter = {
+      host: 'dsh',
+      getInitialState: () => ({ workspaceLabel: '/ws', sessionId: 's1' }),
+      getSettings: async () => ({
+        ok: true,
+        config: { ui: { ...ui } },
+        enabled_agents: { ...ALL_AGENTS },
+        targets: {},
+      }),
+      patchSettings: async (patch) => {
+        patches.push(patch);
+        ui = { ...ui, ...(patch.ui || {}) };
+        return { ok: true, config: { ui: { ...ui } }, enabled_agents: { ...ALL_AGENTS } };
+      },
+      listModels: async () => ({ ok: true, targets: {}, defaults: {} }),
+    };
+
+    const settings = BraidBoard.mountSettings(container, adapter);
+    await flushMicrotasks();
+    assert.deepEqual(
+      container.querySelectorAll('.braid-set-agent-card').map((node) => node.dataset.agentId),
+      ['agy', 'codex', 'dsh']
+    );
+
+    const toggle = container.querySelector('[data-action="toggle-secondary-agents"]');
+    assert.ok(toggle, 'expected the secondary-agent opt-in toggle');
+    assert.equal(toggle.dataset.setting, 'showSecondaryAgents');
+    assert.equal(toggle.getAttribute('aria-checked'), 'false');
+    toggle.click();
+    await flushMicrotasks();
+
+    assert.deepEqual(patches[0], { ui: { showSecondaryAgents: true } });
+    assert.equal(
+      container
+        .querySelector('[data-action="toggle-secondary-agents"]')
+        .getAttribute('aria-checked'),
+      'true'
+    );
+    assert.deepEqual(
+      container.querySelectorAll('.braid-set-agent-card').map((node) => node.dataset.agentId),
+      ['agy', 'codex', 'claude', 'dsh', 'grok']
+    );
+    settings.destroy();
+  });
+});
+
+test('v1.6 config: ui.showSecondaryAgents accepts booleans only', () => {
+  const next = applyConfigPatch({}, { ui: { showSecondaryAgents: true } });
+  assert.equal(next.ui.showSecondaryAgents, true);
+  assert.throws(
+    () => applyConfigPatch({}, { ui: { showSecondaryAgents: 'yes' } }),
+    /invalid ui\.showSecondaryAgents \(expected boolean\)/
+  );
+  assert.throws(
+    () => applyConfigPatch({}, { ui: { showSecondaryAgents: 1 } }),
+    /invalid ui\.showSecondaryAgents \(expected boolean\)/
+  );
+});
+
+test('v1.6 header & picker: secondary agents hide until opt-in', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    let boardUi = { showSecondaryAgents: false };
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/ws', sessionId: 's1' }),
+      fetchBoard: async () => ({
+        workspace: '/ws',
+        jobs: [],
+        ui: { ...boardUi },
+        enabled_agents: { ...ALL_AGENTS },
+      }),
+      getSettings: async () => ({
+        ok: true,
+        config: { ui: { ...boardUi } },
+        enabled_agents: { ...ALL_AGENTS },
+      }),
+      patchSettings: async () => ({
+        ok: true,
+        config: { ui: { ...boardUi } },
+        enabled_agents: { ...ALL_AGENTS },
+      }),
+      listModels: async () => allAgentModels(),
+    };
+
+    const board = BraidBoard.mount(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('.braid-gear-btn').click();
+    await flushMicrotasks();
+    assert.deepEqual(
+      container.querySelectorAll('.braid-agent-toggle').map((node) => node.dataset.target),
+      ['agy', 'codex', 'dsh']
+    );
+
+    assert.deepEqual(
+      container.querySelectorAll('.braid-model-target').map((node) => collectText(node)),
+      ['agy', 'codex', 'dsh']
+    );
+
+    boardUi = { showSecondaryAgents: true };
+    await board.refresh();
+    await flushMicrotasks();
+    assert.deepEqual(
+      container.querySelectorAll('.braid-agent-toggle').map((node) => node.dataset.target),
+      ['agy', 'codex', 'claude', 'dsh', 'grok']
+    );
+    assert.deepEqual(
+      container.querySelectorAll('.braid-model-target').map((node) => collectText(node)),
+      ['agy', 'codex', 'dsh', 'claude', 'grok']
+    );
+    board.destroy();
+  });
+});
+
+test('v1.6 handoff alternatives: exclude secondaries until opt-in', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    let boardUi = { showSecondaryAgents: false };
+    const jobs = [
+      {
+        id: 'dsh-err-1',
+        target: 'dsh',
+        status: 'error',
+        caller_match: true,
+        prompt_preview: 'Failed delegation',
+        started_at: '2026-12-18T01:00:00Z',
+      },
+    ];
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/ws', sessionId: 's1' }),
+      fetchBoard: async () => ({
+        workspace: '/ws',
+        caller_session_id: 's1',
+        jobs,
+        ui: { ...boardUi },
+        enabled_agents: { ...ALL_AGENTS },
+      }),
+      fetchDetail: async (id) => ({
+        ok: true,
+        job_id: id,
+        job: jobs[0],
+        prompt: 'p',
+        result_text: '',
+      }),
+      prefillInput: async () => {},
+      restartJob: async () => ({ ok: true }),
+      patchSettings: async () => ({ ok: true, enabled_agents: { ...ALL_AGENTS } }),
+    };
+
+    const board = BraidBoard.mount(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('[data-action="card-handoff"]').click();
+    assert.deepEqual(
+      container.querySelectorAll('[data-handoff-agent]').map((node) => node.dataset.handoffAgent),
+      ['agy', 'codex']
+    );
+
+    boardUi = { showSecondaryAgents: true };
+    await board.refresh();
+    await flushMicrotasks();
+    assert.deepEqual(
+      container.querySelectorAll('[data-handoff-agent]').map((node) => node.dataset.handoffAgent),
+      ['agy', 'codex', 'claude', 'grok']
+    );
+    board.destroy();
+  });
+});
+
+test('v1.6 compatibility: Claude/Grok cards inspect, archive and delete', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc, container }) => {
+    let jobs = [
+      {
+        id: 'claude-job',
+        target: 'claude',
+        status: 'done',
+        caller_match: true,
+        prompt_preview: 'Historical Claude task',
+        started_at: '2026-12-10T01:00:00Z',
+        finished_at: '2026-12-10T01:05:00Z',
+      },
+      {
+        id: 'grok-job',
+        target: 'grok',
+        status: 'done',
+        caller_match: true,
+        prompt_preview: 'Historical Grok task',
+        started_at: '2026-12-10T02:00:00Z',
+        finished_at: '2026-12-10T02:05:00Z',
+      },
+    ];
+    const archiveCalls = [];
+    const deleteCalls = [];
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/ws', sessionId: 's1' }),
+      fetchBoard: async () => ({
+        workspace: '/ws',
+        caller_session_id: 's1',
+        jobs: jobs.map((job) => ({ ...job })),
+        ui: { showSecondaryAgents: false },
+        enabled_agents: { ...ALL_AGENTS },
+      }),
+      fetchDetail: async (id) => ({
+        ok: true,
+        job_id: id,
+        job: jobs.find((job) => job.id === id) || null,
+        prompt: 'Historical task',
+        result_text: 'Done.',
+      }),
+      archiveJobs: async (payload) => {
+        archiveCalls.push(payload);
+        return { ok: true, updated: payload.ids };
+      },
+      deleteJobs: async (payload) => {
+        deleteCalls.push(payload);
+        jobs = jobs.filter((job) => !payload.ids.includes(job.id));
+        return { ok: true, deleted: payload.ids, skipped_running: [], not_found: [] };
+      },
+    };
+
+    const board = BraidBoard.mount(container, adapter);
+    await flushMicrotasks();
+    assert.equal(container.querySelectorAll('.braid-task-card').length, 2);
+
+    const claudeCard = container
+      .querySelectorAll('.braid-task-card')
+      .find((card) => collectText(card.querySelector('.braid-task-role')).includes('claude'));
+    assert.ok(claudeCard, 'historical claude card renders');
+    claudeCard.querySelector('.braid-task-summary').click();
+    await flushMicrotasks();
+    assert.ok(claudeCard.querySelector('.braid-task-detail'), 'claude detail opens');
+    claudeCard.querySelector('[data-action="card-inspect"]').click();
+    await flushMicrotasks();
+    assert.ok(doc.body.querySelector('.braid-modal-overlay'), 'claude inspector opens');
+    doc.emit('keydown', {
+      key: 'Escape',
+      preventDefault() {},
+      stopPropagation() {},
+    });
+
+    container
+      .querySelectorAll('.braid-task-card')
+      .find((card) => collectText(card.querySelector('.braid-task-role')).includes('claude'))
+      .querySelector('[data-action="card-archive"]')
+      .click();
+    await flushMicrotasks();
+    assert.deepEqual(archiveCalls[0].ids, ['claude-job']);
+
+    container
+      .querySelectorAll('.braid-task-card')
+      .find((card) => collectText(card.querySelector('.braid-task-role')).includes('grok'))
+      .querySelector('[data-action="card-delete"]')
+      .click();
+    await flushMicrotasks();
+    container
+      .querySelectorAll('.braid-task-card')
+      .find((card) => collectText(card.querySelector('.braid-task-role')).includes('grok'))
+      .querySelector('[data-action="card-delete"]')
+      .click();
+    await flushMicrotasks();
+    assert.deepEqual(deleteCalls[0].ids, ['grok-job']);
+    board.destroy();
+  });
 });

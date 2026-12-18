@@ -8,6 +8,7 @@ function createInspectorConversation(ctx) {
     emitCmd,
     ensureDetail,
     getEnabledAgents,
+    getUiPrefs,
     onSelectJobId,
   } = ctx;
 
@@ -517,7 +518,7 @@ function createInspectorConversation(ctx) {
       });
       actions.appendChild(retryBtn);
     }
-    const alts = enabledAgentAlternatives(job.target, getEnabledAgents());
+    const alts = enabledAgentAlternatives(job.target, getEnabledAgents(), getUiPrefs());
     if (!isLiveRunning(status) && alts.length > 0) {
       const hoBtn = el('button', 'braid-mini-btn', tr.insQuickHandoffBtn);
       hoBtn.type = 'button';
@@ -651,7 +652,7 @@ function createInspectorConversation(ctx) {
       });
       actions.appendChild(retryBtn);
     }
-    const alts = enabledAgentAlternatives(job.target, getEnabledAgents());
+    const alts = enabledAgentAlternatives(job.target, getEnabledAgents(), getUiPrefs());
     if (alts.length > 0) {
       const hoBtn = el('button', 'braid-mini-btn', tr.insQuickHandoffBtn);
       hoBtn.type = 'button';
@@ -874,7 +875,7 @@ function createInspectorConversation(ctx) {
       contBtn.addEventListener('click', () => emitCmd(buildContinueCmd(st.job)));
       acts.appendChild(contBtn);
 
-      const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents());
+      const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents(), getUiPrefs());
       if (alts.length > 0) {
         const hoBtn = el('button', 'braid-ghost-btn', `${tr.handoffBtn} ▾`);
         hoBtn.type = 'button';
@@ -919,7 +920,7 @@ function createInspectorConversation(ctx) {
     box.appendChild(foot);
 
     if (st.showHandoffMenu && st.job.status !== 'running') {
-      const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents());
+      const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents(), getUiPrefs());
       if (alts.length > 0) {
         const hoRow = el('div', 'braid-rec-alts');
         for (const alt of alts) {

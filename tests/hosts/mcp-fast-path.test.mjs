@@ -18,11 +18,14 @@ const FAST_PATH_MS = 15;
 const STARTED_AT = '2026-12-06T00:00:00.000Z';
 const FINISHED_AT = '2026-12-06T00:01:00.000Z';
 
-function seedJob(repo, id, overrides = {}) {
+function seedJob(repo, id, overrides = {}, resultBody = `Reply body for ${id}`) {
   const jobsDir = path.join(workspaceStateDir(repo), 'jobs');
   const resultFile = path.join(jobsDir, `${id}.result.md`);
-  fs.writeFileSync(resultFile, `Reply body for ${id}`);
-  fs.writeFileSync(`${resultFile}.status.json`, JSON.stringify({ status: 'done' }));
+  fs.writeFileSync(resultFile, resultBody);
+  fs.writeFileSync(
+    `${resultFile}.status.json`,
+    JSON.stringify({ status: overrides.status || 'done' })
+  );
   const job = {
     id,
     target: 'codex',
@@ -108,6 +111,10 @@ test('read-only MCP tools answer in-process well under 15ms', async () => {
       ['braid_status', { cwd: repo, id: 'codex-fast' }],
       ['braid_status', { cwd: repo }],
       ['braid_models', { cwd: repo, fast: true }],
+      ['braid_result', { cwd: repo, id: 'codex-fast' }],
+      ['braid_result', { cwd: repo, id: 'codex-fast', redact: true }],
+      ['braid_result', { cwd: repo, id: 'codex-fast', markdown: true }],
+      ['braid_worktree', { cwd: repo, action: 'list' }],
     ];
     for (const [name, args] of cases) {
       const res = await callTool(BRAID_BIN, name, args);
@@ -120,6 +127,103 @@ test('read-only MCP tools answer in-process well under 15ms', async () => {
     assert.ok(direct);
     assert.equal(direct.exitCode, 0);
     assert.match(direct.stdout, /"job_id":"codex-fast"/u);
+  });
+});
+
+test('in-process braid_result matches CLI plain/redacted/markdown output', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const secret = 'ghp_' + 'a'.repeat(24);
+    seedJob(repo, 'codex-plain');
+    seedJob(repo, 'codex-secret', {}, `token ${secret}`);
+    const runCli = (...args) =>
+      spawnSync(process.execPath, [BRAID_BIN, ...args], {
+        cwd: repo,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+
+    const plainCli = runCli('result', 'codex-plain');
+    assert.equal(plainCli.status, 0, plainCli.stderr);
+    const plainFast = await runInProcess(BRAID_BIN, 'braid_result', { id: 'codex-plain' }, repo);
+    assert.equal(plainFast.exitCode, 0);
+    assert.equal(plainFast.stdout, plainCli.stdout);
+    const plainTool = await callTool(BRAID_BIN, 'braid_result', { cwd: repo, id: 'codex-plain' });
+    assert.equal(plainTool.isError, false);
+    assert.equal(textOf(plainTool), plainCli.stdout.trim());
+
+    const redactedCli = runCli('result', 'codex-secret', '--redact');
+    assert.equal(redactedCli.status, 0, redactedCli.stderr);
+    assert.match(redactedCli.stdout, /\[REDACTED:GITHUB_TOKEN\]/u);
+    const redactedFast = await runInProcess(
+      BRAID_BIN,
+      'braid_result',
+      { id: 'codex-secret', redact: true },
+      repo
+    );
+    assert.equal(redactedFast.exitCode, 0);
+    assert.equal(redactedFast.stdout, redactedCli.stdout);
+    const unredactedFast = await runInProcess(
+      BRAID_BIN,
+      'braid_result',
+      { id: 'codex-secret' },
+      repo
+    );
+    assert.match(unredactedFast.stdout, new RegExp(secret, 'u'));
+
+    const markdownCli = runCli('result', 'codex-plain', '--markdown');
+    assert.equal(markdownCli.status, 0, markdownCli.stderr);
+    const markdownFast = await runInProcess(
+      BRAID_BIN,
+      'braid_result',
+      { id: 'codex-plain', markdown: true },
+      repo
+    );
+    assert.equal(markdownFast.exitCode, 0);
+    assert.equal(markdownFast.stdout, markdownCli.stdout);
+    assert.match(markdownFast.stdout, /# Delegation debrief: codex-plain/u);
+  });
+});
+
+test('braid_result treats attention as a structured outcome and reports missing jobs', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    seedJob(repo, 'codex-attention', { status: 'attention' });
+    seedJob(repo, 'codex-running', { status: 'running', pid: process.pid });
+
+    const attention = await runInProcess(
+      BRAID_BIN,
+      'braid_result',
+      { id: 'codex-attention' },
+      repo
+    );
+    assert.equal(attention.exitCode, 5);
+    const attentionTool = await callTool(BRAID_BIN, 'braid_result', {
+      cwd: repo,
+      id: 'codex-attention',
+    });
+    assert.equal(attentionTool.isError, false, textOf(attentionTool));
+    assert.match(textOf(attentionTool), /status=attention/u);
+
+    const running = await runInProcess(BRAID_BIN, 'braid_result', { id: 'codex-running' }, repo);
+    assert.equal(running.exitCode, 1);
+    assert.match(running.stdout, /still running/u);
+    const missing = await runInProcess(BRAID_BIN, 'braid_result', { id: 'codex-missing' }, repo);
+    assert.equal(missing.exitCode, 1);
+    assert.match(missing.stdout, /no job "codex-missing"/u);
+  });
+});
+
+test('in-process braid_worktree list matches the CLI JSON payload', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const cli = spawnSync(process.execPath, [BRAID_BIN, 'worktree', 'list', '--json'], {
+      cwd: repo,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(cli.status, 0, cli.stderr);
+    const fast = await runInProcess(BRAID_BIN, 'braid_worktree', { action: 'list' }, repo);
+    assert.ok(fast);
+    assert.equal(fast.exitCode, 0);
+    assert.deepEqual(JSON.parse(fast.stdout), JSON.parse(cli.stdout));
   });
 });
 
@@ -162,6 +266,20 @@ test('callTool falls back to the CLI when braidBin has no sibling package src/',
       assert.equal(res.isError, false);
       assert.equal(textOf(res), 'fallback-ok');
       assert.match(fs.readFileSync(marker, 'utf8'), /^status/u);
+      assert.equal(await runInProcess(fakeBin, 'braid_result', { id: 'x' }, repo, null), null);
+      const resultRes = await callTool(fakeBin, 'braid_result', { cwd: repo, id: 'x' });
+      assert.equal(textOf(resultRes), 'fallback-ok');
+      assert.match(fs.readFileSync(marker, 'utf8'), /^result x/u);
+      assert.equal(
+        await runInProcess(fakeBin, 'braid_worktree', { action: 'list' }, repo, null),
+        null
+      );
+      const worktreeRes = await callTool(fakeBin, 'braid_worktree', {
+        cwd: repo,
+        action: 'list',
+      });
+      assert.equal(textOf(worktreeRes), 'fallback-ok');
+      assert.match(fs.readFileSync(marker, 'utf8'), /^worktree list --json/u);
     } finally {
       fs.rmSync(fakeRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
@@ -213,6 +331,7 @@ test('braid_status slims single-job records unless verbose: true', async () => {
 test('MCP tool schema stays inside the v1.3 byte budget', () => {
   const bytes = Buffer.byteLength(JSON.stringify(TOOLS));
   assert.ok(bytes <= BUDGET_BYTES, `TOOLS schema ${bytes} bytes must stay <= ${BUDGET_BYTES}`);
+  assert.equal(TOOLS.length, 12, 'all 12 MCP tools must be registered');
   for (const tool of TOOLS) {
     assert.ok(
       tool.description.length <= 160,
@@ -225,9 +344,22 @@ test('MCP tool schema stays inside the v1.3 byte budget', () => {
   assert.equal(models.inputSchema.properties.target.type, 'string');
   const status = TOOLS.find((tool) => tool.name === 'braid_status');
   assert.equal(status.inputSchema.properties.verbose.type, 'boolean');
+  const result = TOOLS.find((tool) => tool.name === 'braid_result');
+  assert.equal(result.inputSchema.properties.markdown.type, 'boolean');
+  assert.equal(result.inputSchema.properties.redact.type, 'boolean');
+  const send = TOOLS.find((tool) => tool.name === 'braid_send');
+  assert.equal(send.inputSchema.properties.caller_session.type, 'string');
+  assert.equal(send.inputSchema.properties.caller_title.type, 'string');
+  const cont = TOOLS.find((tool) => tool.name === 'braid_continue');
+  assert.equal(cont.inputSchema.properties.caller_session.type, 'string');
+  const worktree = TOOLS.find((tool) => tool.name === 'braid_worktree');
+  assert.deepEqual(worktree.inputSchema.properties.action.enum, ['list', 'cleanup']);
+  assert.deepEqual(worktree.inputSchema.required, ['cwd', 'action']);
+  const restart = TOOLS.find((tool) => tool.name === 'braid_restart');
+  assert.deepEqual(restart.inputSchema.required, ['cwd', 'id']);
 });
 
-test('dsh registers braid_models from TOOLS', () => {
+test('dsh registers braid_models, braid_worktree and braid_restart from TOOLS', () => {
   const registered = [];
   applyDshPlugin({
     inject(deps, fn) {
@@ -240,4 +372,11 @@ test('dsh registers braid_models from TOOLS', () => {
   assert.ok(models, 'dsh must register braid_models');
   assert.equal(models.parameters.properties.verbose, undefined);
   assert.equal(models.parameters.properties.fast.type, 'boolean');
+  const worktree = registered.find((tool) => tool.name === 'braid_worktree');
+  assert.ok(worktree, 'dsh must register braid_worktree');
+  assert.deepEqual(worktree.parameters.required, ['action']);
+  assert.equal(worktree.parameters.properties.cwd.type, 'string');
+  const restart = registered.find((tool) => tool.name === 'braid_restart');
+  assert.ok(restart, 'dsh must register braid_restart');
+  assert.deepEqual(restart.parameters.required, ['id']);
 });

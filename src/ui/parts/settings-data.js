@@ -63,6 +63,7 @@ function createSettingsData(ctx) {
           st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);
         }
         if (res.config && res.config.ui) {
+          st.uiPrefs = Object.assign({}, st.uiPrefs, res.config.ui);
           if (res.config.ui.palette) st.palette = res.config.ui.palette;
           if (res.config.ui.theme) st.themeMode = res.config.ui.theme;
           applyBraidAppearance(st.palette, st.themeMode, root);
@@ -117,6 +118,9 @@ function createSettingsData(ctx) {
       if (st.destroyed) return false;
       if (res && res.ok) {
         if (res.config) st.config = res.config;
+        if (res.config && res.config.ui) {
+          st.uiPrefs = Object.assign({}, st.uiPrefs, res.config.ui);
+        }
         if (res.enabled_agents) {
           st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);
         }

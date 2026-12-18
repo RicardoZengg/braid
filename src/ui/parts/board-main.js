@@ -9,7 +9,12 @@ function mount(container, adapter) {
     lang: readSavedLang(),
     settingsOpen: false,
     enabledAgents: defaultEnabledAgents(),
-    uiPrefs: { groupThreads: true, notifyOnFinish: false, soundOnFinish: 'off' },
+    uiPrefs: {
+      groupThreads: true,
+      notifyOnFinish: false,
+      soundOnFinish: 'off',
+      showSecondaryAgents: false,
+    },
     searchQuery: '',
     expandedThreadRoots: new Set(),
     workspace: initial.workspaceLabel || '',
@@ -134,7 +139,11 @@ function mount(container, adapter) {
     }
     openSettingsModal(adapter, {
       initialEnabledAgents: state.enabledAgents,
-      onSettingsChanged: () => void ctx.refresh({ force: true }),
+      initialUiPrefs: state.uiPrefs,
+      onSettingsChanged: (res) => {
+        if (res && res.config && res.config.ui) applyBoardPrefs(state, res.config.ui);
+        void ctx.refresh({ force: true });
+      },
     });
   });
   drawerBody.append(agentsGroup, modelHost, fullSettingsBtn);

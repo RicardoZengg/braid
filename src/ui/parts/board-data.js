@@ -155,6 +155,7 @@ function createBoardData(ctx) {
         projectName: '',
         sessionId: state.callerSessionId,
         enabledAgents: state.enabledAgents,
+        uiPrefs: state.uiPrefs,
         lang: state.lang,
         trigger,
         onDispatched: (res) => {

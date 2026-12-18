@@ -162,10 +162,70 @@ async function modelsOutcome(core, args, cwd) {
   return { text: JSON.stringify(payload, null, 2), exitCode: 0 };
 }
 
+async function resultOutcome(core, args, cwd) {
+  const { jobStore } = core;
+  const root = jobStore.repoRoot(cwd);
+  const id = args.id ? String(args.id) : null;
+  let job = null;
+  let jobRoot = root;
+  if (id) {
+    const found = jobStore.lookupJob(id, root);
+    if (found) {
+      job = found.job;
+      jobRoot = found.root;
+    }
+  } else {
+    const state = jobStore.loadState(root);
+    jobStore.refreshJobs(state);
+    job = [...(state.jobs || [])].reverse().find((item) => item.status !== 'running') || null;
+  }
+  if (!job) {
+    return cliFailure(
+      id ? `no job "${id}" in this repository` : 'no finished braid jobs in this repository'
+    );
+  }
+  const status = jobStore.liveJobStatus(job);
+  if (status === 'running') {
+    return cliFailure(
+      `job ${job.id} is still running — collect with \`braid wait ${job.id}\` ` +
+        `or peek with \`braid observe ${job.id}\``
+    );
+  }
+  if (args.markdown === true) {
+    const { buildRedactedMarkdownExport } = await importModule(core.srcDir, 'export-markdown.mjs');
+    const exported = buildRedactedMarkdownExport(jobRoot, job.id);
+    if (!exported.ok) {
+      return cliFailure(exported.error || `failed to export markdown for ${job.id}`);
+    }
+    return { text: exported.markdown, exitCode: status === 'attention' ? 5 : 0 };
+  }
+  const { fileExistsRetry } = await importModule(core.srcDir, 'state-lock.mjs');
+  if (!fileExistsRetry(job.result_file)) {
+    return cliFailure(`job ${job.id} (${status}) has no stored result. Log: ${job.log_file}`);
+  }
+  const formatted = core.diagnostics.formatSettledJobResponse(job, status, {
+    redact: args.redact === true,
+  });
+  return {
+    text: formatted.stdout,
+    stderr: formatted.stderr,
+    exitCode: status === 'attention' ? 5 : 0,
+  };
+}
+
+async function worktreeOutcome(core, args, cwd) {
+  if (args.action !== 'list') return null;
+  const { listManagedWorktrees } = await importModule(core.srcDir, 'worktree.mjs');
+  const res = listManagedWorktrees(core.jobStore.repoRoot(cwd));
+  return { text: JSON.stringify(res), exitCode: 0 };
+}
+
 const FAST_RUNNERS = {
   braid_observe: observeOutcome,
   braid_status: statusOutcome,
   braid_models: modelsOutcome,
+  braid_result: resultOutcome,
+  braid_worktree: worktreeOutcome,
 };
 
 /**
@@ -192,5 +252,5 @@ export async function runInProcess(braidBin, name, args = {}, cwd, env = null) {
     return null;
   }
   if (!outcome) return null;
-  return { exitCode: outcome.exitCode, stdout: outcome.text || '', stderr: '' };
+  return { exitCode: outcome.exitCode, stdout: outcome.text || '', stderr: outcome.stderr || '' };
 }

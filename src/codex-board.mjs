@@ -1,12 +1,20 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 import { readBoardPreferences } from './board-cache.mjs';
-import { workspaceTrajectoryDir } from './config.mjs';
+import { isSameDirPath, workspaceTrajectoryDir } from './config.mjs';
 import { CONFIG_SET_TARGETS } from './config-patch.mjs';
 import { executeControlAction, resolveControlWorkspace } from './control-actions.mjs';
-import { isJobVisibleToHost, normalizeHostId, resolveHostSessions } from './host-sessions.mjs';
+import { createCodexDeletedProbe, reconcileDeletedHostSessions } from './host-session-sync.mjs';
+import {
+  isJobVisibleToHost,
+  listCodexStateDbs,
+  loadDatabaseSync,
+  normalizeHostId,
+  openCodexStateDbReadOnly,
+  resolveCodexHome,
+  resolveHostSessions,
+} from './host-sessions.mjs';
 import { listAllTrajectories } from './job-manage.mjs';
 import { loadTrajectoryJobs, repoRoot } from './job-store.mjs';
 import { validateToolCwd } from './mcp/exec.mjs';
@@ -14,21 +22,6 @@ import { listWorkspaceBoard, readBoardJobDetail } from './sidebar-state.mjs';
 
 const ROLLOUT_HEAD_CHUNK = 64 * 1024;
 const ROLLOUT_HEAD_LIMIT = 1024 * 1024;
-let DatabaseSyncCtor;
-
-function loadDatabaseSync() {
-  if (DatabaseSyncCtor !== undefined) return DatabaseSyncCtor;
-  DatabaseSyncCtor = null;
-  try {
-    DatabaseSyncCtor = process.getBuiltinModule?.('node:sqlite')?.DatabaseSync || null;
-  } catch {}
-  if (!DatabaseSyncCtor) {
-    try {
-      DatabaseSyncCtor = createRequire(import.meta.url)('node:sqlite').DatabaseSync;
-    } catch {}
-  }
-  return DatabaseSyncCtor;
-}
 
 function isSafeCodexThreadId(sessionId) {
   return (
@@ -51,37 +44,13 @@ function normalizeCodexCwd(raw) {
   return checked.ok ? repoRoot(checked.cwd) : null;
 }
 
-function listCodexStateDbs(home) {
-  let entries;
-  try {
-    entries = fs.readdirSync(home, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const dbs = [];
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const match = /^state(?:_(\d+))?\.sqlite$/u.exec(entry.name);
-    if (!match) continue;
-    const full = path.join(home, entry.name);
-    let mtimeMs = 0;
-    try {
-      mtimeMs = fs.statSync(full).mtimeMs;
-    } catch {}
-    dbs.push({ path: full, version: match[1] ? Number(match[1]) : 0, mtimeMs });
-  }
-  dbs.sort((a, b) => b.version - a.version || b.mtimeMs - a.mtimeMs);
-  return dbs.map((item) => item.path);
-}
-
 function readCodexStateCwd(sessionId, home) {
   const DatabaseSync = loadDatabaseSync();
   if (!DatabaseSync) return null;
   for (const dbPath of listCodexStateDbs(home)) {
     let db;
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
-      db.exec('PRAGMA busy_timeout=1000;');
+      db = openCodexStateDbReadOnly(dbPath, DatabaseSync);
       const row = db.prepare('SELECT cwd FROM threads WHERE id = ?').get(sessionId);
       const workspace = normalizeCodexCwd(row?.cwd);
       if (workspace) return workspace;
@@ -155,7 +124,7 @@ function readCodexRolloutCwd(sessionId, home) {
 
 export function resolveCodexThreadWorkspace(sessionId, { codexHome = null } = {}) {
   if (!isSafeCodexThreadId(sessionId)) return null;
-  const home = codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const home = resolveCodexHome(codexHome);
   return readCodexStateCwd(sessionId, home) || readCodexRolloutCwd(sessionId, home);
 }
 
@@ -185,11 +154,39 @@ function readGlobalPrimaryBoard(trajectoryId) {
   }
 }
 
+// A deleted Codex thread takes its delegated history with it; keep the sweep off the board path.
+function scheduleCodexDeletedReconcile({
+  workspace,
+  trajectoryDir,
+  allWorkspaces,
+  liveSessionIds,
+} = {}) {
+  const configured = process.env.CODEX_HOME;
+  if (process.env.NODE_TEST_CONTEXT) {
+    const defaultHome = path.join(os.homedir(), '.codex');
+    if (!configured || isSameDirPath(configured, defaultHome)) return;
+  }
+  // Defer past the current response turn so synchronous SQLite/rollout probes never block paint.
+  const codexHome = resolveCodexHome(configured);
+  const timer = setTimeout(() => {
+    void reconcileDeletedHostSessions({
+      host: 'codex',
+      probeDeleted: createCodexDeletedProbe({ codexHome }),
+      workspace,
+      trajectoryDir,
+      allWorkspaces,
+      liveSessionIds,
+    }).catch(() => {});
+  }, 0);
+  timer.unref?.();
+}
+
 function contextFor(surface, sessionId) {
   const thread = surface === 'thread';
   if (thread && !sessionId) return { identified: false };
   const trajectories = listAllTrajectories({ currentHost: 'codex' });
   if (!thread) {
+    scheduleCodexDeletedReconcile({ allWorkspaces: true });
     const primary = trajectories.find((row) => row.total)?.id;
     return { trajectories, primary, primaryBoard: readGlobalPrimaryBoard(primary) };
   }
@@ -379,6 +376,11 @@ export async function boardAction({ surface, action, payload = {} }, sessionId) 
 async function workspaceAction(scope, action, payload, sessionId) {
   const { workspace, trajectoryDir, jobFilter } = scope;
   if (action === 'list') {
+    scheduleCodexDeletedReconcile(
+      sessionId
+        ? { workspace, trajectoryDir, liveSessionIds: new Set([sessionId]) }
+        : { workspace, trajectoryDir }
+    );
     const board = listWorkspaceBoard(workspace, {
       currentHost: 'codex',
       callerSessionId: sessionId,

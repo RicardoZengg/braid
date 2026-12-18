@@ -11,7 +11,13 @@ import { boardAction } from '../../src/codex-board.mjs';
 const WS_A = '/repo/alpha';
 const WS_B = '/repo/beta';
 
-function makeDispatchFixture({ sendImpl } = {}) {
+const ALL_ENABLED_AGENTS = { agy: true, codex: true, claude: true, dsh: true, grok: true };
+
+function makeDispatchFixture({
+  sendImpl,
+  enabledAgents = { agy: true, codex: true, dsh: true, claude: false, grok: false },
+  ui = {},
+} = {}) {
   const calls = { send: [], listModels: 0, saveConfig: 0, trajectories: 0, board: 0 };
   const jobs = [];
   const adapter = {
@@ -24,10 +30,16 @@ function makeDispatchFixture({ sendImpl } = {}) {
         trajectory_id: 'traj-a',
         caller_session_id: 'sess-alpha-1',
         project: { name: 'alpha' },
-        enabled_agents: { agy: true, codex: true, dsh: true, claude: false, grok: false },
+        enabled_agents: { ...enabledAgents },
+        ui: { ...ui },
         jobs: jobs.map((j) => ({ ...j })),
       };
     },
+    getSettings: async () => ({
+      ok: true,
+      config: { ui: { ...ui } },
+      enabled_agents: { ...enabledAgents },
+    }),
     listTrajectories: async () => {
       calls.trajectories += 1;
       return {
@@ -339,4 +351,161 @@ test('P1-08 codex-board: global send forwards options, validates cwd and restart
     }
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+});
+
+test('v1.6 default focus: dispatch hides Claude/Grok and omits More', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter } = makeDispatchFixture();
+    localStorage.setItem('braid-board-dispatch-target', 'claude');
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+
+    container.querySelector('[data-action="new-delegation"]').click();
+    await flushMicrotasks();
+    const overlay = globalThis.document.body.querySelector('[data-dispatch-root="true"]');
+    assert.ok(overlay, 'dispatch overlay mounts');
+
+    const targets = overlay
+      .querySelectorAll('[data-dispatch-target]')
+      .map((node) => node.dataset.dispatchTarget);
+    assert.deepEqual(targets, ['agy', 'codex', 'dsh']);
+    assert.equal(
+      overlay.querySelector('[data-dispatch-summary]').dataset.target,
+      'agy',
+      'a hidden recent target is never auto-picked'
+    );
+    assert.equal(overlay.querySelector('[data-action="dispatch-more-targets"]'), null);
+    assert.equal(overlay.querySelector('[data-dispatch-more-menu]'), null);
+    assert.equal(overlay.querySelector('[data-dispatch-target-notice]').hidden, true);
+
+    wb.destroy();
+  });
+});
+
+test('v1.6 draft guard: hidden Claude target stays put and blocks submit', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, calls } = makeDispatchFixture({
+      enabledAgents: ALL_ENABLED_AGENTS,
+      ui: { showSecondaryAgents: false },
+    });
+    const slotKey = JSON.stringify(['workbench', WS_A, '']);
+    localStorage.setItem(
+      'braid-board-dispatch-drafts',
+      JSON.stringify({
+        [slotKey]: {
+          target: 'claude',
+          prompt: 'Review the saved Claude draft',
+          updatedAt: Date.now(),
+        },
+      })
+    );
+
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('[data-action="new-delegation"]').click();
+    await flushMicrotasks();
+    const overlay = globalThis.document.body.querySelector('[data-dispatch-root="true"]');
+    assert.ok(overlay);
+
+    // loadSettings() returned showSecondaryAgents:false, but the restored target must survive.
+    assert.equal(overlay.querySelector('[data-dispatch-summary]').dataset.target, 'claude');
+    const notice = overlay.querySelector('[data-dispatch-target-notice]');
+    assert.equal(notice.hidden, false);
+    assert.equal(notice.dataset.reason, 'hidden');
+    assert.match(collectText(notice), /已隐藏|hidden/);
+
+    const submit = overlay.querySelector('[data-action="dispatch-submit"]');
+    assert.equal(submit.disabled, true);
+    submit.click();
+    await flushMicrotasks();
+    assert.equal(calls.send.length, 0, 'blocked target must never dispatch');
+    assert.match(collectText(overlay.querySelector('[data-dispatch-error]')), /不可用|unavailable/);
+    const stored = JSON.parse(localStorage.getItem('braid-board-dispatch-drafts'));
+    assert.equal(stored[slotKey].target, 'claude', 'restored draft target is never rewritten');
+
+    // Explicitly picking a visible + available target unblocks and dispatches.
+    overlay.querySelector('[data-dispatch-target="agy"]').click();
+    await flushMicrotasks();
+    assert.equal(overlay.querySelector('[data-dispatch-summary]').dataset.target, 'agy');
+    assert.equal(overlay.querySelector('[data-dispatch-target-notice]').hidden, true);
+    assert.equal(submit.disabled, false);
+    submit.click();
+    await flushMicrotasks();
+    assert.equal(calls.send.length, 1);
+    assert.equal(calls.send[0].to, 'agy');
+
+    wb.destroy();
+  });
+});
+
+test('v1.6 draft guard: unavailable Grok target blocks until picked', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, calls } = makeDispatchFixture({
+      enabledAgents: { ...ALL_ENABLED_AGENTS, grok: false },
+      ui: { showSecondaryAgents: true },
+    });
+    const slotKey = JSON.stringify(['workbench', WS_A, '']);
+    localStorage.setItem(
+      'braid-board-dispatch-drafts',
+      JSON.stringify({
+        [slotKey]: { target: 'grok', prompt: 'Saved Grok draft', updatedAt: Date.now() },
+      })
+    );
+
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('[data-action="new-delegation"]').click();
+    await flushMicrotasks();
+    const overlay = globalThis.document.body.querySelector('[data-dispatch-root="true"]');
+
+    assert.equal(overlay.querySelector('[data-dispatch-summary]').dataset.target, 'grok');
+    const notice = overlay.querySelector('[data-dispatch-target-notice]');
+    assert.equal(notice.hidden, false);
+    assert.equal(notice.dataset.reason, 'unavailable');
+    assert.match(collectText(notice), /不可用|unavailable/);
+    assert.equal(overlay.querySelector('[data-action="dispatch-submit"]').disabled, true);
+
+    overlay.querySelector('[data-dispatch-target="dsh"]').click();
+    await flushMicrotasks();
+    overlay.querySelector('[data-action="dispatch-submit"]').click();
+    await flushMicrotasks();
+    assert.equal(calls.send.length, 1);
+    assert.equal(calls.send[0].to, 'dsh');
+
+    wb.destroy();
+  });
+});
+
+test('v1.6 opt-in: showSecondaryAgents restores Claude/Grok in the More menu', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter } = makeDispatchFixture({
+      enabledAgents: ALL_ENABLED_AGENTS,
+      ui: { showSecondaryAgents: true },
+    });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    container.querySelector('[data-action="new-delegation"]').click();
+    await flushMicrotasks();
+    const overlay = globalThis.document.body.querySelector('[data-dispatch-root="true"]');
+
+    const moreBtn = overlay.querySelector('[data-action="dispatch-more-targets"]');
+    assert.ok(moreBtn, 'the More control returns when secondary agents are enabled');
+    moreBtn.click();
+    const menu = overlay.querySelector('[data-dispatch-more-menu]');
+    assert.ok(menu);
+    assert.equal(menu.hidden, false);
+    const ids = menu
+      .querySelectorAll('[data-dispatch-target]')
+      .map((node) => node.dataset.dispatchTarget);
+    assert.deepEqual(ids, ['claude', 'grok']);
+    assert.equal(menu.querySelector('[data-dispatch-target="claude"]').dataset.enabled, 'true');
+
+    menu.querySelector('[data-dispatch-target="claude"]').click();
+    await flushMicrotasks();
+    assert.equal(overlay.querySelector('[data-dispatch-summary]').dataset.target, 'claude');
+    assert.equal(overlay.querySelector('[data-dispatch-target-notice]').hidden, true);
+    assert.equal(overlay.querySelector('[data-action="dispatch-submit"]').disabled, false);
+
+    wb.destroy();
+  });
 });

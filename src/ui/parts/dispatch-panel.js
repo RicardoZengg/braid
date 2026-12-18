@@ -152,15 +152,16 @@ function normalizeDispatchDraft(raw, defaults) {
   return out;
 }
 
-function pickDispatchTarget(enabled, saved, settingsTargets) {
+function pickDispatchTarget(enabled, saved, settingsTargets, uiPrefs) {
+  const visible = visibleAgentIds(uiPrefs, MODEL_ORDER);
   const isEnabled = (id) => enabled[id] !== false;
   const isInstalled = (id) => {
     if (!settingsTargets || typeof settingsTargets !== 'object') return true;
     const info = settingsTargets[id];
     return !info || info.installed !== false;
   };
-  if (saved && AGENT_IDS.includes(saved) && isEnabled(saved) && isInstalled(saved)) return saved;
-  const enabledIds = MODEL_ORDER.filter(isEnabled);
+  if (saved && visible.includes(saved) && isEnabled(saved) && isInstalled(saved)) return saved;
+  const enabledIds = visible.filter(isEnabled);
   if (settingsTargets && typeof settingsTargets === 'object') {
     const installed = enabledIds.find((id) => isInstalled(id));
     if (installed) return installed;
@@ -199,6 +200,7 @@ function openDispatchPanel(options) {
   let defaultReadonly = opts.defaultReadonly === true;
   let defaultTimeout = opts.defaultTimeout || 'none';
   let settingsTargets = null;
+  let uiPrefs = Object.assign({ showSecondaryAgents: false }, opts.uiPrefs || {});
   const workspaces = [];
   if (currentWorkspace) {
     workspaces.push({
@@ -211,8 +213,9 @@ function openDispatchPanel(options) {
   const initialSlotKey = dispatchDraftSlotKey(source, currentWorkspace, sessionId);
   const storedDraft = loadDispatchDraft(initialSlotKey);
   const restoredFromDraft = Boolean(storedDraft);
+  let draftRestoredFromStorage = restoredFromDraft;
   const initialDefaults = {
-    target: pickDispatchTarget(enabledAgents, readRecentDispatchTarget(), null),
+    target: pickDispatchTarget(enabledAgents, readRecentDispatchTarget(), null, uiPrefs),
     readonly: defaultReadonly,
     timeout: defaultTimeout,
   };
@@ -228,10 +231,6 @@ function openDispatchPanel(options) {
         raw: false,
         advancedOpen: false,
       });
-  if (!draftData.target || enabledAgents[draftData.target] === false) {
-    draftData.target = initialDefaults.target;
-  }
-
   let modelsData = null;
   let modelsFailed = false;
   let pickerDestroy = null;
@@ -273,6 +272,11 @@ function openDispatchPanel(options) {
   targetSection.appendChild(el('div', 'braid-dispatch-label', tr().dispatchTargetLabel));
   const targetRow = el('div', 'braid-dispatch-target-row');
   targetSection.appendChild(targetRow);
+  const targetNotice = el('div', 'braid-dispatch-target-notice');
+  targetNotice.setAttribute('data-dispatch-target-notice', '');
+  targetNotice.setAttribute('role', 'status');
+  targetNotice.hidden = true;
+  targetSection.appendChild(targetNotice);
 
   const modelSection = el('div', 'braid-dispatch-field');
   modelSection.appendChild(el('div', 'braid-dispatch-label', tr().dispatchModelLabel));
@@ -477,6 +481,7 @@ function openDispatchPanel(options) {
     summaryEl.dataset.target = targetId;
     summaryEl.dataset.readonly = String(Boolean(draftData.readonly));
     summaryEl.dataset.worktree = String(Boolean(draftData.worktree));
+    renderTargetState();
   }
 
   function syncMoreState() {
@@ -497,12 +502,59 @@ function openDispatchPanel(options) {
     syncMoreState();
   }
 
+  function targetBlockState() {
+    const targetId = draftData.target;
+    const name = DISPATCH_TARGET_LABELS[targetId] || targetId;
+    if (!visibleAgentIds(uiPrefs, MODEL_ORDER).includes(targetId)) {
+      return { blocked: true, kind: 'hidden', name };
+    }
+    const info = settingsTargets ? settingsTargets[targetId] : null;
+    if (enabledAgents[targetId] === false || Boolean(info && info.installed === false)) {
+      return { blocked: true, kind: 'unavailable', name };
+    }
+    return { blocked: false, kind: '', name };
+  }
+
+  function renderTargetState() {
+    const stateNow = targetBlockState();
+    if (stateNow.blocked) {
+      targetNotice.hidden = false;
+      targetNotice.dataset.reason = stateNow.kind;
+      targetNotice.textContent =
+        stateNow.kind === 'hidden'
+          ? tr().dispatchTargetHiddenHint(stateNow.name)
+          : tr().dispatchTargetUnavailableHint(stateNow.name);
+      targetNotice.title = tr().dispatchTargetBlocked;
+    } else {
+      targetNotice.hidden = true;
+      targetNotice.dataset.reason = '';
+      targetNotice.textContent = '';
+      targetNotice.title = '';
+    }
+    submitBtn.disabled = submitting || stateNow.blocked;
+    submitBtn.title = stateNow.blocked ? tr().dispatchTargetBlocked : '';
+  }
+
+  function targetLists() {
+    const visible = visibleAgentIds(uiPrefs, MODEL_ORDER);
+    const primaryVisible = visible.filter((id) => DISPATCH_PRIMARY_TARGETS.includes(id));
+    const primaryEnabled = primaryVisible.filter((id) => enabledAgents[id] !== false);
+    const primaryList = primaryEnabled.length ? primaryEnabled : primaryVisible;
+    const remaining = visible.filter((id) => !primaryList.includes(id));
+    return { primaryList, remaining };
+  }
+
   function targetSignature() {
-    const primaryEnabled = DISPATCH_PRIMARY_TARGETS.filter((id) => enabledAgents[id] !== false);
-    const primaryList = primaryEnabled.length ? primaryEnabled : DISPATCH_PRIMARY_TARGETS.slice();
-    const remaining = MODEL_ORDER.filter((id) => !primaryList.includes(id));
-    const enabledSig = MODEL_ORDER.map((id) => (enabledAgents[id] !== false ? '1' : '0')).join('');
-    return `${primaryList.join(',')}|${remaining.join(',')}|${enabledSig}`;
+    const { primaryList, remaining } = targetLists();
+    const visibleSig = primaryList
+      .concat(remaining)
+      .map((id) => {
+        const enabled = enabledAgents[id] !== false;
+        const installed = !settingsTargets || settingsTargets[id]?.installed !== false;
+        return `${enabled ? '1' : '0'}${installed ? '1' : '0'}`;
+      })
+      .join('');
+    return `${primaryList.join(',')}|${remaining.join(',')}|${visibleSig}`;
   }
 
   function ensureTargetsRendered() {
@@ -521,21 +573,24 @@ function openDispatchPanel(options) {
     moreBtnEl = null;
     moreMenuEl = null;
     const current = draftData.target;
-    const primaryEnabled = DISPATCH_PRIMARY_TARGETS.filter((id) => enabledAgents[id] !== false);
-    const primaryList = primaryEnabled.length ? primaryEnabled : DISPATCH_PRIMARY_TARGETS.slice();
+    const { primaryList, remaining } = targetLists();
     const pills = el('div', 'braid-dispatch-targets');
     const makePill = (id) => {
       const enabled = enabledAgents[id] !== false;
+      const installed = !settingsTargets || settingsTargets[id]?.installed !== false;
+      const available = enabled && installed;
       const btn = el('button', 'braid-dispatch-target');
       btn.type = 'button';
       btn.setAttribute('data-dispatch-target', id);
-      btn.setAttribute('data-enabled', String(enabled));
+      btn.setAttribute('data-enabled', String(available));
       btn.setAttribute('aria-pressed', String(id === current));
       btn.textContent = DISPATCH_TARGET_LABELS[id] || id;
       if (id === current) btn.classList.add('is-selected');
-      if (!enabled) {
+      if (!available) {
         btn.disabled = true;
-        btn.title = trNow.dispatchDisabled;
+        btn.title = !enabled
+          ? trNow.dispatchDisabled
+          : trNow.dispatchTargetUnavailableHint(DISPATCH_TARGET_LABELS[id] || id);
       } else {
         btn.addEventListener('click', () => selectTarget(id));
       }
@@ -545,36 +600,41 @@ function openDispatchPanel(options) {
     for (const id of primaryList) {
       pills.appendChild(makePill(id));
     }
-    const remaining = MODEL_ORDER.filter((id) => !primaryList.includes(id));
-    const moreWrap = el('div', 'braid-dispatch-more-wrap');
-    const moreBtn = el('button', 'braid-dispatch-more');
-    moreBtnEl = moreBtn;
-    moreBtn.type = 'button';
-    moreBtn.setAttribute('data-action', 'dispatch-more-targets');
-    moreBtn.setAttribute('aria-expanded', String(moreOpen));
-    moreBtn.textContent = `${trNow.dispatchMoreTargets} ${moreOpen ? '▴' : '▾'}`;
-    moreBtn.addEventListener('click', () => {
-      moreOpen = !moreOpen;
-      syncMoreState();
-    });
-    moreWrap.appendChild(moreBtn);
     if (remaining.length) {
+      const moreWrap = el('div', 'braid-dispatch-more-wrap');
+      const moreBtn = el('button', 'braid-dispatch-more');
+      moreBtnEl = moreBtn;
+      moreBtn.type = 'button';
+      moreBtn.setAttribute('data-action', 'dispatch-more-targets');
+      moreBtn.setAttribute('aria-expanded', String(moreOpen));
+      moreBtn.textContent = `${trNow.dispatchMoreTargets} ${moreOpen ? '▴' : '▾'}`;
+      moreBtn.addEventListener('click', () => {
+        moreOpen = !moreOpen;
+        syncMoreState();
+      });
+      moreWrap.appendChild(moreBtn);
       const menu = el('div', 'braid-dispatch-more-menu');
       moreMenuEl = menu;
       menu.setAttribute('data-dispatch-more-menu', '');
       menu.hidden = !moreOpen;
       for (const id of remaining) {
         const enabled = enabledAgents[id] !== false;
+        const installed = !settingsTargets || settingsTargets[id]?.installed !== false;
+        const available = enabled && installed;
         const item = el('button', 'braid-dispatch-more-item');
         item.type = 'button';
         item.setAttribute('data-dispatch-target', id);
-        item.setAttribute('data-enabled', String(enabled));
+        item.setAttribute('data-enabled', String(available));
         item.setAttribute('aria-pressed', String(id === current));
         const label = DISPATCH_TARGET_LABELS[id] || id;
-        item.textContent = enabled ? label : `${label} · ${trNow.dispatchDisabled}`;
+        item.textContent = available ? label : `${label} · ${trNow.dispatchDisabled}`;
         targetButtons.set(id, item);
-        if (!enabled) item.disabled = true;
-        else {
+        if (!available) {
+          item.disabled = true;
+          item.title = !enabled
+            ? trNow.dispatchDisabled
+            : trNow.dispatchTargetUnavailableHint(label);
+        } else {
           item.addEventListener('click', () => {
             moreOpen = false;
             selectTarget(id);
@@ -583,8 +643,10 @@ function openDispatchPanel(options) {
         menu.appendChild(item);
       }
       moreWrap.appendChild(menu);
+      pills.appendChild(moreWrap);
+    } else {
+      moreOpen = false;
     }
-    pills.appendChild(moreWrap);
     targetRow.appendChild(pills);
   }
 
@@ -743,7 +805,12 @@ function openDispatchPanel(options) {
 
   function defaultsForSlot() {
     return {
-      target: pickDispatchTarget(enabledAgents, readRecentDispatchTarget(), settingsTargets),
+      target: pickDispatchTarget(
+        enabledAgents,
+        readRecentDispatchTarget(),
+        settingsTargets,
+        uiPrefs
+      ),
       readonly: defaultReadonly,
       timeout: defaultTimeout,
     };
@@ -770,8 +837,9 @@ function openDispatchPanel(options) {
   }
 
   function selectTarget(nextTarget) {
-    if (closed || !AGENT_IDS.includes(nextTarget)) return;
+    if (closed || !visibleAgentIds(uiPrefs, MODEL_ORDER).includes(nextTarget)) return;
     if (enabledAgents[nextTarget] === false) return;
+    if (settingsTargets?.[nextTarget]?.installed === false) return;
     if (nextTarget === draftData.target) return;
     syncDraftFromControls();
     draftData.target = nextTarget;
@@ -779,6 +847,7 @@ function openDispatchPanel(options) {
     draftData.effort = '';
     userTouchedTarget = true;
     moreOpen = false;
+    clearError();
     rememberDispatchTarget(nextTarget);
     if (targetButtons.has(nextTarget)) syncTargetSelection();
     else renderTargets();
@@ -799,6 +868,7 @@ function openDispatchPanel(options) {
     );
     currentTrajectoryId = entry?.trajectoryId || '';
     const stored = loadDispatchDraft(slotKey());
+    draftRestoredFromStorage = Boolean(stored);
     const defaults = defaultsForSlot();
     draftData = stored
       ? normalizeDispatchDraft(stored, defaults)
@@ -812,9 +882,6 @@ function openDispatchPanel(options) {
           raw: false,
           advancedOpen: false,
         });
-    if (!draftData.target || enabledAgents[draftData.target] === false) {
-      draftData.target = defaults.target;
-    }
     applyDraftToControls();
     persistCurrentDraft();
   }
@@ -833,7 +900,7 @@ function openDispatchPanel(options) {
   }
 
   function setSubmittingUi(active) {
-    submitBtn.disabled = Boolean(active);
+    submitBtn.disabled = Boolean(active) || targetBlockState().blocked;
     submitBtn.textContent = active ? tr().dispatchSubmitting : tr().dispatchSubmit;
   }
 
@@ -867,6 +934,11 @@ function openDispatchPanel(options) {
   async function submitPanel() {
     if (closed || submitting) return;
     const trNow = tr();
+    if (targetBlockState().blocked) {
+      showError(trNow.dispatchTargetBlocked);
+      focusSafe(targetRow);
+      return;
+    }
     const promptText = String(promptInput.value || '').trim();
     if (!promptText) {
       showError(trNow.dispatchPromptRequired);
@@ -984,11 +1056,9 @@ function openDispatchPanel(options) {
         renderWorkspaceControl();
         if (inferred) {
           const stored = loadDispatchDraft(slotKey());
+          draftRestoredFromStorage = Boolean(stored);
           if (stored) {
             draftData = normalizeDispatchDraft(stored, defaultsForSlot());
-            if (enabledAgents[draftData.target] === false) {
-              draftData.target = defaultsForSlot().target;
-            }
             applyDraftToControls();
           } else {
             renderSummary();
@@ -1018,6 +1088,9 @@ function openDispatchPanel(options) {
         }
         if (res.targets && typeof res.targets === 'object') settingsTargets = res.targets;
         const config = res.config || {};
+        if (config.ui && typeof config.ui === 'object') {
+          uiPrefs = Object.assign({}, uiPrefs, config.ui);
+        }
         if (
           !restoredFromDraft &&
           !userTouchedReadonly &&
@@ -1039,24 +1112,16 @@ function openDispatchPanel(options) {
           draftData.timeout = defaultTimeout;
           timeoutSelect.value = defaultTimeout;
         }
-        const currentTargetInfo = settingsTargets ? settingsTargets[draftData.target] : null;
-        const targetUnavailable =
-          enabledAgents[draftData.target] === false ||
-          Boolean(currentTargetInfo && currentTargetInfo.installed === false);
-        if (!userTouchedTarget && !restoredFromDraft && targetUnavailable) {
-          const nextTarget = pickDispatchTarget(enabledAgents, null, settingsTargets);
+        if (!userTouchedTarget && !draftRestoredFromStorage && targetBlockState().blocked) {
+          const nextTarget = pickDispatchTarget(enabledAgents, null, settingsTargets, uiPrefs);
           if (nextTarget !== draftData.target) {
             draftData.target = nextTarget;
             draftData.model = '';
             draftData.effort = '';
-            ensureTargetsRendered();
             mountPickerForTarget();
-          } else {
-            ensureTargetsRendered();
           }
-        } else {
-          ensureTargetsRendered();
         }
+        ensureTargetsRendered();
         renderDefaultHint();
         renderSummary();
         if (!closed) persistCurrentDraft();

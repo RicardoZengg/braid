@@ -23,7 +23,12 @@ function mountWorkbench(container, adapter) {
     collapsedSessions: new Set(),
     collapsedWorkspaces: new Set(),
     enabledAgents: defaultEnabledAgents(),
-    uiPrefs: { groupThreads: true, notifyOnFinish: false, soundOnFinish: 'off' },
+    uiPrefs: {
+      groupThreads: true,
+      notifyOnFinish: false,
+      soundOnFinish: 'off',
+      showSecondaryAgents: false,
+    },
     selectedId: null,
     pendingSelectJobId: null,
     selectMode: false,
@@ -216,6 +221,7 @@ function mountWorkbench(container, adapter) {
         projectName: st.projectName,
         sessionId: null,
         enabledAgents: st.enabledAgents,
+        uiPrefs: st.uiPrefs,
         lang: st.lang,
         trigger,
         onDispatched: handleDispatched,
@@ -353,6 +359,7 @@ function mountWorkbench(container, adapter) {
         isSseLive: () => !st.destroyed && st.sseConnected,
         getLang: () => st.lang,
         getEnabledAgents: () => st.enabledAgents,
+        getUiPrefs: () => st.uiPrefs,
         getParentTitle: (job) => findParentSessionTitleForJob(st.sessionTree, job, t()),
         onNewDelegation: openDispatchModal,
         getNav: () => st.nav,
@@ -396,6 +403,7 @@ function mountWorkbench(container, adapter) {
       settingsCtrl = mountSettings(stage, adapter, {
         initialTab: st.settingsTab || 'agents',
         initialEnabledAgents: st.enabledAgents,
+        initialUiPrefs: st.uiPrefs,
         onSettingsChanged: (res) => {
           if (res && res.enabled_agents) {
             st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);

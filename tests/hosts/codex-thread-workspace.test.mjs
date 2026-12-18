@@ -6,7 +6,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { FAKE_FILES, MCP_SERVER } from '../helpers/paths.mjs';
 import { openMcpSession } from '../helpers/mcp.mjs';
-import { resolveCodexThreadWorkspace } from '../../src/codex-board.mjs';
+import { boardAction, resolveCodexThreadWorkspace } from '../../src/codex-board.mjs';
+import { clearHostSessionSyncCache } from '../../src/host-session-sync.mjs';
+import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
+import { clearRepoFamilyCaches } from '../../src/repo-family.mjs';
 
 const DatabaseSync = process.getBuiltinModule?.('node:sqlite')?.DatabaseSync || null;
 
@@ -170,3 +173,129 @@ test('Codex thread context auto-resolves workspace from sqlite and rollout fallb
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test(
+  'boardAction schedules background Codex deleted-thread sync with isolated CODEX_HOME',
+  { skip: !DatabaseSync },
+  async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-codex-sync-board-'));
+    const workspace = path.join(tmp, 'repo');
+    const braidHome = path.join(tmp, 'braid-home');
+    const codexHome = path.join(tmp, 'codex-home');
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.mkdirSync(codexHome, { recursive: true });
+    const init = spawnSync('git', ['-c', 'core.fsmonitor=false', 'init', '-q'], {
+      cwd: workspace,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(init.status, 0, init.stderr || 'git init failed');
+    seedStateDb(path.join(codexHome, 'state_5.sqlite'), [['thr-alive', workspace]]);
+
+    const prevEnv = {
+      BRAID_HOME: process.env.BRAID_HOME,
+      BRAID_CONFIG_DIR: process.env.BRAID_CONFIG_DIR,
+      CODEX_HOME: process.env.CODEX_HOME,
+    };
+    process.env.BRAID_HOME = braidHome;
+    process.env.BRAID_CONFIG_DIR = braidHome;
+    process.env.CODEX_HOME = codexHome;
+    clearHostSessionSyncCache();
+    clearRepoFamilyCaches();
+
+    const write = (jobs) => {
+      updateState((state) => {
+        for (const job of jobs) {
+          state.jobs.push(job);
+          state.sessions[job.id] = { session_id: job.root_caller.session_id };
+        }
+      }, workspace);
+      clearRepoFamilyCaches();
+    };
+    const makeCodexJob = (id, sessionId) => ({
+      id,
+      target: 'codex',
+      status: 'done',
+      started_at: new Date().toISOString(),
+      finished_at: new Date().toISOString(),
+      root_caller: { host: 'codex', session_id: sessionId, title_snapshot: 'Codex thread' },
+    });
+    const stateFile = path.join(workspaceStateDir(workspace), 'state.json');
+    const ids = () => JSON.parse(fs.readFileSync(stateFile, 'utf8')).jobs.map((job) => job.id);
+    const waitFor = async (predicate, timeoutMs = 5000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (predicate()) return true;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return predicate();
+    };
+
+    try {
+      write([makeCodexJob('codex-gone-ctx', 'thr-gone'), makeCodexJob('codex-alive', 'thr-alive')]);
+      const ctx = await boardAction({ surface: 'global', action: 'context', payload: {} }, null);
+      const trajectoryId = ctx.primary;
+      assert.ok(trajectoryId, 'expected a primary trajectory for the seeded workspace');
+      assert.ok(
+        ctx.primaryBoard.jobs.some((job) => job.id === 'codex-gone-ctx'),
+        'context snapshot is returned before background pruning'
+      );
+      assert.equal(
+        await waitFor(() => !ids().includes('codex-gone-ctx')),
+        true,
+        'global context schedules the deleted-thread sweep'
+      );
+      assert.deepEqual(ids(), ['codex-alive']);
+
+      // The same scope is throttled for 15s: a new deleted thread is probed on a later scan.
+      write([makeCodexJob('codex-gone-throttle', 'thr-gone-throttle')]);
+      await boardAction({ surface: 'global', action: 'context', payload: {} }, null);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.ok(ids().includes('codex-gone-throttle'), 'repeated global context is throttled');
+
+      // A workspace that opted out skips its thread-level list sweep.
+      fs.mkdirSync(path.join(workspace, '.braid'), { recursive: true });
+      fs.writeFileSync(
+        path.join(workspace, '.braid', 'config.json'),
+        `${JSON.stringify({ pruneDeletedHostSessions: false })}\n`
+      );
+      clearHostSessionSyncCache();
+      write([makeCodexJob('codex-gone-optout', 'thr-gone-optout')]);
+      const listed = await boardAction(
+        { surface: 'thread', action: 'list', payload: { sessionId: 'thr-gone-optout', workspace } },
+        'thr-gone-optout'
+      );
+      assert.equal(listed.ok, true);
+      assert.ok(listed.jobs.some((job) => job.id === 'codex-gone-optout'));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.ok(ids().includes('codex-gone-optout'), 'opted-out workspace keeps its jobs');
+
+      // Re-enabling pruning and hitting global list sweeps the remaining deleted threads.
+      fs.rmSync(path.join(workspace, '.braid', 'config.json'));
+      clearHostSessionSyncCache();
+      write([makeCodexJob('codex-gone-list', 'thr-gone-list')]);
+      const listedGlobal = await boardAction(
+        { surface: 'global', action: 'list', payload: { trajectoryId } },
+        null
+      );
+      assert.equal(listedGlobal.ok, true);
+      assert.ok(listedGlobal.jobs.some((job) => job.id === 'codex-gone-list'));
+      assert.equal(
+        await waitFor(() => {
+          const current = ids();
+          return current.length === 1 && current[0] === 'codex-alive';
+        }),
+        true,
+        'global list sweeps deleted threads in the background'
+      );
+    } finally {
+      clearHostSessionSyncCache();
+      clearRepoFamilyCaches();
+      for (const [key, value] of Object.entries(prevEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+);

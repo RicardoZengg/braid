@@ -19,7 +19,7 @@ const makeJob = (id, extra = {}) => ({
 
 const makeSettingsRes = (enabled = ALL_ENABLED, extra = {}) => ({
   ok: true,
-  config: { ui: {}, timeouts: {}, maxRetainedJobs: 50 },
+  config: { ui: { showSecondaryAgents: true }, timeouts: {}, maxRetainedJobs: 50 },
   config_path: '/home/.braid/config.json',
   enabled_agents: enabled,
   targets: {},
@@ -584,6 +584,45 @@ test('model picker matches defaults, clears to inherit, and resets effort', asyn
       { target: 'codex', key: 'model', value: 'm2' },
       { target: 'codex', key: 'effort', value: 'inherit' },
     ]);
+  });
+});
+
+test('sidebar cards render content first and sanitize old Markdown payloads', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const job = makeJob('md-card-1', {
+      target: 'agy',
+      caller_match: true,
+      prompt_preview: '## Fix `braid_result` **card** layout',
+      latest_text:
+        'Status: DONE\n\n## Summary\n`src/board-cache.mjs` 新增 **stripMarkdownPreview**，' +
+        '卡片预览不再显示原始 Markdown。\n- 第二行 `细节` 也应保持干净。',
+    });
+    const board = BraidBoard.mount(container, {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/ws', sessionId: 's1' }),
+      fetchBoard: async () => ({ workspace: '/ws', caller_session_id: 's1', jobs: [job] }),
+    });
+    await flushMicrotasks();
+
+    const card = container.querySelector('.braid-task-card');
+    assert.ok(card);
+    assert.equal(
+      card.querySelector('.braid-task-query-preview').textContent,
+      'Fix braid_result card layout'
+    );
+    const result = card.querySelector('.braid-task-result-meta');
+    const quick = card.querySelector('.braid-task-quick-actions');
+    assert.ok(result, 'settled card renders a result summary block');
+    assert.ok(quick, 'settled card keeps its compact quick actions');
+    assert.ok(
+      card.children.indexOf(result) < card.children.indexOf(quick),
+      'result summary comes before the quick-action footer'
+    );
+    const excerpt = result.querySelector('.braid-task-result-excerpt');
+    assert.ok(excerpt);
+    assert.match(excerpt.textContent, /src\/board-cache\.mjs 新增 stripMarkdownPreview/u);
+    assert.doesNotMatch(excerpt.textContent, /`|\*\*|Status: DONE|## /u);
+    board.destroy();
   });
 });
 

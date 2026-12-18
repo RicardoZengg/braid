@@ -293,6 +293,54 @@ async function checkCallerMetaCompatibility(board, call, wait, workspace) {
   );
   assert.equal(fallbackCtx.identified, true);
   assert.equal(fallbackCtx.sessionId, 'legacy-thread');
+
+  // 调用方参数不能覆盖 Codex Apps 的权威会话：_meta 始终优先。
+  const authoritativeMeta = { 'openai/session': 'authoritative-thread' };
+  const spoofedSend = await call(
+    'braid_send',
+    {
+      cwd: workspace,
+      to: 'codex',
+      readonly: true,
+      prompt: 'spoof must stay in the authoritative thread',
+      caller_session: 'spoofed-session',
+      caller_title: 'Spoofed title',
+    },
+    authoritativeMeta
+  );
+  const spoofedJob = JSON.parse(spoofedSend.content[0].text);
+  await wait(spoofedJob.job_id);
+  const authoritativeList = await board('authoritative-thread', 'list');
+  const authoritativeJob = authoritativeList.jobs.find((job) => job.id === spoofedJob.job_id);
+  assert.ok(authoritativeJob, 'spoofed send must land in the authoritative thread');
+  assert.equal(authoritativeJob.caller_session_id, 'authoritative-thread');
+  assert.notEqual(authoritativeJob.caller_session_id, 'spoofed-session');
+  assert.notEqual(authoritativeJob.caller_session_title, 'Spoofed title');
+  const spoofedList = await board('spoofed-session', 'list');
+  assert.equal(
+    spoofedList.jobs.some((job) => job.id === spoofedJob.job_id),
+    false,
+    'caller_session must not reassign the job'
+  );
+
+  const spoofedContinue = await call(
+    'braid_continue',
+    {
+      cwd: workspace,
+      id: spoofedJob.job_id,
+      prompt: 'spoofed continue',
+      caller_session: 'spoofed-session',
+      caller_title: 'Spoofed title',
+    },
+    authoritativeMeta
+  );
+  const spoofedContinuedJob = JSON.parse(spoofedContinue.content[0].text);
+  await wait(spoofedContinuedJob.job_id);
+  const continuedList = await board('authoritative-thread', 'list');
+  const continuedJob = continuedList.jobs.find((job) => job.id === spoofedContinuedJob.job_id);
+  assert.ok(continuedJob, 'spoofed continue must land in the authoritative thread');
+  assert.equal(continuedJob.caller_session_id, 'authoritative-thread');
+  assert.notEqual(continuedJob.caller_session_title, 'Spoofed title');
 }
 
 test('appCaller uses the environment only as a fallback for host metadata', () => {

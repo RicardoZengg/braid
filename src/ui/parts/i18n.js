@@ -82,6 +82,7 @@ const BRAID_PALETTES = [
 ];
 
 const AGENT_IDS = ['agy', 'codex', 'claude', 'dsh', 'grok'];
+const PRIMARY_AGENT_IDS = ['agy', 'codex', 'dsh'];
 const MODEL_ORDER = ['agy', 'codex', 'dsh', 'claude', 'grok'];
 const POPOVER_MIN_WIDTH = 288;
 const POPOVER_MAX_WIDTH = 380;

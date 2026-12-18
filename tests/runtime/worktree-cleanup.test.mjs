@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { jobLaunchContinuity } from '../../src/job-store.mjs';
+import { jobLaunchContinuity, workspaceStateDir } from '../../src/job-store.mjs';
 import {
   cleanupManagedWorktree,
   createManagedWorktree,
   listManagedWorktrees,
 } from '../../src/worktree.mjs';
+import { callTool } from '../../src/mcp/tools.mjs';
+import { BRAID_BIN } from '../helpers/paths.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 function git(repo, args) {
@@ -79,6 +81,76 @@ test('failed --worktree dispatch cleans up the freshly created worktree', async 
     const leaked = buckets.flatMap((name) => fs.readdirSync(path.join(bucketRoot, name)));
     assert.deepEqual(leaked, [], `worktree must not leak: ${leaked.join(', ')}`);
     assert.equal(git(repo, ['branch', '--list', 'braid/*']), '');
+  });
+});
+
+test('braid_worktree cleanup rejects dirty worktrees and removes them when forced', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    initCommittedRepo(repo);
+    const wt = createManagedWorktree(repo, { name: 'dirty-wt' });
+    fs.writeFileSync(path.join(wt.path, 'dirty.txt'), 'uncommitted\n', 'utf8');
+
+    const refused = await callTool(BRAID_BIN, 'braid_worktree', {
+      cwd: repo,
+      action: 'cleanup',
+      name: 'dirty-wt',
+    });
+    assert.equal(refused.isError, true);
+    const refusedText = refused.content.map((part) => part.text).join('\n');
+    assert.match(refusedText, /uncommitted change/u);
+    assert.ok(fs.existsSync(wt.path), 'dirty worktree must survive without force');
+
+    const forced = await callTool(BRAID_BIN, 'braid_worktree', {
+      cwd: repo,
+      action: 'cleanup',
+      name: 'dirty-wt',
+      force: true,
+    });
+    assert.equal(forced.isError, false);
+    assert.equal(JSON.parse(forced.content[0].text).ok, true);
+    assert.equal(fs.existsSync(wt.path), false, 'forced cleanup must remove the idle worktree');
+  });
+});
+
+test('braid_worktree cleanup keeps worktrees with running jobs even when forced', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    initCommittedRepo(repo);
+    const wt = createManagedWorktree(repo, { name: 'busy-wt' });
+    const stateDir = workspaceStateDir(repo);
+    fs.writeFileSync(
+      path.join(stateDir, 'state.json'),
+      JSON.stringify({
+        workspace_root: repo,
+        jobs: [
+          {
+            id: 'codex-busy',
+            target: 'codex',
+            status: 'running',
+            cwd: repo,
+            pid: process.pid,
+            started_at: new Date().toISOString(),
+            worktree_path: wt.path,
+            worktree_name: 'busy-wt',
+          },
+        ],
+      })
+    );
+
+    const refused = await callTool(BRAID_BIN, 'braid_worktree', {
+      cwd: repo,
+      action: 'cleanup',
+      name: 'busy-wt',
+      force: true,
+    });
+    assert.equal(refused.isError, true);
+    const text = refused.content.map((part) => part.text).join('\n');
+    assert.match(text, /running job\(s\) still active/u);
+    assert.match(text, /codex-busy/u);
+    assert.ok(fs.existsSync(wt.path), 'running worktree must survive force cleanup');
+
+    const direct = cleanupManagedWorktree(repo, 'busy-wt', { force: true });
+    assert.equal(direct.ok, false);
+    assert.deepEqual(direct.active_jobs, ['codex-busy']);
   });
 });
 

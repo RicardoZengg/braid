@@ -557,3 +557,24 @@ Object.assign(I18N.en, {
   wbRetry: 'Retry',
   wbClearSearchEmpty: 'Clear search',
 });
+
+/* v1.6 Wave 1: default focus on AGY / DSH / Codex, secondary agents behind one opt-in toggle. */
+Object.assign(I18N.zh, {
+  setShowSecondaryAgents: '显示更多 Agent（Claude / Grok）',
+  setShowSecondaryAgentsDesc: '默认仅展示 AGY / DSH / Codex；开启后恢复 Claude / Grok 入口。',
+  dispatchTargetHiddenHint: (name) => `草稿目标 ${name} 已隐藏，请选择当前可见的 Agent 后派发。`,
+  dispatchTargetUnavailableHint: (name) =>
+    `${name} 当前不可用（已停用或未安装），请选择其他可用 Agent。`,
+  dispatchTargetBlocked: '当前草稿目标不可用，请先选择一个可见且可用的 Agent。',
+});
+
+Object.assign(I18N.en, {
+  setShowSecondaryAgents: 'Show more agents (Claude / Grok)',
+  setShowSecondaryAgentsDesc:
+    'Show only AGY / DSH / Codex by default; enable to restore Claude / Grok entries.',
+  dispatchTargetHiddenHint: (name) =>
+    `Draft target ${name} is hidden — pick a visible agent to dispatch.`,
+  dispatchTargetUnavailableHint: (name) =>
+    `${name} is unavailable (disabled or not installed) — pick another agent.`,
+  dispatchTargetBlocked: 'The draft target is unavailable; pick a visible, available agent first.',
+});

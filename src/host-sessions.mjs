@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { normalizeHostId } from './host-registry.mjs';
@@ -11,6 +12,83 @@ const SAFE_ID_RE = /^[a-zA-Z0-9._:@-]{1,160}$/u;
 
 const fileTitleCache = new Map();
 let aggregateDshCache = { file: '', mtimeMs: 0, at: 0, map: new Map() };
+let DatabaseSyncCtor;
+
+export function loadDatabaseSync() {
+  if (DatabaseSyncCtor !== undefined) return DatabaseSyncCtor;
+  DatabaseSyncCtor = null;
+  try {
+    DatabaseSyncCtor = process.getBuiltinModule?.('node:sqlite')?.DatabaseSync || null;
+  } catch {}
+  if (!DatabaseSyncCtor) {
+    try {
+      DatabaseSyncCtor = createRequire(import.meta.url)('node:sqlite').DatabaseSync;
+    } catch {}
+  }
+  return DatabaseSyncCtor;
+}
+
+export function resolveCodexHome(codexHome = null) {
+  return codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+}
+
+export function listCodexStateDbs(home) {
+  let entries;
+  try {
+    entries = fs.readdirSync(home, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const dbs = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const match = /^state(?:_(\d+))?\.sqlite$/u.exec(entry.name);
+    if (!match) continue;
+    const full = path.join(home, entry.name);
+    let mtimeMs = 0;
+    try {
+      mtimeMs = fs.statSync(full).mtimeMs;
+    } catch {}
+    dbs.push({ path: full, version: match[1] ? Number(match[1]) : 0, mtimeMs });
+  }
+  dbs.sort((a, b) => b.version - a.version || b.mtimeMs - a.mtimeMs);
+  return dbs.map((item) => item.path);
+}
+
+export function openCodexStateDbReadOnly(dbPath, DatabaseSync) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout=1000;');
+  } catch (error) {
+    try {
+      db.close();
+    } catch {}
+    throw error;
+  }
+  return db;
+}
+
+// A rollout dir that never existed is normal (ENOENT); any other read failure must fail safe.
+export function hasCodexRolloutFile(sessionId, home) {
+  const suffix = `-${sessionId}.jsonl`;
+  for (const dir of ['sessions', 'archived_sessions']) {
+    const root = path.join(home, dir);
+    let entries;
+    try {
+      entries = fs.readdirSync(root, { recursive: true, encoding: 'utf8' });
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      return { exists: false, error: true };
+    }
+    for (const entry of entries) {
+      const base = path.basename(entry);
+      if (base.startsWith('rollout-') && base.endsWith(suffix)) {
+        return { exists: true, error: false };
+      }
+    }
+  }
+  return { exists: false, error: false };
+}
 
 export function isSafeSessionId(raw) {
   if (typeof raw !== 'string') return false;
@@ -325,7 +403,7 @@ export function resolveHostSessions(
     liveTitles = {},
     dshHome = defaultDshHome(),
     agyDir = defaultAgyDir(),
-    codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
+    codexHome = resolveCodexHome(),
     fresh = false,
     currentHost = null,
   } = {}

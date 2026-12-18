@@ -153,6 +153,25 @@ function shellQuotePrompt(value) {
     .replace(/\s*\r?\n\s*/g, ' ');
 }
 
+// Old/mocked board payloads still carry raw Markdown: never paint it into a compact card.
+function cleanCardPreviewText(raw) {
+  if (raw === undefined || raw === null) return '';
+  return String(raw)
+    .replace(/<!--[\s\S]*?(?:-->|$)/gu, ' ')
+    .replace(/^[ \t]*status\s*:[^\n]*$/gimu, ' ')
+    .replace(/^[ \t]*(?:```+|~~~+)[^\n]*$/gmu, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+    .replace(/`([^`\n]*)`/gu, '$1')
+    .replace(/`/gu, '')
+    .replace(/\*\*(.+?)\*\*/gu, '$1')
+    .replace(/__(.+?)__/gu, '$1')
+    .replace(/^[ \t]*(?:>\s*)+/gmu, '')
+    .replace(/^[ \t]*#{1,6}\s+/gmu, '')
+    .replace(/^[ \t]*(?:[-*•]\s+|\d+[.)]\s+)(?:\[[ xX]\]\s+)?/gmu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
 // Re-rendering mid-composition destroys the input and kills the IME candidate window.
 function bindImeInput(node, handler) {
   let composing = false;
@@ -481,6 +500,17 @@ function defaultEnabledAgents() {
   return map;
 }
 
+function showSecondaryAgentsEnabled(uiPrefs) {
+  return Boolean(uiPrefs && uiPrefs.showSecondaryAgents === true);
+}
+
+function visibleAgentIds(uiPrefs, order) {
+  const ids = order || AGENT_IDS;
+  return showSecondaryAgentsEnabled(uiPrefs)
+    ? ids.slice()
+    : ids.filter((id) => PRIMARY_AGENT_IDS.includes(id));
+}
+
 function collapseThreadedJobs(jobs, groupThreads, expandedThreadRoots) {
   if (!groupThreads || !Array.isArray(jobs) || jobs.length < 2) return jobs;
   const byId = new Map(jobs.map((j) => [j.id, j]));
@@ -522,9 +552,9 @@ function formatJobModelTag(job) {
 }
 
 // The agents a failed job can be retried or handed off to, minus its own target.
-function enabledAgentAlternatives(targetId, enabledAgents) {
+function enabledAgentAlternatives(targetId, enabledAgents, uiPrefs) {
   const enabled = enabledAgents || {};
-  return AGENT_IDS.filter((id) => id !== targetId && enabled[id] !== false);
+  return visibleAgentIds(uiPrefs).filter((id) => id !== targetId && enabled[id] !== false);
 }
 
 function isNeedsYouThread(thread) {
