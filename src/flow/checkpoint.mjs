@@ -11,21 +11,39 @@ import {
   workspaceStateDir,
 } from '../job-store.mjs';
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
+import { stripDeliverableFooter } from '../envelope.mjs';
+import { readTextRetry } from '../state-lock.mjs';
 import { atomicJSON } from '../stream-worker.mjs';
+import { formatVerificationFooter } from '../verify-runner.mjs';
 import { FlowError } from './errors.mjs';
-import { computeAffectedStages, effectiveStageDependencies, taskSlotKey } from './staged.mjs';
+import {
+  computeAffectedStages,
+  effectiveStageDependencies,
+  normalizeWaitingStages,
+  stageIsolationInfo,
+  taskSlotKey,
+} from './staged.mjs';
 
 export function buildInitialWorkflowState(def) {
-  const stages = def.stages.map((s) => ({
-    key: s.key,
-    title: s.title,
-    requires_approval: Boolean(s.requiresApproval),
-    verify_gate: s.verifyGate || null,
-    phase: 'pending',
-    approved_at: null,
-    approved_via: null,
-    error: null,
-  }));
+  const stages = def.stages.map((s, i) => {
+    const iso = stageIsolationInfo(s);
+    return {
+      key: s.key,
+      title: s.title,
+      requires_approval: Boolean(s.requiresApproval),
+      verify_gate: s.verifyGate || null,
+      depends_on: effectiveStageDependencies(def, i),
+      phase: 'pending',
+      approved_at: null,
+      approved_via: null,
+      error: null,
+      started_at: null,
+      finished_at: null,
+      readonly: iso.readonly,
+      worktrees: iso.worktrees,
+      ...(iso.maxRetries > 1 ? { max_retries: iso.maxRetries } : {}),
+    };
+  });
   const tasks = {};
   for (const s of def.stages) {
     for (const t of s.tasks) {
@@ -46,6 +64,7 @@ export function buildInitialWorkflowState(def) {
     definition_hash: def.definitionHash,
     phase: 'running',
     waiting_stage: null,
+    waiting_stages: [],
     execution_seq: 1,
     pools: { ...(def.pools || {}) },
     stages,
@@ -62,6 +81,8 @@ export function persistFrozenWorkflowSpec(specFile, def) {
     stages: def.stages,
     pools: def.pools,
     definitionHash: def.definitionHash,
+    ...(def.parallelStages === true ? { parallelStages: true } : {}),
+    ...(def.onBranchFail ? { onBranchFail: def.onBranchFail } : {}),
   };
   atomicJSON(specFile, spec);
 }
@@ -131,16 +152,30 @@ export function cancelStagedWorkflowCheckpoint(flowId, root) {
         was_running: false,
       };
     }
+    const childJobIds = [];
+    for (const task of Object.values(job.workflow?.tasks || {})) {
+      if (
+        task?.job_id &&
+        ['running', 'claimed'].includes(task.phase) &&
+        !childJobIds.includes(task.job_id)
+      ) {
+        childJobIds.push(task.job_id);
+      }
+    }
+    const canceledAt = new Date().toISOString();
     if (job.workflow) {
       const wf = job.workflow;
       wf.execution_seq = (Number(wf.execution_seq) || 1) + 1;
       delete wf.resume_claim_token;
       delete wf.resume_claimed_at;
+      delete wf.gate_blocked;
       wf.phase = 'canceled';
       wf.waiting_stage = null;
+      wf.waiting_stages = [];
       wf.error = 'Canceled by user.';
       for (const stage of wf.stages || []) {
         if (['running', 'waiting_approval', 'claimed'].includes(stage.phase)) {
+          stage.finished_at ||= canceledAt;
           stage.phase = 'canceled';
         }
       }
@@ -161,6 +196,7 @@ export function cancelStagedWorkflowCheckpoint(flowId, root) {
       workflow_phase: job.workflow?.phase || null,
       execution_seq: job.workflow?.execution_seq || null,
       was_running: status === 'running',
+      child_job_ids: childJobIds,
     };
   }, root);
 }
@@ -193,10 +229,20 @@ export function claimStagedTaskIntent(
   }, root);
 }
 
-export function markStagedTaskRunning(flowId, stageKey, taskKey, jobId, root) {
+export function markStagedTaskRunning(
+  flowId,
+  stageKey,
+  taskKey,
+  jobId,
+  root,
+  { expectedSeq = null } = {}
+) {
   const slot = taskSlotKey(stageKey, taskKey);
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
+    if (expectedSeq !== null && job?.workflow?.execution_seq !== expectedSeq) {
+      return { stale: true };
+    }
     const tState = job?.workflow?.tasks?.[slot];
     if (!tState) return null;
     tState.phase = 'running';
@@ -355,6 +401,47 @@ export function readVerifiedStageResult(resultRef, meta = {}) {
   }
 }
 
+function approveStageInWorkflow(wf, requestedStageKey, approvedVia) {
+  const waiting = normalizeWaitingStages(wf);
+  const requested =
+    typeof requestedStageKey === 'string' ? requestedStageKey.trim() : requestedStageKey || '';
+  let key = requested;
+  if (!key) {
+    if (waiting.length === 0) {
+      return {
+        ok: false,
+        error: `No stage is waiting for approval (workflow phase: ${wf.phase}).`,
+      };
+    }
+    if (waiting.length > 1) {
+      return {
+        ok: false,
+        error:
+          `Multiple stages are waiting for approval (${waiting.join(', ')}); ` +
+          'specify the stageKey to approve.',
+      };
+    }
+    key = waiting[0];
+  }
+  const stage = (wf.stages || []).find((s) => s.key === key);
+  if (!stage) return { ok: false, error: `Stage "${key}" not found in workflow.` };
+  if (stage.approved_at) return { ok: true, stage_key: stage.key, already_approved: true };
+  if (!waiting.includes(stage.key)) {
+    return {
+      ok: false,
+      error: `Stage "${stage.key}" is not waiting for approval (workflow phase: ${wf.phase}).`,
+    };
+  }
+  stage.approved_at = new Date().toISOString();
+  stage.approved_via = approvedVia;
+  stage.phase = 'pending';
+  const remaining = waiting.filter((entry) => entry !== stage.key);
+  wf.waiting_stages = remaining;
+  wf.waiting_stage = remaining[0] || null;
+  wf.phase = 'running';
+  return { ok: true, stage_key: stage.key, already_approved: false };
+}
+
 export function approveStagedWorkflow(flowId, stageKey, { approvedVia = 'cli', root } = {}) {
   const found = lookupJob(flowId, root);
   if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };
@@ -365,37 +452,12 @@ export function approveStagedWorkflow(flowId, stageKey, { approvedVia = 'cli', r
       return { ok: false, error: `Job "${flowId}" is not a staged checkpointed workflow.` };
     }
     const wf = job.workflow;
-    const key = stageKey || wf.waiting_stage;
-    const stage = (wf.stages || []).find((s) => s.key === key);
-    if (!stage) return { ok: false, error: `Stage "${key || ''}" not found in workflow.` };
-    if (stage.approved_at) {
-      return {
-        ok: true,
-        already_approved: true,
-        flow_id: flowId,
-        stage_key: stage.key,
-        root: targetRoot,
-      };
+    const approval = approveStageInWorkflow(wf, stageKey, approvedVia);
+    if (!approval.ok) return approval;
+    if (!approval.already_approved && liveJobStatus(job) !== 'running') {
+      wf.execution_seq = (Number(wf.execution_seq) || 1) + 1;
     }
-    if (wf.phase !== 'waiting_approval' || wf.waiting_stage !== stage.key) {
-      return {
-        ok: false,
-        error: `Stage "${stage.key}" is not waiting for approval (workflow phase: ${wf.phase}).`,
-      };
-    }
-    stage.approved_at = new Date().toISOString();
-    stage.approved_via = approvedVia;
-    stage.phase = 'pending';
-    wf.phase = 'running';
-    wf.waiting_stage = null;
-    wf.execution_seq = (Number(wf.execution_seq) || 1) + 1;
-    return {
-      ok: true,
-      already_approved: false,
-      flow_id: flowId,
-      stage_key: stage.key,
-      root: targetRoot,
-    };
+    return { ...approval, flow_id: flowId, root: targetRoot };
   }, targetRoot);
 }
 
@@ -405,26 +467,6 @@ function resumeClaimFresh(wf, nowMs, ttlMs) {
   if (!wf?.resume_claim_token) return false;
   const claimedAt = Date.parse(wf.resume_claimed_at || '');
   return Number.isFinite(claimedAt) && nowMs - claimedAt < ttlMs;
-}
-
-// Same validation and wording as approveStagedWorkflow, but run inside the caller's state lock.
-function advanceStageApproval(wf, stageKey, approvedVia) {
-  const key = stageKey || wf.waiting_stage;
-  const stage = (wf.stages || []).find((s) => s.key === key);
-  if (!stage) return { ok: false, error: `Stage "${key || ''}" not found in workflow.` };
-  if (stage.approved_at) return { ok: true, stage_key: stage.key, already_approved: true };
-  if (wf.phase !== 'waiting_approval' || wf.waiting_stage !== stage.key) {
-    return {
-      ok: false,
-      error: `Stage "${stage.key}" is not waiting for approval (workflow phase: ${wf.phase}).`,
-    };
-  }
-  stage.approved_at = new Date().toISOString();
-  stage.approved_via = approvedVia;
-  stage.phase = 'pending';
-  wf.phase = 'running';
-  wf.waiting_stage = null;
-  return { ok: true, stage_key: stage.key, already_approved: false };
 }
 
 /** Archive prior run delivery receipts, bump generation, and arm a fresh worker claim. */
@@ -484,7 +526,7 @@ export function claimStagedFlowResume(
     let approvedStage = null;
     let alreadyApproved = false;
     if (approveStageKey !== null || wf.phase === 'waiting_approval') {
-      const approval = advanceStageApproval(wf, approveStageKey, approvedVia);
+      const approval = approveStageInWorkflow(wf, approveStageKey, approvedVia);
       if (!approval.ok) return approval;
       approvedStage = approval.stage_key;
       alreadyApproved = approval.already_approved;
@@ -571,10 +613,9 @@ export function claimStagedFlowRerun(
         const depStage = wf.stages.find((s) => s.key === depKey);
         const phase = depStage?.phase;
         const notCompleted =
-          phase === 'pending' ||
-          phase === 'canceled' ||
-          phase === 'attention' ||
-          (phase === 'failed' && !depStage.fallback_routed);
+          phase !== 'done' &&
+          phase !== 'skipped' &&
+          !(phase === 'failed' && depStage.fallback_routed);
         if (notCompleted) {
           return {
             ok: false,
@@ -591,6 +632,8 @@ export function claimStagedFlowRerun(
       stage.error = null;
       stage.approved_at = null;
       stage.approved_via = null;
+      stage.started_at = null;
+      stage.finished_at = null;
       delete stage.skipped_reason;
       delete stage.fallback_target;
       delete stage.fallback_routed;
@@ -612,7 +655,9 @@ export function claimStagedFlowRerun(
       delete tState.schema_repair_attempted;
     }
     delete wf.gate_blocked;
-    wf.waiting_stage = null;
+    const remainingWaiting = normalizeWaitingStages(wf).filter((key) => !affectedSet.has(key));
+    wf.waiting_stages = remainingWaiting;
+    wf.waiting_stage = remainingWaiting[0] || null;
     wf.error = null;
     if (Array.isArray(wf.recovered_via_fallback)) {
       wf.recovered_via_fallback = wf.recovered_via_fallback.filter((r) => !affectedSet.has(r.from));
@@ -704,6 +749,36 @@ export function collectChildObservations(flowId, root) {
     };
   }
   return obs;
+}
+
+export function collectStageOutputs(def, wf, root) {
+  const outputs = {};
+  const obs = collectChildObservations(wf._flowId || '', root);
+  for (const stage of def.stages) {
+    const sObj = {};
+    let hasAny = false;
+    for (const t of stage.tasks) {
+      const slot = taskSlotKey(stage.key, t.key);
+      const tState = wf.tasks[slot];
+      if (!tState || tState.phase !== 'done') continue;
+      hasAny = true;
+      if (tState.result_ref) {
+        sObj[t.key] = readVerifiedStageResult(tState.result_ref);
+      } else if (obs[slot]?.job?.result_file && fs.existsSync(obs[slot].job.result_file)) {
+        sObj[t.key] = stripDeliverableFooter(readTextRetry(obs[slot].job.result_file));
+        const verification = formatVerificationFooter(obs[slot].job.verification);
+        // workspace delta 截断会连带移除验证页脚；后续评审仍需真实验证证据。
+        if (verification && !sObj[t.key].includes(verification)) sObj[t.key] += verification;
+      } else {
+        // No artifact survived the pause: consume whatever was re-injected via setStagedOutput.
+        const stagedOutput = `${wf._flowId || 'flow'}.${slot.replace('/', '.')}`;
+        const staged = readStagedOutput({ workspace: root, stagedOutput });
+        sObj[t.key] = staged === null ? '' : resolvePlaceholders(staged, { stages: outputs });
+      }
+    }
+    if (hasAny) outputs[stage.key] = sObj;
+  }
+  return outputs;
 }
 
 // --- Recovery primitives: re-inject an artifact and consume it again after a pause ---

@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 const DISCOVERY_ENV_KEYS = ['BRAID_HOME', 'BRAID_CONFIG', 'BRAID_CONFIG_DIR'];
 // `braid_models` probes harness binaries, so their overrides must reach the CLI too.
 const BINARY_ENV_KEYS = ['AGY_BIN', 'CODEX_BIN', 'CLAUDE_BIN', 'DSH_BIN', 'GROK_BIN'];
-const MODEL_ENV_KEYS = [...DISCOVERY_ENV_KEYS, ...BINARY_ENV_KEYS];
+const MODEL_ENV_KEYS = [...DISCOVERY_ENV_KEYS, ...BINARY_ENV_KEYS, 'BRAID_ROUTING_DEPTH'];
 const COMPACT_HEADER = 'id | target | access | status | started | finished';
 const VERBOSE_HEADER =
   'id | target | access | status | started | finished | model | effort | branch | reason';
@@ -55,12 +55,14 @@ async function loadCore(srcDir) {
     importModule(srcDir, 'cli-args.mjs'),
     importModule(srcDir, 'job-diagnostics.mjs'),
     importModule(srcDir, 'config.mjs'),
-  ]).then(([jobStore, cliArgs, diagnostics, config]) => ({
+    importModule(srcDir, 'flow/status.mjs'),
+  ]).then(([jobStore, cliArgs, diagnostics, config, flowStatus]) => ({
     srcDir,
     jobStore,
     cliArgs,
     diagnostics,
     config,
+    flowStatus,
   }));
   coreCache.set(srcDir, promise);
   try {
@@ -214,10 +216,65 @@ async function resultOutcome(core, args, cwd) {
 }
 
 async function worktreeOutcome(core, args, cwd) {
-  if (args.action !== 'list') return null;
-  const { listManagedWorktrees } = await importModule(core.srcDir, 'worktree.mjs');
-  const res = listManagedWorktrees(core.jobStore.repoRoot(cwd));
-  return { text: JSON.stringify(res), exitCode: 0 };
+  if (args.action === 'list') {
+    const { listManagedWorktrees } = await importModule(core.srcDir, 'worktree.mjs');
+    const res = listManagedWorktrees(core.jobStore.repoRoot(cwd));
+    return { text: JSON.stringify(res), exitCode: 0 };
+  }
+  if (args.action !== 'preflight') return null;
+  const name = typeof args.name === 'string' ? args.name.trim() : '';
+  if (!name) return cliFailure('`worktree preflight` requires `<name|path>`');
+  const { preflightManagedWorktree } = await importModule(core.srcDir, 'worktree.mjs');
+  const res = preflightManagedWorktree(core.jobStore.repoRoot(cwd), name, {
+    targetRef: args.target_ref ? String(args.target_ref) : null,
+  });
+  return { text: JSON.stringify(res), exitCode: res.ok ? 0 : 1 };
+}
+
+async function routeOutcome(core, args, cwd, env) {
+  const routing = await importModule(core.srcDir, 'routing.mjs');
+  const { config } = core.config.loadEffectiveConfig({ workspaceRoot: cwd });
+  const files = Array.isArray(args.files)
+    ? args.files.map((item) => String(item))
+    : args.files
+      ? [String(args.files)]
+      : [];
+  const result = routing.evaluateRoute(
+    {
+      cwd,
+      scenario: args.scenario ? String(args.scenario) : 'default',
+      prompt: args.prompt !== undefined && args.prompt !== null ? String(args.prompt) : '',
+      callerHost:
+        args.caller_host || env?.BRAID_CALLER_HOST || process.env.BRAID_CALLER_HOST || null,
+      requireReadonly: args.readonly === true,
+      requireWorktree:
+        args.worktree === true ||
+        (typeof args.worktree === 'string' && args.worktree.trim() !== ''),
+      effort: args.effort ? String(args.effort) : null,
+      files,
+      sessionId: args.session
+        ? String(args.session)
+        : env?.BRAID_CALLER_SESSION_ID || process.env.BRAID_CALLER_SESSION_ID || null,
+    },
+    { config }
+  );
+  return { text: JSON.stringify(result, null, 2), exitCode: 0 };
+}
+
+function flowOutcome(core, args, cwd) {
+  if (String(args.action || '').trim() !== 'status') return null;
+  const id = args.id ? String(args.id).trim() : '';
+  if (!id) return cliFailure('`braid_flow status` requires `id`');
+  const root = core.jobStore.repoRoot(cwd);
+  const found = core.jobStore.lookupJob(id, root);
+  if (!found?.job) return cliFailure(`no flow "${id}" in this repository`);
+  if (found.job.target !== 'flow' || !found.job.workflow) {
+    return cliFailure(`job "${id}" is not a staged flow`);
+  }
+  const snapshot = core.flowStatus.buildFlowStatusSnapshot(found.job, {
+    status: core.jobStore.liveJobStatus(found.job),
+  });
+  return { text: JSON.stringify(snapshot, null, 2), exitCode: snapshot.ok ? 0 : 1 };
 }
 
 const FAST_RUNNERS = {
@@ -226,6 +283,8 @@ const FAST_RUNNERS = {
   braid_models: modelsOutcome,
   braid_result: resultOutcome,
   braid_worktree: worktreeOutcome,
+  braid_route: routeOutcome,
+  braid_flow: flowOutcome,
 };
 
 /**
@@ -237,13 +296,14 @@ export async function runInProcess(braidBin, name, args = {}, cwd, env = null) {
     ? FAST_RUNNERS[name]
     : null;
   if (!runner) return null;
-  const envKeys = name === 'braid_models' ? MODEL_ENV_KEYS : DISCOVERY_ENV_KEYS;
+  const envKeys =
+    name === 'braid_models' || name === 'braid_route' ? MODEL_ENV_KEYS : DISCOVERY_ENV_KEYS;
   if (envDiverges(env, envKeys)) return null;
   const srcDir = resolveSrcDir(braidBin);
   if (!srcDir) return null;
   let outcome;
   try {
-    outcome = await runner(await loadCore(srcDir), args || {}, cwd);
+    outcome = await runner(await loadCore(srcDir), args || {}, cwd, env);
   } catch (error) {
     // `die()` already wrote its message to stderr; surface it as a normal CLI-shaped failure.
     if (error && (error.alreadyPrinted || error.exitCode !== undefined)) {

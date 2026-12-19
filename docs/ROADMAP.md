@@ -1,17 +1,18 @@
 # Braid 后续演进路线图（Roadmap）
 
-> 2026-12-18 更新 · 当前发布基线为 [`v1.6.0`](releases/v1.6.0.md)（完成三端 UI 聚焦、MCP 闭环、分支/轮次 Diff、Worktree 清单、Handoff 精简摘要、会话备注、Needs You 聚焦、显式 `braid update`、慢响应开关与五层监控，以及 `braid-flow` Bounded Loop / 声明式 DAG / `cancel`/`rerun`/`validate`/DAG Trace；825 项离线测试全绿：822 通过 / 0 失败 / 3 项 Windows 下 POSIX 专属跳过）。
+> 2026-12-20 更新 · 当前已发布基线为 **[`v1.7.0`](releases/v1.7.0.md)**（全 5 个 Wave 交付归档，经 Codex `group/gpt-6-astra` 与 Gemini Neon High 联合终审双 `PASS`；874 项离线测试全绿：871 通过 / 0 失败 / 3 项 Windows 下 POSIX 专属跳过）。
 
-**[`v1.6.0`](#5-v160三端聚焦mcp-闭环审查深化与-loopgraph-实用化) 里程碑全部 4 个 Wave 已完成并归档。** 主线围绕日常高频使用的 **AGY / DSH / Codex 三端与 CLI/SDK**（Claude 与 Grok 在 UI 默认隐藏，保留底层驱动与历史记录兼容）：
+**已交付版本：[`v1.7.0`](#v170底座解压策略驱动软路由forkworktree-交付与受限并行-dag)**（编码前经 Antigravity + Codex 边界联合评审，执行 **DSH 实现 → Gemini Helium Medium 逐波验收 → Codex `group/gpt-6-astra` + Gemini Neon High 联合终审双 `PASS`** 闭环）：
 
-| 阶段                                                                                       | 优先级      | 交付状态                                                                                                               |
-| :----------------------------------------------------------------------------------------- | :---------- | :--------------------------------------------------------------------------------------------------------------------- |
-| [Wave 1 · UI 聚焦与 MCP/三端对齐](#wave-1--ui-聚焦mcp-闭环与三端对齐)                      | P0 · 01–04  | ✅ 已交付（`3601bb1`）：UI 默认隐藏 Claude/Grok、卡片精修、MCP 闭环与热路径、Codex 删会话同步。                        |
-| [Wave 2 · 审查、Worktree、Handoff 与更新体验](#wave-2--审查worktreehandoff-与更新体验深化) | P1 · 05–09b | ✅ 已交付（`4cb9b17`）：分支/轮次 Diff、Worktree 清单、Handoff/备注、Needs You、`braid update`、慢响应开关与五层监控。 |
-| [Wave 3 · Loop 与 Graph 实用化](#wave-3--loop-与-graph-实用化探索与落地)                   | P1 · 10–12  | ✅ 已交付（`70573f0`）：受控 Loop、声明式 DAG、`flow cancel`/`rerun`/`validate` 与 DAG Trace。                         |
-| [Wave 4 · 架构精简与发布门禁](#wave-4--架构精简性能复核与-v160-发版验收)                   | 发布前 · 13 | ✅ 已交付（`2f590ee`）：`SIMPLIFY.md` 去重、基准复测、9 处版本号升至 `1.6.0` 与发布说明归档。                          |
+| 阶段                                                                                             | 优先级     | 交付状态                                                                                                                                                     |
+| :----------------------------------------------------------------------------------------------- | :--------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Wave 0 · 底座解压与 MCP 预算治理](#wave-0--底座解压与-mcp-预算治理)                             | P0 · 01–03 | ✅ 已交付（DSH 实现 + Gemini Helium Medium 828 测全绿）：`TOOLS=6,481 B` / `appTools=6,471 B`、`staged-retry.mjs` 拆分与 CAS 加固、三端契约全绿。            |
+| [Wave 1 · 软路由 Phase 1（纯评估 / `suggest`）](#wave-1--软路由-phase-1纯评估--suggest)          | P0 · 04–06 | ✅ 已交付（DSH 实现 + Gemini Helium Medium 839 测全绿 + 2 Should Fix 清零）：`src/routing.mjs`、`braid route` / `braid_route` 热路径、`TOOLS=6,896 B`。      |
+| [Wave 2 · `braid fork` 与 Worktree 交付预检](#wave-2--braid-fork-与-worktree-交付预检)           | P1 · 07–09 | ✅ 已交付（DSH 实现 + Helium Medium 848 测验收 + 2 Blocker / 1 Should Fix 清零）：`braid fork`、`preflight` 热路径与安全隔离回归全绿、`TOOLS=6,961 B`。      |
+| [Wave 3 · 受限并行 DAG 与轻量 Flow 视图](#wave-3--受限并行-dag-与轻量-flow-视图)                 | P1 · 10–12 | ✅ 已交付（DSH 实现 + Helium Medium 862 测验收 + 1 Blocker / 2 Should Fix 清零）：并发写隔离、多审批、拓扑路由、轻量控件与 `braid_flow`（`TOOLS=7,349 B`）。 |
+| [Wave 4 · 软路由 Phase 2（`auto_safe` 与短期冷却）](#wave-4--软路由-phase-2auto_safe-与短期冷却) | P1 · 13–15 | ✅ 已交付（DSH 实现 + Helium Medium 870 测 + Codex `group/gpt-6-astra` & Gemini Neon High 联合终审双 `PASS` + `v1.7.0` 发版归档，874 测全绿）。              |
 
-各 Wave 可独立拆分支交付并先审后合并。[v1.5.0 交付记录](#4-后续优化计划) · [Backlog](#7-降级移出主线的低优先与远期探索项backlog--仅强场景时单项重启) · [长期架构原则](#8-长期架构原则) · [工程质量护栏](#9-工程质量护栏) · [产品边界](#10-产品边界) · [版本复核](#11-版本复核)
+各 Wave 可独立拆分支交付并先审后合并。[`v1.6.0` / `v1.6.1` 已交付归档](#5-v160三端聚焦mcp-闭环审查深化与-loopgraph-实用化) · [v1.5.0 交付记录](#4-后续优化计划) · [Backlog](#7-降级移出主线的低优先与远期探索项backlog--仅强场景时单项重启) · [长期架构原则](#8-长期架构原则) · [工程质量护栏](#9-工程质量护栏) · [产品边界](#10-产品边界) · [版本复核](#11-版本复核)
 
 ---
 
@@ -537,13 +538,89 @@ Antigravity 和 DSH 已支持模型列表、默认模型保存、手动刷新和
 - [x] **13 · `SIMPLIFY.md` 减负核查、性能复测与发版回归**
   - 按 [SIMPLIFY.md](../SIMPLIFY.md) 对 `v1.6.0` 新增状态、桥接字段与控制流做一轮独立去重精简与行为等价确认（收拢 `armFlowResumeClaim` / `recordAttemptUnique` / `spawnClaimedFlowWorker`，净减 69 行重复逻辑）；
   - 复测 CLI 冷启动（`braid status` p50 `77.30 ms` / p95 `94.09 ms`）、MCP 热调用（`braid_status` p50 `0.636 ms`、`braid_worktree(list)` p50 `66.02 ms`）与 `tools/list` 字节预算（12 工具 / `7,668 B <= 7,800 B`）；
-  - 按 [CONTRIBUTING.md §6](../CONTRIBUTING.md#6-release-checklist) 完成 9 处版本号升级至 `1.6.0`、`sync:ui`、`braid install`、825 项离线测试全绿（822 通过 / 0 失败 / 3 POSIX 跳过）、[v1.6.0.md](releases/v1.6.0.md) 发布说明归档，并推送 `v1.6.0` 标签触发三平台 Release CI 与 npm 发布。
+  - 按 [CONTRIBUTING.md §6](../CONTRIBUTING.md#6-release-checklist) 完成 9 处版本号升级至 `1.6.0`、`sync:ui`、`braid install`、825 项离线测试全绿（822 通过 / 0 失败 / 3 POSIX 跳过）、[v1.6.0.md](releases/v1.6.0.md) 发布说明归档；
+  - 后续已于 2026-12-19 发布 **[`v1.6.1`](releases/v1.6.1.md)**（`0d547a8`，汇总 `v1.6.0` 全部能力并补齐 Precision Craft UI、Container-Query 响应式侧栏、可拖拽工作台边栏与 5 项三平台 CI 稳定性修复，826 项离线测试全绿并完成四宽度真实浏览器验收）。
+
+---
+
+## `v1.7.0`：底座解压、策略驱动软路由、Fork/Worktree 交付与受限并行 DAG
+
+> **状态：✅ 已交付归档（2026-12-20 · [`v1.7.0`](releases/v1.7.0.md)）**。经 Antigravity + Codex 编码前边界评审、DeepSeek Harness (`dsh`) 逐波实现、Gemini Helium (Medium) 逐波全量回归，以及 **Codex (`group/gpt-6-astra`, `high`, `--readonly`) + Gemini Neon (High) 联合整体验收双 `PASS`**。
+>
+> **编码前已定死的 4 条硬约束（Blocker Guardrails）**：
+>
+> 1. **MCP `7,800 B` 预算硬门禁**：不破坏既有 12 个工具名/必填参数/行为，不靠悄悄拉高 `7,800 B` 门槛糊弄；`braid_worktree` 复用扩 `preflight`，新增单一只读 `braid_route`，`braid fork` 首版仅走 CLI + UI，Flow 优先复用现有 Inspector `flow` tab。
+> 2. **并行 DAG 写隔离铁律**：首版明确拒绝两个无隔离的可写 stage 并发写入同一主工作目录；仅允许 `readonly: true` 或显式独立 `worktree` 的无依赖阶段并行，各分支独立产出，绝不自动隐式 `git merge`。
+> 3. **`braid fork` 真实证据边界**：仅基于已完成 job 的本地可用证据（prompt、结果、验证、git 锚点）另开独立新线程并记录单一谱系字段 `forked_from`，绝不伪承诺回滚或复制上游原生线程的中间轮次。
+> 4. **软路由安全与防环边界**：`caller_host` 仅作尽力自排除，嵌套深度锁 `depth` 须由 Braid 在自身派发边界自动注入递增（不可外部传入 `depth=0` 绕过）；`auto_safe` 须校验本次实际隔离已生效；短期故障冷却与 `maxRetainedJobs` 截断样本解耦。
+
+### Wave 0 · 底座解压与 MCP 预算治理
+
+**目标**：在不破坏向后兼容的前提下为 `v1.7` 腾出 MCP `tools/list` 预算余量，明确并行 DAG 状态机重构边界，并完成次版本底座健康巡检。
+
+- [x] **01 · MCP `tools/list` Schema 预算压缩与接口冻结**
+  - 梳理 [src/mcp/tools.mjs](../src/mcp/tools.mjs) 非契约重复描述，在保持既有 12 个工具名、必填字段与语义 100% 兼容前提下，将 `tools/list` 从 `7,668 B` 压缩至 **`6,481 B`**（Codex `appTools` 从 `7,282 B` 压至 **`6,471 B`**），严格守住 [tests/helpers/mcp.mjs](../tests/helpers/mcp.mjs) 与 [tests/hosts/mcp-fast-path.test.mjs](../tests/hosts/mcp-fast-path.test.mjs) 的 `7,800 B` 门禁（净余量 `1,319 B` / `1,329 B`）。
+- [x] **02 · `staged-runner.mjs` 调度/重试边界评估与解耦准备**
+  - 按 [SIMPLIFY.md](../SIMPLIFY.md) 将单任务验证/修复/重试逻辑高内聚拆入 [src/flow/staged-retry.mjs](../src/flow/staged-retry.mjs)（`staged-runner.mjs` 1,037 行 → 501 行，公共导出零变化、零循环依赖），并为 [src/flow/checkpoint.mjs](../src/flow/checkpoint.mjs) `markStagedTaskRunning` 补齐 `{ expectedSeq = null }` generation CAS 及迟到写回归测试。
+- [x] **03 · 前端懒加载实效复核与三端 CLI 契约巡检**
+  - 按 §9 / §11 核对 [tests/hosts/ui-guardrails.test.mjs](../tests/hosts/ui-guardrails.test.mjs) 懒加载覆盖并补齐 flow trace tab 按需挂载断言；`doctor --check --offline` 验证 AGY `1.6.1`（9 flags）、Codex `0.179.0`（12 flags）、DSH `0.3.0-rc.4`（7 flags）三端契约全绿；Gemini Helium (Medium) 全量离线验收 828 项全绿（825 通过 / 0 失败 / 3 POSIX 跳过）。
+
+### Wave 1 · 软路由 Phase 1（纯评估 / `suggest`）
+
+**目标**：落地宿主无关的纯策略核心与可解释评估入口，先以 `off` / 默认 `suggest` 模式验证候选筛选、配置优先级与 `keep_local` 语义（**本 Wave 绝不自动派发、不建健康度持久化**）。
+
+- [x] **04 · 宿主无关纯策略核心与分层配置**
+  - 新增 [src/routing.mjs](../src/routing.mjs) 纯策略核心，在 [src/config-defaults.mjs](../src/config-defaults.mjs) / [src/config.mjs](../src/config.mjs) / [src/config-patch.mjs](../src/config-patch.mjs) 支持全局 `~/.braid/config.json` 基线 + `.braid/config.json` 项目级覆盖及 `denyPaths`/`denyPatterns` 安全并集累加；
+  - 动态读取 `AGENT_REGISTRY`（补齐 `readonly` 能力标记）、本机可用性（环境签名化 TTL 缓存）、隐藏/禁用状态与隔离硬校验，无合格候选必返回 `keep_local`；修复 Windows UNC 路径前导 `//` 归一化边界。
+- [x] **05 · `braid route` CLI 与只读 `braid_route` MCP 评估入口**
+  - 新增 [src/commands/route.mjs](../src/commands/route.mjs) 与单一只读 MCP 工具 `braid_route`（纳入 [src/mcp/in-process.mjs](../src/mcp/in-process.mjs) 进程内热路径 `< 15 ms`；`TOOLS = 6,896 B` / `appTools = 6,886 B`，余量 `~904 B`）；支持 `caller_host` 自排除与 `guardrails` 脱敏检测零密钥泄露。
+- [x] **06 · 极薄 Skill 指引同步**
+  - 在 [src/installer-templates.mjs](../src/installer-templates.mjs) 追加极薄 `renderSoftRoutingNote()` 并通过 `braid install` 同步 5 份 `skills/*/SKILL.md`；Gemini Helium (Medium) 全量验收 839 项全绿并清零 2 项 Should Fix（含回归测试共 12 项 `routing.test.mjs` 全绿）。
+
+### Wave 2 · `braid fork` 与 Worktree 交付预检
+
+**目标**：补齐基于已完成任务分叉探索的轻量闭环，以及 Worktree 合并前的非破坏性预检与交付摘要体验。
+
+- [x] **07 · 独立 CLI `braid fork`（复用 `handoff` 精简上下文内核）**
+  - 新增 [src/fork.mjs](../src/fork.mjs) 与 `braid fork <job-id>` CLI：仅允许从已结束 job 的本地可用证据另开独立新线程，记录单一谱系字段 `forked_from`（不并入 [src/session-tree.mjs](../src/session-tree.mjs) 原单线线程），不伪承诺原生中间轮次回滚；
+  - 扩展 [src/worktree.mjs](../src/worktree.mjs) `createManagedWorktree` 支持显式 `baseCommit` 严格校验并持久化 `worktree_base_commit`。
+- [x] **08 · `braid_worktree(action: 'preflight')` 合并冲突预检与交付摘要**
+  - 新增 `preflightManagedWorktree` 与 `buildWorktreeDeliverySummary`（`git merge-tree --write-tree` 标注对象库写入特性、脏状态与提交树分列、`detached HEAD` 与旧 Git 诚实 `unavailable`、脱敏含 `--verify` 证据），接入 `braid_worktree(preflight)` 进程内热路径（`TOOLS = 6,961 B` / `appTools = 6,951 B`）；
+  - 清零 Helium (Medium) 复核指出的 2 项安全 Blocker（桶外路径前置 `isInsideBucket` 拦截防脏状态泄露、`handleWorktreePreflight` / `codex-board` 强制工作区与 repo-family 绑定）及 1 项重复 git 预检 Should Fix（`fork-and-preflight.test.mjs` 8/8 全绿）。
+- [x] **09 · 工作台 Fork 入口与 Worktree 温和清理提示**
+  - 在详情页补齐 Fork 入口与 `forked_from` 跳转徽标，在 Worktree 清单补齐 `merged_into_head` / `idle_days` 温和提示、预检与交付摘要复制，`npm run sync:ui` 与 `braid install` 零漂移（`ui-guardrails` 11/11、`ui-keyed-patch` 9/9）。
+
+### Wave 3 · 受限并行 DAG 与轻量 Flow 视图
+
+**目标**：在单 supervisor 与严格写隔离约束下放开声明式 `staged` 无依赖 DAG 阶段的并发执行，并在现有 Inspector `flow` tab 补齐最小可用操控体验。
+
+- [x] **10 · 并行 DAG 状态机与多审批 / 拓扑路由语义**
+  - 升级 [src/flow/staged.mjs](../src/flow/staged.mjs)：支持 `parallelStages: true`、`onBranchFail: 'failFast' | 'settleAll'` 与静态并行写隔离校验（拒绝无隔离共享主工作目录并发写及共享显式 `worktree` 名，统一 `.trim()`，未开启时旧 `definitionHash` 100% 不变）；
+  - 升级 `waiting_stages: string[]`（向后兼容旧 `waiting_stage`）、拓扑可达性 `onFail.goto` 跳过（不误杀无关并行分支）、跨阶段统一 `pools` 配额扣减与 `failFast`/`settleAll` 收敛语义。
+- [x] **11 · 单 Supervisor 并发持久化与 `cancel` / `rerun` 硬化**
+  - 在 [src/flow/checkpoint.mjs](../src/flow/checkpoint.mjs) / [src/flow/staged-runner.mjs](../src/flow/staged-runner.mjs) / [src/flow/status.mjs](../src/flow/status.mjs) 坚持单 supervisor + 单 `execution_seq` CAS，`cancelStagedFlowRun` 级联清理全部并发 sibling，`claimStagedFlowRerun` 维持运行中拒绝与精确子图重算；升级 [src/flow/trace-render.mjs](../src/flow/trace-render.mjs) 渲染并行分支、隔离标记与多审批态。
+- [x] **12 · 现有 Inspector `flow` Tab 轻量状态与控制闭环**
+  - 在现有 [src/ui/parts/inspector-trace.js](../src/ui/parts/inspector-trace.js) 补齐阶段状态、批准/取消/重跑控件（零独立 Flow Page，`sync:ui` 零漂移）；新增 `flow:approve` / `flow:cancel` / `flow:rerun` 控制动作与紧凑 `braid_flow` MCP 热路径（`TOOLS = 7,349 B` / `appTools = 7,283 B`）；
+  - 清零 Helium (Medium) 复核指出的 1 项跨仓库控制面越权 Blocker（DSH 与 Sidecar 强制保留权威绑定工作区）及 2 项 Should Fix（单锁原子 `handleFlowApprove` 与 `worktree` trim），`staged-parallel-dag.test.mjs` 14/14 全绿（全量 862 测通过）。
+
+### Wave 4 · 软路由 Phase 2（`auto_safe` 与短期冷却）及 `v1.7.0` 发版验收
+
+**目标**：在隔离、Fork 与终态事件全部站稳后，按显式 opt-in 开放受控 `auto_safe`、防环嵌套锁与轻量短期冷却，并完成全量减负与发版。
+
+- [x] **13 · 显式 `auto_safe`、真隔离实证与防环护栏**
+  - 新增 [src/routing-state.mjs](../src/routing-state.mjs) 与 `dispatchAutoSafeRoute`，默认 `mode` 仍为 `suggest`；仅在显式启用 `auto_safe` 且命中白名单（`autoSafeScenarios` / 场景 `autoSafe`）、零密钥检出时允许自动派发，并强校验本次派发**实际生效** `readonly` 或独立 Worktree（失败原子释放会话配额，绝不降级为无隔离可写派发）；
+  - 实现 `withStateLock` + `atomicJSON` 原子会话频控 `maxAutoDelegatesPerSession`（支持 `BRAID_CALLER_SESSION_ID` 回退与非正上限 fail-closed）与由 [src/job-worker.mjs](../src/job-worker.mjs) 自动注入递增、溢出饱和保护的不可伪造 `BRAID_ROUTING_DEPTH`（`depth >= 1` 强制 `keep_local`）。
+- [x] **14 · 独立短期故障/限流冷却**
+  - 在 `~/.braid/routing-state.json` 维护与 `maxRetainedJobs` 截断解耦的短期故障/限流冷却（按 `agent::model` 维度、128 条上限、过期自动衰减、`done` 自动清零、`job-worker.mjs` 终态 `try/catch` 安全落盘），新增 `braid route cooldown` / `braid route reset` CLI；`braid_route` MCP 保持 100% 只读且 `TOOLS = 7,349 B` / `appTools = 7,283 B`；Gemini Helium (Medium) 全量验收 870 项全绿并清零 3 项 Should Fix。
+- [x] **15 · `SIMPLIFY.md` 减负核查、联合整体验收与 `v1.7.0` 发版**
+  - 完成 **Codex (`group/gpt-6-astra`, `high`, `--readonly`)** 与 **Gemini Neon (High)** 联合终审并全部清零发现项（worktree 预检符号链接/未注册前置拦截、三端控制面 `resolveFamilyBoundScope` + Codex `thread` 边界收紧、并行 DAG 运行中审批重载防丢、大小写/清洗 worktree 冲突校验、`dsh`/`grok` `'inherit'` 与映射模型冷却键对齐、冷却原因脱敏与样本封顶、`maxAutoDelegatesPerSession <= 0` fail-closed、`listManagedWorktrees` 0 worktree 跳过多余 `git` 恢复 p50 `70.6–86.7 ms`，及 7 处 `SIMPLIFY.md` 去重），双方复审双 `PASS`；
+  - 同步 9 处版本号至 `1.7.0`、`sync:ui`（`dsh/client.js` `839,690 B`）、`braid install`、`doctor --check --offline` 全绿、`TOOLS = 7,349 B` / `appTools = 7,283 B`、874 项离线测试全绿（871 通过 / 0 失败 / 3 POSIX 跳过），归档 [v1.7.0.md](releases/v1.7.0.md) 并推送发布。
 
 ---
 
 ## 6. 发布与持续集成
 
-1. 2026-12-18 `v1.6.0` 9 处版本号已同步至 `1.6.0`（本地 825 项测试全绿，推送 `v1.6.0` 标签触发三平台 Release CI 与 npm 发布）；此前 `v1.5.0`（`fad5e40`，Release Run `49937748152`）三平台全绿并已上线 [GitHub Release](https://github.com/RicardoZengg/braid/releases/tag/v1.5.0) · [npm 包](https://www.npmjs.com/package/@ricardozengg/braid)。
+1. 2026-12-20 `v1.7.0` 已同步 9 处版本号并经 Codex `group/gpt-6-astra` 与 Gemini Neon High 双 `PASS` 终审验收（874 项离线测试全绿）；此前 `v1.6.1`（`0d547a8`）、`v1.6.0`（`2f590ee`）与 `v1.5.0`（`fad5e40`，Release Run `49937748152`）均已归档并发布至 [GitHub Release](https://github.com/RicardoZengg/braid/releases) · [npm 包](https://www.npmjs.com/package/@ricardozengg/braid)。
 2. 常规 CI 在 Ubuntu / macOS 测试 Node 20 和 22，Windows 与发布流程使用 Node 22。升级 `actions/checkout` 和 `actions/setup-node` 时分别核对 Action 运行环境和 Braid 的 Node 兼容范围。[CI](../.github/workflows/ci.yml) · [Release](../.github/workflows/release.yml)
 3. `v1.3.0`（`5944666`）与 `v1.4.0`（`b3ab760`）已通过三平台矩阵。`Slice 4C` 交付时 `dsh/client.js` 为 `578,069 B`，当时上限为 `579,569 B`，`src/commands/flow.mjs` 拆为 365 行主模块和 217 行 `flow-inspect.mjs`。
 
@@ -551,17 +628,12 @@ Antigravity 和 DSH 已支持模型列表、默认模型保存、手动刷新和
 
 ## 7. 降级移出主线的低优先与远期探索项（Backlog · 仅强场景时单项重启）
 
-[轻量任务派发面板](#p1-08-轻量任务派发面板)已随 `v1.5.0` 交付；声明式 `staged` 校验、子图重跑、分支基线 Diff、Worktree 管理引导与 Handoff 精简摘要已升级纳入 [`v1.6.0`](#5-v160三端聚焦mcp-闭环审查深化与-loopgraph-实用化)。以下重型编排及其他探索项继续保留在远期计划。
+[轻量任务派发面板](#p1-08-轻量任务派发面板)已随 `v1.5.0` 交付；声明式 `staged` 校验、子图重跑、分支基线 Diff、Worktree 管理引导与 Handoff 精简摘要已随 [`v1.6.0`](#5-v160三端聚焦mcp-闭环审查深化与-loopgraph-实用化) 交付；**跨宿主策略驱动软路由与历史轮次 `braid fork` 已在严格边界护栏下升级纳入 [`v1.7.0`](#v170底座解压策略驱动软路由forkworktree-交付与受限并行-dag)**。以下重型编排及其他探索项继续保留在远期计划。
 
 - **工作台重型新视图与装饰性阅读功能**：重型 Quick Composer / Flow Launcher 编排面板、双栏并排 Compare 视图、三范围 Split Diff + 文件树导航、全线程 `1 → N` 长文连续渲染、6 语言零依赖语法高亮 + 全量行号 + 长回复 TOC + 任意 `file:line` 胶囊、持久化 `1–N` 自动续问派发队列、全站大面积快捷键 / 快捷追问胶囊。
 - **重型 Flow 平台与自然语言建流（原旧 `v1.4`）**：函数式 JS 静态词法拓扑扫描与三源实时 Flow Page（以及已下线的宿主插件侧 Flow 审批卡片）、独立 Flow Catalog 目录、8 套预设流矩阵与统一 `quick|standard|full` 开关、`debate` / `divide*` / `allowedPaths`（事后检查≠执行时写隔离）/ 自动注入 `.braid/brief.md`、`braid flow generate` / `improve` 与函数式任意 JS 拓扑静态 `dry-run`。
-- **跨宿主策略驱动软路由（远期 `v1.7+` 评估，2026-12-17 多 Agent 交叉评审归档）**：不进 `v1.6.0`，明确否决“单文件查找/替换等微操作自动外派”“内置黑盒路由器 / 硬编码模型强项表”与“侵入式 CLI Hook”（冷启动/上下文重建税、侧栏与 `maxRetainedJobs: 50` 污染、默认 `unrestricted` 越权改写与隐式消费其他订阅额度风险过大）。同组仍保留历史轮次 `braid fork` 待单独论证。若未来重启，须按**跨宿主/新 Agent 通用架构**设计（宿主无关的纯策略核心 + 统一 MCP/CLI 评估入口 + `braid install` 轻量 Skill，覆盖 AGY/Codex/DSH 及后续接入 Agent），并满足以下设计约束：
-  - **可配置能力画像与长期校准**：用户按粗粒度场景配置正/负清单与有序候选链，支持 `~/.braid/config.json` 全局基线 + `.braid/config.json` 项目级覆盖；长期校准基于本地真实终态按 `agent + model` 维度统计，并支持过期衰减与手动重置，避免模型升级后旧数据失真。
-  - **动态能力发现与隔离硬校验**：基于 `AGENT_REGISTRY`、本机可用性（含隐藏/禁用状态）与驱动能力（`--readonly` / `--worktree` / `effort`）动态过滤候选，新 Agent 注册即接入；无满足隔离要求的候选时返回 `keep_local`，绝不静默降级为无隔离写。
-  - **粒度与上下文自包含门槛**：仅面向预计耗时 `≥ 1–2 min` 且能用文件路径、git commit 与简短目标自包含表达的子任务，拒绝把数十轮隐性会话上下文整包外派。
-  - **授权分层与会话频控**：统一 `off` / 默认 `suggest`（仅建议，用户确认后再派发）/ `auto_safe`（显式 opt-in，仅限命中白名单且强制 `--readonly` 或 `--worktree`），并设单会话自动外派上限（如 `maxAutoDelegatesPerSession`）防额度静默消耗。
-  - **多宿主防失控护栏**：评估显式传入 `caller_host` 执行调用方自排除（独立二审跳过自身选下一候选，非复审返回 `keep_local`）；Braid 派发子任务带嵌套标记/深度锁（`depth >= 1` 禁再自动外派），杜绝跨宿主循环互派。
-  - **运行时熔断、合规边界与可解释覆盖**：依据本地近期失败/限流/超时记录对故障通道短期冷却并降级到下一候选；支持按仓库/目录/模式声明禁派边界且外派内容强制经 `guardrails` 脱敏；每次决策输出命中规则与排除理由，并允许用户单次改派、留在本地或本会话暂停软路由。
+- **软路由远期延后项（不进 `v1.7.0`）**：跨宿主长期模型质量分 / 黑盒强项排名、复杂衰减统计面板、独立路由数据库、常驻 router 进程，以及自动合并冲突 Worktree 或伪造原生线程中间轮次复制。
+- **运行中任务实时纠偏与双向交互（`braid steer` · `v1.8+` 候选）**：支持在子任务执行期间直接发送新指令以纠正方向——通用层先提供 `braid steer <job-id> --prompt "..."` 与工作台运行中卡片输入框（对一次性单轮 CLI 自动原子编排 `cancel` 保留 `conversation_id` 与文件改动 → 同会话 `continue` 注入新指令；任务已结束时等价于 `continue`）；协议层待上游驱动开放双向长连接协议（如 Codex `app-server` JSON-RPC / 双向 stdio）后无缝升级为无中断实时注入。
 - **未启用宿主与低边际收益外围项**：Claude Code / Grok Build 宿主插件体验扩展（UI 默认已收敛隐藏，仅维持底层驱动与配置兼容）、独立用量账本与派发前美元预算硬暂停、自定义 `.braid/redact.json` 脱敏规则、横向接入更多原生 CLI（`opencode` / `pi` 等）、无中心 SSH/Tailscale 跨机委派与 GitHub PR 评论自动联动。
 
 ---
@@ -598,6 +670,6 @@ Braid 负责本地委托、会话编排、监控和结果交付。模型认证�
 | 次版本       | Node 支持范围、模块复杂度、前端体积、懒加载范围及性能预算 | 对照上一发布版本的真实数据，记录新增功能的成本、减少的重复代码和用户体验变化。 |
 | 重大架构调整 | 公共契约、依赖策略、存储方式或宿主集成方式                | 先提出独立方案，说明现有限制、可测收益、兼容成本、迁移和回滚路径。             |
 
-**前端体积只作可观测基准，不再作为机械失败门槛。** `v1.4.5` 发布时 `dsh/client.js` 为 `574,194 B`，`v1.5.0` 为 `762,607 B`，`v1.6.0` 为 `810,664 B`（`braid status` 冷启动 p50 `77.30 ms`，MCP `TOOLS` `7,668 B`），以真实首屏耗时、请求数、内存占用与懒加载生效时机（含通知偏好生效时机）作为优化依据，而非静态字节数上限。
+**前端体积只作可观测基准，不再作为机械失败门槛。** `v1.4.5` 发布时 `dsh/client.js` 为 `574,194 B`，`v1.5.0` 为 `762,607 B`，`v1.6.0` 为 `810,664 B`，`v1.7.0` 为 `839,690 B`（`braid status` 冷启动 p50 `92.76 ms`，MCP `TOOLS` 14 工具 / `7,349 B`，`appTools` 17 工具 / `7,283 B`，热路径 `braid_route` `0.86 ms` / `braid_flow(status)` `0.63 ms` / `braid_worktree(list)` `70.59–86.69 ms`），以真实首屏耗时、请求数、内存占用与懒加载生效时机（含通知偏好生效时机）作为优化依据，而非静态字节数上限。
 
 调整只涉及本轮有证据支持的规则。采用新规则时同步更新对应的文档、配置和测试，保留历史测量值与调整理由。提案落地前继续执行现有门禁。

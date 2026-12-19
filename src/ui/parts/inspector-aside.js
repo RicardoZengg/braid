@@ -515,6 +515,20 @@ function createInspectorAside(ctx) {
         typeof onSelectJobId === 'function' ? () => onSelectJobId(st.job.handed_off_from) : null
       );
     }
+    if (st.job.forked_from) {
+      const fkMeta = st.detail && st.detail.forked_from_meta;
+      const fkLabel =
+        fkMeta && fkMeta.target ? `${fkMeta.target} · ${st.job.forked_from}` : st.job.forked_from;
+      addKv(
+        tr.insMetaForkedFrom,
+        fkLabel,
+        true,
+        typeof onSelectJobId === 'function' ? () => onSelectJobId(st.job.forked_from) : null
+      );
+    }
+    if (st.job.worktree_base_commit) {
+      addKv(tr.insMetaWorktreeBase, String(st.job.worktree_base_commit).slice(0, 10), true);
+    }
     addKv(tr.insMetaDuration, formatClockDuration(st.job.elapsed_ms), true);
     const exitCode = jobExecutionExitCode(st.job);
     if (exitCode !== null) {

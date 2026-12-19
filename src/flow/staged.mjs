@@ -158,7 +158,10 @@ function normalizeTask(rawTask, stageIdx, priorStageTasks) {
     effort: rawTask.effort || null,
     readonly: Boolean(rawTask.readonly),
     timeout: rawTask.timeout || null,
-    worktree: rawTask.worktree || null,
+    worktree:
+      typeof rawTask.worktree === 'string'
+        ? rawTask.worktree.trim() || null
+        : rawTask.worktree || null,
     mirrorEnv: Boolean(rawTask.mirrorEnv),
     verify,
     pool: rawTask.pool ? assertKey(rawTask.pool, `pool in task "${key}"`) : driver.id,
@@ -280,6 +283,94 @@ function attachStageOnFail(rawStages, stages) {
   }
 }
 
+export function stageReachability(def) {
+  const keys = def.stages.map((stage) => stage.key);
+  const next = new Map(keys.map((key) => [key, []]));
+  for (let i = 0; i < def.stages.length; i += 1) {
+    for (const depKey of effectiveStageDependencies(def, i)) {
+      if (next.has(depKey)) next.get(depKey).push(def.stages[i].key);
+    }
+  }
+  const reach = new Map();
+  for (const key of keys) {
+    const seen = new Set();
+    const stack = [...(next.get(key) || [])];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      stack.push(...(next.get(cur) || []));
+    }
+    reach.set(key, seen);
+  }
+  return reach;
+}
+
+function canonicalWorktreeKey(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || trimmed.toLowerCase() === 'auto') return '';
+  return trimmed
+    .replace(/[^a-zA-Z0-9._-]+/gu, '-')
+    .replace(/^-+|-+$/gu, '')
+    .slice(0, 48)
+    .toLowerCase();
+}
+
+function stageWriteConflict(def, a, b) {
+  const writes = (stage) => (stage.tasks || []).filter((task) => task.readonly !== true);
+  const wa = writes(a);
+  const wb = writes(b);
+  if (wa.length === 0 || wb.length === 0) return null;
+  if (wa.some((task) => !task.worktree) && wb.some((task) => !task.worktree)) {
+    return {
+      code: 'invalid_stage:parallel_write_conflict',
+      why:
+        `Stages "${a.key}" and "${b.key}" can run concurrently when parallelStages is true, ` +
+        `but both write to the shared workspace without isolation; require \`readonly: true\` ` +
+        `or distinct explicit \`worktree\` names for concurrent write stages.`,
+      expected: 'readonly: true on concurrent write stages, or independent explicit worktree names',
+      nextSteps: [
+        'mark concurrent read-only stages with `readonly: true`',
+        'or give every concurrent write task its own distinct explicit `worktree` name',
+      ],
+    };
+  }
+  const explicitNames = (tasks) => {
+    const map = new Map();
+    for (const task of tasks) {
+      const key = canonicalWorktreeKey(task.worktree);
+      if (key && !map.has(key)) map.set(key, String(task.worktree).trim());
+    }
+    return map;
+  };
+  const na = explicitNames(wa);
+  const nb = explicitNames(wb);
+  const sharedKey = [...na.keys()].find((key) => nb.has(key));
+  if (!sharedKey) return null;
+  const shared = na.get(sharedKey) || sharedKey;
+  return {
+    code: 'invalid_stage:parallel_worktree_conflict',
+    why:
+      `Stages "${a.key}" and "${b.key}" can run concurrently when parallelStages is true and ` +
+      `both write to the same explicit worktree "${shared}".`,
+    expected: 'distinct explicit worktree names for concurrent write stages',
+    nextSteps: ['give each concurrent write stage its own `worktree` name'],
+  };
+}
+
+function validateParallelWriteIsolation(def) {
+  const reach = stageReachability(def);
+  for (let i = 0; i < def.stages.length; i += 1) {
+    for (let j = i + 1; j < def.stages.length; j += 1) {
+      const a = def.stages[i];
+      const b = def.stages[j];
+      if (reach.get(a.key)?.has(b.key) || reach.get(b.key)?.has(a.key)) continue;
+      const conflict = stageWriteConflict(def, a, b);
+      if (conflict) throw new FlowError(conflict.code, conflict);
+    }
+  }
+}
+
 function manifestPathProblem(value) {
   const raw = String(value).trim();
   if (!raw) return null;
@@ -340,6 +431,28 @@ export function validateStagedWorkflowDefinition(raw) {
   }
   validateStageManifestPaths(raw);
   const pools = normalizePools(raw.pools);
+  let parallelStages = false;
+  if (raw.parallelStages !== undefined) {
+    if (typeof raw.parallelStages !== 'boolean') {
+      throw new FlowError('invalid_stage:parallel', {
+        why: 'parallelStages must be a boolean.',
+        expected: 'true or false',
+        nextSteps: ['set `parallelStages: true` to enable concurrent DAG stages'],
+      });
+    }
+    parallelStages = raw.parallelStages === true;
+  }
+  let onBranchFail;
+  if (raw.onBranchFail !== undefined) {
+    if (raw.onBranchFail !== 'failFast' && raw.onBranchFail !== 'settleAll') {
+      throw new FlowError('invalid_stage:on_branch_fail', {
+        why: `Unknown onBranchFail "${raw.onBranchFail}".`,
+        expected: "'failFast' or 'settleAll'",
+        nextSteps: ['set onBranchFail to "failFast" or "settleAll"'],
+      });
+    }
+    onBranchFail = raw.onBranchFail;
+  }
   const priorStageTasks = new Map();
   const stages = [];
   for (let i = 0; i < raw.stages.length; i += 1) {
@@ -406,9 +519,21 @@ export function validateStagedWorkflowDefinition(raw) {
     stages.push(stage);
   }
   attachStageOnFail(raw.stages, stages);
-  const canonical = JSON.stringify({ stages, pools });
+  if (parallelStages) validateParallelWriteIsolation({ stages, pools });
+  const canonical = JSON.stringify({
+    stages,
+    pools,
+    ...(parallelStages ? { parallelStages: true } : {}),
+    ...(onBranchFail ? { onBranchFail } : {}),
+  });
   const definitionHash = createHash('sha256').update(canonical).digest('hex').slice(0, 16);
-  return { stages, pools, definitionHash };
+  return {
+    stages,
+    pools,
+    definitionHash,
+    ...(parallelStages ? { parallelStages: true } : {}),
+    ...(onBranchFail ? { onBranchFail } : {}),
+  };
 }
 
 /** The dependencies a stage actually honors: explicit `dependsOn`, else the previous stage. */
@@ -416,6 +541,36 @@ export function effectiveStageDependencies(def, stageIndex) {
   const stage = def.stages[stageIndex];
   if (Array.isArray(stage?.dependsOn)) return stage.dependsOn;
   return stageIndex > 0 ? [def.stages[stageIndex - 1].key] : [];
+}
+
+/** Compact, deterministic isolation metadata for one stage definition. */
+export function stageIsolationInfo(stageDef) {
+  const tasks = Array.isArray(stageDef?.tasks) ? stageDef.tasks : [];
+  let readonly = tasks.length > 0;
+  const worktrees = [];
+  let maxRetries = 1;
+  for (const task of tasks) {
+    if (task.readonly !== true) readonly = false;
+    if (task.retry?.maxRounds) maxRetries = Math.max(maxRetries, task.retry.maxRounds);
+    if (task.readonly === true || !task.worktree) continue;
+    const label =
+      typeof task.worktree === 'string' && task.worktree !== 'auto' ? task.worktree : 'auto';
+    if (!worktrees.includes(label)) worktrees.push(label);
+  }
+  return { readonly, worktrees, maxRetries };
+}
+
+/** Normalize legacy single `waiting_stage` plus multi-stage `waiting_stages` in place. */
+export function normalizeWaitingStages(wf) {
+  let list = Array.isArray(wf.waiting_stages)
+    ? wf.waiting_stages.filter((key) => typeof key === 'string' && key)
+    : [];
+  if (list.length === 0 && typeof wf.waiting_stage === 'string' && wf.waiting_stage) {
+    list = [wf.waiting_stage];
+  }
+  wf.waiting_stages = list;
+  wf.waiting_stage = list[0] || null;
+  return list;
 }
 
 /**
@@ -704,10 +859,11 @@ export function evaluateTaskRetryDecision(taskDef, tState, obs, { contextPercent
   return { action: 'retry', next_round: currentRound + 1, mode, target, reason, attempt };
 }
 
-function findUnmetVerification(def, wf, gateStageKey) {
+function findUnmetVerification(def, wf, gateStageKey, allowedStageKeys = null) {
   let missing = null;
   for (const stage of def.stages) {
     if (stage.key === gateStageKey) break;
+    if (allowedStageKeys && !allowedStageKeys.has(stage.key)) continue;
     const sState = wf.stages?.find((s) => s.key === stage.key);
     // A skipped or fallback-recovered branch contributes no evidence and must not block a gate.
     if (sState?.phase === 'skipped') continue;
@@ -745,12 +901,14 @@ function checkVerificationGate(def, next, stage, expired) {
   if (!issue) return null;
 
   next.waiting_stage = null;
+  next.waiting_stages = [];
   if (issue.reason === 'missing' && !expired) {
     next.phase = 'running';
     return { next, toDispatch: [], enteredApproval: null, waitingForVerification: true };
   }
   const reason = issue.reason === 'missing' ? 'has no matching evidence' : 'failed';
   stage.phase = 'attention';
+  finishStageClock(stage);
   stage.error =
     `verify_gate_blocked: mandatory verification "${issue.command}" ${reason} ` +
     `in ${issue.stage}/${issue.task}` +
@@ -762,38 +920,55 @@ function checkVerificationGate(def, next, stage, expired) {
   return { next, toDispatch: [], enteredApproval: null, gateBlocked: next.gate_blocked };
 }
 
-function selectPoolBoundedDispatches(stageDef, next) {
+function selectBoundedTasksFromStages(countStages, candidateStages, next) {
   const activeByPool = {};
-  for (const taskDef of stageDef.tasks) {
-    const st = next.tasks[taskSlotKey(stageDef.key, taskDef.key)];
-    if (st && (st.phase === 'claimed' || st.phase === 'running')) {
-      activeByPool[taskDef.pool] = (activeByPool[taskDef.pool] || 0) + 1;
+  for (const stageDef of countStages) {
+    for (const taskDef of stageDef.tasks) {
+      const st = next.tasks?.[taskSlotKey(stageDef.key, taskDef.key)];
+      if (st && (st.phase === 'claimed' || st.phase === 'running')) {
+        activeByPool[taskDef.pool] = (activeByPool[taskDef.pool] || 0) + 1;
+      }
     }
   }
   const toDispatch = [];
-  for (const taskDef of stageDef.tasks) {
-    const slot = taskSlotKey(stageDef.key, taskDef.key);
-    const st = next.tasks[slot];
-    if (!st || st.phase !== 'pending') continue;
-    const cap = next.pools?.[taskDef.pool];
-    const used = activeByPool[taskDef.pool] || 0;
-    if (Number.isInteger(cap) && used >= cap) continue;
-    activeByPool[taskDef.pool] = used + 1;
-    toDispatch.push({ stageKey: stageDef.key, task: taskDef, slot });
+  for (const stageDef of candidateStages) {
+    for (const taskDef of stageDef.tasks) {
+      const slot = taskSlotKey(stageDef.key, taskDef.key);
+      const st = next.tasks?.[slot];
+      if (!st || st.phase !== 'pending') continue;
+      const cap = next.pools?.[taskDef.pool];
+      const used = activeByPool[taskDef.pool] || 0;
+      if (Number.isInteger(cap) && used >= cap) continue;
+      activeByPool[taskDef.pool] = used + 1;
+      toDispatch.push({ stageKey: stageDef.key, task: taskDef, slot });
+    }
   }
   return toDispatch;
+}
+
+function selectPoolBoundedDispatches(stageDef, next) {
+  return selectBoundedTasksFromStages([stageDef], [stageDef], next);
 }
 
 function markStageSkipped(stageDef, sState, next, reason) {
   sState.phase = 'skipped';
   sState.skipped_reason = reason;
   sState.error = null;
+  if (!sState.finished_at) sState.finished_at = new Date().toISOString();
   for (const taskDef of stageDef.tasks) {
     const tState = next.tasks[taskSlotKey(stageDef.key, taskDef.key)];
     if (!tState) continue;
     tState.phase = 'skipped';
     tState.error = null;
   }
+}
+
+function startStageClock(sState, ts = new Date().toISOString()) {
+  if (!sState.started_at) sState.started_at = ts;
+}
+
+function finishStageClock(sState, ts = new Date().toISOString()) {
+  if (!sState.finished_at) sState.finished_at = ts;
 }
 
 function evaluateStageWhen(when, wf, stageOutputs) {
@@ -807,6 +982,360 @@ function evaluateStageWhen(when, wf, stageOutputs) {
   return text.includes(when.match);
 }
 
+const NON_TERMINAL_STAGE_PHASES = new Set(['pending', 'running', 'waiting_approval', 'claimed']);
+
+function stageAncestors(def, stageKey) {
+  const indexByKey = new Map(def.stages.map((stage, i) => [stage.key, i]));
+  const seen = new Set();
+  const startIdx = indexByKey.get(stageKey);
+  if (startIdx === undefined) return seen;
+  const stack = [...effectiveStageDependencies(def, startIdx)];
+  while (stack.length > 0) {
+    const key = stack.pop();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const idx = indexByKey.get(key);
+    if (idx !== undefined) stack.push(...effectiveStageDependencies(def, idx));
+  }
+  return seen;
+}
+
+function skipGotoDescendants(def, failedKey, gotoKey, next) {
+  const reach = stageReachability(def);
+  const fromFailed = reach.get(failedKey) || new Set();
+  const fromGoto = reach.get(gotoKey) || new Set();
+  for (const stageDef of def.stages) {
+    if (stageDef.key === failedKey || stageDef.key === gotoKey) continue;
+    if (!fromFailed.has(stageDef.key) || fromGoto.has(stageDef.key)) continue;
+    const sState = next.stages.find((s) => s.key === stageDef.key);
+    if (!sState || (sState.phase !== 'pending' && sState.phase !== 'waiting_approval')) continue;
+    markStageSkipped(stageDef, sState, next, 'on_fail_goto:' + gotoKey);
+  }
+}
+
+function collectActiveTaskJobIds(def, next) {
+  const ids = [];
+  for (const stageDef of def.stages) {
+    for (const taskDef of stageDef.tasks) {
+      const tState = next.tasks?.[taskSlotKey(stageDef.key, taskDef.key)];
+      if (!tState || !tState.job_id) continue;
+      if (tState.phase !== 'claimed' && tState.phase !== 'running') continue;
+      if (!ids.includes(tState.job_id)) ids.push(tState.job_id);
+    }
+  }
+  return ids;
+}
+
+function countActiveTasks(def, next) {
+  let count = 0;
+  for (const stageDef of def.stages) {
+    for (const taskDef of stageDef.tasks) {
+      const tState = next.tasks?.[taskSlotKey(stageDef.key, taskDef.key)];
+      if (tState && (tState.phase === 'claimed' || tState.phase === 'running')) count += 1;
+    }
+  }
+  return count;
+}
+
+function selectParallelDispatches(def, next, readyStages) {
+  return selectBoundedTasksFromStages(
+    def.stages,
+    readyStages.map((entry) => entry.stageDef),
+    next
+  );
+}
+
+function routeParallelFallback(def, stageDef, sState, next, error) {
+  const ts = new Date().toISOString();
+  sState.phase = 'failed';
+  sState.error = error || 'stage task failed';
+  sState.fallback_target = stageDef.onFail.goto;
+  sState.fallback_routed = true;
+  finishStageClock(sState, ts);
+  if (!Array.isArray(next.recovered_via_fallback)) next.recovered_via_fallback = [];
+  if (!next.recovered_via_fallback.some((r) => r.from === stageDef.key)) {
+    next.recovered_via_fallback.push({
+      from: stageDef.key,
+      to: stageDef.onFail.goto,
+      error: sState.error,
+    });
+  }
+  skipGotoDescendants(def, stageDef.key, stageDef.onFail.goto, next);
+}
+
+function reduceParallelStagedWorkflow(def, next, stageOutputs, options) {
+  const nowIso = () => new Date().toISOString();
+  const previousWaiting = normalizeWaitingStages(next);
+  const stateByKey = new Map(next.stages.map((s) => [s.key, s]));
+  const failures = [];
+  const enteredApprovals = [];
+  const readyStages = [];
+  let waitingForVerification = false;
+  let gateBlocked = null;
+
+  for (let i = 0; i < def.stages.length; i += 1) {
+    const stageDef = def.stages[i];
+    const sState = stateByKey.get(stageDef.key);
+    if (!sState) continue;
+    if (sState.phase === 'done' || sState.phase === 'skipped' || sState.phase === 'canceled') {
+      continue;
+    }
+    if (sState.phase === 'failed') {
+      if (stageDef.onFail?.goto && sState.fallback_routed === true) {
+        skipGotoDescendants(def, stageDef.key, stageDef.onFail.goto, next);
+        continue;
+      }
+      failures.push({
+        stageKey: stageDef.key,
+        phase: sState.phase === 'attention' ? 'attention' : 'failed',
+        error: sState.error || null,
+      });
+      continue;
+    }
+    if (sState.phase === 'attention') {
+      failures.push({ stageKey: stageDef.key, phase: 'attention', error: sState.error || null });
+      continue;
+    }
+    if (sState.phase === 'waiting_approval') {
+      if (!sState.approved_at) continue;
+      sState.phase = 'pending';
+    }
+
+    // Dependency failures first: skip unhandled downstream branches; goto targets recover.
+    let upstreamBlocked = false;
+    let depsReady = true;
+    for (const depKey of effectiveStageDependencies(def, i)) {
+      const depState = stateByKey.get(depKey);
+      const depDef = def.stages.find((s) => s.key === depKey);
+      if (!depState) continue;
+      if (depState.phase === 'failed') {
+        const handled =
+          stageDef.key === depDef?.onFail?.goto ||
+          (stageDef.when?.stage === depKey && stageDef.when.status === 'failed');
+        if (!depState.fallback_routed && !handled) {
+          markStageSkipped(stageDef, sState, next, 'upstream_failed:' + depKey);
+          upstreamBlocked = true;
+          break;
+        }
+        continue;
+      }
+      if (depState.phase === 'skipped') {
+        if (
+          typeof depState.skipped_reason === 'string' &&
+          depState.skipped_reason.startsWith('upstream_failed:')
+        ) {
+          markStageSkipped(stageDef, sState, next, depState.skipped_reason);
+          upstreamBlocked = true;
+          break;
+        }
+        continue;
+      }
+      if (depState.phase !== 'done') {
+        depsReady = false;
+        break;
+      }
+    }
+    if (upstreamBlocked) continue;
+    if (!depsReady) continue;
+
+    if (stageDef.when) {
+      const refStage = stateByKey.get(stageDef.when.stage);
+      if (refStage && NON_TERMINAL_STAGE_PHASES.has(refStage.phase)) continue;
+      if (stageDef.when.task) {
+        const refTask = next.tasks?.[taskSlotKey(stageDef.when.stage, stageDef.when.task)];
+        if (refTask && NON_TERMINAL_STAGE_PHASES.has(refTask.phase)) continue;
+      }
+      if (sState.phase === 'pending' && !evaluateStageWhen(stageDef.when, next, stageOutputs)) {
+        markStageSkipped(stageDef, sState, next, 'when_unmet');
+        continue;
+      }
+    }
+
+    if (sState.phase === 'pending' && stageDef.verifyGate === 'required') {
+      if (next.gate_blocked?.gate_stage === stageDef.key) {
+        delete next.gate_blocked;
+        next.error = null;
+        sState.error = null;
+        sState.phase = 'pending';
+      }
+      const ancestors = stageAncestors(def, stageDef.key);
+      const issue = findUnmetVerification(def, next, stageDef.key, ancestors);
+      if (issue) {
+        if (issue.reason === 'missing' && !options.verificationExpired) {
+          waitingForVerification = true;
+          continue;
+        }
+        const reason = issue.reason === 'missing' ? 'has no matching evidence' : 'failed';
+        sState.phase = 'attention';
+        sState.error =
+          `verify_gate_blocked: mandatory verification "${issue.command}" ${reason} ` +
+          `in ${issue.stage}/${issue.task}` +
+          (issue.job_id ? ` (job ${issue.job_id})` : '') +
+          `; stage "${stageDef.key}" not started`;
+        finishStageClock(sState, nowIso());
+        next.gate_blocked = { code: 'verify_gate_blocked', ...issue, gate_stage: stageDef.key };
+        gateBlocked = next.gate_blocked;
+        failures.push({ stageKey: stageDef.key, phase: 'attention', error: sState.error });
+        continue;
+      }
+    }
+
+    if (stageDef.requiresApproval && !sState.approved_at) {
+      sState.phase = 'waiting_approval';
+      if (!previousWaiting.includes(stageDef.key)) enteredApprovals.push(stageDef.key);
+      continue;
+    }
+
+    const taskStates = stageDef.tasks
+      .map((t) => next.tasks?.[taskSlotKey(stageDef.key, t.key)])
+      .filter(Boolean);
+    const failedTask = taskStates.find((t) => t.phase === 'failed' || t.phase === 'attention');
+    if (failedTask) {
+      if (failedTask.phase === 'failed' && stageDef.onFail?.goto) {
+        routeParallelFallback(def, stageDef, sState, next, failedTask.error);
+        continue;
+      }
+      sState.phase = failedTask.phase === 'attention' ? 'attention' : 'failed';
+      sState.error = failedTask.error || 'stage task failed';
+      finishStageClock(sState, nowIso());
+      failures.push({
+        stageKey: stageDef.key,
+        phase: sState.phase,
+        error: sState.error,
+      });
+      continue;
+    }
+    if (taskStates.length > 0 && taskStates.every((t) => t.phase === 'done')) {
+      sState.phase = 'done';
+      sState.error = null;
+      finishStageClock(sState, nowIso());
+      continue;
+    }
+    const hasActive = taskStates.some((t) => t.phase === 'claimed' || t.phase === 'running');
+    const hasPending = taskStates.some((t) => t.phase === 'pending');
+    if (hasActive) {
+      sState.phase = 'running';
+      startStageClock(sState, nowIso());
+    }
+    if (hasActive || hasPending) readyStages.push({ stageDef, sState });
+  }
+
+  const approvalResult = (extra = {}) => ({
+    next,
+    toDispatch: [],
+    enteredApprovals,
+    enteredApproval: enteredApprovals[0] || null,
+    ...extra,
+  });
+
+  if (failures.length > 0) {
+    const mode = def.onBranchFail === 'settleAll' ? 'settleAll' : 'failFast';
+    const firstFailure = failures[0];
+    if (mode === 'failFast') {
+      next.waiting_stages = [];
+      next.waiting_stage = null;
+      const cancelJobIds = collectActiveTaskJobIds(def, next);
+      const activeTaskCount = countActiveTasks(def, next);
+      if (gateBlocked) next.gate_blocked = gateBlocked;
+      if (activeTaskCount > 0) {
+        next.phase = cancelJobIds.length > 0 ? 'canceling_siblings' : 'running';
+        next.error = firstFailure.error || null;
+        return approvalResult({ cancelJobIds });
+      }
+      const effectiveGateBlocked = gateBlocked || next.gate_blocked || null;
+      next.phase = failures.some((f) => f.phase === 'attention') ? 'attention' : 'failed';
+      next.error = firstFailure.error || null;
+      return approvalResult({
+        cancelJobIds: [],
+        ...(effectiveGateBlocked ? { gateBlocked: effectiveGateBlocked } : {}),
+      });
+    }
+
+    // settleAll: unrelated siblings finish, descendants of the failure are already skipped.
+    const toDispatch = selectParallelDispatches(def, next, readyStages);
+    for (const { sState } of readyStages) {
+      if (sState.phase === 'pending') {
+        sState.phase = 'running';
+        startStageClock(sState, nowIso());
+      }
+    }
+    const activeIds = collectActiveTaskJobIds(def, next);
+    const activeTaskCount = countActiveTasks(def, next);
+    const waiting = next.stages
+      .filter((s) => s && s.phase === 'waiting_approval' && !s.approved_at)
+      .map((s) => s.key);
+    next.waiting_stages = waiting;
+    next.waiting_stage = waiting[0] || null;
+    if (activeTaskCount > 0 || activeIds.length > 0 || toDispatch.length > 0) {
+      next.phase = 'running';
+      next.error = null;
+      return approvalResult({
+        toDispatch,
+        ...(waitingForVerification ? { waitingForVerification: true } : {}),
+      });
+    }
+    next.waiting_stages = [];
+    next.waiting_stage = null;
+    next.phase = failures.some((f) => f.phase === 'attention') ? 'attention' : 'failed';
+    next.error = firstFailure.error || null;
+    if (gateBlocked) next.gate_blocked = gateBlocked;
+    return approvalResult({ cancelJobIds: [] });
+  }
+
+  const toDispatch = selectParallelDispatches(def, next, readyStages);
+  for (const { sState } of readyStages) {
+    if (sState.phase === 'pending') {
+      sState.phase = 'running';
+      startStageClock(sState, nowIso());
+    }
+  }
+  const waiting = next.stages
+    .filter((s) => {
+      if (!s || s.approved_at) return false;
+      if (s.phase === 'waiting_approval') return true;
+      return previousWaiting.includes(s.key) && s.phase === 'pending';
+    })
+    .map((s) => s.key);
+  next.waiting_stages = waiting;
+  next.waiting_stage = waiting[0] || null;
+  const activeIds = collectActiveTaskJobIds(def, next);
+  const activeTaskCount = countActiveTasks(def, next);
+
+  if (
+    activeTaskCount > 0 ||
+    activeIds.length > 0 ||
+    toDispatch.length > 0 ||
+    readyStages.length > 0
+  ) {
+    next.phase = 'running';
+    next.error = null;
+    return approvalResult({
+      toDispatch,
+      ...(waitingForVerification ? { waitingForVerification: true } : {}),
+    });
+  }
+  if (waiting.length > 0) {
+    next.phase = 'waiting_approval';
+    next.error = null;
+    return approvalResult({
+      ...(waitingForVerification ? { waitingForVerification: true } : {}),
+    });
+  }
+  const allTerminal = next.stages.every(
+    (s) =>
+      ['done', 'skipped'].includes(s.phase) || (s.phase === 'failed' && s.fallback_routed === true)
+  );
+  if (allTerminal && !waitingForVerification) {
+    next.phase = 'done';
+    next.error = null;
+  } else {
+    next.phase = 'running';
+  }
+  return approvalResult({
+    ...(waitingForVerification ? { waitingForVerification: true } : {}),
+  });
+}
+
 /**
  * Pure reducer advancing a staged workflow snapshot against child task observations.
  * Stages execute strictly sequentially; tasks within a stage run concurrently up to pool limits.
@@ -815,6 +1344,10 @@ export function reduceStagedWorkflow(def, snapshot, observations = {}, options =
   const next = JSON.parse(JSON.stringify(snapshot));
   applyTaskObservations(def, next, observations);
   const stageOutputs = options.stageOutputs || {};
+  normalizeWaitingStages(next);
+  if (def.parallelStages === true) {
+    return reduceParallelStagedWorkflow(def, next, stageOutputs, options);
+  }
 
   for (let i = 0; i < def.stages.length; i += 1) {
     const stageDef = def.stages[i];
@@ -827,6 +1360,7 @@ export function reduceStagedWorkflow(def, snapshot, observations = {}, options =
       if (stageDef.onFail?.goto && sState.fallback_routed === true) continue;
       next.phase = 'failed';
       next.waiting_stage = null;
+      next.waiting_stages = [];
       next.error = sState.error || next.error || null;
       return { next, toDispatch: [], enteredApproval: null };
     }
@@ -861,6 +1395,7 @@ export function reduceStagedWorkflow(def, snapshot, observations = {}, options =
       sState.phase = 'waiting_approval';
       next.phase = 'waiting_approval';
       next.waiting_stage = stageDef.key;
+      next.waiting_stages = [stageDef.key];
       return { next, toDispatch: [], enteredApproval: stageDef.key };
     }
 
@@ -872,6 +1407,7 @@ export function reduceStagedWorkflow(def, snapshot, observations = {}, options =
         sState.error = failedTask.error || 'stage task failed';
         sState.fallback_target = stageDef.onFail.goto;
         sState.fallback_routed = true;
+        finishStageClock(sState);
         if (!Array.isArray(next.recovered_via_fallback)) next.recovered_via_fallback = [];
         if (!next.recovered_via_fallback.some((r) => r.from === stageDef.key)) {
           next.recovered_via_fallback.push({
@@ -896,8 +1432,10 @@ export function reduceStagedWorkflow(def, snapshot, observations = {}, options =
       }
       sState.phase = failedTask.phase === 'attention' ? 'attention' : 'failed';
       sState.error = failedTask.error || 'stage task failed';
+      finishStageClock(sState);
       next.phase = sState.phase;
       next.waiting_stage = null;
+      next.waiting_stages = [];
       next.error = sState.error;
       return { next, toDispatch: [], enteredApproval: null };
     }
@@ -905,18 +1443,22 @@ export function reduceStagedWorkflow(def, snapshot, observations = {}, options =
     if (taskStates.every((t) => t.phase === 'done')) {
       sState.phase = 'done';
       sState.error = null;
+      finishStageClock(sState);
       continue;
     }
 
     sState.phase = 'running';
     next.phase = 'running';
     next.waiting_stage = null;
+    next.waiting_stages = [];
+    startStageClock(sState);
     const toDispatch = selectPoolBoundedDispatches(stageDef, next);
     return { next, toDispatch, enteredApproval: null };
   }
 
   next.phase = 'done';
   next.waiting_stage = null;
+  next.waiting_stages = [];
   next.error = null;
   return { next, toDispatch: [], enteredApproval: null };
 }

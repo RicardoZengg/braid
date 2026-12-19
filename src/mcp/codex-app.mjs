@@ -54,7 +54,16 @@ export function supportsApps({ capabilities, clientInfo } = {}) {
 const compact = structuredClone(TOOLS);
 for (const tool of compact) {
   const props = tool.inputSchema.properties;
-  for (const key of ['cwd', 'id', 'to', 'caller_session', 'caller_title']) {
+  for (const key of [
+    'cwd',
+    'id',
+    'to',
+    'prompt',
+    'effort',
+    'caller_session',
+    'caller_title',
+    'stage',
+  ]) {
     if (props[key]) delete props[key].description;
   }
 }

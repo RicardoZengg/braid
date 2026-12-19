@@ -1,6 +1,11 @@
 import { die } from '../cli-args.mjs';
 import { repoRoot } from '../job-store.mjs';
-import { cleanupManagedWorktree, listManagedWorktrees } from '../worktree.mjs';
+import {
+  buildWorktreeDeliverySummary,
+  cleanupManagedWorktree,
+  listManagedWorktrees,
+  preflightManagedWorktree,
+} from '../worktree.mjs';
 
 export async function cmdWorktree(opts) {
   const action = String(opts._[0] || 'list')
@@ -44,5 +49,52 @@ export async function cmdWorktree(opts) {
     return;
   }
 
-  die(`unknown worktree subcommand "${action}" (expected list|cleanup)`);
+  if (action === 'preflight') {
+    const target = opts._[1] || opts.id || '';
+    if (!target) die('`worktree preflight` requires `<name|path>`');
+    const res = preflightManagedWorktree(root, target, { targetRef: opts.target || null });
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(res) + '\n');
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (!res.ok) die(res.error || 'Worktree preflight failed');
+    const dirtyBreak = res.dirty_breakdown || { staged: [], unstaged: [], untracked: [] };
+    const lines = [
+      `Worktree ${res.name} (${res.branch}) HEAD ${String(res.worktree_head || '-').slice(0, 10)}`,
+      `Commit-tree preflight: ${res.status}${res.reason ? ` (${res.reason})` : ''}`,
+      `Target: ${res.target_ref || 'unavailable'}${
+        res.target_head ? ` (${String(res.target_head).slice(0, 10)})` : ''
+      }`,
+      `Conflicts: ${res.conflicts.length ? res.conflicts.join(', ') : 'none'}`,
+      `Working tree (uncommitted): ${
+        res.dirty
+          ? `${res.dirty_count} change(s) — staged ${dirtyBreak.staged.length}, ` +
+            `unstaged ${dirtyBreak.unstaged.length}, untracked ${dirtyBreak.untracked.length}` +
+            (res.dirty_files.length ? `: ${res.dirty_files.slice(0, 8).join(', ')}` : '')
+          : 'clean'
+      }`,
+    ];
+    if (res.note) lines.push(`Note: ${res.note}`);
+    process.stdout.write(lines.join('\n') + '\n');
+    return;
+  }
+
+  if (action === 'summary') {
+    const target = opts._[1] || opts.id || '';
+    if (!target) die('`worktree summary` requires `<name|path>`');
+    const res = buildWorktreeDeliverySummary(root, target, {
+      targetRef: opts.target || null,
+    });
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(res) + '\n');
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (!res.ok) die(res.error || 'Worktree delivery summary failed');
+    process.stdout.write(res.summary + '\n');
+    return;
+  }
+
+  die(`unknown worktree subcommand "${action}" (expected list|cleanup|preflight|summary)`);
 }

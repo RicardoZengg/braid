@@ -758,3 +758,95 @@ Object.assign(I18N.en, {
   liveSlowThinkingNotice: (sec) =>
     `Still thinking — no new progress for ${sec}s; safe to keep waiting.`,
 });
+
+/* v1.7 Wave 2: independent fork lineage + worktree delivery preflight / gentle hints. */
+Object.assign(I18N.zh, {
+  forkBtn: 'Fork',
+  forkBtnTip: '基于已完成任务的本地证据另开独立新线程（不复制上游原生对话轮次）',
+  forkSentToast: '已开启独立分叉任务',
+  forkedFromBadge: (target) => (target ? `分叉自 ${target}` : '独立分叉'),
+  insMetaForkedFrom: '分叉自',
+  insMetaWorktreeBase: 'Worktree 基线',
+  wtMergedHint: '已合入 HEAD',
+  wtIdleHint: (days) => `闲置 ${days} 天`,
+  wtPreflightBtn: '预检',
+  wtPreflightLoading: '预检中…',
+  wtPreflightClean: '提交树可干净合并',
+  wtPreflightConflict: (n) => `提交树存在冲突（${n}）`,
+  wtPreflightUnavailable: '提交树预检不可用',
+  wtPreflightError: '提交树预检失败',
+  wtPreflightDetached: '主仓处于 detached HEAD，请指定目标分支',
+  wtPreflightGitOld: 'Git 版本或 merge-tree --write-tree 不支持',
+  wtPreflightConflictsLabel: (n) => `冲突文件（${n}）`,
+  wtPreflightDirtyLabel: '工作区状态',
+  wtPreflightDirtyClean: '工作区干净（无未提交改动）',
+  wtPreflightDirty: (n, staged, unstaged, untracked) =>
+    `工作区有 ${n} 处未提交改动（暂存 ${staged} / 未暂存 ${unstaged} / 未跟踪 ${untracked}）`,
+  wtCopySummaryBtn: '复制交付摘要',
+  wtSummaryCopiedToast: '已复制 Worktree 交付摘要',
+  wtSummaryFailedToast: '无法生成 Worktree 交付摘要',
+});
+
+/* v1.7 Wave 3: lightweight staged Flow controls inside Inspector trace tab. */
+Object.assign(I18N.zh, {
+  flowPanelTitle: 'Flow 阶段',
+  flowWaitingList: (keys) => `待审批阶段：${keys}`,
+  flowDependsTag: (deps) => `前置: ${deps}`,
+  flowReadonlyTag: 'readonly',
+  flowWorktreeTag: (name) => `worktree:${name}`,
+  flowApprovalTag: '需审批',
+  flowApprovalPendingTag: '待审批',
+  flowRetriesLabel: (rounds, max) => `轮次 ${rounds}/${max}`,
+  flowApproveBtn: '批准',
+  flowCancelBtn: '取消 Flow',
+  flowRerunBtn: '从此阶段重跑',
+  flowApproveToast: '已批准并恢复该阶段',
+  flowCancelToast: '已取消 Flow',
+  flowRerunToast: '已从该阶段重跑',
+});
+
+Object.assign(I18N.en, {
+  flowPanelTitle: 'Flow stages',
+  flowWaitingList: (keys) => `Waiting approval: ${keys}`,
+  flowDependsTag: (deps) => `after: ${deps}`,
+  flowReadonlyTag: 'readonly',
+  flowWorktreeTag: (name) => `worktree:${name}`,
+  flowApprovalTag: 'approval',
+  flowApprovalPendingTag: 'approval pending',
+  flowRetriesLabel: (rounds, max) => `rounds ${rounds}/${max}`,
+  flowApproveBtn: 'Approve',
+  flowCancelBtn: 'Cancel flow',
+  flowRerunBtn: 'Rerun from here',
+  flowApproveToast: 'Stage approved and resumed',
+  flowCancelToast: 'Flow canceled',
+  flowRerunToast: 'Flow rerun from this stage',
+});
+
+Object.assign(I18N.en, {
+  forkBtn: 'Fork',
+  forkBtnTip:
+    'Start a new independent thread from this finished job’s local evidence ' +
+    '(native turns are not copied)',
+  forkSentToast: 'Independent fork started',
+  forkedFromBadge: (target) => (target ? `Forked from ${target}` : 'Forked'),
+  insMetaForkedFrom: 'Forked from',
+  insMetaWorktreeBase: 'Worktree base',
+  wtMergedHint: 'Merged into HEAD',
+  wtIdleHint: (days) => `Idle ${days}d`,
+  wtPreflightBtn: 'Preflight',
+  wtPreflightLoading: 'Checking…',
+  wtPreflightClean: 'Commit tree merges cleanly',
+  wtPreflightConflict: (n) => `Commit-tree conflicts (${n})`,
+  wtPreflightUnavailable: 'Commit-tree preflight unavailable',
+  wtPreflightError: 'Commit-tree preflight failed',
+  wtPreflightDetached: 'Main repo HEAD is detached; pass a target ref',
+  wtPreflightGitOld: 'Git version or merge-tree --write-tree unsupported',
+  wtPreflightConflictsLabel: (n) => `Conflicted files (${n})`,
+  wtPreflightDirtyLabel: 'Working tree',
+  wtPreflightDirtyClean: 'Working tree clean (no uncommitted changes)',
+  wtPreflightDirty: (n, staged, unstaged, untracked) =>
+    `Working tree dirty: ${n} change(s) (staged ${staged} / unstaged ${unstaged} / untracked ${untracked})`,
+  wtCopySummaryBtn: 'Copy delivery summary',
+  wtSummaryCopiedToast: 'Copied worktree delivery summary',
+  wtSummaryFailedToast: 'Could not build worktree delivery summary',
+});

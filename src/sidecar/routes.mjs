@@ -416,6 +416,10 @@ async function serveTrajectoryDeletePost(res, url, body, workspaceFallback, sseH
 const MUTATING_CTL_ACTIONS = new Set([
   ...Object.values(POST_ROUTE_ACTIONS),
   'send',
+  'fork',
+  'flow:approve',
+  'flow:cancel',
+  'flow:rerun',
   'callback:retry',
   'session:note',
 ]);
@@ -426,10 +430,36 @@ function notifySidecarMutation(sseHub, action, workspace, trajectoryDir) {
   else if (trajectoryDir) sseHub.notifyTrajectoriesChanged(action, { dirKeys: [trajectoryDir] });
 }
 
+const FAMILY_BOUND_CTL_ACTIONS = new Set([
+  'flow:approve',
+  'flow:cancel',
+  'flow:rerun',
+  'worktree:cleanup',
+]);
+
 async function executeScopedPostAction(res, url, action, body, workspaceFallback, sseHub) {
   const traj = typeof body.trajectoryId === 'string' ? body.trajectoryId.trim() : '';
+  const queryWs = url.searchParams.get('workspace') || '';
+  const merged = { ...body };
+  if (!merged.id && !merged.jobId && url.searchParams.get('id')) {
+    merged.id = url.searchParams.get('id');
+  }
+  if (FAMILY_BOUND_CTL_ACTIONS.has(action) && workspaceFallback) {
+    if (!merged.workspace && queryWs) merged.workspace = queryWs;
+    const out = await executeControlAction({
+      action,
+      workspace: workspaceFallback,
+      trajectoryDir: null,
+      sessionId: resolveConvId(body, url),
+      payload: merged,
+      currentHost: 'agy',
+    });
+    if (out.ok) notifySidecarMutation(sseHub, action, workspaceFallback, null);
+    sendJson(res, out.status, out.body);
+    return true;
+  }
   const resolved = resolveControlWorkspace({
-    workspace: body.workspace || url.searchParams.get('workspace') || '',
+    workspace: body.workspace || queryWs || '',
     trajectoryId: traj,
     fallback: workspaceFallback,
     action,
@@ -437,10 +467,6 @@ async function executeScopedPostAction(res, url, action, body, workspaceFallback
   if (!resolved.ok) {
     sendJson(res, 404, { ok: false, error: resolved.error });
     return true;
-  }
-  const merged = { ...body };
-  if (!merged.id && !merged.jobId && url.searchParams.get('id')) {
-    merged.id = url.searchParams.get('id');
   }
   const out = await executeControlAction({
     action,
@@ -493,11 +519,20 @@ async function serveCtlPost(req, res, url, workspaceFallback, sseHub) {
     return true;
   }
   if (GLOBAL_CONTROL_ACTIONS.has(action)) {
-    const ws = resolveSimpleWorkspace(wsParam, traj, workspaceFallback);
+    const isFamilyBoundGlobal = action === 'worktree:preflight';
+    const ws =
+      isFamilyBoundGlobal && workspaceFallback
+        ? workspaceFallback
+        : resolveSimpleWorkspace(wsParam, traj, workspaceFallback);
+    const queryWs = url.searchParams.get('workspace');
+    const ctlPayload =
+      isFamilyBoundGlobal && workspaceFallback && !body.workspace && queryWs
+        ? { ...body, workspace: queryWs }
+        : body;
     const out = await executeControlAction({
       action,
       workspace: ws,
-      payload: body,
+      payload: ctlPayload,
       currentHost: 'agy',
     });
     if (out.ok) notifySidecarMutation(sseHub, action, ws, null);

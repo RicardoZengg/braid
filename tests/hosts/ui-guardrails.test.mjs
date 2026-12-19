@@ -232,6 +232,46 @@ test('lazyInit: first paint builds no Settings/ModelPicker DOM and fetches nothi
   });
 });
 
+test('lazyInit: flow trace tab mounts only when opened', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const calls = { settings: 0, models: 0, doctor: 0, detail: 0 };
+    const job = {
+      id: 'flow-lazy-1',
+      target: 'flow',
+      status: 'attention',
+      reason: 'waiting_approval',
+      workflow_phase: 'waiting_approval',
+      prompt_preview: 'Staged flow',
+      started_at: '2026-12-06T00:00:00Z',
+      workflow: { phase: 'waiting_approval', execution_seq: 1, stages: [], tasks: {} },
+    };
+    const adapter = lazyAdapter(calls, {
+      fetchBoard: async () => ({ workspace: '/ws', jobs: [job] }),
+      fetchDetail: async () => {
+        calls.detail += 1;
+        return {
+          ok: true,
+          job_id: job.id,
+          job,
+          prompt: '',
+          result_text: '',
+          timeline: { items: [] },
+          progress: { activities: [], touched_files: [] },
+        };
+      },
+    });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    assert.equal(container.querySelector('.braid-ins-trace'), null);
+
+    container.querySelector('[data-ins-tab="trace"]').click();
+    await flushMicrotasks();
+    assert.ok(container.querySelector('.braid-ins-trace'), 'trace tab mounts when selected');
+    assert.equal(calls.detail, 1, 'the selected flow detail is fetched once, not polled');
+    wb.destroy();
+  });
+});
+
 // The folded process head already reports duration, thoughts, tools and files, so the old
 // execution-summary bar must not stack a second near-identical line above it.
 function summaryAdapter(job, timeline) {

@@ -9,6 +9,8 @@ import {
   resolveControlWorkspace,
 } from '../src/control-actions.mjs';
 import { hasTrajectoryById, resolveTrajectoryDirById } from '../src/job-manage.mjs';
+import { repoRoot } from '../src/job-store.mjs';
+import { isInSameRepoFamily } from '../src/repo-family.mjs';
 import { createDshDeletedProbe, reconcileDeletedHostSessions } from '../src/host-session-sync.mjs';
 import { reconcileDshReportReinject, watchDshReportReinject } from '../src/dsh-report-reinject.mjs';
 import { createSidecarSseHub } from '../src/sidecar/sse.mjs';
@@ -243,6 +245,10 @@ const PUSH_CONTROL_ACTIONS = new Set([
   'continue',
   'restart',
   'handoff',
+  'fork',
+  'flow:approve',
+  'flow:cancel',
+  'flow:rerun',
   'callback:retry',
   'worktree:cleanup',
   'session:note',
@@ -260,6 +266,10 @@ const WORKSPACE_WRITE_ACTIONS = new Set([
   'continue',
   'restart',
   'handoff',
+  'fork',
+  'flow:approve',
+  'flow:cancel',
+  'flow:rerun',
   'callback:retry',
   'worktree:cleanup',
 ]);
@@ -284,6 +294,12 @@ function pushControlChange(sseHub, cwd, action, res, { before = null, trajectory
 }
 
 async function handleGlobalCtlAction(connCtx, sseHub, action, sessionId, payload) {
+  if (action === 'worktree:preflight' && sessionId) {
+    const bound = await resolveRecordedSessionCwd(connCtx, sessionId);
+    if (!bound) {
+      return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
+    }
+  }
   const cwd = await resolveGlobalActionCwd(connCtx, action, sessionId, payload);
   const liveTitles = action === 'trajectories:list' ? collectLiveDshTitles(connCtx) : {};
   const trajId = String(payload?.trajectoryId || payload?.id || '').trim();
@@ -323,11 +339,29 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
     return handleGlobalCtlAction(connCtx, sseHub, action, sessionId, payload);
   }
   const liveTitles = collectLiveDshTitles(connCtx);
+  const isFamilyBound =
+    action === 'flow:approve' ||
+    action === 'flow:cancel' ||
+    action === 'flow:rerun' ||
+    action === 'worktree:cleanup';
+  if (isFamilyBound && sessionId) {
+    const boundWorkspace = await resolveRecordedSessionCwd(connCtx, sessionId);
+    if (!boundWorkspace) {
+      return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
+    }
+    const res = await runCtlAction(boundWorkspace, sessionId, payload, liveTitles, null, connCtx);
+    pushControlChange(sseHub, boundWorkspace, action, res);
+    return ctlHttpJson(res.body, res.status);
+  }
   if (typeof payload.trajectoryId === 'string' && payload.trajectoryId.trim()) {
     const trajId = payload.trajectoryId.trim();
+    const boundWorkspace = sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null;
+    if (sessionId && !boundWorkspace) {
+      return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
+    }
     // Legacy dirs may have `workspace_root: null`; resolveControlWorkspace then pins the dir.
     const resolved = resolveControlWorkspace({
-      workspace: sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null,
+      workspace: boundWorkspace,
       trajectoryId: trajId,
       action,
     });
@@ -336,6 +370,17 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
         return ctlHttpJson({ ok: true, workspace: '', jobs: [], session_titles: {} }, 200);
       }
       return ctlHttpJson({ ok: false, error: resolved.error }, 404);
+    }
+    if (
+      boundWorkspace &&
+      resolved.workspace &&
+      action === 'fork' &&
+      !isInSameRepoFamily(boundWorkspace, repoRoot(boundWorkspace), repoRoot(resolved.workspace))
+    ) {
+      return ctlHttpJson(
+        { ok: false, error: 'trajectoryId does not belong to the workspace repo family.' },
+        400
+      );
     }
     const res = await runCtlAction(
       resolved.workspace,

@@ -6,19 +6,16 @@ const TARGET_ENUM = ['agy', 'codex', 'claude', 'dsh', 'grok'];
 const EFFORT_ENUM = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const CWD_PROP = {
   type: 'string',
-  description: 'Absolute workspace path.',
 };
 // Enumerated once (braid_send); the other tools point here to keep the schema small.
 const MODEL_PARAM_DESC =
-  'Model shortcut (verbatim; sol/terra/astra/luna, neon/carbon/hydrogen/opus/sonnet, ' +
-  'haiku/fable, flash/pro/v4.1-flash/v4-pro, build/fast), full model ID, or <provider>/<model>. ' +
-  'Never guess version numbers or append effort suffixes.';
-const MODEL_REF_DESC = 'Model shortcut or full ID; see `braid_send`.';
-const EFFORT_PARAM_DESC = 'Effort override; never append suffixes to model.';
-const CALLER_SESSION_DESC = 'Optional caller session ID.';
-const CALLER_TITLE_DESC = 'Optional caller session title.';
-const CALLER_SESSION_PROP = { type: 'string', description: CALLER_SESSION_DESC };
-const CALLER_TITLE_PROP = { type: 'string', description: CALLER_TITLE_DESC };
+  'Model shortcut (verbatim): neon/carbon/hydrogen/opus/sonnet, sol/terra/astra/luna, ' +
+  'haiku/fable, flash/pro/v4.1-flash/v4-pro, build/fast; full ID or <provider>/<model>. ' +
+  'Never guess version numbers.';
+const MODEL_REF_DESC = 'Model shortcut or full ID.';
+const EFFORT_PARAM_DESC = 'Effort override.';
+const CALLER_SESSION_PROP = { type: 'string', description: 'Caller session ID.' };
+const CALLER_TITLE_PROP = { type: 'string', description: 'Caller session title.' };
 
 export const TOOLS = [
   {
@@ -28,19 +25,19 @@ export const TOOLS = [
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        to: { type: 'string', enum: TARGET_ENUM, description: 'Target harness ID.' },
-        prompt: { type: 'string', description: 'Task instructions for the harness.' },
+        to: { type: 'string', enum: TARGET_ENUM, description: 'Target harness.' },
+        prompt: { type: 'string', description: 'Task instructions.' },
         readonly: {
           type: 'boolean',
-          description: 'true = read-only; false allows edits.',
+          description: 'true = read-only.',
         },
         restricted: {
           type: 'boolean',
-          description: 'true = OS sandboxing; default from config.',
+          description: 'true = OS sandbox.',
         },
         raw: {
           type: 'boolean',
-          description: 'true = raw prompt, no envelope.',
+          description: 'true = no envelope.',
         },
         model: { type: 'string', description: MODEL_PARAM_DESC },
         effort: {
@@ -48,18 +45,18 @@ export const TOOLS = [
           enum: EFFORT_ENUM,
           description: EFFORT_PARAM_DESC,
         },
-        timeout: { type: 'string', description: 'Worker limit ("none" or e.g. "60m").' },
+        timeout: { type: 'string', description: 'Worker limit, e.g. 60m.' },
         worktree: {
           type: 'string',
-          description: 'Worktree name or "auto".',
+          description: 'Worktree name/auto.',
         },
         mirror_env: {
           type: 'boolean',
-          description: 'Mirror root `.env*` files.',
+          description: 'Mirror root .env files.',
         },
         verify: {
           type: 'string',
-          description: 'Post-run pass/fail command.',
+          description: 'Post-run check command.',
         },
         caller_session: CALLER_SESSION_PROP,
         caller_title: CALLER_TITLE_PROP,
@@ -76,21 +73,21 @@ export const TOOLS = [
         cwd: CWD_PROP,
         id: {
           type: 'string',
-          description: 'Job ID from `braid_send`.',
+          description: 'Job ID.',
         },
         ids: {
           type: 'array',
           items: { type: 'string' },
           minItems: 1,
-          description: 'Job IDs to wait for together (allSettled).',
+          description: 'Job IDs to wait for together.',
         },
         timeout: {
           type: 'string',
-          description: 'Max block time (default "20m").',
+          description: 'Max wait, default 20m.',
         },
         fail_fast: {
           type: 'boolean',
-          description: 'Return immediately on first error or blocking state.',
+          description: 'Return on first error/blocking state.',
         },
       },
       required: ['cwd'],
@@ -103,7 +100,7 @@ export const TOOLS = [
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        id: { type: 'string', description: 'Job ID to observe.' },
+        id: { type: 'string', description: 'Job ID.' },
       },
       required: ['cwd', 'id'],
     },
@@ -115,24 +112,24 @@ export const TOOLS = [
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        id: { type: 'string', description: 'Previous job ID to resume.' },
+        id: { type: 'string', description: 'Job ID.' },
         last: {
           type: 'boolean',
-          description: 'true = resume the latest finished job.',
+          description: 'true = latest finished job.',
         },
         to: {
           type: 'string',
           enum: TARGET_ENUM,
-          description: 'Target filter for `last`.',
+          description: 'Target filter.',
         },
-        prompt: { type: 'string', description: 'Follow-up prompt for the session.' },
+        prompt: { type: 'string', description: 'Follow-up prompt.' },
         restricted: {
           type: 'boolean',
-          description: 'Sandbox override.',
+          description: 'OS sandbox override.',
         },
         model: { type: 'string', description: MODEL_REF_DESC },
         effort: { type: 'string', enum: EFFORT_ENUM, description: EFFORT_PARAM_DESC },
-        timeout: { type: 'string', description: 'Worker limit ("none" or e.g. "60m").' },
+        timeout: { type: 'string', description: 'Worker limit, e.g. 60m.' },
         caller_session: CALLER_SESSION_PROP,
         caller_title: CALLER_TITLE_PROP,
       },
@@ -146,9 +143,9 @@ export const TOOLS = [
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        id: { type: 'string', description: 'Completed job ID.' },
-        markdown: { type: 'boolean', description: 'true = redacted Markdown debrief.' },
-        redact: { type: 'boolean', description: 'true = redact secrets in output.' },
+        id: { type: 'string', description: 'Job ID.' },
+        markdown: { type: 'boolean', description: 'true = redacted Markdown.' },
+        redact: { type: 'boolean', description: 'true = redact secrets.' },
       },
       required: ['cwd', 'id'],
     },
@@ -160,7 +157,7 @@ export const TOOLS = [
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        id: { type: 'string', description: 'Running job ID to cancel.' },
+        id: { type: 'string', description: 'Job ID.' },
       },
       required: ['cwd', 'id'],
     },
@@ -172,10 +169,10 @@ export const TOOLS = [
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        id: { type: 'string', description: 'Job ID; omit to list jobs.' },
+        id: { type: 'string', description: 'Job ID; omit to list.' },
         verbose: {
           type: 'boolean',
-          description: 'true = full record / extra columns.',
+          description: 'true = full record.',
         },
       },
       required: ['cwd'],
@@ -188,15 +185,15 @@ export const TOOLS = [
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        to: { type: 'string', enum: TARGET_ENUM, description: 'Target harness ID.' },
-        prompt: { type: 'string', description: 'Short question to ask.' },
+        to: { type: 'string', enum: TARGET_ENUM, description: 'Target harness.' },
+        prompt: { type: 'string', description: 'Short question.' },
         restricted: {
           type: 'boolean',
-          description: 'true = OS sandboxing.',
+          description: 'true = OS sandbox.',
         },
         model: { type: 'string', description: MODEL_REF_DESC },
         effort: { type: 'string', enum: EFFORT_ENUM, description: EFFORT_PARAM_DESC },
-        timeout: { type: 'string', description: 'Timeout (default "2m").' },
+        timeout: { type: 'string', description: 'Timeout, default 2m.' },
       },
       required: ['cwd', 'to', 'prompt'],
     },
@@ -208,16 +205,16 @@ export const TOOLS = [
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        id: { type: 'string', description: 'Source job ID.' },
-        to: { type: 'string', enum: TARGET_ENUM, description: 'New target harness ID.' },
+        id: { type: 'string', description: 'Job ID.' },
+        to: { type: 'string', enum: TARGET_ENUM, description: 'New target harness.' },
         prompt: {
           type: 'string',
-          description: 'Handoff instructions for the receiver.',
+          description: 'Handoff instructions.',
         },
-        readonly: { type: 'boolean', description: 'Override read-only mode.' },
+        readonly: { type: 'boolean', description: 'Read-only override.' },
         model: { type: 'string', description: MODEL_REF_DESC },
         effort: { type: 'string', enum: EFFORT_ENUM, description: EFFORT_PARAM_DESC },
-        timeout: { type: 'string', description: 'Worker limit ("none" or e.g. "60m").' },
+        timeout: { type: 'string', description: 'Worker limit, e.g. 60m.' },
       },
       required: ['cwd', 'id', 'to'],
     },
@@ -229,11 +226,11 @@ export const TOOLS = [
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        target: { type: 'string', description: 'Single harness ID to inspect.' },
-        refresh: { type: 'boolean', description: 'true = re-probe instead of cache.' },
+        target: { type: 'string', description: 'Harness ID to inspect.' },
+        refresh: { type: 'boolean', description: 'true = re-probe.' },
         fast: {
           type: 'boolean',
-          description: 'true (default) = cache first.',
+          description: 'true = cache first.',
         },
       },
       required: ['cwd'],
@@ -241,14 +238,19 @@ export const TOOLS = [
   },
   {
     name: 'braid_worktree',
-    description: 'List or clean up managed Braid worktrees.',
+    description: 'List, preflight or clean up managed Braid worktrees.',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        action: { type: 'string', enum: ['list', 'cleanup'], description: 'Worktree action.' },
-        name: { type: 'string', description: 'Worktree name for cleanup.' },
-        force: { type: 'boolean', description: 'true = force cleanup when idle.' },
+        action: {
+          type: 'string',
+          enum: ['list', 'cleanup', 'preflight'],
+          description: 'list, cleanup or preflight.',
+        },
+        name: { type: 'string', description: 'Worktree name.' },
+        force: { type: 'boolean', description: 'true = force when idle.' },
+        target_ref: { type: 'string' },
       },
       required: ['cwd', 'action'],
     },
@@ -260,10 +262,46 @@ export const TOOLS = [
       type: 'object',
       properties: {
         cwd: CWD_PROP,
-        id: { type: 'string', description: 'Job ID to restart.' },
+        id: { type: 'string', description: 'Job ID.' },
         timeout: { type: 'string', description: 'Worker limit override.' },
       },
       required: ['cwd', 'id'],
+    },
+  },
+  {
+    name: 'braid_route',
+    description: 'Suggest a harness for a task (read-only; never dispatches).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: CWD_PROP,
+        scenario: { type: 'string' },
+        prompt: { type: 'string' },
+        caller_host: { type: 'string' },
+        readonly: { type: 'boolean' },
+        worktree: { type: 'boolean' },
+        effort: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['cwd'],
+    },
+  },
+  {
+    name: 'braid_flow',
+    description: 'Inspect or control a staged Braid flow.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: CWD_PROP,
+        action: {
+          type: 'string',
+          enum: ['status', 'approve', 'cancel', 'rerun'],
+          description: 'Flow action.',
+        },
+        id: { type: 'string', description: 'Flow job ID.' },
+        stage: { type: 'string', description: 'Stage key.' },
+      },
+      required: ['cwd', 'action', 'id'],
     },
   },
 ];
@@ -305,6 +343,28 @@ function modelsCliArgs(args) {
   const cliArgs = ['models', '--json'];
   if (args.target) cliArgs.push('--to', String(args.target));
   if (args.refresh) cliArgs.push('--refresh');
+  return cliArgs;
+}
+
+function routeCliArgs(args) {
+  const cliArgs = ['route', '--json'];
+  if (args.scenario) cliArgs.push('--scenario', String(args.scenario));
+  if (args.caller_host) cliArgs.push('--caller-host', String(args.caller_host));
+  if (args.session) cliArgs.push('--session', String(args.session));
+  if (args.readonly === true) cliArgs.push('--readonly');
+  if (args.worktree === true || (typeof args.worktree === 'string' && args.worktree.trim())) {
+    cliArgs.push('--worktree');
+    if (typeof args.worktree === 'string' && args.worktree.trim()) cliArgs.push(args.worktree);
+  }
+  if (args.effort) cliArgs.push('--effort', String(args.effort));
+  if (args.files !== undefined) {
+    const files = Array.isArray(args.files) ? args.files : [args.files];
+    const joined = files
+      .map((item) => String(item).trim())
+      .filter(Boolean)
+      .join(',');
+    if (joined) cliArgs.push('--files', joined);
+  }
   return cliArgs;
 }
 
@@ -427,10 +487,15 @@ const TOOL_HANDLERS = {
   },
 
   async braid_worktree(braidBin, args, cwd, env) {
-    if (args.action !== 'list' && args.action !== 'cleanup') {
+    if (args.action !== 'list' && args.action !== 'cleanup' && args.action !== 'preflight') {
       return {
         isError: true,
-        content: [{ type: 'text', text: 'braid_worktree: `action` must be "list" or "cleanup".' }],
+        content: [
+          {
+            type: 'text',
+            text: 'braid_worktree: `action` must be "list", "cleanup" or "preflight".',
+          },
+        ],
       };
     }
     if (args.action === 'list') {
@@ -443,8 +508,17 @@ const TOOL_HANDLERS = {
     if (!name) {
       return {
         isError: true,
-        content: [{ type: 'text', text: 'braid_worktree cleanup: `name` is required.' }],
+        content: [{ type: 'text', text: `braid_worktree ${args.action}: \`name\` is required.` }],
       };
+    }
+    if (args.action === 'preflight') {
+      const fast = await runInProcess(braidBin, 'braid_worktree', args, cwd, env);
+      if (fast) return formatTextOutcome(fast, fast.exitCode !== 0);
+      const cliArgs = ['worktree', 'preflight', name];
+      if (args.target_ref) cliArgs.push('--target', String(args.target_ref));
+      cliArgs.push('--json');
+      const res = await runCliAsync(braidBin, cliArgs, { cwd, env });
+      return formatTextOutcome(res, res.exitCode !== 0);
     }
     const cliArgs = [
       'worktree',
@@ -492,6 +566,55 @@ const TOOL_HANDLERS = {
     const fast = await runInProcess(braidBin, 'braid_models', args, cwd, env);
     if (fast) return formatTextOutcome(fast, fast.exitCode !== 0);
     const res = await runCliAsync(braidBin, modelsCliArgs(args), { cwd, env });
+    return formatTextOutcome(res, res.exitCode !== 0);
+  },
+
+  async braid_route(braidBin, args, cwd, env) {
+    const fast = await runInProcess(braidBin, 'braid_route', args, cwd, env);
+    if (fast) return formatTextOutcome(fast, fast.exitCode !== 0);
+    const cliArgs = routeCliArgs(args);
+    const hasPrompt = args.prompt !== undefined && args.prompt !== null;
+    if (hasPrompt) cliArgs.push('--stdin');
+    const res = await runCliAsync(braidBin, cliArgs, {
+      cwd,
+      stdinText: hasPrompt ? String(args.prompt) : undefined,
+      env,
+    });
+    return formatTextOutcome(res, res.exitCode !== 0);
+  },
+
+  async braid_flow(braidBin, args, cwd, env) {
+    const action = String(args.action || '').trim();
+    const id = String(args.id ?? '').trim();
+    if (!['status', 'approve', 'cancel', 'rerun'].includes(action)) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'braid_flow: invalid `action`.' }],
+      };
+    }
+    if (!id) {
+      return { isError: true, content: [{ type: 'text', text: 'braid_flow: `id` is required.' }] };
+    }
+    if (action === 'status') {
+      const fast = await runInProcess(braidBin, 'braid_flow', args, cwd, env);
+      if (fast) return formatTextOutcome(fast, fast.exitCode !== 0);
+      const res = await runCliAsync(braidBin, ['flow', 'status', id, '--json'], { cwd, env });
+      return formatTextOutcome(res, res.exitCode !== 0);
+    }
+    const stage = typeof args.stage === 'string' ? args.stage.trim() : '';
+    if (action === 'rerun' && !stage) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'braid_flow rerun: `stage` is required.' }],
+      };
+    }
+    const cliArgs =
+      action === 'approve'
+        ? ['flow', 'approve', id, ...(stage ? [stage] : []), '--json']
+        : action === 'cancel'
+          ? ['flow', 'cancel', id, '--json']
+          : ['flow', 'rerun', id, '--from', stage, '--json'];
+    const res = await runCliAsync(braidBin, cliArgs, { cwd, env });
     return formatTextOutcome(res, res.exitCode !== 0);
   },
 

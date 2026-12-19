@@ -657,6 +657,21 @@ function createInspectorConversation(ctx) {
     actions.appendChild(openDiff);
     const handoffSummaryBtn = buildCopyHandoffSummaryBtn(tr, 'braid-mini-btn');
     if (handoffSummaryBtn) actions.appendChild(handoffSummaryBtn);
+    const canFork =
+      !isLiveRunning(job.status) &&
+      adapter &&
+      (typeof adapter.forkJob === 'function' || typeof adapter.prefillInput === 'function');
+    if (canFork) {
+      const forkBtn = el('button', 'braid-mini-btn', tr.forkBtn);
+      forkBtn.type = 'button';
+      forkBtn.disabled = Boolean(st.dispatchingAction);
+      forkBtn.setAttribute('data-action', 'fork-job');
+      forkBtn.title = tr.forkBtnTip;
+      forkBtn.addEventListener('click', () => {
+        if (typeof ctx.handleForkJob === 'function') void ctx.handleForkJob();
+      });
+      actions.appendChild(forkBtn);
+    }
     if (adapter && typeof adapter.restartJob === 'function') {
       const retryBtn = el('button', 'braid-mini-btn', tr.insQuickRetryBtn);
       retryBtn.type = 'button';

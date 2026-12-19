@@ -140,15 +140,20 @@ const VALUE_FLAGS = new Set([
   '--wait-timeout',
   '--prompt',
   '--prompt-file',
+  '--base-commit',
+  '--target',
   '--host',
   '--config',
   '--port',
   '--verify',
   '--days',
   '--older-than',
+  '--scenario',
+  '--files',
   '--caller-host',
   '--caller-session',
   '--caller-title',
+  '--session',
 ]);
 
 const OPTIONAL_VALUE_FLAGS = new Set(['--worktree', '--trajectory']);
@@ -183,6 +188,7 @@ const BOOL_FLAGS = new Set([
   '--offline',
   '--refresh',
   '--fail-fast',
+  '--execute',
   '--help',
   '-h',
   '--version',
@@ -213,6 +219,7 @@ const VALUE_FLAG_ALIASES = {
   '--caller-host': 'callerHost',
   '--caller-session': 'callerSession',
   '--caller-title': 'callerTitle',
+  '--base-commit': 'baseCommit',
 };
 
 function assignBoolFlag(opts, token) {
@@ -222,6 +229,10 @@ function assignBoolFlag(opts, token) {
 
 function assignValueFlag(opts, flag, val) {
   const key = VALUE_FLAG_ALIASES[flag] || flag.slice(2);
+  if (key === 'files') {
+    opts.files = [...(Array.isArray(opts.files) ? opts.files : []), val];
+    return;
+  }
   opts[key] = val;
 }
 
@@ -401,11 +412,15 @@ export function printHelp() {
     '  braid handoff <job-id> --to <agy|codex|claude|dsh|grok> [--prompt <note>]',
     '    [--readonly|--writable] [--model <id>] [--effort <lvl>] [--timeout <dur>]',
     '    [--wait] [--wait-timeout <dur|none>] [--json]',
+    '  braid fork <job-id> [--to <agy|codex|claude|dsh|grok>] [--model <id>] [--effort <lvl>]',
+    '    [--worktree <name|auto>] [--base-commit <sha|ref>] [--readonly|--writable]',
+    '    [--prompt <t> | --prompt-file <p> | --stdin] [--timeout <dur>] [--wait] [--json]',
     '  braid status [<job-id>]',
     '  braid flow <name|path> [--wait] [--foreground] [--restricted|--unrestricted]',
     '    [--timeout <dur>] [--config <path>] [--json] (--prompt <t> | --prompt-file <p> | --stdin)',
     '    (`--restricted` propagates restricted target permissions across child harness turns)',
-    '  braid flow list [--json] | trace [<id>] [--markdown|--json]',
+    '  braid flow list [--json] | status <flow-id> [--json] | trace [<id>] ' +
+      '[--markdown|--json]',
     '  braid flow validate <name|path> [--config <path>] [--json]',
     '  braid flow init [<template>] [<name>] [--global] [--force] [--json]',
     '  braid flow approve <flow-id> [<stage-key>] [--wait] [--json]',
@@ -415,6 +430,14 @@ export function printHelp() {
     '  braid flow spawn <worker> [--timeout <dur>] [--json]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
     '  braid worktree list [--json] | cleanup <name|path> [--force] [--json]',
+    '  braid worktree preflight <name|path> [--target <ref>] [--json]',
+    '  braid worktree summary <name|path> [--target <ref>] [--json]',
+    '  braid route [--scenario <name>] [--readonly] [--worktree] [--effort <lvl>]',
+    '    [--caller-host <host>] [--session <id>] [--files <a,b>] [--config <path>] [--json]',
+    '    [--execute] [--prompt <t> | --prompt-file <p> | --stdin]',
+    '    (read-only suggestion by default; --execute only dispatches an auto_safe decision)',
+    '  braid route cooldown [--json]',
+    '  braid route reset [--target <id>] [--model <m>] [--all] [--json]',
     '  braid models [--to <target>] [--refresh] [--json]',
     '  braid config set <group>.<target>.<key>=<value> [...] [--json]',
     '  braid config [--init [--global | --workspace | --trajectory] [--force]]',

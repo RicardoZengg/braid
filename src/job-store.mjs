@@ -452,6 +452,7 @@ export function jobLaunchContinuity(job, { readonly = Boolean(job?.readonly) } =
             path: job.worktree_path,
             branch: job.worktree_branch || null,
             name: job.worktree_name || null,
+            ...(job.worktree_base_commit ? { base_commit: job.worktree_base_commit } : {}),
           },
         }
       : {}),

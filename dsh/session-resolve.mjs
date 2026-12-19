@@ -11,6 +11,7 @@ const WORKSPACE_SCOPED_GLOBAL_ACTIONS = new Set([
   'settings:patch',
   'doctor',
   'usage',
+  'worktree:preflight',
 ]);
 
 export function resolveSessionCwd(ctx, agent) {

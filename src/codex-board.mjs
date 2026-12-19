@@ -360,9 +360,27 @@ async function handleWorktreeAction({ surface, action, payload, sessionId, threa
     });
     return response.body;
   }
-  // Worktree cleanup never goes through `checkTargets`: it has no job id, and the control action
-  // itself enforces the repo bucket plus running-job protection even when `force` is true.
+  // Worktree cleanup/preflight never goes through `checkTargets`: it has no job id, and the
+  // control action itself enforces repo-family scoping, managed bucket bounds, and running-job
+  // protection even when `force` is true.
   const scope = threadScope || resolveGlobal(p);
+  const response = await executeControlAction({
+    action,
+    workspace: scope.workspace,
+    trajectoryDir: scope.trajectoryDir,
+    currentHost: 'codex',
+    sessionId,
+    payload: p,
+  });
+  return response.body;
+}
+
+async function handleFlowAction({ action, payload, sessionId, threadScope }) {
+  const p = payload || {};
+  // Global flow rows resolve through their trajectoryId; thread rows stay pinned to threadScope.
+  const scope = threadScope || resolveGlobal(p);
+  const id = String(p.flowId || p.flow_id || p.id || '').trim();
+  if (id) checkTargets(scope, { id });
   const response = await executeControlAction({
     action,
     workspace: scope.workspace,
@@ -397,9 +415,21 @@ export async function boardAction({ surface, action, payload = {} }, sessionId) 
   }
   if (thread && action === 'send') return handleThreadSend(threadScope, sessionId, payload);
   if (!thread && action === 'send') return handleGlobalSend(payload);
-  if (action === 'worktree:list' || action === 'worktree:cleanup') {
+  if (
+    action === 'worktree:list' ||
+    action === 'worktree:cleanup' ||
+    action === 'worktree:preflight'
+  ) {
     return handleWorktreeAction({
       surface: thread ? 'thread' : 'global',
+      action,
+      payload,
+      sessionId,
+      threadScope,
+    });
+  }
+  if (action === 'flow:approve' || action === 'flow:cancel' || action === 'flow:rerun') {
+    return handleFlowAction({
       action,
       payload,
       sessionId,
@@ -459,6 +489,7 @@ async function workspaceAction(scope, action, payload, sessionId) {
     'continue',
     'restart',
     'handoff',
+    'fork',
     'cancel',
     'delete',
     'callback:retry',
@@ -477,6 +508,10 @@ async function workspaceAction(scope, action, payload, sessionId) {
           model: payload.model,
           effort: payload.effort,
           kind: payload.kind,
+          worktree: payload.worktree,
+          baseCommit: payload.baseCommit ?? payload.base_commit,
+          mirrorEnv: payload.mirrorEnv ?? payload.mirror_env,
+          readonly: payload.readonly,
         };
   checkTargets(scope, args);
   const response = await executeControlAction({
@@ -484,6 +519,7 @@ async function workspaceAction(scope, action, payload, sessionId) {
     workspace,
     trajectoryDir,
     currentHost: 'codex',
+    sessionId,
     payload: args,
   });
   return response.body;

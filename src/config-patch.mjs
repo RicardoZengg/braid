@@ -36,6 +36,30 @@ export const CALLBACK_EVENT_NAMES = [
   'waiting_approval',
 ];
 
+export const ROUTING_MODES = new Set(['off', 'suggest', 'auto_safe']);
+export const ROUTING_ISOLATIONS = new Set(['none', 'readonly', 'worktree', 'any']);
+export const ROUTING_SCENARIO_KEYS = new Set([
+  'mode',
+  'candidates',
+  'allow',
+  'deny',
+  'requireIsolation',
+  'effort',
+  'autoSafe',
+]);
+export const ROUTING_KEYS = new Set([
+  'mode',
+  'candidates',
+  'scenarios',
+  'autoSafeScenarios',
+  'maxAutoDelegatesPerSession',
+  'denyPaths',
+  'denyPatterns',
+  'cooldown',
+]);
+const ROUTING_COOLDOWN_KEYS = new Set(['enabled', 'failureThreshold', 'windowMs', 'durationMs']);
+const MAX_ROUTING_COOLDOWN_MS = 604_800_000;
+
 const RESPONSE_LANGUAGES = new Set(['auto', 'zh', 'en', 'off']);
 const CALLBACK_EVENT_SET = new Set(CALLBACK_EVENT_NAMES);
 const CALLBACK_MIN_TIMEOUT_MS = 500;
@@ -43,6 +67,69 @@ const CALLBACK_MAX_TIMEOUT_MS = 30_000;
 
 export function isPermissionMode(value) {
   return value === 'restricted' || value === 'unrestricted';
+}
+
+export function isRoutingMode(value) {
+  return typeof value === 'string' && ROUTING_MODES.has(value);
+}
+
+export function isRoutingIsolation(value) {
+  return typeof value === 'string' && ROUTING_ISOLATIONS.has(value);
+}
+
+export function normalizeRoutingStringList(value) {
+  if (!Array.isArray(value)) return null;
+  const out = [];
+  for (const item of value) {
+    if (typeof item !== 'string') return null;
+    const trimmed = item.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
+export function isValidAutoSafeDelegateLimit(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 20;
+}
+
+function isValidRoutingCooldownMs(value) {
+  return Number.isInteger(value) && value > 0 && value <= MAX_ROUTING_COOLDOWN_MS;
+}
+
+/** Merge one `routing.cooldown` layer; strict mode turns bad values into patch errors. */
+export function normalizeRoutingCooldown(value, base = null, { strict = false } = {}) {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    if (strict) throw new Error('invalid routing.cooldown (expected object)');
+    return undefined;
+  }
+  const merged = { ...(base && typeof base === 'object' && !Array.isArray(base) ? base : {}) };
+  for (const [key, raw] of Object.entries(value)) {
+    if (!ROUTING_COOLDOWN_KEYS.has(key)) {
+      if (strict) throw new Error(`invalid routing.cooldown key "${key}"`);
+      continue;
+    }
+    if (key === 'enabled') {
+      if (typeof raw !== 'boolean') {
+        if (strict) throw new Error('invalid routing.cooldown.enabled (expected boolean)');
+        continue;
+      }
+    } else if (key === 'failureThreshold') {
+      if (!Number.isInteger(raw) || raw < 1 || raw > 10) {
+        if (strict) {
+          throw new Error('invalid routing.cooldown.failureThreshold (expected integer 1..10)');
+        }
+        continue;
+      }
+    } else if (!isValidRoutingCooldownMs(raw)) {
+      if (strict) {
+        throw new Error(`invalid routing.cooldown.${key} (expected positive integer ms)`);
+      }
+      continue;
+    }
+    merged[key] = raw;
+  }
+  return merged;
 }
 
 export function isValidRetainedJobs(value) {
@@ -270,6 +357,123 @@ export function applyCallbacksPatch(next, patch) {
   else delete next.callbacks;
 }
 
+function validateRoutingScenarioEntry(name, incoming) {
+  if (incoming === null) return null;
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    throw new Error(`invalid routing.scenarios.${name} (expected object)`);
+  }
+  const out = {};
+  for (const [key, value] of Object.entries(incoming)) {
+    if (!ROUTING_SCENARIO_KEYS.has(key)) {
+      throw new Error(`invalid routing.scenarios.${name} key "${key}"`);
+    }
+    if (value === null) {
+      out[key] = null;
+      continue;
+    }
+    if (key === 'mode') {
+      if (!isRoutingMode(value)) {
+        throw new Error(
+          `invalid routing.scenarios.${name}.mode "${value}" (expected off|suggest|auto_safe)`
+        );
+      }
+      out[key] = value;
+    } else if (key === 'requireIsolation') {
+      if (!isRoutingIsolation(value)) {
+        throw new Error(
+          `invalid routing.scenarios.${name}.requireIsolation "${value}" ` +
+            '(expected none|readonly|worktree|any)'
+        );
+      }
+      out[key] = value;
+    } else if (key === 'effort') {
+      if (typeof value !== 'string' || !value.trim()) {
+        throw new Error(`invalid routing.scenarios.${name}.effort (expected non-empty string)`);
+      }
+      out[key] = value.trim();
+    } else if (key === 'autoSafe') {
+      if (typeof value !== 'boolean') {
+        throw new Error(`invalid routing.scenarios.${name}.autoSafe (expected boolean)`);
+      }
+      out[key] = value;
+    } else {
+      const list = normalizeRoutingStringList(value);
+      if (!list) {
+        throw new Error(`invalid routing.scenarios.${name}.${key} (expected string array)`);
+      }
+      out[key] = list;
+    }
+  }
+  return out;
+}
+
+export function applyRoutingPatch(next, patch) {
+  if (!Object.hasOwn(patch, 'routing')) return;
+  const src = patch.routing;
+  if (src === null) {
+    delete next.routing;
+    return;
+  }
+  if (!src || typeof src !== 'object' || Array.isArray(src)) {
+    throw new Error('invalid routing patch (expected object)');
+  }
+  const groupObj = { ...(next.routing || {}) };
+  for (const [key, value] of Object.entries(src)) {
+    if (!ROUTING_KEYS.has(key)) throw new Error(`invalid routing key "${key}"`);
+    if (value === null) {
+      delete groupObj[key];
+      continue;
+    }
+    if (key === 'mode') {
+      if (!isRoutingMode(value)) {
+        throw new Error(`invalid routing.mode "${value}" (expected off|suggest|auto_safe)`);
+      }
+      groupObj.mode = value;
+      continue;
+    }
+    if (
+      key === 'candidates' ||
+      key === 'denyPaths' ||
+      key === 'denyPatterns' ||
+      key === 'autoSafeScenarios'
+    ) {
+      const list = normalizeRoutingStringList(value);
+      if (!list) throw new Error(`invalid routing.${key} (expected string array)`);
+      groupObj[key] = list;
+      continue;
+    }
+    if (key === 'maxAutoDelegatesPerSession') {
+      if (!isValidAutoSafeDelegateLimit(value)) {
+        throw new Error('invalid routing.maxAutoDelegatesPerSession (expected integer 1..20)');
+      }
+      groupObj[key] = value;
+      continue;
+    }
+    if (key === 'cooldown') {
+      groupObj.cooldown = normalizeRoutingCooldown(value, groupObj.cooldown, { strict: true });
+      continue;
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('invalid routing.scenarios (expected object)');
+    }
+    const scenarios = { ...(groupObj.scenarios || {}) };
+    for (const [name, entry] of Object.entries(value)) {
+      const validated = validateRoutingScenarioEntry(name, entry);
+      if (validated === null) {
+        delete scenarios[name];
+        continue;
+      }
+      scenarios[name] = { ...(scenarios[name] || {}), ...validated };
+      for (const field of Object.keys(validated)) {
+        if (validated[field] === null) delete scenarios[name][field];
+      }
+    }
+    groupObj.scenarios = scenarios;
+  }
+  if (Object.keys(groupObj).length) next.routing = groupObj;
+  else delete next.routing;
+}
+
 // `send`/`stall` may be `none` (no wall clock / disabled); `ask` stays finite.
 function validateTimeout(k, v) {
   try {
@@ -308,5 +512,6 @@ export function applyConfigPatch(next, patch) {
   applyTargetGroupPatch(next, patch, 'defaults', CONFIG_SET_DEFAULT_KEYS);
   applyTargetGroupPatch(next, patch, 'mappings', null);
   applyCallbacksPatch(next, patch);
+  applyRoutingPatch(next, patch);
   return next;
 }

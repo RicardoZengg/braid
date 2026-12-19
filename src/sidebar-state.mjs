@@ -31,6 +31,7 @@ import {
 import {
   buildBoardJobItem,
   buildDetailThreadTurns,
+  buildForkedFromMeta,
   buildHandedOffFromMeta,
   collectFamilyJobs,
   collectTrajectoryEntries,
@@ -45,6 +46,7 @@ import { DEFAULT_CANCEL_GRACE_MS } from './worker-shared.mjs';
 
 export {
   buildDetailThreadTurns,
+  buildForkedFromMeta,
   buildHandedOffFromMeta,
   collectFlowChildIds,
   collectThreadJobIds,

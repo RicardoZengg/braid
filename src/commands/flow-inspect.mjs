@@ -11,17 +11,22 @@ import {
   validateSendTimeout,
 } from '../cli-args.mjs';
 import { formatStandingInstructions } from '../envelope.mjs';
-import { cancelStagedWorkflowCheckpoint, repairArtifact } from '../flow/checkpoint.mjs';
+import { repairArtifact } from '../flow/checkpoint.mjs';
 import { FlowError } from '../flow/errors.mjs';
 import { listFlows } from '../flow/loader.mjs';
-import { rerunStagedFlowWorker, resumeStagedFlowWorker } from '../flow/staged-runner.mjs';
+import { buildFlowStatusSnapshot } from '../flow/status.mjs';
+import {
+  cancelStagedFlowRun,
+  rerunStagedFlowWorker,
+  resumeStagedFlowWorker,
+} from '../flow/staged-runner.mjs';
 import { renderDagText } from '../flow/trace-render.mjs';
 import { validateFlowFile } from '../flow/validate.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
-import { lookupJob, liveJobStatus, repoRoot, updateState } from '../job-store.mjs';
+import { lookupJob, liveJobStatus, repoRoot } from '../job-store.mjs';
 import { isProcessIdentityAlive } from '../process-tree.mjs';
 import { isInSameRepoFamily } from '../repo-family.mjs';
-import { cancelJobTree, settleFlowDescendants, waitForSingleJob } from './lifecycle.mjs';
+import { waitForSingleJob } from './lifecycle.mjs';
 
 export const WAIT_TEARDOWN_GRACE_MS = 30_000;
 
@@ -241,29 +246,9 @@ export async function cmdFlowCancel(opts) {
   }
   const targetRoot = found.root;
   // Bump the checkpoint first so a late worker write can never land on the canceled record.
-  const canceled = cancelStagedWorkflowCheckpoint(flowId, targetRoot);
-  if (canceled.was_running) {
-    cancelJobTree(flowId, targetRoot);
-    await settleFlowDescendants(flowId, targetRoot, DEFAULT_CANCEL_GRACE_MS);
-    // Give the flow worker a moment to publish its canceled report before returning.
-    const deadline = Date.now() + DEFAULT_CANCEL_GRACE_MS;
-    while (Date.now() < deadline) {
-      const current = lookupJob(flowId, targetRoot)?.job;
-      if (!current || liveJobStatus(current) !== 'running') break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    // If the worker exited as `staged_superseded` after the seq bump, finalize the job row
-    // so it settles as `canceled` rather than appearing `crashed`.
-    updateState((state) => {
-      const current = (state.jobs || []).find((j) => j.id === flowId);
-      if (!current) return;
-      if (liveJobStatus(current) !== 'running' && current.status === 'running') {
-        current.status = 'canceled';
-        current.reason = 'canceled';
-        current.finished_at = new Date().toISOString();
-      }
-    }, targetRoot);
-  }
+  const canceled = await cancelStagedFlowRun(flowId, targetRoot, {
+    graceMs: DEFAULT_CANCEL_GRACE_MS,
+  });
   const finalStatus = canceled.already_terminal ? canceled.status : 'canceled';
   if (opts.json) {
     process.stdout.write(
@@ -283,6 +268,46 @@ export async function cmdFlowCancel(opts) {
       ? `Workflow ${flowId} is already ${finalStatus}.\n`
       : `Workflow ${flowId} canceled.\n`
   );
+}
+
+/** `braid flow status <flow-id> [--json]`: read-only workflow/stage/approval snapshot. */
+export function cmdFlowStatus(opts) {
+  const flowId = opts._[1] || opts.id;
+  if (!flowId) die('`flow status` requires `<flow-id>`');
+  const root = repoRoot(process.cwd());
+  const found = lookupJob(flowId, root);
+  if (!found?.job) {
+    throw new FlowError('unknown_flow', {
+      why: `Flow job "${flowId}" not found.`,
+      expected: 'an existing flow id',
+      nextSteps: ['braid flow list'],
+    });
+  }
+  if (found.job.target !== 'flow' || !found.job.workflow) {
+    die(`job "${flowId}" is not a staged checkpointed workflow`);
+  }
+  const snapshot = buildFlowStatusSnapshot(found.job, {
+    status: liveJobStatus(found.job),
+  });
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(snapshot, null, 2) + '\n');
+    return;
+  }
+  const lines = [
+    `Flow ${snapshot.flow_id}: ${snapshot.status} (phase=${snapshot.phase || 'unknown'})`,
+    ...snapshot.stages.map(
+      (s) =>
+        `  - ${s.key}: ${s.phase}` +
+        (s.depends_on?.length ? ` after [${s.depends_on.join(', ')}]` : '') +
+        (s.readonly ? ' readonly' : '') +
+        (s.worktrees?.length ? ` worktree:${s.worktrees.join(',')}` : '')
+    ),
+  ];
+  if (snapshot.waiting_stages.length) {
+    lines.push(`Waiting approval: ${snapshot.waiting_stages.join(', ')}`);
+  }
+  if (snapshot.terminal_summary) lines.push('', snapshot.terminal_summary);
+  process.stdout.write(lines.join('\n') + '\n');
 }
 
 /** `braid flow rerun <flow-id> --from <stage> [--wait] [--json]`: rerun downstream stages only. */

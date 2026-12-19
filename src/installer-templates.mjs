@@ -160,6 +160,16 @@ function renderDecisionProtocolLines({ resume }) {
   );
 }
 
+function renderSoftRoutingNote() {
+  return (
+    `- **Soft routing (read-only suggestion):** For an external delegation expected to take ` +
+    `1-2+ min with a self-contained task description, optionally call read-only ` +
+    '`braid_route` (MCP) or `braid route --json` (CLI) first to see a suggested target and ' +
+    'exclusion reasons; only present the suggestion to the user (never auto-dispatch from ' +
+    'it), and keep the work local when the result is `keep_local`.\n'
+  );
+}
+
 export function renderAgyHostTargetSkill({ targetId, braidBin, platform = process.platform }) {
   const doc = TARGET_DOCS[targetId];
   const cmd = cliCommandPrefix(braidBin);
@@ -205,6 +215,7 @@ export function renderAgyHostTargetSkill({ targetId, braidBin, platform = proces
     `the delegation failure first.\n` +
     `  - When \`--readonly\` was used for a review, present the findings to the user before ` +
     `auto-applying controversial edits if they only asked for a review.\n` +
+    renderSoftRoutingNote() +
     renderDecisionProtocolLines({
       resume: `\`${cmd} continue --id <job-id> --prompt "<decision>"\``,
     }) +
@@ -356,6 +367,8 @@ export function renderCodexHostTargetSkill({ targetId, braidBin }) {
     `substitute—surface the delegation failure first.\n` +
     `   - When \`readonly: true\` was used for a review, present the findings before ` +
     `auto-applying controversial edits if the user only asked for a review.\n\n` +
+    renderSoftRoutingNote() +
+    '\n' +
     renderDecisionProtocolLines({
       resume: '`braid_continue {cwd, id, prompt}`',
     }) +

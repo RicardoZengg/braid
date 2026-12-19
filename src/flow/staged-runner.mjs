@@ -1,63 +1,59 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
-import { loadEffectiveConfig } from '../config.mjs';
-import { stripDeliverableFooter } from '../envelope.mjs';
+import { DEFAULT_CANCEL_GRACE_MS, parseValidSendTimeout } from '../cli-args.mjs';
+import { cancelJobTree, settleFlowDescendants } from '../commands/lifecycle.mjs';
 import { redactSensitiveText } from '../guardrails.mjs';
 import { buildFlowRecoveryHint } from '../job-diagnostics.mjs';
-import { extractWorkspaceDeltaPaths, liveJobStatus, lookupJob } from '../job-store.mjs';
+import {
+  extractWorkspaceDeltaPaths,
+  liveJobStatus,
+  lookupJob,
+  updateState,
+} from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
-import { buildCompactHandoffSummary } from '../handoff.mjs';
 import { signalGroup } from '../process-tree.mjs';
 import {
   cleanupManagedWorktree,
   createManagedWorktree,
   resolveWorktreeAnchoredCwd,
 } from '../worktree.mjs';
-import { readTextRetry } from '../state-lock.mjs';
-import { formatVerificationFooter } from '../verify-runner.mjs';
 import { jobWatchPaths, watchWait } from '../watch-wait.mjs';
 import { spawnDetachedWorkerProcess } from '../worker-shared.mjs';
 import {
   attachStagedFlowResumePid,
+  cancelStagedWorkflowCheckpoint,
   claimStagedFlowRerun,
-  claimStagedTaskRetry,
   claimStagedFlowResume,
   claimStagedTaskIntent,
   collectChildObservations,
+  collectStageOutputs,
   ensureWorkflowCheckpoint,
   markStagedTaskRunning,
-  readStagedOutput,
-  readVerifiedStageResult,
-  recordStagedTaskStop,
   reconcileStagedWorkflow,
   releaseStagedFlowResumeClaim,
-  resolvePlaceholders,
   saveWorkflowCheckpoint,
-  writeVerifiedStageResult,
 } from './checkpoint.mjs';
-import { publishFlowStage, readFinishedTurnText } from './runtime.mjs';
+import { publishFlowStage } from './runtime.mjs';
+import { appendSchemaInstruction } from './schema.mjs';
 import {
-  appendSchemaInstruction,
-  buildSchemaRepairPrompt,
-  extractStructuredJson,
-  validateJsonSchema,
-} from './schema.mjs';
-import {
-  evaluateTaskRetryDecision,
-  readTrustedContextPercent,
+  effectiveStageDependencies,
   reduceStagedWorkflow,
   renderStageTaskPrompt,
+  stageIsolationInfo,
   taskSlotKey,
   validateStagedWorkflowDefinition,
 } from './staged.mjs';
+import {
+  VERIFICATION_GRACE_MS,
+  finalizeCompletedTaskResults,
+  processRetryableTaskOutcomes,
+  resolveConfiguredSendTimeout,
+} from './staged-retry.mjs';
 import { recordTraceStep } from './trace.mjs';
 
 // fs.watch on the trajectory dir drives the loop; this is only the missed-event ceiling,
 // kept at the latency the old idle poll had.
 const STAGE_FALLBACK_MS = 250;
-// 子任务先发布 .status.json，再把验证结果写入 state.json。
-const VERIFICATION_GRACE_MS = 2000;
 
 // watchWait only wakes on a truthy check(): a bare fs event would spin on FSEvents replay.
 // Any child transition rewrites state.json, so its mtime/size is the cheap change signal.
@@ -72,524 +68,6 @@ function stateFileSignature(job) {
   }
 }
 
-function collectStageOutputs(def, wf, root) {
-  const outputs = {};
-  const obs = collectChildObservations(wf._flowId || '', root);
-  for (const stage of def.stages) {
-    const sObj = {};
-    let hasAny = false;
-    for (const t of stage.tasks) {
-      const slot = taskSlotKey(stage.key, t.key);
-      const tState = wf.tasks[slot];
-      if (!tState || tState.phase !== 'done') continue;
-      hasAny = true;
-      if (tState.result_ref) {
-        sObj[t.key] = readVerifiedStageResult(tState.result_ref);
-      } else if (obs[slot]?.job?.result_file && fs.existsSync(obs[slot].job.result_file)) {
-        sObj[t.key] = stripDeliverableFooter(readTextRetry(obs[slot].job.result_file));
-        const verification = formatVerificationFooter(obs[slot].job.verification);
-        // workspace delta 截断会连带移除验证页脚；后续评审仍需真实验证证据。
-        if (verification && !sObj[t.key].includes(verification)) sObj[t.key] += verification;
-      } else {
-        // No artifact survived the pause: consume whatever was re-injected via setStagedOutput.
-        const stagedOutput = `${wf._flowId || 'flow'}.${slot.replace('/', '.')}`;
-        const staged = readStagedOutput({ workspace: root, stagedOutput });
-        sObj[t.key] = staged === null ? '' : resolvePlaceholders(staged, { stages: outputs });
-      }
-    }
-    if (hasAny) outputs[stage.key] = sObj;
-  }
-  return outputs;
-}
-
-const REPAIR_POLL_MS = 80;
-const REPAIR_OVERHEAD_MS = 60_000;
-const SCHEMA_REPAIR_ROLE = ':schema-repair';
-
-function waitForJob(jobId, root, signal, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const deadline = Date.now() + timeoutMs;
-    const tick = () => {
-      if (signal?.aborted) {
-        reject(Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' }));
-        return;
-      }
-      const found = lookupJob(jobId, root);
-      const job = found?.job || null;
-      const status = job ? liveJobStatus(job) : 'crashed';
-      if (job && ['done', 'error', 'crashed', 'canceled', 'attention'].includes(status)) {
-        resolve({ status, job });
-      } else if (Date.now() > deadline) {
-        resolve({ status: 'attention', job });
-      } else {
-        setTimeout(tick, REPAIR_POLL_MS);
-      }
-    };
-    tick();
-  });
-}
-
-// Spec §3.2 item 2: at most ONE bounded .continue() repair, only with a resumable conversation.
-function launchRepairJob(flowId, stageKey, taskDef, o, failedCheck, context) {
-  const spec = context.spec || {};
-  return launchDetachedJob({
-    target: taskDef.target,
-    prompt: buildSchemaRepairPrompt(taskDef.schema, failedCheck.errors),
-    readonly: taskDef.readonly,
-    permissions: spec.permissions || null,
-    explicitConfigPath: spec.explicit_config_path || null,
-    model: o.job.model || taskDef.model || undefined,
-    effort: o.job.effort || taskDef.effort || undefined,
-    timeout: o.job.timeout || undefined,
-    prior: o.job,
-    conversationId: o.job.conversation_id,
-    continuedFrom: o.job.id,
-    flowMeta: {
-      flowId,
-      parentJobId: flowId,
-      flowStage: stageKey,
-      flowRole: `${taskDef.key}${SCHEMA_REPAIR_ROLE}`,
-      workflowTask: { flow_id: flowId, stage_key: stageKey, task_key: taskDef.key },
-      ownerPid: context.ctx?.ownerPid || process.pid,
-      ownerIdentity: context.ctx?.ownerIdentity || null,
-    },
-    cwd: o.job.cwd || spec.cwd || undefined,
-  });
-}
-
-async function repairSchemaOnce(flowId, stageKey, taskDef, o, failedCheck, root, context) {
-  const tState = context.wf?.tasks?.[context.slot];
-  if (!o.job.conversation_id || !tState || tState.schema_repair_attempted) return null;
-  tState.schema_repair_attempted = true;
-  const repairJob = launchRepairJob(flowId, stageKey, taskDef, o, failedCheck, context);
-  const spec = context.spec || {};
-  const timeoutMs =
-    parseValidSendTimeout(o.job.timeout || spec.timeout || resolveConfiguredSendTimeout(root)) +
-    REPAIR_OVERHEAD_MS;
-  const { status, job } = await waitForJob(repairJob.id, root, context.signal, timeoutMs);
-  if (status !== 'done' || !job) {
-    return { check: { ok: false, errors: [`self-repair job ${status}`] }, jobId: repairJob.id };
-  }
-  const parsed = extractStructuredJson(readFinishedTurnText(job, 'done').cleanText);
-  return {
-    check: parsed.ok
-      ? validateJsonSchema(parsed.value, taskDef.schema)
-      : { ok: false, errors: ['no valid JSON found in repair response'] },
-    value: parsed.value,
-    jobId: repairJob.id,
-  };
-}
-
-async function verifyAndRecordTaskCompletion(
-  flowId,
-  stageKey,
-  taskDef,
-  o,
-  entry,
-  root,
-  trace,
-  context
-) {
-  let evidenceJobId = o.job.id;
-  if (taskDef.schema) {
-    const parsed = extractStructuredJson(readFinishedTurnText(o.job, 'done').cleanText);
-    let check = parsed.ok
-      ? validateJsonSchema(parsed.value, taskDef.schema)
-      : { ok: false, errors: ['no valid JSON found in response'] };
-    let value = parsed.value;
-    if (!check.ok) {
-      const repaired = await repairSchemaOnce(flowId, stageKey, taskDef, o, check, root, context);
-      if (repaired) {
-        check = repaired.check;
-        value = repaired.value;
-        evidenceJobId = repaired.jobId;
-      }
-    }
-    if (!check.ok) {
-      const suffix = evidenceJobId === o.job.id ? '' : ' after self-repair';
-      entry.status = 'failed';
-      entry.error =
-        `Schema validation failed${suffix} (stage ${stageKey} task ${taskDef.key} ` +
-        `job ${evidenceJobId}): ${check.errors.join('; ')}`;
-    } else {
-      entry.result_ref = writeVerifiedStageResult(flowId, stageKey, taskDef.key, value, root);
-    }
-  }
-  if (trace) {
-    const tState = context.wf?.tasks?.[context.slot];
-    const priorRounds = Array.isArray(tState?.attempts) ? tState.attempts.length : 0;
-    const round = taskDef.retry ? Math.max(1, Number(tState?.round) || priorRounds + 1) : undefined;
-    recordTraceStep(trace, {
-      stage: stageKey,
-      role: taskDef.key,
-      target: tState?.active_target || taskDef.target,
-      model: o.job.model || taskDef.model,
-      status: entry.status === 'done' ? 'done' : 'error',
-      jobId: evidenceJobId,
-      startedAt: o.job.started_at,
-      finishedAt: o.job.finished_at || new Date().toISOString(),
-      ...(round !== undefined ? { round } : {}),
-      ...(tState?.retry_mode ? { retryMode: tState.retry_mode } : {}),
-      summary: entry.status === 'done' ? '' : entry.error,
-    });
-  }
-}
-
-async function finalizeCompletedTaskResults(flowId, def, wf, rawObs, root, trace, context = {}) {
-  const enriched = {};
-  for (const stage of def.stages) {
-    for (const taskDef of stage.tasks) {
-      const slot = taskSlotKey(stage.key, taskDef.key);
-      const o = rawObs[slot];
-      if (!o) continue;
-      const entry = {
-        job_id: o.job.id,
-        status: o.status,
-        error: o.error,
-        result_ref: o.result_ref,
-        verification: o.job?.verification || null,
-      };
-      const awaitingRetryVerdict =
-        Boolean(taskDef.retry && taskDef.retry.maxRounds > 1 && taskDef.verify) &&
-        o.status === 'done' &&
-        (!o.job?.verification || o.job.verification.ok === false);
-      if (
-        !awaitingRetryVerdict &&
-        o.status === 'done' &&
-        !o.result_ref &&
-        wf.tasks[slot]?.phase !== 'done'
-      ) {
-        await verifyAndRecordTaskCompletion(flowId, stage.key, taskDef, o, entry, root, trace, {
-          ...context,
-          wf,
-          slot,
-        });
-      }
-      enriched[slot] = entry;
-    }
-  }
-  return enriched;
-}
-
-function redactedExcerpt(value, limit = 600) {
-  const text = redactSensitiveText(typeof value === 'string' ? value : JSON.stringify(value ?? ''))
-    .replace(/\s+/gu, ' ')
-    .trim();
-  return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
-}
-
-function buildContinueRetryPrompt(taskDef, decision, prevJob) {
-  const failure =
-    redactedExcerpt(prevJob.verification?.stdout_tail || prevJob.verification?.error || '') ||
-    redactedExcerpt(prevJob.reason || prevJob.error || '');
-  const verifyLine = taskDef.verify ? ` \`${taskDef.verify}\`` : '';
-  return [
-    `[braid retry round ${decision.next_round}/${taskDef.retry.maxRounds}]`,
-    `The previous attempt (${prevJob.id}) failed` +
-      `${taskDef.verify ? ` verification${verifyLine}` : ''}.`,
-    failure ? `Failure excerpt: ${failure}` : '',
-    'Fix the underlying problem, then make sure the verification command passes.',
-  ]
-    .filter(Boolean)
-    .join('\n');
-}
-
-function buildHandoffRetryPrompt(
-  taskDef,
-  decision,
-  prevJob,
-  root,
-  def,
-  wf,
-  flowJobId,
-  spec,
-  stage
-) {
-  const compact = buildCompactHandoffSummary({ job: prevJob, root, maxBytes: 2048 });
-  const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root);
-  const sIdx = def.stages.findIndex((s) => s.key === stage.key);
-  const prevStageKey = sIdx > 0 ? def.stages[sIdx - 1].key : null;
-  const skippedStages = new Set(
-    (wf.stages || []).filter((s) => s.phase === 'skipped').map((s) => s.key)
-  );
-  let goal = renderStageTaskPrompt(
-    taskDef,
-    spec.prompt || '',
-    outputs,
-    prevStageKey,
-    skippedStages
-  );
-  if (taskDef.schema) goal = appendSchemaInstruction(goal, taskDef.schema);
-  const failure =
-    decision.attempt.error ||
-    redactedExcerpt(prevJob.verification?.stdout_tail || prevJob.reason || '');
-  return [
-    `[braid retry round ${decision.next_round}/${taskDef.retry.maxRounds}] (handoff)`,
-    compact.summary,
-    failure ? `## Failure Details\n${failure}` : '',
-    '## Original Goal',
-    goal,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-}
-
-function launchRetryJob({
-  flowJobId,
-  stage,
-  taskDef,
-  decision,
-  claim,
-  prevJob,
-  root,
-  spec,
-  ctx,
-  def,
-  wf,
-}) {
-  const flowMeta = {
-    flowId: flowJobId,
-    parentJobId: flowJobId,
-    flowStage: stage.key,
-    flowRole: `${taskDef.key}:r${decision.next_round}`,
-    workflowTask: { flow_id: flowJobId, stage_key: stage.key, task_key: taskDef.key },
-    ownerPid: ctx?.ownerPid || process.pid,
-    ownerIdentity: ctx?.ownerIdentity || null,
-  };
-  const worktreeMeta = prevJob.worktree_path
-    ? {
-        path: prevJob.worktree_path,
-        branch: prevJob.worktree_branch || null,
-        name: prevJob.worktree_name || null,
-      }
-    : null;
-  const common = {
-    jobId: claim.jobId,
-    readonly: taskDef.readonly,
-    permissions: spec.permissions || null,
-    explicitConfigPath: spec.explicit_config_path || null,
-    model: decision.target === taskDef.target ? taskDef.model || undefined : undefined,
-    effort: taskDef.effort || undefined,
-    timeout: parseValidSendTimeout(taskDef.timeout),
-    worktreeMeta,
-    verifyCmd: taskDef.verify || null,
-    flowMeta,
-    cwd: prevJob.cwd || spec.cwd || undefined,
-  };
-  if (decision.mode === 'continue') {
-    launchDetachedJob({
-      ...common,
-      target: taskDef.target,
-      prompt: buildContinueRetryPrompt(taskDef, decision, prevJob),
-      prior: prevJob,
-      conversationId: prevJob.conversation_id,
-      continuedFrom: prevJob.id,
-    });
-  } else {
-    launchDetachedJob({
-      ...common,
-      target: decision.target,
-      handedOffFrom: prevJob.id,
-      prompt: buildHandoffRetryPrompt(
-        taskDef,
-        decision,
-        prevJob,
-        root,
-        def,
-        wf,
-        flowJobId,
-        spec,
-        stage
-      ),
-    });
-  }
-}
-
-function appendAttempt(attempts, attempt) {
-  if (attempt && !(attempt.job_id && attempts.some((a) => a?.job_id === attempt.job_id))) {
-    attempts.push(attempt);
-  }
-}
-
-/**
- * Advance declarative bounded loops for this reducer tick: retry failed rounds, stop when the
- * policy says so, and preserve every round's evidence. Mutates the in-memory snapshot (which the
- * caller persists) and returns `{ superseded }` when a newer resume took over.
- */
-function processRetryableTaskOutcomes(
-  flowJobId,
-  def,
-  wf,
-  rawObs,
-  enrichedObs,
-  root,
-  trace,
-  { spec = {}, ctx = null, expectedSeq = null, graceMap = new Map() } = {}
-) {
-  for (const stage of def.stages) {
-    for (const taskDef of stage.tasks) {
-      if (!taskDef.retry) continue;
-      const slot = taskSlotKey(stage.key, taskDef.key);
-      const obs = rawObs[slot];
-      const tState = wf.tasks?.[slot];
-      if (!obs?.job || !tState) continue;
-
-      const graceKey = `${flowJobId}:${slot}:${obs.job_id || ''}`;
-      // A done task whose verification evidence has not landed yet is not settled: wait out the
-      // grace window instead of treating the missing evidence as a pass.
-      if (obs.status === 'done' && taskDef.verify && !obs.job.verification) {
-        const since = graceMap.get(graceKey);
-        if (since === undefined) graceMap.set(graceKey, Date.now());
-        if (Date.now() - (since ?? Date.now()) < VERIFICATION_GRACE_MS) {
-          delete enrichedObs[slot];
-          continue;
-        }
-        graceMap.delete(graceKey);
-      } else {
-        graceMap.delete(graceKey);
-      }
-
-      const attempts = Array.isArray(tState.attempts) ? tState.attempts : [];
-      if (obs.job_id && attempts.some((a) => a?.job_id === obs.job_id)) continue;
-      if (tState.phase === 'done' || tState.phase === 'failed') continue;
-
-      const verifyFailed =
-        obs.status === 'done' && Boolean(taskDef.verify) && obs.job.verification?.ok === false;
-      const taskFailed = ['error', 'crashed', 'attention', 'canceled'].includes(obs.status);
-      const succeeded =
-        obs.status === 'done' && (!taskDef.verify || obs.job.verification?.ok === true);
-
-      if (succeeded) {
-        // Keep the winning round on record so every round's evidence survives.
-        const round = Math.max(1, Number(tState.round) || attempts.length + 1);
-        tState.attempts = attempts;
-        attempts.push({
-          round,
-          job_id: obs.job_id || tState.job_id || null,
-          target: obs.target || tState.active_target || taskDef.target,
-          mode: tState.retry_mode || 'initial',
-          status: obs.status,
-          verify_ok: obs.job.verification ? Boolean(obs.job.verification.ok) : null,
-          error_sig: null,
-          error: null,
-          finished_at: obs.finished_at || new Date().toISOString(),
-        });
-        continue;
-      }
-      if (!verifyFailed && !taskFailed) continue;
-
-      const contextPercent = readTrustedContextPercent(obs.job, obs.progress);
-      const enrichedForRetry = {
-        ...obs,
-        status: obs.status,
-        error: obs.error,
-        verification: obs.job.verification || null,
-      };
-      const decision = evaluateTaskRetryDecision(taskDef, tState, enrichedForRetry, {
-        contextPercent,
-      });
-      if (!decision) continue;
-
-      if (decision.action === 'stop') {
-        recordTraceStep(trace, {
-          stage: stage.key,
-          role: taskDef.key,
-          target: decision.attempt.target,
-          model: obs.job.model || taskDef.model || null,
-          status: 'error',
-          jobId: decision.attempt.job_id,
-          startedAt: obs.job.started_at,
-          finishedAt: decision.attempt.finished_at,
-          round: decision.attempt.round,
-          summary: `${decision.stop_reason}: ${decision.attempt.error || ''}`.trim(),
-        });
-        const recorded = recordStagedTaskStop(
-          flowJobId,
-          stage.key,
-          taskDef.key,
-          {
-            expectedSeq,
-            attempt: decision.attempt,
-            stopReason: decision.stop_reason,
-            error: decision.attempt.error || decision.stop_reason,
-          },
-          root
-        );
-        if (recorded?.stale) return { superseded: true };
-        enrichedObs[slot] = {
-          ...(enrichedObs[slot] || {}),
-          status: 'failed',
-          error: decision.attempt.error || decision.stop_reason,
-          verification: obs.job.verification || null,
-        };
-        // Mirror the stop into the snapshot the reducer clones so the stage fails cleanly.
-        tState.attempts = attempts;
-        appendAttempt(attempts, decision.attempt);
-        tState.stop_reason = decision.stop_reason;
-        tState.phase = 'failed';
-        tState.error = decision.attempt.error || decision.stop_reason;
-        continue;
-      }
-
-      recordTraceStep(trace, {
-        stage: stage.key,
-        role: taskDef.key,
-        target: decision.attempt.target,
-        model: obs.job.model || taskDef.model || null,
-        status: 'error',
-        jobId: decision.attempt.job_id,
-        startedAt: obs.job.started_at,
-        finishedAt: decision.attempt.finished_at,
-        round: decision.attempt.round,
-        retryMode: decision.mode,
-        summary: `${decision.reason}: ${decision.attempt.error || ''}`.trim(),
-      });
-      const claim = claimStagedTaskRetry(
-        flowJobId,
-        stage.key,
-        taskDef.key,
-        decision.target,
-        {
-          expectedSeq,
-          round: decision.next_round,
-          mode: decision.mode,
-          previousAttempt: decision.attempt,
-        },
-        root
-      );
-      if (claim?.stale) return { superseded: true };
-      if (!claim?.claimed) continue;
-      launchRetryJob({
-        flowJobId,
-        stage,
-        taskDef,
-        decision,
-        claim,
-        prevJob: obs.job,
-        root,
-        spec,
-        ctx,
-        def,
-        wf,
-      });
-      markStagedTaskRunning(flowJobId, stage.key, taskDef.key, claim.jobId, root);
-      delete enrichedObs[slot];
-      // Mirror the claim into the snapshot so the reducer sees the freshly started round.
-      tState.attempts = attempts;
-      appendAttempt(attempts, decision.attempt);
-      tState.phase = 'running';
-      tState.job_id = claim.jobId;
-      tState.round = decision.next_round;
-      tState.retry_mode = decision.mode;
-      tState.active_target = decision.target;
-      tState.error = null;
-      tState.result_ref = null;
-      tState.verification = null;
-    }
-  }
-  return null;
-}
-
 export function buildStagedSummaryMarkdown(def, wf, outputs) {
   const lines = [`# Staged Workflow Summary (${wf.phase.toUpperCase()})`, ''];
   for (const s of wf.stages) {
@@ -599,7 +77,21 @@ export function buildStagedSummaryMarkdown(def, wf, outputs) {
     else if (s.phase === 'skipped') icon = '↷';
     else if (s.phase === 'failed') icon = '✗';
     const reason = s.phase === 'skipped' && s.skipped_reason ? ` (${s.skipped_reason})` : '';
-    lines.push(`- ${icon} **${s.title}** (\`${s.key}\`): ${s.phase}${reason}`);
+    const defIdx = def.stages.findIndex((stage) => stage.key === s.key);
+    const defStage = defIdx >= 0 ? def.stages[defIdx] : null;
+    const iso = defStage ? stageIsolationInfo(defStage) : { readonly: false, worktrees: [] };
+    const dependsOn = Array.isArray(s.depends_on)
+      ? s.depends_on
+      : defIdx >= 0
+        ? effectiveStageDependencies(def, defIdx)
+        : [];
+    const tags = [];
+    if (dependsOn.length) tags.push(`after [${dependsOn.join(', ')}]`);
+    if (iso.readonly) tags.push('readonly');
+    if (iso.worktrees.length) tags.push(`worktree:${iso.worktrees.join(',')}`);
+    if (s.phase === 'waiting_approval') tags.push('awaiting approval');
+    const tagText = tags.length ? ` · ${tags.join(' · ')}` : '';
+    lines.push(`- ${icon} **${s.title}** (\`${s.key}\`): ${s.phase}${reason}${tagText}`);
   }
   const recovery = Array.isArray(wf.recovered_via_fallback) ? wf.recovered_via_fallback : [];
   if (recovery.length) {
@@ -614,22 +106,32 @@ export function buildStagedSummaryMarkdown(def, wf, outputs) {
     if (attempts.length > 1) retried.push(`- \`${slot}\`: ${attempts.length} rounds`);
   }
   if (retried.length) lines.push('', '## Retry Rounds', '', ...retried);
-  const lastDone = [...def.stages].reverse().find((s) => outputs[s.key]);
-  if (lastDone) {
-    lines.push('', `## Latest Stage Output (\`${lastDone.key}\`)`, '');
-    for (const [k, v] of Object.entries(outputs[lastDone.key])) {
-      lines.push(`### ${k}`, '', typeof v === 'string' ? v : JSON.stringify(v, null, 2), '');
+  if (def.parallelStages === true) {
+    const branches = def.stages.filter((stage) => outputs[stage.key]);
+    if (branches.length > 0) {
+      lines.push(
+        '',
+        '## Parallel Branch Outputs',
+        '',
+        'Each branch produced its own output; worktrees are not auto-merged.'
+      );
+      for (const stage of branches) {
+        lines.push('', `### ${stage.title || stage.key} (\`${stage.key}\`)`, '');
+        for (const [k, v] of Object.entries(outputs[stage.key])) {
+          lines.push(`#### ${k}`, '', typeof v === 'string' ? v : JSON.stringify(v, null, 2), '');
+        }
+      }
+    }
+  } else {
+    const lastDone = [...def.stages].reverse().find((s) => outputs[s.key]);
+    if (lastDone) {
+      lines.push('', `## Latest Stage Output (\`${lastDone.key}\`)`, '');
+      for (const [k, v] of Object.entries(outputs[lastDone.key])) {
+        lines.push(`### ${k}`, '', typeof v === 'string' ? v : JSON.stringify(v, null, 2), '');
+      }
     }
   }
   return lines.join('\n').trimEnd() + '\n';
-}
-
-function resolveConfiguredSendTimeout(root, explicitConfigPath) {
-  try {
-    const cfg = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath }).config;
-    if (cfg?.timeouts?.send) return cfg.timeouts.send;
-  } catch {}
-  return DEFAULT_SEND_TIMEOUT;
 }
 
 function dispatchSingleStagedTask({
@@ -667,8 +169,17 @@ function dispatchSingleStagedTask({
   let taskCwd = spec.cwd;
   let worktreeMeta = null;
   if (item.task.worktree) {
+    const explicitName =
+      typeof item.task.worktree === 'string' &&
+      item.task.worktree.trim() &&
+      item.task.worktree !== 'auto'
+        ? item.task.worktree
+        : null;
     const wtName =
-      typeof item.task.worktree === 'string' ? item.task.worktree : `${flowJobId}-${item.task.key}`;
+      explicitName ||
+      (def.parallelStages === true
+        ? `${flowJobId}-${item.stageKey}-${item.task.key}`
+        : `${flowJobId}-${item.task.key}`);
     worktreeMeta = createManagedWorktree(root, {
       name: wtName,
       mirrorEnv: Boolean(item.task.mirrorEnv),
@@ -709,7 +220,10 @@ function dispatchSingleStagedTask({
     }
     throw err;
   }
-  markStagedTaskRunning(flowJobId, item.stageKey, item.task.key, rec.id, root);
+  const marked = markStagedTaskRunning(flowJobId, item.stageKey, item.task.key, rec.id, root, {
+    expectedSeq,
+  });
+  if (marked?.stale) return { dispatched: false, stale: true };
   return { dispatched: true, stale: false };
 }
 
@@ -721,10 +235,10 @@ function evidenceExcerpt(value, limit = 240) {
   return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
 }
 
-function approvalEvidence(flowJobId, def, wf, root) {
-  const waitingIndex = wf.stages.findIndex((stage) => stage.key === wf.waiting_stage);
+function approvalEvidence(flowJobId, def, wf, root, waitingStageKey = wf.waiting_stage) {
+  const waitingIndex = wf.stages.findIndex((stage) => stage.key === waitingStageKey);
   const previous = wf.stages
-    .slice(0, waitingIndex)
+    .slice(0, Math.max(0, waitingIndex))
     .reverse()
     .find((stage) => stage.phase === 'done');
   if (!previous) return 'Prior stage evidence: no completed stage.\n';
@@ -767,18 +281,33 @@ function approvalEvidence(flowJobId, def, wf, root) {
 
 function handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx) {
   if (wf.phase === 'waiting_approval') {
-    publishFlowStage(ctx, {
-      phase: `waiting_approval:${wf.waiting_stage}`,
-      stepLabel: `approve:${wf.waiting_stage}`,
-      status: 'attention',
-    });
+    const waitingKeys =
+      Array.isArray(wf.waiting_stages) && wf.waiting_stages.length > 0
+        ? wf.waiting_stages
+        : wf.waiting_stage
+          ? [wf.waiting_stage]
+          : [];
+    for (const key of waitingKeys) {
+      publishFlowStage(ctx, {
+        phase: `waiting_approval:${key}`,
+        stepLabel: `approve:${key}`,
+        status: 'attention',
+      });
+    }
+    const primary = waitingKeys[0] || wf.waiting_stage;
+    const text = waitingKeys
+      .map(
+        (key) =>
+          `Workflow ${flowJobId} paused before stage "${key}" awaiting approval.\n` +
+          approvalEvidence(flowJobId, def, wf, root, key) +
+          `Approve & resume: braid flow approve ${flowJobId} ${key}\n`
+      )
+      .join('');
     return {
       kind: 'staged_waiting_approval',
-      stageKey: wf.waiting_stage,
-      text:
-        `Workflow ${flowJobId} paused before stage "${wf.waiting_stage}" awaiting approval.\n` +
-        approvalEvidence(flowJobId, def, wf, root) +
-        `Approve & resume: braid flow approve ${flowJobId} ${wf.waiting_stage}\n`,
+      stageKey: primary,
+      waitingStages: waitingKeys,
+      text,
     };
   }
   if (wf.phase === 'done') {
@@ -811,10 +340,27 @@ export async function runStagedWorkflow({
   let savedWf = JSON.stringify(wf);
   let verificationDeadline = Infinity;
   const retryGrace = new Map();
+  const cancelRequested = new Set();
 
   while (true) {
     if (signal?.aborted) {
       throw Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' });
+    }
+    // Reload persisted approvals (e.g. a parallel stage approved while siblings are running) and
+    // abort immediately if a newer generation superseded this worker.
+    const diskWf = lookupJob(flowJobId, root)?.job?.workflow;
+    if (diskWf) {
+      if ((Number(diskWf.execution_seq) || 1) !== expectedSeq) {
+        return { kind: 'staged_superseded' };
+      }
+      for (const diskStage of diskWf.stages || []) {
+        if (!diskStage?.approved_at) continue;
+        const inMemStage = (wf.stages || []).find((s) => s.key === diskStage.key);
+        if (!inMemStage || inMemStage.approved_at) continue;
+        inMemStage.approved_at = diskStage.approved_at;
+        inMemStage.approved_via = diskStage.approved_via ?? inMemStage.approved_via;
+        if (inMemStage.phase === 'waiting_approval') inMemStage.phase = 'pending';
+      }
     }
     const rawObs = collectChildObservations(flowJobId, root);
     const observations = await finalizeCompletedTaskResults(
@@ -868,6 +414,28 @@ export async function runStagedWorkflow({
         return { kind: 'staged_superseded' };
       }
       savedWf = JSON.stringify(wf);
+    }
+
+    const enteredApprovals = Array.isArray(reduced.enteredApprovals)
+      ? reduced.enteredApprovals
+      : reduced.enteredApproval
+        ? [reduced.enteredApproval]
+        : [];
+    for (const key of enteredApprovals) {
+      publishFlowStage(ctx, {
+        phase: `waiting_approval:${key}`,
+        stepLabel: `approve:${key}`,
+        status: 'attention',
+      });
+    }
+    for (const jobId of Array.isArray(reduced.cancelJobIds) ? reduced.cancelJobIds : []) {
+      if (!jobId || cancelRequested.has(jobId)) continue;
+      const childRoot = lookupJob(jobId, root)?.root || root;
+      let cancelRes = null;
+      try {
+        cancelRes = cancelJobTree(jobId, childRoot);
+      } catch {}
+      if (!cancelRes?.notFound) cancelRequested.add(jobId);
     }
 
     if (reduced.gateBlocked) {
@@ -934,6 +502,50 @@ export async function runStagedWorkflow({
 
 function collectCurrentWorkflow(flowId, root) {
   return lookupJob(flowId, root)?.job?.workflow || null;
+}
+
+/**
+ * Cancel a staged flow checkpoint and cascade-cancel every live child branch. Bumping
+ * `execution_seq` first makes any in-flight supervisor write stale so a late worker cannot
+ * clobber the canceled record.
+ */
+export async function cancelStagedFlowRun(
+  flowId,
+  workspaceRoot,
+  { graceMs = DEFAULT_CANCEL_GRACE_MS } = {}
+) {
+  const found = lookupJob(flowId, workspaceRoot);
+  if (!found?.job) {
+    return { ok: false, notFound: true, error: `Flow job "${flowId}" not found.` };
+  }
+  const targetRoot = found.root;
+  const canceled = cancelStagedWorkflowCheckpoint(flowId, targetRoot);
+  if (!canceled.ok || canceled.notFound) return canceled;
+  const activeIds = Array.isArray(canceled.child_job_ids) ? canceled.child_job_ids : [];
+  if (!canceled.was_running && activeIds.length === 0) return canceled;
+  try {
+    cancelJobTree(flowId, targetRoot);
+  } catch {}
+  const settled = await settleFlowDescendants(flowId, targetRoot, graceMs);
+  if (canceled.was_running) {
+    const deadline = Date.now() + graceMs;
+    while (Date.now() < deadline) {
+      const current = lookupJob(flowId, targetRoot)?.job;
+      if (!current || liveJobStatus(current) !== 'running') break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    // If the worker exited superseded after the seq bump, settle the row as canceled.
+    updateState((state) => {
+      const current = (state.jobs || []).find((j) => j.id === flowId);
+      if (!current) return;
+      if (liveJobStatus(current) !== 'running' && current.status === 'running') {
+        current.status = 'canceled';
+        current.reason = 'canceled';
+        current.finished_at = new Date().toISOString();
+      }
+    }, targetRoot);
+  }
+  return { ...canceled, settled };
 }
 
 function spawnClaimedFlowWorker(flowId, targetRoot, claim, spawnWorker, extra = {}) {

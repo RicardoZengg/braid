@@ -33,12 +33,23 @@ import {
   resolveBoardWorkspace,
 } from './sidebar-state.mjs';
 import { dispatchSend, formatSendJsonPayload } from './dispatch-service.mjs';
+import { launchForkJob } from './fork.mjs';
 import { buildCompactHandoffSummary, launchHandoffJob } from './handoff.mjs';
 import { dispatchJobCallbacks } from './job-callbacks.mjs';
 import { collectUsageLedger } from './usage-ledger.mjs';
 import { discoverAllTargetsAsync } from './targets.mjs';
 import { continueJobFromControl, restartJobFromControl } from './sidecar/exec-actions.mjs';
-import { cleanupManagedWorktree, listManagedWorktrees } from './worktree.mjs';
+import {
+  cancelStagedFlowRun,
+  rerunStagedFlowWorker,
+  resumeStagedFlowWorker,
+} from './flow/staged-runner.mjs';
+import {
+  buildWorktreeDeliverySummary,
+  cleanupManagedWorktree,
+  listManagedWorktrees,
+  preflightManagedWorktree,
+} from './worktree.mjs';
 import { isInSameRepoFamily, resolveFamilyTrajectories } from './repo-family.mjs';
 import { saveSessionNote } from './session-tree.mjs';
 import {
@@ -59,6 +70,7 @@ export const GLOBAL_CONTROL_ACTIONS = new Set([
   'usage',
   'open-config',
   'worktree:list',
+  'worktree:preflight',
   'update:check',
   'update:apply',
 ]);
@@ -384,6 +396,36 @@ function handleHandoffAction({ workspace, trajectoryDir, payload }) {
   return { ok: res.ok, status: res.status, body: res.body };
 }
 
+function handleForkAction({
+  workspace,
+  trajectoryDir,
+  payload,
+  sessionId = null,
+  currentHost = null,
+}) {
+  const p = payload || {};
+  const res = launchForkJob({
+    workspace,
+    trajectoryDir,
+    jobId: p.id || p.jobId,
+    to: p.to,
+    prompt: p.prompt ?? '',
+    model: p.model,
+    effort: p.effort,
+    timeout: p.timeout,
+    readonly: p.readonly,
+    permissions: p.permissions || null,
+    explicitConfigPath: p.explicitConfigPath || p.config || null,
+    worktree: p.worktree,
+    baseCommit: p.baseCommit ?? p.base_commit ?? null,
+    mirrorEnv: Boolean(p.mirrorEnv || p.mirror_env),
+    callerHost: p.callerHost || currentHost || null,
+    callerSessionId: p.callerSessionId || sessionId || null,
+    callerSessionTitle: p.callerSessionTitle || null,
+  });
+  return { ok: res.ok, status: res.status, body: res.body };
+}
+
 async function handleCallbackRetry({ workspace, trajectoryDir, payload }) {
   const id = extractJobId(payload);
   const kind = String(payload?.kind || payload?.callbackKind || '').trim();
@@ -573,16 +615,20 @@ function handleWorktreeList({ workspace, payload }) {
   };
 }
 
-function handleWorktreeCleanup({ workspace, payload }) {
+// Bind workspace-scoped controls to the caller's workspace/repo-family. Client-supplied
+// `trajectoryId`, `workspace`, or `repoRoot` can never redirect an operation into another project.
+function resolveFamilyBoundScope({ workspace, payload, action = null }) {
+  const p = payload || {};
   let ws = workspace;
-  const traj = String(payload?.trajectoryId || '').trim();
+  const traj = String(p.trajectoryId || '').trim();
   if (traj) {
-    const scope = resolveControlWorkspace({ trajectoryId: traj });
+    const scope = resolveControlWorkspace(
+      action ? { trajectoryId: traj, action } : { trajectoryId: traj }
+    );
     if (!scope.ok) {
       return { ok: false, status: 404, body: { ok: false, error: scope.error } };
     }
     if (scope.workspace) {
-      // Never clean another project's bucket through a forged trajectory id.
       if (ws && !isInSameRepoFamily(ws, repoRoot(ws), repoRoot(scope.workspace))) {
         return {
           ok: false,
@@ -596,16 +642,218 @@ function handleWorktreeCleanup({ workspace, payload }) {
   if (!ws) {
     return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };
   }
-  const res = cleanupManagedWorktree(
-    resolveBoardWorkspace(ws),
-    payload?.name || payload?.path || '',
-    { force: Boolean(payload?.force) }
-  );
+  let root;
+  try {
+    root = repoRoot(resolveBoardWorkspace(ws));
+  } catch (err) {
+    return {
+      ok: false,
+      status: 400,
+      body: { ok: false, error: err?.message || 'Invalid workspace.' },
+    };
+  }
+  for (const key of ['workspace', 'repoRoot', 'repo_root']) {
+    const raw = p[key];
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    let candidate;
+    try {
+      candidate = repoRoot(resolveBoardWorkspace(raw.trim()));
+    } catch {
+      return { ok: false, status: 400, body: { ok: false, error: `Invalid payload.${key}.` } };
+    }
+    if (!isInSameRepoFamily(root, root, candidate)) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          ok: false,
+          error: `payload.${key} does not belong to the bound workspace repo family.`,
+        },
+      };
+    }
+  }
+  return { ok: true, root, workspace: resolveBoardWorkspace(ws) };
+}
+
+function handleWorktreeCleanup({ workspace, payload }) {
+  const bound = resolveFamilyBoundScope({ workspace, payload, action: 'worktree:cleanup' });
+  if (!bound.ok) return bound;
+  const res = cleanupManagedWorktree(bound.workspace, payload?.name || payload?.path || '', {
+    force: Boolean(payload?.force),
+  });
   // `force` may discard edits but never kills running work: a blocked job is a conflict, not a
   // bad request, so the UI can offer an explicit follow-up instead of silently retrying.
   const blocked =
     !res.ok && (res.dirty || (Array.isArray(res.active_jobs) && res.active_jobs.length > 0));
   return { ok: res.ok, status: res.ok ? 200 : blocked ? 409 : 400, body: res };
+}
+
+function handleWorktreePreflight({ workspace, payload }) {
+  const p = payload || {};
+  const bound = resolveFamilyBoundScope({ workspace, payload: p, action: 'worktree:preflight' });
+  if (!bound.ok) return bound;
+  const target = String(p.name || p.path || '').trim();
+  if (!target) {
+    return {
+      ok: false,
+      status: 400,
+      body: { ok: false, error: 'Missing worktree name or path.' },
+    };
+  }
+  const rawTargetRef =
+    p.target_ref !== undefined && p.target_ref !== null ? p.target_ref : p.targetRef;
+  if (rawTargetRef !== undefined && rawTargetRef !== null && typeof rawTargetRef !== 'string') {
+    return { ok: false, status: 400, body: { ok: false, error: 'Invalid target ref.' } };
+  }
+  const targetRef =
+    typeof rawTargetRef === 'string' && rawTargetRef.trim() ? rawTargetRef.trim() : null;
+  const preflight = preflightManagedWorktree(bound.workspace, target, { targetRef });
+  const summary = buildWorktreeDeliverySummary(bound.workspace, target, { targetRef, preflight });
+  const ok = preflight.ok && summary.ok;
+  return {
+    ok,
+    status: ok ? 200 : 400,
+    body: {
+      ok,
+      ...preflight,
+      preflight,
+      summary: summary.summary || '',
+      delivery_summary: summary,
+    },
+  };
+}
+
+function flowIdFromPayload(payload) {
+  return String(payload?.flowId || payload?.flow_id || payload?.id || '').trim();
+}
+
+function resolveBoundFlowScope({ workspace, payload, action }) {
+  return resolveFamilyBoundScope({ workspace, payload, action });
+}
+
+function resolveBoundFlow(scope, payload) {
+  const id = flowIdFromPayload(payload);
+  if (!id) {
+    return { error: { ok: false, status: 400, body: { ok: false, error: 'Missing flowId.' } } };
+  }
+  const found = lookupJob(id, scope.root);
+  if (!found?.job) {
+    return {
+      error: { ok: false, status: 404, body: { ok: false, error: `Flow job "${id}" not found.` } },
+    };
+  }
+  if (found.job.target !== 'flow' || !found.job.workflow) {
+    return {
+      error: {
+        ok: false,
+        status: 400,
+        body: { ok: false, error: `Job "${id}" is not a staged checkpointed workflow.` },
+      },
+    };
+  }
+  return { id, found };
+}
+
+async function handleFlowApprove({ workspace, payload }) {
+  const scope = resolveBoundFlowScope({ workspace, payload, action: 'flow:approve' });
+  if (!scope.ok) return scope;
+  const resolved = resolveBoundFlow(scope, payload);
+  if (resolved.error) return resolved.error;
+  const { id, found } = resolved;
+  const rawStage = payload?.stageKey ?? payload?.stage;
+  const stageKey = typeof rawStage === 'string' && rawStage.trim() ? rawStage.trim() : null;
+  const resume = resumeStagedFlowWorker(id, found.root, {
+    approveStageKey: stageKey,
+    approvedVia: 'ui',
+  });
+  if (!resume.ok) {
+    const status = resume.notFound ? 404 : resume.conflict ? 409 : 400;
+    return {
+      ok: false,
+      status,
+      body: {
+        ok: false,
+        error: resume.error || `Failed to approve flow "${id}".`,
+        flow_id: id,
+      },
+    };
+  }
+  return {
+    ok: true,
+    status: 200,
+    body: {
+      ...resume,
+      ok: true,
+      flow_id: id,
+      stage_key: resume.approved_stage || stageKey,
+      approved: true,
+      already_approved: Boolean(resume.already_approved),
+    },
+  };
+}
+
+async function handleFlowCancel({ workspace, payload }) {
+  const scope = resolveBoundFlowScope({ workspace, payload, action: 'flow:cancel' });
+  if (!scope.ok) return scope;
+  const resolved = resolveBoundFlow(scope, payload);
+  if (resolved.error) return resolved.error;
+  const { id, found } = resolved;
+  const canceled = await cancelStagedFlowRun(id, found.root);
+  if (!canceled.ok || canceled.notFound) {
+    return {
+      ok: false,
+      status: canceled.notFound ? 404 : 400,
+      body: { ok: false, error: canceled.error || `Failed to cancel flow "${id}".` },
+    };
+  }
+  const finalStatus = canceled.already_terminal ? canceled.status : 'canceled';
+  return {
+    ok: true,
+    status: 200,
+    body: {
+      ok: true,
+      flow_id: id,
+      status: finalStatus,
+      was_running: Boolean(canceled.was_running),
+      ...(canceled.already_terminal ? { already_terminal: true } : {}),
+      execution_seq: canceled.execution_seq ?? null,
+      ...(canceled.settled ? { settled: canceled.settled } : {}),
+    },
+  };
+}
+
+function handleFlowRerun({ workspace, payload }) {
+  const scope = resolveBoundFlowScope({ workspace, payload, action: 'flow:rerun' });
+  if (!scope.ok) return scope;
+  const resolved = resolveBoundFlow(scope, payload);
+  if (resolved.error) return resolved.error;
+  const { id, found } = resolved;
+  const rawFrom = payload?.fromStage ?? payload?.from_stage ?? payload?.stage;
+  const fromStage = typeof rawFrom === 'string' ? rawFrom.trim() : '';
+  if (!fromStage) {
+    return { ok: false, status: 400, body: { ok: false, error: 'Missing fromStage.' } };
+  }
+  if (liveJobStatus(found.job) === 'running') {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        ok: false,
+        running: true,
+        error: 'Flow is currently running; cancel it before rerunning.',
+      },
+    };
+  }
+  const res = rerunStagedFlowWorker(id, found.root, { fromStageKey: fromStage });
+  if (!res.ok) {
+    const status = res.running ? 409 : /not found/iu.test(res.error || '') ? 404 : 400;
+    return {
+      ok: false,
+      status,
+      body: { ...res, ok: false, error: res.error || `Failed to rerun flow "${id}".` },
+    };
+  }
+  return { ok: true, status: 200, body: { ok: true, ...res } };
 }
 
 function handleTrajectoriesList({ workspace, liveTitles, currentHost }) {
@@ -785,9 +1033,14 @@ const CONTROL_ACTION_HANDLERS = {
   restart: ({ workspace, trajectoryDir, payload }) =>
     restartJobFromControl({ workspace, trajectoryDir, payload }),
   handoff: handleHandoffAction,
+  fork: handleForkAction,
   'callback:retry': handleCallbackRetry,
   'worktree:list': handleWorktreeList,
   'worktree:cleanup': handleWorktreeCleanup,
+  'worktree:preflight': handleWorktreePreflight,
+  'flow:approve': handleFlowApprove,
+  'flow:cancel': handleFlowCancel,
+  'flow:rerun': handleFlowRerun,
   models: ({ workspace, payload }) => handleModels(workspace, payload),
   config: ({ workspace, payload }) => handleConfigSet(workspace, payload),
   'settings:get': ({ workspace, payload, currentHost }) =>

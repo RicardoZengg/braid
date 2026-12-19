@@ -43,10 +43,11 @@ function validateSendOptions({ to, prompt, restricted, unrestricted, model, effo
 }
 
 /** `--worktree` from a monorepo package must run in the same package inside the worktree. */
-function anchorWorktreeCwd(invokeCwd, root, { worktree, mirrorEnv, onNotice }) {
+function anchorWorktreeCwd(invokeCwd, root, { worktree, mirrorEnv, baseCommit, onNotice }) {
   const worktreeMeta = createManagedWorktree(root, {
     name: typeof worktree === 'string' ? worktree : null,
     mirrorEnv: Boolean(mirrorEnv),
+    baseCommit: baseCommit || null,
   });
   const anchor = resolveWorktreeAnchoredCwd(invokeCwd, root, worktreeMeta.path);
   if (anchor.missing_in_head && typeof onNotice === 'function') {
@@ -69,7 +70,13 @@ export function formatSendJsonPayload(record) {
     effort: record.effort,
     timeout: record.timeout,
     ...(record.worktree_path
-      ? { worktree_path: record.worktree_path, worktree_branch: record.worktree_branch }
+      ? {
+          worktree_path: record.worktree_path,
+          worktree_branch: record.worktree_branch,
+          ...(record.worktree_base_commit
+            ? { worktree_base_commit: record.worktree_base_commit }
+            : {}),
+        }
       : {}),
     started_at: record.started_at,
   };
@@ -102,6 +109,7 @@ function buildSendLaunchOpts(
     worktreeMeta,
     verifyCmd: options.verifyCmd || null,
     cwd,
+    forkedFrom: options.forkedFrom || null,
     callerHost: options.callerHost || null,
     callerSessionId: options.callerSessionId || null,
     callerSessionTitle: options.callerSessionTitle || null,
@@ -125,6 +133,7 @@ export function dispatchSend(options = {}) {
     ? anchorWorktreeCwd(invokeCwd, root, {
         worktree: options.worktree,
         mirrorEnv: options.mirrorEnv,
+        baseCommit: options.worktreeBaseCommit || null,
         onNotice: options.onNotice,
       })
     : { worktreeMeta: null, cwd: invokeCwd };

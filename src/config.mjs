@@ -13,9 +13,15 @@ import {
   CONFIG_SET_DEFAULT_KEYS,
   CONFIG_SET_TARGETS,
   isPermissionMode,
+  isValidAutoSafeDelegateLimit,
+  isRoutingIsolation,
+  isRoutingMode,
   isValidRetainedDays,
   isValidRetainedJobs,
+  normalizeRoutingCooldown,
+  normalizeRoutingStringList,
   parseCallbackSetting,
+  ROUTING_SCENARIO_KEYS,
   setSparseGroupKey,
   TIMEOUT_KEYS,
   UI_PREF_KEYS,
@@ -218,6 +224,122 @@ function mergeCallbacksLayer(out, layer, common) {
   out.callbacks = merged;
 }
 
+function mergeRoutingScenarioFields(scenarioName, incoming, targetScenario, common) {
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return;
+  for (const [field, rawValue] of Object.entries(incoming)) {
+    if (!ROUTING_SCENARIO_KEYS.has(field)) continue;
+    let value;
+    if (field === 'mode') {
+      if (!isRoutingMode(rawValue)) continue;
+      value = rawValue;
+    } else if (field === 'requireIsolation') {
+      if (!isRoutingIsolation(rawValue)) continue;
+      value = rawValue;
+    } else if (field === 'effort') {
+      if (typeof rawValue !== 'string' || !rawValue.trim()) continue;
+      value = rawValue.trim();
+    } else if (field === 'autoSafe') {
+      if (typeof rawValue !== 'boolean') continue;
+      value = rawValue;
+    } else {
+      const list = normalizeRoutingStringList(rawValue);
+      if (!list) continue;
+      value = list;
+    }
+    targetScenario[field] = value;
+    const dotted = `routing.scenarios.${scenarioName}.${field}`;
+    common.overrides[dotted] = { value, source: common.filePath, scope: common.scope };
+    common.keys.push(dotted);
+  }
+}
+
+function mergeRoutingLayer(out, layer, common) {
+  const incoming = layer.routing;
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return;
+  const current = out.routing && typeof out.routing === 'object' ? out.routing : {};
+  const merged = {
+    ...current,
+    scenarios: { ...(current.scenarios || {}) },
+    denyPaths: [...(current.denyPaths || [])],
+    denyPatterns: [...(current.denyPatterns || [])],
+  };
+  if (isRoutingMode(incoming.mode)) {
+    merged.mode = incoming.mode;
+    common.overrides['routing.mode'] = {
+      value: incoming.mode,
+      source: common.filePath,
+      scope: common.scope,
+    };
+    common.keys.push('routing.mode');
+  }
+  const candidates = normalizeRoutingStringList(incoming.candidates);
+  if (candidates) {
+    merged.candidates = candidates;
+    common.overrides['routing.candidates'] = {
+      value: candidates,
+      source: common.filePath,
+      scope: common.scope,
+    };
+    common.keys.push('routing.candidates');
+  }
+  const autoSafeScenarios = normalizeRoutingStringList(incoming.autoSafeScenarios);
+  if (autoSafeScenarios) {
+    merged.autoSafeScenarios = autoSafeScenarios;
+    common.overrides['routing.autoSafeScenarios'] = {
+      value: autoSafeScenarios,
+      source: common.filePath,
+      scope: common.scope,
+    };
+    common.keys.push('routing.autoSafeScenarios');
+  }
+  const rawLimit = incoming.maxAutoDelegatesPerSession;
+  if (isValidAutoSafeDelegateLimit(rawLimit) || (Number.isInteger(rawLimit) && rawLimit <= 0)) {
+    const limit = rawLimit <= 0 ? 0 : rawLimit;
+    merged.maxAutoDelegatesPerSession = limit;
+    common.overrides['routing.maxAutoDelegatesPerSession'] = {
+      value: limit,
+      source: common.filePath,
+      scope: common.scope,
+    };
+    common.keys.push('routing.maxAutoDelegatesPerSession');
+  }
+  const cooldown = normalizeRoutingCooldown(incoming.cooldown, merged.cooldown);
+  if (cooldown) {
+    merged.cooldown = cooldown;
+    common.overrides['routing.cooldown'] = {
+      value: cooldown,
+      source: common.filePath,
+      scope: common.scope,
+    };
+    common.keys.push('routing.cooldown');
+  }
+  if (incoming.scenarios && typeof incoming.scenarios === 'object') {
+    for (const [name, entry] of Object.entries(incoming.scenarios)) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const targetScenario = { ...(merged.scenarios[name] || {}) };
+      mergeRoutingScenarioFields(name, entry, targetScenario, common);
+      merged.scenarios[name] = targetScenario;
+    }
+  }
+  for (const field of ['denyPaths', 'denyPatterns']) {
+    const incomingList = normalizeRoutingStringList(incoming[field]);
+    if (!incomingList || incomingList.length === 0) continue;
+    // Project layers may only tighten deny boundaries; union preserves global boundaries.
+    const union = [...merged[field]];
+    for (const item of incomingList) {
+      if (!union.includes(item)) union.push(item);
+    }
+    merged[field] = union;
+    common.overrides[`routing.${field}`] = {
+      value: union,
+      source: common.filePath,
+      scope: common.scope,
+    };
+    common.keys.push(`routing.${field}`);
+  }
+  out.routing = merged;
+}
+
 function mergeConfigLayer(base, layer, { filePath, scope, overrides }) {
   if (!layer || typeof layer !== 'object') return { merged: base, keys: [] };
   const out = structuredClone(base);
@@ -271,6 +393,7 @@ function mergeConfigLayer(base, layer, { filePath, scope, overrides }) {
   mergeFlatGroup(out.timeouts, layer.timeouts, 'timeouts', TIMEOUT_KEYS, common);
   mergeFlatGroup(out.ui, layer.ui, 'ui', UI_PREF_KEYS, common);
   mergeCallbacksLayer(out, layer, common);
+  mergeRoutingLayer(out, layer, common);
   return { merged: out, keys };
 }
 

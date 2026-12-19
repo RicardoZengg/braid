@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { callTool, TOOLS } from '../../src/mcp/tools.mjs';
+import { appTools } from '../../src/mcp/codex-app.mjs';
 import { runInProcess } from '../../src/mcp/in-process.mjs';
 import { workspaceStateDir } from '../../src/job-store.mjs';
 import { MODELS_CACHE_VERSION } from '../../src/model-catalog.mjs';
@@ -115,6 +116,7 @@ test('read-only MCP tools answer in-process well under 15ms', async () => {
       ['braid_result', { cwd: repo, id: 'codex-fast', redact: true }],
       ['braid_result', { cwd: repo, id: 'codex-fast', markdown: true }],
       ['braid_worktree', { cwd: repo, action: 'list' }],
+      ['braid_route', { cwd: repo, scenario: 'default', prompt: 'Analyze routing' }],
     ];
     for (const [name, args] of cases) {
       const res = await callTool(BRAID_BIN, name, args);
@@ -127,6 +129,16 @@ test('read-only MCP tools answer in-process well under 15ms', async () => {
     assert.ok(direct);
     assert.equal(direct.exitCode, 0);
     assert.match(direct.stdout, /"job_id":"codex-fast"/u);
+    const routeDirect = await runInProcess(
+      BRAID_BIN,
+      'braid_route',
+      { scenario: 'default', prompt: 'Analyze routing' },
+      repo,
+      null
+    );
+    assert.ok(routeDirect);
+    assert.equal(routeDirect.exitCode, 0);
+    assert.ok(['suggest', 'keep_local'].includes(JSON.parse(routeDirect.stdout).decision));
   });
 });
 
@@ -227,6 +239,39 @@ test('in-process braid_worktree list matches the CLI JSON payload', async () => 
   });
 });
 
+test('in-process braid_worktree preflight matches the CLI JSON payload', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const runGit = (args) => {
+      const res = spawnSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true });
+      assert.equal(res.status, 0, res.stderr || `git ${args.join(' ')} failed`);
+      return res.stdout.trim();
+    };
+    runGit(['config', 'user.email', 'test@braid.local']);
+    runGit(['config', 'user.name', 'Braid Test']);
+    fs.writeFileSync(path.join(repo, 'README.md'), '# preflight\n');
+    runGit(['add', 'README.md']);
+    runGit(['commit', '-q', '-m', 'init']);
+    const { createManagedWorktree } = await import('../../src/worktree.mjs');
+    const wt = createManagedWorktree(repo, { name: 'fast-preflight' });
+    assert.ok(fs.existsSync(wt.path));
+
+    const args = { action: 'preflight', name: wt.name };
+    const fast = await runInProcess(BRAID_BIN, 'braid_worktree', args, repo);
+    assert.ok(fast, 'preflight must answer through the in-process fast path');
+    assert.equal(fast.exitCode, 0);
+    const cli = spawnSync(
+      process.execPath,
+      [BRAID_BIN, 'worktree', 'preflight', wt.name, '--json'],
+      { cwd: repo, encoding: 'utf8', windowsHide: true }
+    );
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.deepEqual(JSON.parse(fast.stdout), JSON.parse(cli.stdout));
+    const tool = await callTool(BRAID_BIN, 'braid_worktree', { cwd: repo, ...args });
+    assert.equal(tool.isError, false);
+    assert.equal(JSON.parse(textOf(tool)).status, 'clean');
+  });
+});
+
 test('in-process observe matches the CLI output', async () => {
   await withTempWorkspace(async ({ repo }) => {
     seedJob(repo, 'codex-parity');
@@ -280,6 +325,24 @@ test('callTool falls back to the CLI when braidBin has no sibling package src/',
       });
       assert.equal(textOf(worktreeRes), 'fallback-ok');
       assert.match(fs.readFileSync(marker, 'utf8'), /^worktree list --json/u);
+      assert.equal(
+        await runInProcess(
+          fakeBin,
+          'braid_worktree',
+          { action: 'preflight', name: 'wt' },
+          repo,
+          null
+        ),
+        null
+      );
+      const preflightRes = await callTool(fakeBin, 'braid_worktree', {
+        cwd: repo,
+        action: 'preflight',
+        name: 'wt',
+        target_ref: 'main',
+      });
+      assert.equal(textOf(preflightRes), 'fallback-ok');
+      assert.match(fs.readFileSync(marker, 'utf8'), /^worktree preflight wt --target main --json/u);
     } finally {
       fs.rmSync(fakeRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
@@ -331,7 +394,12 @@ test('braid_status slims single-job records unless verbose: true', async () => {
 test('MCP tool schema stays inside the v1.3 byte budget', () => {
   const bytes = Buffer.byteLength(JSON.stringify(TOOLS));
   assert.ok(bytes <= BUDGET_BYTES, `TOOLS schema ${bytes} bytes must stay <= ${BUDGET_BYTES}`);
-  assert.equal(TOOLS.length, 12, 'all 12 MCP tools must be registered');
+  const appBytes = Buffer.byteLength(JSON.stringify(appTools));
+  assert.ok(
+    appBytes <= BUDGET_BYTES,
+    `appTools schema ${appBytes} bytes must stay <= ${BUDGET_BYTES}`
+  );
+  assert.equal(TOOLS.length, 14, 'all 14 MCP tools must be registered');
   for (const tool of TOOLS) {
     assert.ok(
       tool.description.length <= 160,
@@ -353,13 +421,28 @@ test('MCP tool schema stays inside the v1.3 byte budget', () => {
   const cont = TOOLS.find((tool) => tool.name === 'braid_continue');
   assert.equal(cont.inputSchema.properties.caller_session.type, 'string');
   const worktree = TOOLS.find((tool) => tool.name === 'braid_worktree');
-  assert.deepEqual(worktree.inputSchema.properties.action.enum, ['list', 'cleanup']);
+  assert.deepEqual(worktree.inputSchema.properties.action.enum, ['list', 'cleanup', 'preflight']);
+  assert.equal(worktree.inputSchema.properties.target_ref.type, 'string');
   assert.deepEqual(worktree.inputSchema.required, ['cwd', 'action']);
   const restart = TOOLS.find((tool) => tool.name === 'braid_restart');
   assert.deepEqual(restart.inputSchema.required, ['cwd', 'id']);
+  const route = TOOLS.find((tool) => tool.name === 'braid_route');
+  assert.ok(route, 'braid_route must be registered');
+  assert.deepEqual(route.inputSchema.required, ['cwd']);
+  assert.equal(route.inputSchema.properties.scenario.type, 'string');
+  assert.equal(route.inputSchema.properties.files.type, 'array');
+  const flow = TOOLS.find((tool) => tool.name === 'braid_flow');
+  assert.ok(flow, 'braid_flow must be registered');
+  assert.deepEqual(flow.inputSchema.properties.action.enum, [
+    'status',
+    'approve',
+    'cancel',
+    'rerun',
+  ]);
+  assert.deepEqual(flow.inputSchema.required, ['cwd', 'action', 'id']);
 });
 
-test('dsh registers braid_models, braid_worktree and braid_restart from TOOLS', () => {
+test('dsh registers braid_models, braid_worktree, braid_restart and braid_flow from TOOLS', () => {
   const registered = [];
   applyDshPlugin({
     inject(deps, fn) {
@@ -379,4 +462,20 @@ test('dsh registers braid_models, braid_worktree and braid_restart from TOOLS', 
   const restart = registered.find((tool) => tool.name === 'braid_restart');
   assert.ok(restart, 'dsh must register braid_restart');
   assert.deepEqual(restart.parameters.required, ['id']);
+  const route = registered.find((tool) => tool.name === 'braid_route');
+  assert.ok(route, 'dsh must register braid_route');
+  assert.equal(route.parameters.required, undefined);
+  assert.equal(route.parameters.properties.cwd.type, 'string');
+  assert.equal(route.parameters.properties.prompt.type, 'string');
+  assert.equal(route.parameters.properties.worktree.type, 'boolean');
+  const flow = registered.find((tool) => tool.name === 'braid_flow');
+  assert.ok(flow, 'dsh must register braid_flow');
+  assert.deepEqual(flow.parameters.required, ['action', 'id']);
+  assert.equal(flow.parameters.properties.cwd.type, 'string');
+  assert.deepEqual(flow.parameters.properties.action.enum, [
+    'status',
+    'approve',
+    'cancel',
+    'rerun',
+  ]);
 });

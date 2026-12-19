@@ -159,6 +159,10 @@ window.__ModuleLoader__.load({
       'continue',
       'restart',
       'handoff',
+      'fork',
+      'flow:approve',
+      'flow:cancel',
+      'flow:rerun',
       'callback:retry',
       'send',
       'worktree:cleanup',
@@ -243,7 +247,8 @@ window.__ModuleLoader__.load({
       };
       const hasPin = () => Boolean(getSid() || pinSid || pinTraj);
       const pinCtl = (body, explicitTraj) => {
-        const sid = pSid();
+        const switchingTraj = !getSid() && Boolean(explicitTraj) && explicitTraj !== pinTraj;
+        const sid = switchingTraj ? null : pSid();
         const traj = explicitTraj || pinTraj || undefined;
         const ws =
           body && typeof body.workspace === 'string' && body.workspace.trim()
@@ -262,8 +267,12 @@ window.__ModuleLoader__.load({
           if ((action === 'doctor' || action === 'settings:get') && pinTraj)
             b.trajectoryId = pinTraj;
           if (action === 'usage' && b.days === undefined) b.days = 30;
+          const switchingTraj = !getSid() && Boolean(b.trajectoryId) && b.trajectoryId !== pinTraj;
           const sid =
-            action === 'doctor' || action === 'open-config' || action === 'trajectory:jobs'
+            action === 'doctor' ||
+            action === 'open-config' ||
+            action === 'trajectory:jobs' ||
+            switchingTraj
               ? getSid()
               : pSid();
           return postCtl(sid, b, { allowSessionless: true });

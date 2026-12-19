@@ -29,6 +29,7 @@ import {
 import { processTable, stopExecution } from '../process-tree.mjs';
 import { consumeCachedUpdateNotice, triggerBackgroundUpdateCheck } from '../update-check.mjs';
 import { waitForSingleJob } from './lifecycle.mjs';
+import { resolveEffectiveRoutingDepth } from '../routing-state.mjs';
 import { buildDelegationShellEnv } from '../win-shell.mjs';
 
 const WAIT_TEARDOWN_GRACE_MS = 30_000;
@@ -323,7 +324,12 @@ async function executeForegroundAsk(driver, binary, inv, workspace, timeout, tim
     driverId: driver.id,
     timeout,
     timeoutMs,
-    env: buildDelegationShellEnv(process.env),
+    env: {
+      ...buildDelegationShellEnv(process.env),
+      BRAID_ROUTING_DEPTH: String(
+        Math.min(Number.MAX_SAFE_INTEGER, resolveEffectiveRoutingDepth(0, process.env) + 1)
+      ),
+    },
   });
   if (res.failure) die(res.failure.message, res.failure.code);
   let parsed;

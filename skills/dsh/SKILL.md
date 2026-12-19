@@ -40,6 +40,8 @@ Always prefer the bundled `braid` MCP tools over raw shell command calls—they 
    - Never mask a failed or incomplete delegation with a silent host-side substitute—surface the delegation failure first.
    - When `readonly: true` was used for a review, present the findings before auto-applying controversial edits if the user only asked for a review.
 
+- **Soft routing (read-only suggestion):** For an external delegation expected to take 1-2+ min with a self-contained task description, optionally call read-only `braid_route` (MCP) or `braid route --json` (CLI) first to see a suggested target and exclusion reasons; only present the suggestion to the user (never auto-dispatch from it), and keep the work local when the result is `keep_local`.
+
 - **Parent-as-decision-maker** — an early-exit wait (`5` / attention) may carry a bounded `pending_decision` (`kind`, `summary`, `options`, `resume`):
   - Decide in-authority choices yourself (technical approach, implementation detail, non-destructive gates) and answer with `braid_continue {cwd, id, prompt}`.
   - Summarize out-of-bounds decisions to the user first (product direction, destructive migration, external contract change, ambiguous requirements), then relay their answer.

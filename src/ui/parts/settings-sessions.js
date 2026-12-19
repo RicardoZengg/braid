@@ -61,6 +61,75 @@ function renderSettingsWorktreesCard(ctx, tr) {
     showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
   }
 
+  function normalizeWorktreePreflight(res) {
+    const raw = res && typeof res === 'object' ? res : {};
+    const pf =
+      raw.preflight && typeof raw.preflight === 'object' && !Array.isArray(raw.preflight)
+        ? raw.preflight
+        : raw;
+    const summary =
+      typeof raw.summary === 'string'
+        ? raw.summary
+        : raw.delivery_summary && typeof raw.delivery_summary.summary === 'string'
+          ? raw.delivery_summary.summary
+          : '';
+    const error = raw.error || pf.error || '';
+    const status = pf.status || (raw.ok === false ? 'error' : 'clean');
+    return { ...pf, status, _summary: summary, _error: error };
+  }
+
+  async function fetchWorktreePreflight(item) {
+    if (!adapter || typeof adapter.preflightWorktree !== 'function') return null;
+    st.worktreePreflight = st.worktreePreflight || {};
+    st.worktreePreflightLoading = item.name;
+    ctx.render();
+    try {
+      const res = await adapter.preflightWorktree({
+        name: item.name,
+        path: item.path,
+        trajectoryId: item.trajectory_id || undefined,
+      });
+      const normalized = normalizeWorktreePreflight(res);
+      st.worktreePreflight[item.name] = normalized;
+      return normalized;
+    } catch (err) {
+      const failed = {
+        ok: false,
+        status: 'error',
+        reason: 'request_failed',
+        error: (err && err.message) || tr.diffReviewErrToast,
+        _summary: '',
+      };
+      st.worktreePreflight[item.name] = failed;
+      return failed;
+    } finally {
+      st.worktreePreflightLoading = null;
+      if (!st.destroyed) ctx.render();
+    }
+  }
+
+  async function runPreflight(item) {
+    if (st.worktreePreflightLoading === item.name) return;
+    await fetchWorktreePreflight(item);
+  }
+
+  async function copyWorktreeSummary(item) {
+    if (!adapter || typeof adapter.preflightWorktree !== 'function') return;
+    st.worktreePreflight = st.worktreePreflight || {};
+    let cached = st.worktreePreflight[item.name];
+    if (!cached || !cached._summary) cached = await fetchWorktreePreflight(item);
+    const summary = cached && typeof cached._summary === 'string' ? cached._summary : '';
+    if (!summary) {
+      showBraidToast(
+        (cached && (cached._error || cached.error)) || tr.wtSummaryFailedToast,
+        'error'
+      );
+      return;
+    }
+    const ok = await copyTextSafe(summary);
+    showBraidToast(ok ? tr.wtSummaryCopiedToast : tr.wtSummaryFailedToast, ok ? 'ok' : 'error');
+  }
+
   const list = el('div', 'braid-set-wt-list');
   for (const item of items) {
     const running = Number(item.running_count) || 0;
@@ -87,6 +156,17 @@ function renderSettingsWorktreesCard(ctx, tr) {
     const badge = el('span', `braid-set-pill ${status.tone}`, status.label);
     badge.setAttribute('data-worktree-status', status.code);
     main.appendChild(badge);
+    if (item.merged_into_head === true && !dirty && running === 0) {
+      const mergedPill = el('span', 'braid-set-pill is-ok', tr.wtMergedHint);
+      mergedPill.setAttribute('data-worktree-hint', 'merged');
+      main.appendChild(mergedPill);
+    }
+    const idleDays = Number(item.idle_days);
+    if (Number.isFinite(idleDays) && idleDays >= 7 && item.idle_days !== null) {
+      const idlePill = el('span', 'braid-set-pill is-neutral', tr.wtIdleHint(idleDays));
+      idlePill.setAttribute('data-worktree-hint', 'idle');
+      main.appendChild(idlePill);
+    }
     main.appendChild(el('span', 'braid-ins-muted', tr.wtJobCount(Number(item.job_count) || 0)));
     row.appendChild(main);
 
@@ -126,6 +206,31 @@ function renderSettingsWorktreesCard(ctx, tr) {
       tr.wtCopyMerge,
       item.merge_cmd || `git merge --no-ff ${item.branch || `braid/${item.name}`}`
     );
+    const preflightBtn = el(
+      'button',
+      'braid-mini-btn',
+      st.worktreePreflightLoading === item.name ? tr.wtPreflightLoading : tr.wtPreflightBtn
+    );
+    preflightBtn.type = 'button';
+    preflightBtn.setAttribute('data-worktree-preflight', item.name);
+    preflightBtn.title = tr.wtPreflightBtn;
+    if (!adapter || typeof adapter.preflightWorktree !== 'function') {
+      preflightBtn.disabled = true;
+    } else {
+      preflightBtn.disabled = st.worktreePreflightLoading === item.name;
+      preflightBtn.addEventListener('click', () => void runPreflight(item));
+    }
+    actions.appendChild(preflightBtn);
+    const summaryBtn = el('button', 'braid-mini-btn', tr.wtCopySummaryBtn);
+    summaryBtn.type = 'button';
+    summaryBtn.setAttribute('data-worktree-summary', item.name);
+    summaryBtn.title = tr.wtCopySummaryBtn;
+    if (!adapter || typeof adapter.preflightWorktree !== 'function') {
+      summaryBtn.disabled = true;
+    } else {
+      summaryBtn.addEventListener('click', () => void copyWorktreeSummary(item));
+    }
+    actions.appendChild(summaryBtn);
     const cleanupBtn = el('button', 'braid-mini-btn', tr.wtCleanupBtn);
     cleanupBtn.type = 'button';
     cleanupBtn.setAttribute('data-worktree-cleanup', item.name);
@@ -139,6 +244,78 @@ function renderSettingsWorktreesCard(ctx, tr) {
     }
     actions.appendChild(cleanupBtn);
     row.appendChild(actions);
+
+    const preflightResult = st.worktreePreflight && st.worktreePreflight[item.name];
+    if (preflightResult) {
+      const box = el('div', 'braid-set-wt-preflight');
+      box.setAttribute('data-worktree-preflight-result', item.name);
+      box.setAttribute('data-preflight-status', preflightResult.status || 'error');
+      if (preflightResult.note) box.title = preflightResult.note;
+      const commitRow = el('div', 'braid-set-wt-preflight-row');
+      commitRow.setAttribute('data-preflight-commit-tree', preflightResult.status || 'error');
+      let commitLabel = tr.wtPreflightError;
+      let commitTone = 'is-bad';
+      if (preflightResult.status === 'clean') {
+        commitLabel = tr.wtPreflightClean;
+        commitTone = 'is-ok';
+      } else if (preflightResult.status === 'conflict') {
+        commitLabel = tr.wtPreflightConflict(
+          Array.isArray(preflightResult.conflicts) ? preflightResult.conflicts.length : 0
+        );
+        commitTone = 'is-warn';
+      } else if (preflightResult.status === 'unavailable') {
+        commitLabel =
+          preflightResult.reason === 'detached_head_requires_target_ref'
+            ? tr.wtPreflightDetached
+            : preflightResult.reason === 'git_merge_tree_unsupported'
+              ? tr.wtPreflightGitOld
+              : tr.wtPreflightUnavailable;
+        commitTone = 'is-neutral';
+      }
+      commitRow.appendChild(el('span', `braid-set-pill ${commitTone}`, commitLabel));
+      const conflicts = Array.isArray(preflightResult.conflicts) ? preflightResult.conflicts : [];
+      if (preflightResult.status === 'conflict' && conflicts.length > 0) {
+        commitRow.appendChild(
+          el(
+            'span',
+            'braid-set-wt-preflight-files braid-mono',
+            `${tr.wtPreflightConflictsLabel(conflicts.length)}: ` +
+              conflicts.slice(0, 6).join(', ') +
+              (conflicts.length > 6 ? ` (+${conflicts.length - 6})` : '')
+          )
+        );
+      }
+      box.appendChild(commitRow);
+
+      const dirtyRow = el('div', 'braid-set-wt-preflight-row');
+      dirtyRow.setAttribute('data-preflight-dirty', preflightResult.dirty ? 'dirty' : 'clean');
+      const breakdown = preflightResult.dirty_breakdown || {};
+      const stagedCount = Array.isArray(breakdown.staged) ? breakdown.staged.length : 0;
+      const unstagedCount = Array.isArray(breakdown.unstaged) ? breakdown.unstaged.length : 0;
+      const untrackedCount = Array.isArray(breakdown.untracked) ? breakdown.untracked.length : 0;
+      const dirtyLabel = preflightResult.dirty
+        ? tr.wtPreflightDirty(
+            Number(preflightResult.dirty_count) || 0,
+            stagedCount,
+            unstagedCount,
+            untrackedCount
+          )
+        : tr.wtPreflightDirtyClean;
+      dirtyRow.appendChild(
+        el(
+          'span',
+          `braid-set-pill ${preflightResult.dirty ? 'is-warn' : 'is-ok'}`,
+          `${tr.wtPreflightDirtyLabel}: ${dirtyLabel}`
+        )
+      );
+      box.appendChild(dirtyRow);
+      if (preflightResult._error && preflightResult.status === 'error') {
+        box.appendChild(
+          el('div', 'braid-set-wt-preflight-files braid-mono', preflightResult._error)
+        );
+      }
+      row.appendChild(box);
+    }
 
     if (st.worktreeForceConfirm === item.name && item.exists !== false) {
       const strip = el('div', 'braid-set-wt-confirm');

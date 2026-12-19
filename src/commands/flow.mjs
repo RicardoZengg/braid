@@ -42,6 +42,7 @@ import {
   cmdFlowRepair,
   cmdFlowRerun,
   cmdFlowSpawn,
+  cmdFlowStatus,
   cmdFlowValidate,
   formatFlowOutput,
   reportFlowStarted,
@@ -317,7 +318,8 @@ function validateFlowLaunchOptions(opts, first) {
   if (!specifier) {
     die(
       '`flow` requires `<flow-name-or-path.mjs>`, or a subcommand ' +
-        '(`list`, `validate`, `trace`, `spawn`, `approve`, `resume`, `cancel`, `rerun`, ' +
+        '(`list`, `status`, `validate`, `trace`, `spawn`, `approve`, `resume`, `cancel`, ' +
+        '`rerun`, ' +
         '`repair`, `init`)'
     );
   }
@@ -330,6 +332,7 @@ async function dispatchFlow(opts) {
   if (first === 'list') return cmdFlowList(opts);
   if (first === 'validate') return cmdFlowValidate(opts);
   if (first === 'trace') return runFlowTraceCommand(opts, opts._[1]);
+  if (first === 'status') return cmdFlowStatus(opts);
   if (first === 'spawn') return cmdFlowSpawn(opts, opts._[1]);
   if (first === 'repair') return cmdFlowRepair(opts);
   if (first === 'approve' || first === 'resume') return cmdFlowApproveOrResume(opts, first);

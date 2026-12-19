@@ -279,7 +279,7 @@ test('braid cancel <flow-id> cascades cancellation to running child harness jobs
   }
 });
 
-test('braid_flow MCP tool is removed while CLI flow list and run remain available', async () => {
+test('braid_flow MCP tool stays compact while CLI flow list and run remain available', async () => {
   const repo = makeTempGitRepo();
   const cfgDir = `${repo}-braid-cfg`;
   const env = {
@@ -304,10 +304,14 @@ test('braid_flow MCP tool is removed while CLI flow list and run remain availabl
       ].join('\n')
     );
 
-    await assert.rejects(
-      () => callTool(BIN, 'braid_flow', { cwd: repo, list: true }, { env }),
-      /Unknown tool: braid_flow/
+    const guarded = await callTool(
+      BIN,
+      'braid_flow',
+      { cwd: repo, action: 'bogus', id: 'flow-x' },
+      { env }
     );
+    assert.equal(guarded.isError, true);
+    assert.match(guarded.content[0].text, /invalid `action`/u);
 
     const listRes = runFlowBraid(['flow', 'list', '--json'], { cwd: repo, env });
     assert.equal(listRes.code, 0, listRes.stderr);

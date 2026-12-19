@@ -384,6 +384,34 @@
   min-width: 0;
 }
 
+.braid-set-wt-preflight {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface-subtle);
+  color: var(--braid-ink);
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.braid-set-wt-preflight-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.braid-set-wt-preflight-files {
+  min-width: 0;
+  color: var(--braid-muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
 .braid-set-divider {
   height: 1px;
   background: var(--braid-divider);
@@ -458,6 +486,11 @@
 .braid-set-pill.is-warn {
   background: var(--braid-amber-tint);
   color: var(--braid-amber-ink);
+}
+
+.braid-set-pill.is-bad {
+  background: var(--braid-red-tint);
+  color: var(--braid-red-ink);
 }
 
 .braid-set-pill.is-off,

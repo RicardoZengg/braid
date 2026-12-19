@@ -11,6 +11,8 @@ import {
 } from './envelope.mjs';
 import { getDriver } from './drivers/index.mjs';
 import { captureGitBaseline, collectGitManifest, gitHeadSha } from './flow/git-delta.mjs';
+import { isTimeoutReason } from './job-diagnostics.mjs';
+import { recordChannelOutcome, resolveEffectiveRoutingDepth } from './routing-state.mjs';
 import { atomicJSON, runStreaming } from './stream-worker.mjs';
 import { formatVerificationFooter, runWorkspaceVerification } from './verify-runner.mjs';
 import {
@@ -54,8 +56,22 @@ function buildInitialJobRecord(p) {
     ...(p.continuedFrom ? { continued_from: p.continuedFrom } : {}),
     ...(p.restartedFrom ? { restarted_from: p.restartedFrom } : {}),
     ...(p.handedOffFrom ? { handed_off_from: p.handedOffFrom } : {}),
+    ...(p.forkedFrom ? { forked_from: p.forkedFrom } : {}),
     ...p.paths,
   };
+}
+
+function noteChannelOutcome(spec, status, reason, cooldownConfig) {
+  try {
+    recordChannelOutcome({
+      target: spec?.target,
+      model: spec?.model ?? null,
+      status,
+      reason,
+      cooldownConfig,
+      now: Date.now(),
+    });
+  } catch {}
 }
 
 function resolveRequiredTargetBinary(driver) {
@@ -82,6 +98,10 @@ function buildLaunchBaseMeta(
   { driver, effectivePermissions, resolvedCfg, attr, id, stallTimeout }
 ) {
   const { readonly, raw, timeout, cwd, verifyCmd, worktreeMeta } = opts;
+  const routingDepth = Math.min(
+    Number.MAX_SAFE_INTEGER,
+    resolveEffectiveRoutingDepth(0, process.env) + 1
+  );
   return {
     readonly: Boolean(readonly),
     permissions: effectivePermissions,
@@ -92,6 +112,7 @@ function buildLaunchBaseMeta(
     effort_inherit: !driver.capabilities?.effortEncodedInModel && resolvedCfg.effort === null,
     timeout,
     stall_timeout: stallTimeout || null,
+    routing_depth: routingDepth,
     cwd,
     ...(verifyCmd ? { verify_cmd: String(verifyCmd).trim() } : {}),
     ...(worktreeMeta
@@ -99,6 +120,7 @@ function buildLaunchBaseMeta(
           worktree_path: worktreeMeta.path,
           worktree_branch: worktreeMeta.branch,
           worktree_name: worktreeMeta.name,
+          ...(worktreeMeta.base_commit ? { worktree_base_commit: worktreeMeta.base_commit } : {}),
         }
       : {}),
     ...attr,
@@ -129,6 +151,7 @@ export function launchDetachedJob(opts) {
     continuedFrom = null,
     restartedFrom = null,
     handedOffFrom = null,
+    forkedFrom = null,
     env = null,
     flowMeta = null,
     jobId = null,
@@ -168,6 +191,7 @@ export function launchDetachedJob(opts) {
     continued_from: continuedFrom,
     restarted_from: restartedFrom,
     ...(handedOffFrom ? { handed_off_from: handedOffFrom } : {}),
+    ...(forkedFrom ? { forked_from: forkedFrom } : {}),
     ...(env ? { env } : {}),
     root,
     explicit_config_path: explicitConfigPath || null,
@@ -185,6 +209,7 @@ export function launchDetachedJob(opts) {
     continuedFrom,
     restartedFrom,
     handedOffFrom,
+    forkedFrom,
     paths,
   });
 
@@ -277,6 +302,7 @@ async function finalizeCompletedWorkerJob({
   gitBaseline,
   runResult,
   root,
+  cooldownConfig,
 }) {
   const porcelainDelta = computePorcelainDelta(beforePorcelain, gitPorcelain(spec.cwd));
   const manifest = gitBaseline ? collectGitManifest(spec.cwd, gitBaseline) : null;
@@ -310,6 +336,12 @@ async function finalizeCompletedWorkerJob({
   // cwd directory handle before the terminal write so `braid wait` teardown is not EBUSY.
   releaseWorkerCwd();
   const job = finishJob(jobId, deliverable + '\n', patch, root);
+  noteChannelOutcome(
+    spec,
+    job.status === 'done' ? 'done' : job.status,
+    job.reason || null,
+    cooldownConfig
+  );
   if (job.status === 'done' && !job.warnings && job.progress_file) {
     try {
       fs.unlinkSync(job.progress_file);
@@ -339,13 +371,35 @@ function buildWorkerTargetEnv(spec) {
   const flowEnv = spec.flow_id
     ? { BRAID_FLOW_ID: spec.flow_id, BRAID_PARENT_JOB_ID: spec.id }
     : null;
-  if (!flowEnv && !spec.env) return baseEnv;
-  return { ...baseEnv, ...flowEnv, ...spec.env };
+  const routingEnv = {
+    BRAID_ROUTING_DEPTH: String(
+      Math.min(Number.MAX_SAFE_INTEGER, resolveEffectiveRoutingDepth(0, process.env) + 1)
+    ),
+  };
+  if (!flowEnv && !spec.env) return { ...baseEnv, ...routingEnv };
+  return { ...baseEnv, ...flowEnv, ...spec.env, ...routingEnv };
 }
 
 export async function cmdWorker(jobId) {
   const started = Date.now();
   await runWorkerLifecycle(jobId, {
+    async onError({ error, spec }) {
+      const reason = error?.reason || error?.message || 'target_error';
+      if (reason === 'canceled') return;
+      let cooldownConfig = null;
+      try {
+        cooldownConfig = loadEffectiveConfig({
+          workspaceRoot: spec?.root,
+          explicitConfigPath: spec?.explicit_config_path || null,
+        }).config.routing?.cooldown;
+      } catch {}
+      noteChannelOutcome(
+        spec,
+        isTimeoutReason(reason) ? 'timeout' : 'error',
+        reason,
+        cooldownConfig
+      );
+    },
     async run({ job, spec, root, signal }) {
       const driver = getDriver(spec.target);
       const beforePorcelain = gitPorcelain(spec.cwd);
@@ -423,6 +477,7 @@ export async function cmdWorker(jobId) {
         gitBaseline,
         runResult,
         root,
+        cooldownConfig: effectiveConfig.routing?.cooldown,
       });
     },
   });

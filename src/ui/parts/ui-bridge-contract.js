@@ -128,6 +128,57 @@ function createControlAdapter(config) {
         )
       );
     },
+    forkJob(o) {
+      const p = o || {};
+      return wr(
+        'fork',
+        withTraj(
+          {
+            id: jid(p),
+            ...(p.to ? { to: p.to } : {}),
+            ...(p.prompt ? { prompt: p.prompt } : {}),
+            ...(p.model ? { model: p.model } : {}),
+            ...(p.effort ? { effort: p.effort } : {}),
+            ...(p.timeout ? { timeout: p.timeout } : {}),
+            ...(typeof p.readonly === 'boolean' ? { readonly: p.readonly } : {}),
+            ...(p.worktree ? { worktree: p.worktree } : {}),
+            ...(p.baseCommit ? { baseCommit: p.baseCommit } : {}),
+            ...(p.mirrorEnv ? { mirrorEnv: Boolean(p.mirrorEnv) } : {}),
+          },
+          p
+        )
+      );
+    },
+    approveFlow(o) {
+      const p = o || {};
+      return wr(
+        'flow:approve',
+        withTraj(
+          {
+            flowId: p.flowId || p.id,
+            ...(p.stageKey || p.stage ? { stageKey: p.stageKey || p.stage } : {}),
+          },
+          p
+        )
+      );
+    },
+    cancelFlow(o) {
+      const p = o || {};
+      return wr('flow:cancel', withTraj({ flowId: p.flowId || p.id }, p));
+    },
+    rerunFlow(o) {
+      const p = o || {};
+      return wr(
+        'flow:rerun',
+        withTraj(
+          {
+            flowId: p.flowId || p.id,
+            fromStage: p.fromStage || p.stage || p.from_stage,
+          },
+          p
+        )
+      );
+    },
     sendJob: (o) => wr('send', Object.assign({}, o || {})),
     setSessionNote: (o) =>
       wr('session:note', withTraj({ sessionKey: o && o.sessionKey, note: o && o.note }, o)),
@@ -155,6 +206,20 @@ function createControlAdapter(config) {
         }
         return out;
       }
+    },
+    preflightWorktree(o) {
+      const p = o || {};
+      return gr(
+        'worktree:preflight',
+        withTraj(
+          {
+            name: p.name || undefined,
+            path: p.path || undefined,
+            target_ref: p.targetRef || p.target_ref || undefined,
+          },
+          p
+        )
+      );
     },
     listModels(o) {
       const p = o || {};

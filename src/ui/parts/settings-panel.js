@@ -43,6 +43,8 @@ function mountSettings(container, adapter, opts) {
     worktrees: null,
     worktreesLoading: false,
     worktreeForceConfirm: null,
+    worktreePreflight: {},
+    worktreePreflightLoading: null,
     sessionTitles: {},
     currentSessionId:
       (adapter && adapter.getInitialState && adapter.getInitialState()?.sessionId) || null,

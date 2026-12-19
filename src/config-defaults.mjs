@@ -36,6 +36,21 @@ export const BUILTIN_CONFIG = {
     timeoutMs: 5000,
   },
   dshReportReinject: false,
+  routing: {
+    mode: 'suggest', // Legal values: 'off' | 'suggest' | 'auto_safe' (explicit opt-in only)
+    candidates: [],
+    scenarios: {},
+    autoSafeScenarios: [],
+    maxAutoDelegatesPerSession: 3, // 1..20
+    denyPaths: [],
+    denyPatterns: [],
+    cooldown: {
+      enabled: true,
+      failureThreshold: 2, // 1..10
+      windowMs: 900_000, // 15 min failure window
+      durationMs: 300_000, // 5 min cooldown
+    },
+  },
   defaults: mapAgentSpecs((spec) => ({ ...spec.defaults })),
   mappings: mapAgentSpecs((spec) => ({ ...spec.mappings })),
 };

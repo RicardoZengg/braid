@@ -170,6 +170,8 @@ function extractJobLineageFields(job) {
     continued_from: job.continued_from || null,
     restarted_from: job.restarted_from || null,
     handed_off_from: job.handed_off_from || null,
+    forked_from: job.forked_from || null,
+    worktree_base_commit: job.worktree_base_commit || null,
     ...(job.verification ? { verification: job.verification } : {}),
     archived_at: job.archived_at || null,
     workflow_phase: job.workflow?.phase || null,
@@ -323,15 +325,24 @@ export function buildDetailThreadTurns(familyEntries, threadIds) {
   return { turns, usage: turns.length > 1 ? summarizeThreadUsage(turns) : null };
 }
 
-export function buildHandedOffFromMeta(rawJob, allRawJobs) {
-  if (!rawJob?.handed_off_from) return null;
-  const src = allRawJobs.find((j) => j.id === rawJob.handed_off_from) || null;
+function buildLineageSourceMeta(rawJob, allRawJobs, field) {
+  const sourceId = rawJob?.[field];
+  if (!sourceId) return null;
+  const src = allRawJobs.find((j) => j.id === sourceId) || null;
   return {
-    id: rawJob.handed_off_from,
+    id: sourceId,
     target: src?.target || null,
     model: src?.model || null,
     status: src ? liveJobStatus(src) : null,
   };
+}
+
+export function buildHandedOffFromMeta(rawJob, allRawJobs) {
+  return buildLineageSourceMeta(rawJob, allRawJobs, 'handed_off_from');
+}
+
+export function buildForkedFromMeta(rawJob, allRawJobs) {
+  return buildLineageSourceMeta(rawJob, allRawJobs, 'forked_from');
 }
 
 // `null` keeps the caller on the full (unchanged) response shape; only live polls go incremental.
@@ -418,6 +429,7 @@ export function readBoardJobDetail(
   const threadIds = collectThreadJobIds(allRawJobs, rawJob);
   const threadTurns = buildDetailThreadTurns(familyEntries, threadIds);
   const handedOffFromMeta = buildHandedOffFromMeta(rawJob, allRawJobs);
+  const forkedFromMeta = buildForkedFromMeta(rawJob, allRawJobs);
   // One workspace snapshot per detail build: every freshness probe reuses it.
   const freshnessMemo = new Map();
   const approvalEvidence = buildWorkflowApprovalEvidence(
@@ -453,6 +465,7 @@ export function readBoardJobDetail(
     flow_child_ids: rawJob.target === 'flow' ? collectFlowChildIds(allRawJobs, rawJob) : [],
     flow_trace: readFlowTraceSummary(rawJob),
     ...(handedOffFromMeta ? { handed_off_from_meta: handedOffFromMeta } : {}),
+    ...(forkedFromMeta ? { forked_from_meta: forkedFromMeta } : {}),
     ...(rawJob.workflow ? { workflow: rawJob.workflow } : {}),
     ...extractReinjectFields(rawJob),
     ...(approvalEvidence ? { workflow_approval_evidence: approvalEvidence } : {}),

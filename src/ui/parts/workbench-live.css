@@ -349,6 +349,13 @@
   cursor: pointer;
 }
 
+.braid-fork-pill {
+  background: var(--braid-surface-subtle);
+  color: var(--braid-ink);
+  border-color: var(--braid-border);
+  cursor: pointer;
+}
+
 .braid-turn-handoff-tag {
   margin-left: 4px;
   padding: 1px 5px;

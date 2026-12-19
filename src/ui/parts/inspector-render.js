@@ -263,6 +263,21 @@ function createInspectorRender(ctx) {
       }
       topLeft.appendChild(hoTag);
     }
+    if (st.job.forked_from) {
+      const fkMeta = st.detail && st.detail.forked_from_meta;
+      const fkTag = el(
+        typeof onSelectJobId === 'function' ? 'button' : 'span',
+        'braid-pill-tag braid-fork-pill',
+        tr.forkedFromBadge(fkMeta && fkMeta.target)
+      );
+      fkTag.setAttribute('data-forked-from', st.job.forked_from);
+      fkTag.title = `Forked from ${st.job.forked_from}`;
+      if (typeof onSelectJobId === 'function') {
+        fkTag.type = 'button';
+        fkTag.addEventListener('click', () => onSelectJobId(st.job.forked_from));
+      }
+      topLeft.appendChild(fkTag);
+    }
     if (st.job.archived_at) topLeft.appendChild(el('span', 'braid-pill-tag', tr.archivedBadge));
     topbar.appendChild(topLeft);
 

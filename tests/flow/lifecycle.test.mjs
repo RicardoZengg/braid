@@ -322,13 +322,16 @@ test('schema boolean & object additionalProperties, upfront checks, MCP guards',
   assert.equal(check.ok, false);
   assert.match(check.errors[0], /unsupported schema keyword "oneOf"/);
 
-  // MCP braid_flow is no longer registered.
+  // MCP braid_flow reports a missing flow without touching another workspace.
   const repo = makeTempGitRepo('braid-mcp-guard-');
   try {
-    await assert.rejects(
-      () => callTool(BIN, 'braid_flow', { cwd: repo, flow: '--help', prompt: 'hi' }),
-      /Unknown tool: braid_flow/
-    );
+    const guarded = await callTool(BIN, 'braid_flow', {
+      cwd: repo,
+      action: 'status',
+      id: 'missing-flow',
+    });
+    assert.equal(guarded.isError, true);
+    assert.match(guarded.content[0].text, /no flow "missing-flow"/u);
   } finally {
     fs.rmSync(repo, RM_OPTS);
   }

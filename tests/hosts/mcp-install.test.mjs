@@ -320,14 +320,12 @@ async function checkMarketplaceMcp(entry, dir) {
   const mcp = openMcpSession(entry, { ...process.env, BRAID_HOME: dir, BRAID_CONFIG_DIR: dir });
   try {
     const mList = await mcp.rpc('tools/list', {});
-    assert.equal(mList.result.tools.length, 12);
+    assert.equal(mList.result.tools.length, 14);
     assert.ok(mList.result.tools.some((t) => t.name === 'braid_send'));
     assert.ok(mList.result.tools.some((t) => t.name === 'braid_worktree'));
     assert.ok(mList.result.tools.some((t) => t.name === 'braid_restart'));
-    assert.equal(
-      mList.result.tools.some((t) => t.name === 'braid_flow'),
-      false
-    );
+    assert.ok(mList.result.tools.some((t) => t.name === 'braid_route'));
+    assert.ok(mList.result.tools.some((t) => t.name === 'braid_flow'));
     await checkCodexViews(mcp.rpc);
   } finally {
     await mcp.close();
@@ -377,10 +375,7 @@ test('dsh Cordis bundle registers braid-* skills and native braid_* tools', asyn
     );
     assert.ok(registeredDshTools.some((t) => t.name === 'braid_send'));
     assert.ok(registeredDshTools.some((t) => t.name === 'braid_wait'));
-    assert.equal(
-      registeredDshTools.some((t) => t.name === 'braid_flow'),
-      false
-    );
+    assert.ok(registeredDshTools.some((t) => t.name === 'braid_flow'));
   } finally {
     if (savedCfgDir === undefined) delete process.env.BRAID_CONFIG_DIR;
     else process.env.BRAID_CONFIG_DIR = savedCfgDir;
@@ -441,10 +436,7 @@ test('stdio MCP server handles initialize, tools/list, braid_send, and braid_wai
     assert.ok(effortEnum.includes('minimal'), 'grok effort "minimal" must pass the MCP schema');
     assert.equal(sendTool.inputSchema.properties.caller_session.type, 'string');
     assert.equal(sendTool.inputSchema.properties.caller_title.type, 'string');
-    assert.equal(
-      list.result.tools.some((t) => t.name === 'braid_flow'),
-      false
-    );
+    assert.ok(list.result.tools.some((t) => t.name === 'braid_flow'));
 
     const sendCall = await rpc('tools/call', {
       name: 'braid_send',

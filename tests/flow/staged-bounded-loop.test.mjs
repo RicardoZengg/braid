@@ -9,7 +9,11 @@ import {
   reduceStagedWorkflow,
   validateStagedWorkflowDefinition,
 } from '../../src/flow/staged.mjs';
-import { claimStagedTaskRetry, recordStagedTaskStop } from '../../src/flow/checkpoint.mjs';
+import {
+  claimStagedTaskRetry,
+  markStagedTaskRunning,
+  recordStagedTaskStop,
+} from '../../src/flow/checkpoint.mjs';
 import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
@@ -381,6 +385,35 @@ test('claimStagedTaskRetry and recordStagedTaskStop respect the execution genera
       afterStop.attempts.map((a) => a.job_id),
       ['old', claim.jobId]
     );
+  });
+});
+
+test('markStagedTaskRunning rejects a late write from an older generation', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    saveFlowJob(repo, 'flow-late', {
+      workflow: {
+        phase: 'canceled',
+        execution_seq: 6,
+        stages: [],
+        tasks: { 's/t': { phase: 'canceled', job_id: 'old' } },
+      },
+    });
+
+    // A worker from generation 5 finishing after cancel/rerun must not revive the task.
+    const stale = markStagedTaskRunning('flow-late', 's', 't', 'late-job', repo, {
+      expectedSeq: 5,
+    });
+    assert.deepEqual(stale, { stale: true });
+    const afterStale = loadState(repo).jobs.find((j) => j.id === 'flow-late').workflow.tasks['s/t'];
+    assert.equal(afterStale.phase, 'canceled');
+    assert.equal(afterStale.job_id, 'old');
+
+    // The current generation still owns the slot and may advance it.
+    const marked = markStagedTaskRunning('flow-late', 's', 't', 'new-job', repo, {
+      expectedSeq: 6,
+    });
+    assert.equal(marked.phase, 'running');
+    assert.equal(marked.job_id, 'new-job');
   });
 });
 

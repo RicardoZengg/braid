@@ -250,6 +250,37 @@ function createInspectorActions(ctx) {
     }
   }
 
+  async function handleForkJob() {
+    const tr = t();
+    if (!st.job || st.dispatchingAction || isLiveRunning(st.job.status)) return;
+    const targetJobId = st.job.id;
+    const targetId = st.job.target || DEFAULT_TARGET_ID;
+    if (!adapter || typeof adapter.forkJob !== 'function') {
+      emitCmd(`braid fork ${targetJobId}`);
+      return;
+    }
+    st.dispatchingAction = true;
+    render();
+    try {
+      const res = await adapter.forkJob({
+        id: targetJobId,
+        to: targetId,
+        trajectoryId: activeTrajectoryId(),
+      });
+      if (res && res.ok) {
+        showBraidToast(tr.forkSentToast, 'ok');
+        if (typeof onChanged === 'function') onChanged(res.job_id);
+      } else {
+        showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+      }
+    } catch (err) {
+      showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
+    } finally {
+      st.dispatchingAction = false;
+      if (!st.destroyed && st.job && st.job.id === targetJobId) render();
+    }
+  }
+
   function renderQuickFollowupBar(tr) {
     if (!st.job) return null;
     const job = st.job;
@@ -433,6 +464,7 @@ function createInspectorActions(ctx) {
   return {
     handleArchiveToggle,
     triggerHandoffTo,
+    handleForkJob,
     handleQuickRetry,
     handleRetryCallback,
     handleVerifyCallbackUnknown,

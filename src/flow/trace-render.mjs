@@ -1,5 +1,6 @@
 import { getDriverCapabilities } from '../driver-capabilities.mjs';
 import { excerpt } from '../observation.mjs';
+import { stageIsolationInfo, stageReachability } from './staged.mjs';
 
 const MODEL_EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/iu;
 
@@ -283,6 +284,13 @@ const DAG_STATUS_ICONS = {
  * present; omitting it yields a `planned` preview with no observed rounds.
  */
 export function buildStagedGraphSnapshot(def, wf = null) {
+  const waitingFromList = Array.isArray(wf?.waiting_stages)
+    ? wf.waiting_stages.filter((key) => typeof key === 'string' && key)
+    : [];
+  const waitingStages =
+    waitingFromList.length > 0 ? waitingFromList : wf?.waiting_stage ? [wf.waiting_stage] : [];
+  const reach = def?.parallelStages === true ? stageReachability(def) : new Map();
+  const keys = (def?.stages || []).map((s) => s.key);
   const stages = (def?.stages || []).map((s, i) => {
     const dependsOn = Array.isArray(s.dependsOn)
       ? [...s.dependsOn]
@@ -290,6 +298,7 @@ export function buildStagedGraphSnapshot(def, wf = null) {
         ? [def.stages[i - 1].key]
         : [];
     const st = wf?.stages?.find((x) => x.key === s.key);
+    const iso = stageIsolationInfo(s);
     let maxRetryRounds = 1;
     let observedRounds = 0;
     for (const t of s.tasks || []) {
@@ -298,11 +307,21 @@ export function buildStagedGraphSnapshot(def, wf = null) {
       const attempts = Array.isArray(tState?.attempts) ? tState.attempts.length : 0;
       observedRounds = Math.max(observedRounds, attempts, Number(tState?.round) || 0);
     }
+    const parallel =
+      def?.parallelStages === true &&
+      keys.some((other) => {
+        if (other === s.key) return false;
+        return !(reach.get(s.key)?.has(other) || reach.get(other)?.has(s.key));
+      });
     return {
       key: s.key,
       title: s.title,
       phase: st?.phase || (wf ? 'pending' : 'planned'),
       dependsOn,
+      requiresApproval: Boolean(s.requiresApproval),
+      ...(iso.readonly ? { readonly: true } : {}),
+      ...(iso.worktrees.length ? { worktrees: iso.worktrees } : {}),
+      ...(parallel ? { parallel: true } : {}),
       ...(s.when ? { when: s.when } : {}),
       ...(s.onFail ? { onFail: s.onFail } : {}),
       ...(st?.skipped_reason ? { skippedReason: st.skipped_reason } : {}),
@@ -312,7 +331,10 @@ export function buildStagedGraphSnapshot(def, wf = null) {
     };
   });
   return {
+    ...(def?.parallelStages === true ? { parallelStages: true } : {}),
+    ...(def?.onBranchFail ? { onBranchFail: def.onBranchFail } : {}),
     stages,
+    waitingStages,
     recoveredViaFallback: Array.isArray(wf?.recovered_via_fallback)
       ? wf.recovered_via_fallback
       : [],
@@ -324,12 +346,27 @@ export function renderDagMermaid(graph, groups = []) {
   const stages = Array.isArray(graph?.stages) ? graph.stages : [];
   const idByKey = new Map(stages.map((s, i) => [s.key, `st_${i}`]));
   const lines = ['```mermaid', 'flowchart TD'];
+  if (graph?.parallelStages) {
+    lines.push('  %% parallelStages: isolated parallel branches (no auto-merge)');
+  }
+  const waitingStages = Array.isArray(graph?.waitingStages) ? graph.waitingStages : [];
+  if (waitingStages.length > 1) {
+    lines.push(`  %% waiting approval: ${waitingStages.join(', ')}`);
+  }
   stages.forEach((stage, i) => {
     const id = `st_${i}`;
     const group = groups.find((g) => g.name === stage.key);
     const badge = DAG_STATUS_BADGES[stage.phase] || '';
     const head = `${stage.title || stage.key}${badge ? ` · ${badge}` : ''}`;
     const meta = [];
+    if (stage.readonly) meta.push('readonly');
+    if (Array.isArray(stage.worktrees) && stage.worktrees.length) {
+      meta.push(`worktree:${stage.worktrees.join(',')}`);
+    }
+    if (stage.parallel) meta.push('parallel branch');
+    if (stage.requiresApproval) {
+      meta.push(stage.phase === 'waiting_approval' ? 'approval pending' : 'approval');
+    }
     if (group) meta.push(`${group.models.join(' ↔ ')} · ${formatDuration(group.durationMs)}`);
     if (stage.rounds > 1) meta.push(`${stage.rounds} rounds`);
     else if (stage.maxRetryRounds > 1 && stage.phase === 'planned') {
@@ -382,6 +419,14 @@ export function renderDagText(graph, groups = []) {
     if (Array.isArray(stage.dependsOn) && stage.dependsOn.length) {
       parts.push(`after [${stage.dependsOn.join(', ')}]`);
     }
+    if (stage.parallel) parts.push('parallel');
+    if (stage.readonly) parts.push('readonly');
+    if (Array.isArray(stage.worktrees) && stage.worktrees.length) {
+      parts.push(`worktree:${stage.worktrees.join(',')}`);
+    }
+    if (stage.requiresApproval) {
+      parts.push(stage.phase === 'waiting_approval' ? 'approval pending' : 'approval');
+    }
     if (stage.when) parts.push(`when(${stage.when.stage}.${stage.when.status})`);
     if (stage.skippedReason) parts.push(`skip: ${stage.skippedReason}`);
     if (stage.onFail?.goto) parts.push(`onFail -> ${stage.onFail.goto}`);
@@ -391,6 +436,16 @@ export function renderDagText(graph, groups = []) {
     if (group) parts.push(formatDuration(group.durationMs));
     return parts.join(' · ');
   });
+  const waitingStages = Array.isArray(graph?.waitingStages) ? graph.waitingStages : [];
+  if (waitingStages.length > 1) {
+    lines.push(`Waiting approval: ${waitingStages.join(', ')}`);
+  }
+  if (graph?.parallelStages) {
+    lines.push(
+      `Parallel stages enabled (${graph.onBranchFail || 'failFast'}): ` +
+        'isolated branches, no auto-merge'
+    );
+  }
   const recovered = Array.isArray(graph?.recoveredViaFallback) ? graph.recoveredViaFallback : [];
   if (recovered.length) {
     lines.push(`Fallback recovery: ${recovered.map((r) => `${r.from} -> ${r.to}`).join(', ')}`);
@@ -437,9 +492,18 @@ function renderMermaidLines(groups) {
 
 function isNonLinearGraph(graph) {
   const stages = Array.isArray(graph?.stages) ? graph.stages : [];
+  if (graph?.parallelStages) return true;
+  if (Array.isArray(graph?.waitingStages) && graph.waitingStages.length > 1) return true;
   if (Array.isArray(graph?.recoveredViaFallback) && graph.recoveredViaFallback.length > 0) {
     return true;
   }
+  const outdegree = new Map(stages.map((stage) => [stage.key, 0]));
+  for (const stage of stages) {
+    for (const dep of Array.isArray(stage.dependsOn) ? stage.dependsOn : []) {
+      if (outdegree.has(dep)) outdegree.set(dep, outdegree.get(dep) + 1);
+    }
+  }
+  if ([...outdegree.values()].some((count) => count > 1)) return true;
   return stages.some((stage, i) => {
     const deps = Array.isArray(stage.dependsOn) ? stage.dependsOn : [];
     const linearDep =
