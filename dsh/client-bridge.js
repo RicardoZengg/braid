@@ -264,7 +264,10 @@ window.__ModuleLoader__.load({
       const invoke = (action, payload, callOpts) => {
         const b = Object.assign({ action }, payload || {});
         if (callOpts && callOpts.global) {
-          if ((action === 'doctor' || action === 'settings:get') && pinTraj)
+          if (
+            (action === 'doctor' || action === 'settings:get' || action === 'routing:status') &&
+            pinTraj
+          )
             b.trajectoryId = pinTraj;
           if (action === 'usage' && b.days === undefined) b.days = 30;
           const switchingTraj = !getSid() && Boolean(b.trajectoryId) && b.trajectoryId !== pinTraj;

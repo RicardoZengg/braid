@@ -51,6 +51,8 @@ import {
   preflightManagedWorktree,
 } from './worktree.mjs';
 import { isInSameRepoFamily, resolveFamilyTrajectories } from './repo-family.mjs';
+import { resolveEffectiveRouting } from './config-patch.mjs';
+import { getActiveCooldowns, readRoutingState, resetRoutingState } from './routing-state.mjs';
 import { saveSessionNote } from './session-tree.mjs';
 import {
   applyBraidUpdate,
@@ -71,6 +73,8 @@ export const GLOBAL_CONTROL_ACTIONS = new Set([
   'open-config',
   'worktree:list',
   'worktree:preflight',
+  'routing:status',
+  'routing:reset',
   'update:check',
   'update:apply',
 ]);
@@ -969,6 +973,60 @@ function collectRunningJobs() {
   return running;
 }
 
+function handleRoutingStatus({ workspace }) {
+  const now = Date.now();
+  const opts = { workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null };
+  const loaded = loadEffectiveConfig(opts);
+  const effectiveRouting = resolveEffectiveRouting(loaded.config.routing);
+  const state = readRoutingState({ now });
+  const cooldowns = getActiveCooldowns({ now });
+  const sessions = Object.entries(state.sessions).map(([session_key, entry]) => ({
+    session_key,
+    count: entry.count,
+    updated_at: entry.updated_at,
+  }));
+  return {
+    ok: true,
+    status: 200,
+    body: {
+      ok: true,
+      now,
+      routing: loaded.config.routing,
+      overrides: loaded.overrides,
+      config_path: globalConfigFilePath(),
+      enabled_agents: enabledAgentsMap(loaded.config),
+      max_auto_delegates_per_session: effectiveRouting?.maxAutoDelegatesPerSession ?? 3,
+      cooldowns,
+      sessions,
+    },
+  };
+}
+
+function handleRoutingReset({ payload }) {
+  const p = payload || {};
+  const all = Boolean(p.all);
+  const target = typeof p.target === 'string' && p.target.trim() ? p.target.trim() : null;
+  const model = typeof p.model === 'string' && p.model.trim() ? p.model.trim() : null;
+  const sessions = all || Boolean(p.sessions);
+  const result = resetRoutingState({ target, model, sessions, all });
+  const now = Date.now();
+  const state = readRoutingState({ now });
+  return {
+    ok: true,
+    status: 200,
+    body: {
+      ok: true,
+      ...result,
+      cooldowns: getActiveCooldowns({ now }),
+      sessions: Object.entries(state.sessions).map(([session_key, entry]) => ({
+        session_key,
+        count: entry.count,
+        updated_at: entry.updated_at,
+      })),
+    },
+  };
+}
+
 async function handleUpdateCheck({ workspace, currentHost }) {
   const loaded = loadEffectiveConfig({
     workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null,
@@ -1046,6 +1104,8 @@ const CONTROL_ACTION_HANDLERS = {
   'settings:get': ({ workspace, payload, currentHost }) =>
     handleSettingsGet(workspace, payload, currentHost),
   'settings:patch': ({ workspace, payload }) => handleSettingsPatch(workspace, payload),
+  'routing:status': handleRoutingStatus,
+  'routing:reset': handleRoutingReset,
   'update:check': handleUpdateCheck,
   'update:apply': handleUpdateApply,
   'trajectories:list': handleTrajectoriesList,

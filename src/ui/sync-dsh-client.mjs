@@ -83,6 +83,7 @@ const JS_PARTS = [
   'settings-callbacks.js',
   'settings-runtime.js',
   'settings-panel.js',
+  'routing-panel.js',
   'workbench-workspaces.js',
   'workbench-threads.js',
   'workbench-sidebar.js',
@@ -285,11 +286,17 @@ function needsSpace(left, right) {
 const EMPTY_BLOCK_AFTER = new Set([')', 'else', 'do', 'try', 'finally', 'catch', '>', '=>']);
 
 function joinTokens(tokens) {
-  let out = '';
+  const parts = [];
+  let lastChar = '';
   let pendingBreak = false;
   let lastWord = '';
   let previous = '';
   let beforePrevious = '';
+  const push = (str) => {
+    if (!str) return;
+    parts.push(str);
+    lastChar = str[str.length - 1];
+  };
   for (const token of tokens) {
     if (token.type === 'break') {
       pendingBreak = true;
@@ -297,15 +304,15 @@ function joinTokens(tokens) {
     }
     if (token.type === 'space') continue;
     if (token.value === '}' && previous === '{' && EMPTY_BLOCK_AFTER.has(beforePrevious)) {
-      out += ';';
+      push(';');
     }
-    const left = out ? out[out.length - 1] : '';
+    const left = lastChar;
     const right = token.value[0] || '';
     const keep =
       !pendingBreak || !LINE_CONTINUES_ON.includes(left) || RESTRICTED_KEYWORDS.has(lastWord);
-    if (pendingBreak && keep) out += '\n';
-    else if (needsSpace(left, right)) out += ' ';
-    out += token.value;
+    if (pendingBreak && keep) push('\n');
+    else if (needsSpace(left, right)) push(' ');
+    push(token.value);
     if (token.type === 'word' || token.type === 'keyword') lastWord = token.value;
     if (token.type !== 'punct' || token.value !== ';') {
       beforePrevious = previous;
@@ -313,7 +320,7 @@ function joinTokens(tokens) {
     }
     pendingBreak = false;
   }
-  return out;
+  return parts.join('');
 }
 
 export function minifyJs(source) {
@@ -352,14 +359,19 @@ function scanCssString(src, start) {
 /** Drops comments and redundant whitespace; keeps declarations, functions and selectors valid. */
 export function minifyCss(source) {
   const src = String(source).replace(/\r\n/g, '\n');
-  let out = '';
+  const parts = [];
+  let lastChar = '';
   let i = 0;
   let pending = false;
+  const push = (str) => {
+    if (!str) return;
+    parts.push(str);
+    lastChar = str[str.length - 1];
+  };
   const flush = (right) => {
     if (!pending) return;
     pending = false;
-    const left = out ? out[out.length - 1] : '';
-    if (!CSS_KEEP_AFTER.includes(left) && !CSS_KEEP_BEFORE.includes(right)) out += ' ';
+    if (!CSS_KEEP_AFTER.includes(lastChar) && !CSS_KEEP_BEFORE.includes(right)) push(' ');
   };
   while (i < src.length) {
     const ch = src[i];
@@ -377,14 +389,14 @@ export function minifyCss(source) {
     if (ch === '"' || ch === "'") {
       const end = scanCssString(src, i);
       flush(ch);
-      out += src.slice(i, end);
+      push(src.slice(i, end));
       i = end;
       continue;
     }
     if ((ch === 'u' || ch === 'U') && /^url\(/iu.test(src.slice(i, i + 4))) {
       const end = scanCssUrl(src, i + 4);
       flush(ch);
-      out += src.slice(i, end);
+      push(src.slice(i, end));
       i = end;
       continue;
     }
@@ -392,19 +404,21 @@ export function minifyCss(source) {
     // Leading zeros are noise in CSS numbers (`0.5s` -> `.5s`). Strings and url() are consumed
     // verbatim above, so this only ever rewrites real numeric tokens.
     if (ch === '0' && src[i + 1] === '.' && DIGIT_RE.test(src[i + 2] || '')) {
-      const prev = out ? out[out.length - 1] : '';
-      if (!WORD_RE.test(prev) && prev !== '.') {
+      if (!WORD_RE.test(lastChar) && lastChar !== '.') {
         i += 1;
         continue;
       }
     }
     if (ch === '}') {
-      if (out.endsWith(';')) out = out.slice(0, -1);
-      out += ch;
-    } else out += ch;
+      if (lastChar === ';') {
+        const prevPart = parts.pop();
+        if (prevPart && prevPart.length > 1) parts.push(prevPart.slice(0, -1));
+      }
+      push(ch);
+    } else push(ch);
     i += 1;
   }
-  return out;
+  return parts.join('');
 }
 
 /* ---------------- bundle assembly ---------------- */
@@ -441,7 +455,7 @@ export function buildBoardJsBundle() {
   return (
     `${GENERATED_LINE}\n${BOARD_GLOBALS}\n// prettier-ignore\n` +
     `const BraidBoard = (function () {\n${body}\n` +
-    'return { mount, mountSettings, mountWorkbench, mountDispatchPicker, ' +
+    'return { mount, mountSettings, mountRoutingPanel, mountWorkbench, mountDispatchPicker, ' +
     'openDispatchPanel, openInspector, renderFormattedMarkdown, ' +
     'createControlAdapter, createSseSubscriber, createUiStore, ' +
     'sharedUiListenerCount: () => sharedUiStore.listenerCount() };\n' +

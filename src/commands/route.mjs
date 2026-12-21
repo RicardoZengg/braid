@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { die } from '../cli-args.mjs';
 import { loadEffectiveConfig } from '../config.mjs';
-import { dispatchAutoSafeRoute, evaluateRoute } from '../routing.mjs';
+import { dispatchAutoSafeRoute, evaluateRoute, resolveEffectiveRouting } from '../routing.mjs';
 import { getActiveCooldowns, readRoutingState, resetRoutingState } from '../routing-state.mjs';
 
 function loadRoutePrompt(opts) {
@@ -112,11 +112,12 @@ function cmdRouteCooldown(opts) {
     count: entry.count,
     updated_at: entry.updated_at,
   }));
+  const effectiveRouting = resolveEffectiveRouting(config.routing);
   const report = {
     now,
     cooldowns,
     sessions,
-    max_auto_delegates_per_session: config.routing?.maxAutoDelegatesPerSession ?? 3,
+    max_auto_delegates_per_session: effectiveRouting?.maxAutoDelegatesPerSession ?? 3,
   };
   if (opts.json) {
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');

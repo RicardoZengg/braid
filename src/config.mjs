@@ -253,16 +253,128 @@ function mergeRoutingScenarioFields(scenarioName, incoming, targetScenario, comm
   }
 }
 
+const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeMapKey(key) {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_MAP_KEYS.has(key);
+}
+
+function mergeRoutingProfileEntry(current, incoming, common, profileId) {
+  const merged = {
+    ...(current && typeof current === 'object' ? current : {}),
+    denyPaths: [...(current?.denyPaths || [])],
+    denyPatterns: [...(current?.denyPatterns || [])],
+  };
+  if (
+    current?.scenarios &&
+    typeof current.scenarios === 'object' &&
+    !Array.isArray(current.scenarios)
+  ) {
+    merged.scenarios = { ...current.scenarios };
+  }
+  if (typeof incoming.label === 'string' && incoming.label.trim()) {
+    merged.label = incoming.label.trim().slice(0, 64);
+  }
+  if (isRoutingMode(incoming.mode)) merged.mode = incoming.mode;
+  const candidates = normalizeRoutingStringList(incoming.candidates);
+  if (candidates) merged.candidates = candidates;
+  const autoSafeScenarios = normalizeRoutingStringList(incoming.autoSafeScenarios);
+  if (autoSafeScenarios) merged.autoSafeScenarios = autoSafeScenarios;
+  const rawLimit = incoming.maxAutoDelegatesPerSession;
+  if (isValidAutoSafeDelegateLimit(rawLimit) || (Number.isInteger(rawLimit) && rawLimit <= 0)) {
+    merged.maxAutoDelegatesPerSession = rawLimit <= 0 ? 0 : rawLimit;
+  }
+  const cooldown = normalizeRoutingCooldown(incoming.cooldown, merged.cooldown);
+  if (cooldown) merged.cooldown = cooldown;
+  if (
+    incoming.scenarios &&
+    typeof incoming.scenarios === 'object' &&
+    !Array.isArray(incoming.scenarios)
+  ) {
+    merged.scenarios = { ...(merged.scenarios || {}) };
+    for (const [rawName, entry] of Object.entries(incoming.scenarios)) {
+      const name = String(rawName || '').trim();
+      if (!isSafeMapKey(name) || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        continue;
+      }
+      const existing = Object.hasOwn(merged.scenarios, name) ? merged.scenarios[name] : {};
+      const targetScenario = { ...existing };
+      mergeRoutingScenarioFields(`${profileId}.${name}`, entry, targetScenario, {
+        ...common,
+        overrides: {},
+        keys: [],
+      });
+      merged.scenarios[name] = targetScenario;
+    }
+  }
+  for (const field of ['denyPaths', 'denyPatterns']) {
+    const incomingList = normalizeRoutingStringList(incoming[field]);
+    if (!incomingList || incomingList.length === 0) continue;
+    const union = [...merged[field]];
+    for (const item of incomingList) {
+      if (!union.includes(item)) union.push(item);
+    }
+    merged[field] = union;
+  }
+  return merged;
+}
+
 function mergeRoutingLayer(out, layer, common) {
   const incoming = layer.routing;
   if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return;
   const current = out.routing && typeof out.routing === 'object' ? out.routing : {};
   const merged = {
     ...current,
+    profiles: { ...(current.profiles || {}) },
     scenarios: { ...(current.scenarios || {}) },
     denyPaths: [...(current.denyPaths || [])],
     denyPatterns: [...(current.denyPatterns || [])],
   };
+  if (
+    incoming.activeProfile === null ||
+    (typeof incoming.activeProfile === 'string' && !incoming.activeProfile.trim())
+  ) {
+    merged.activeProfile = null;
+    common.overrides['routing.activeProfile'] = {
+      value: null,
+      source: common.filePath,
+      scope: common.scope,
+    };
+    common.keys.push('routing.activeProfile');
+  } else if (typeof incoming.activeProfile === 'string') {
+    const id = incoming.activeProfile.trim().slice(0, 64);
+    if (isSafeMapKey(id)) {
+      merged.activeProfile = id;
+      common.overrides['routing.activeProfile'] = {
+        value: id,
+        source: common.filePath,
+        scope: common.scope,
+      };
+      common.keys.push('routing.activeProfile');
+    }
+  }
+  if (
+    incoming.profiles &&
+    typeof incoming.profiles === 'object' &&
+    !Array.isArray(incoming.profiles)
+  ) {
+    for (const [rawId, entry] of Object.entries(incoming.profiles)) {
+      const id = String(rawId || '')
+        .trim()
+        .slice(0, 64);
+      if (!isSafeMapKey(id) || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        continue;
+      }
+      const existing = Object.hasOwn(merged.profiles, id) ? merged.profiles[id] : undefined;
+      merged.profiles[id] = mergeRoutingProfileEntry(existing, entry, common, id);
+    }
+    common.overrides['routing.profiles'] = {
+      value: Object.keys(merged.profiles),
+      source: common.filePath,
+      scope: common.scope,
+    };
+    common.keys.push('routing.profiles');
+  }
   if (isRoutingMode(incoming.mode)) {
     merged.mode = incoming.mode;
     common.overrides['routing.mode'] = {
@@ -313,10 +425,18 @@ function mergeRoutingLayer(out, layer, common) {
     };
     common.keys.push('routing.cooldown');
   }
-  if (incoming.scenarios && typeof incoming.scenarios === 'object') {
-    for (const [name, entry] of Object.entries(incoming.scenarios)) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-      const targetScenario = { ...(merged.scenarios[name] || {}) };
+  if (
+    incoming.scenarios &&
+    typeof incoming.scenarios === 'object' &&
+    !Array.isArray(incoming.scenarios)
+  ) {
+    for (const [rawName, entry] of Object.entries(incoming.scenarios)) {
+      const name = String(rawName || '').trim();
+      if (!isSafeMapKey(name) || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        continue;
+      }
+      const existing = Object.hasOwn(merged.scenarios, name) ? merged.scenarios[name] : {};
+      const targetScenario = { ...existing };
       mergeRoutingScenarioFields(name, entry, targetScenario, common);
       merged.scenarios[name] = targetScenario;
     }

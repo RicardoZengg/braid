@@ -1,6 +1,6 @@
 {
   "name": "braid",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "Persona-free cross-harness delegation for Codex ($braid:agy, $braid:codex, $braid:claude, $braid:dsh, $braid:grok + braid MCP).",
   "keywords": [
     "braid",

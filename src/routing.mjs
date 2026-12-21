@@ -5,6 +5,7 @@ import {
   isRoutingMode,
   isValidAutoSafeDelegateLimit,
   normalizeRoutingStringList,
+  resolveEffectiveRouting,
 } from './config-patch.mjs';
 import { isAgentEnabled, loadEffectiveConfig } from './config.mjs';
 import { detectSensitiveMatches, redactSensitiveText } from './guardrails.mjs';
@@ -19,7 +20,7 @@ import {
 } from './routing-state.mjs';
 import { resolveTargetBinary } from './targets.mjs';
 
-export { resolveEffectiveRoutingDepth };
+export { resolveEffectiveRouting, resolveEffectiveRoutingDepth };
 
 const SECONDARY_AGENT_IDS = new Set(['claude', 'grok']);
 const ISOLATION_MODES = new Set(['none', 'readonly', 'worktree', 'any']);
@@ -247,16 +248,14 @@ export function evaluateRoute(request = {}, deps = {}) {
   const workspaceRoot = req.cwd ? String(req.cwd) : process.cwd();
   const cwd = resolveRouteCwd(req.cwd);
   const config = deps.config ?? loadEffectiveConfig({ workspaceRoot }).config;
-  const routing =
-    config?.routing && typeof config.routing === 'object' && !Array.isArray(config.routing)
-      ? config.routing
-      : {};
+  const routing = resolveEffectiveRouting(config?.routing);
   const scenario = String(req.scenario ?? 'default').trim() || 'default';
   const scenarios =
     routing.scenarios && typeof routing.scenarios === 'object' && !Array.isArray(routing.scenarios)
       ? routing.scenarios
       : {};
   const scenarioCfg =
+    Object.hasOwn(scenarios, scenario) &&
     scenarios[scenario] &&
     typeof scenarios[scenario] === 'object' &&
     !Array.isArray(scenarios[scenario])
@@ -372,6 +371,16 @@ export function evaluateRoute(request = {}, deps = {}) {
       sessionBudget,
       summary: `Routing blocked by ${matchedRules.length} deny rule(s); keep work local.`,
     });
+  }
+  if (
+    routing.activeProfile &&
+    routing.profiles &&
+    Object.hasOwn(routing.profiles, routing.activeProfile) &&
+    routing.profiles[routing.activeProfile] &&
+    typeof routing.profiles[routing.activeProfile] === 'object' &&
+    !Array.isArray(routing.profiles[routing.activeProfile])
+  ) {
+    matchedRules.push(`profile:${routing.activeProfile}`);
   }
 
   const agentSpecs =
@@ -496,7 +505,8 @@ export function evaluateRoute(request = {}, deps = {}) {
 
   const autoSafeWhitelisted =
     (normalizeRoutingStringList(routing.autoSafeScenarios) || []).includes(scenario) ||
-    scenarioCfg.autoSafe === true;
+    scenarioCfg.autoSafe === true ||
+    (scenarioMode === 'auto_safe' && scenarioCfg.autoSafe !== false);
   const autoSafeRules = [];
   let decision = eligible.length > 0 ? 'suggest' : 'keep_local';
   let recommended = eligible[0] || null;
@@ -551,12 +561,14 @@ export function evaluateRoute(request = {}, deps = {}) {
     recommended,
     candidates: eligible,
     excluded,
-    matched_rules:
-      effectiveMode === 'auto_safe'
+    matched_rules: [
+      ...matchedRules,
+      ...(effectiveMode === 'auto_safe'
         ? autoSafeRules
         : cooldownExcluded
           ? ['channel_in_cooldown']
-          : [],
+          : []),
+    ],
     redaction,
     summary,
   };

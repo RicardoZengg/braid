@@ -254,6 +254,12 @@ function createWorkbenchSidebar(ctx) {
   function systemNavItemDefs(tr) {
     return [
       {
+        id: 'routing',
+        label: tr.wbNavRouting,
+        icon: ROUTE_GLYPH_SVG,
+        count: null,
+      },
+      {
         id: 'settings',
         label: tr.wbNavSettings,
         icon: SLIDERS_GLYPH_SVG,
@@ -545,7 +551,7 @@ function createWorkbenchSidebar(ctx) {
     }
     const tr = t();
     const sb = ensureSkeleton();
-    const isSettings = st.nav === 'settings';
+    const isSystemView = st.nav === 'settings' || st.nav === 'routing';
 
     if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
     else sidebar.classList.remove('is-collapsed');
@@ -579,17 +585,17 @@ function createWorkbenchSidebar(ctx) {
       update: (node, item) => paintNavItem(node, item),
     });
 
-    // 2. Search + optional filters + parent session tree (visible outside settings)
-    sb.searchWrap.hidden = isSettings;
-    sb.searchMeta.hidden = isSettings || !String(st.searchQuery || '').trim();
-    sb.filters.hidden = isSettings || st.nav !== 'ledger';
-    sb.treeHdr.hidden = isSettings;
+    // 2. Search + optional filters + parent session tree (visible outside system views)
+    sb.searchWrap.hidden = isSystemView;
+    sb.searchMeta.hidden = isSystemView || !String(st.searchQuery || '').trim();
+    sb.filters.hidden = isSystemView || st.nav !== 'ledger';
+    sb.treeHdr.hidden = isSystemView;
     const boardError = String(st.boardError || '').trim();
     sb.errorBanner.hidden = !boardError;
     const errorTextValue = boardError || tr.wbBoardLoadFailed;
     if (sb.errorText.textContent !== errorTextValue) sb.errorText.textContent = errorTextValue;
     if (sb.errorRetry.textContent !== tr.wbRetry) sb.errorRetry.textContent = tr.wbRetry;
-    if (!isSettings) {
+    if (!isSystemView) {
       if (sb.searchInput.placeholder !== tr.wbSearchPlaceholder) {
         sb.searchInput.placeholder = tr.wbSearchPlaceholder;
       }
@@ -613,7 +619,7 @@ function createWorkbenchSidebar(ctx) {
     const langLabel = st.lang === 'zh' ? '中/EN' : 'EN/中';
     if (sb.langBtn.textContent !== langLabel) sb.langBtn.textContent = langLabel;
 
-    if (isSettings) {
+    if (isSystemView) {
       patchKeyedChildren(sb.scroll, []);
       paintBatchBar(tr, false);
       renderSidebarExpandAffordance();

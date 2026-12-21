@@ -14,6 +14,7 @@ import {
   dispatchAutoSafeRoute,
   evaluateRoute,
   isGitWorkspace,
+  resolveEffectiveRouting,
   resolveEffectiveRoutingDepth,
 } from '../../src/routing.mjs';
 import {
@@ -1415,4 +1416,155 @@ test('Wave 4 cooldown matches inherit/mapped models and auto_safe keeps readonly
       else process.env.BRAID_HOME = prevHome;
     }
   });
+});
+
+test('routing.profiles switch cleanly, honor master off, and validate via patch', () => {
+  const baseProfiles = {
+    balanced: {
+      label: 'Balanced',
+      mode: 'auto_safe',
+      candidates: ['dsh', 'codex', 'agy'],
+      autoSafeScenarios: ['review', 'implement'],
+      maxAutoDelegatesPerSession: 4,
+      denyPatterns: ['drop table'],
+      scenarios: {
+        review: {
+          candidates: ['codex', 'agy'],
+          requireIsolation: 'readonly',
+          effort: 'high',
+          autoSafe: true,
+        },
+        implement: {
+          candidates: ['dsh', 'codex'],
+          requireIsolation: 'worktree',
+          effort: 'high',
+          autoSafe: true,
+        },
+      },
+    },
+    flagship: {
+      label: 'Flagship',
+      mode: 'suggest',
+      candidates: ['codex', 'agy', 'dsh'],
+      autoSafeScenarios: ['review'],
+      scenarios: {
+        review: {
+          mode: 'auto_safe',
+          candidates: ['codex', 'agy'],
+          requireIsolation: 'readonly',
+          effort: 'high',
+          autoSafe: true,
+        },
+        implement: {
+          candidates: ['codex', 'agy'],
+          requireIsolation: 'worktree',
+          autoSafe: false,
+        },
+      },
+    },
+  };
+
+  const balancedCfg = makeConfig({
+    routing: {
+      mode: 'auto_safe',
+      activeProfile: 'balanced',
+      denyPaths: ['.env'],
+      profiles: baseProfiles,
+    },
+  });
+  const balImpl = evaluate(
+    { cwd: '/work/demo', scenario: 'implement', prompt: 'build feature' },
+    { config: balancedCfg }
+  );
+  assert.equal(balImpl.decision, 'auto_safe');
+  assert.equal(balImpl.recommended.target, 'dsh');
+  assert.equal(balImpl.auto_safe_isolation, 'worktree');
+  assert.ok(balImpl.matched_rules.includes('profile:balanced'));
+
+  // Top-level denyPaths still apply when a profile is active (union guardrails).
+  const envBlocked = evaluate(
+    { cwd: '/work/demo', files: ['.env'], scenario: 'review', prompt: 'check env' },
+    { config: balancedCfg }
+  );
+  assert.equal(envBlocked.decision, 'keep_local');
+  assert.ok(envBlocked.matched_rules.includes('deny_path:.env'));
+
+  // Flagship profile: global suggest + review scenario overridden to auto_safe.
+  const flagshipCfg = makeConfig({
+    routing: {
+      mode: 'suggest',
+      activeProfile: 'flagship',
+      profiles: baseProfiles,
+    },
+  });
+  const flagRev = evaluate(
+    { cwd: '/work/demo', scenario: 'review', prompt: 'review pr' },
+    { config: flagshipCfg }
+  );
+  assert.equal(flagRev.decision, 'auto_safe');
+  assert.equal(flagRev.recommended.target, 'codex');
+
+  const flagImpl = evaluate(
+    { cwd: '/work/demo', scenario: 'implement', prompt: 'refactor core' },
+    { config: flagshipCfg }
+  );
+  assert.equal(flagImpl.decision, 'suggest');
+  assert.equal(flagImpl.recommended.target, 'codex');
+
+  // Master switch mode: 'off' disables routing even when an activeProfile is set.
+  const masterOffCfg = makeConfig({
+    routing: {
+      mode: 'off',
+      activeProfile: 'balanced',
+      profiles: baseProfiles,
+    },
+  });
+  assert.equal(resolveEffectiveRouting(masterOffCfg.routing).mode, 'off');
+  const offRes = evaluate(
+    { cwd: '/work/demo', scenario: 'review', prompt: 'review pr' },
+    { config: masterOffCfg }
+  );
+  assert.equal(offRes.decision, 'keep_local');
+  assert.deepEqual(offRes.matched_rules, ['mode:off']);
+
+  // Patching profiles validates fields and clears activeProfile when its profile is deleted.
+  const patched = {};
+  applyConfigPatch(patched, {
+    routing: {
+      mode: 'auto_safe',
+      activeProfile: 'balanced',
+      profiles: baseProfiles,
+    },
+  });
+  assert.equal(patched.routing.activeProfile, 'balanced');
+  assert.deepEqual(Object.keys(patched.routing.profiles).sort(), ['balanced', 'flagship']);
+
+  applyConfigPatch(patched, { routing: { profiles: { balanced: null } } });
+  assert.equal(patched.routing.activeProfile, undefined);
+  assert.equal(patched.routing.profiles.balanced, undefined);
+  assert.ok(patched.routing.profiles.flagship);
+
+  // Order-independent dangling activeProfile cleanup & prototype-key rejection.
+  const orderPatch = {};
+  applyConfigPatch(orderPatch, {
+    routing: {
+      profiles: { a: null },
+      activeProfile: 'a',
+    },
+  });
+  assert.equal(orderPatch.routing?.activeProfile, undefined);
+
+  assert.throws(
+    () => applyConfigPatch({}, { routing: { scenarios: { '   ': { effort: 'high' } } } }),
+    /invalid routing\.scenarios key/u
+  );
+  const protoEval = evaluate(
+    { cwd: '/work/demo', scenario: 'review', prompt: 'review pr' },
+    {
+      config: makeConfig({
+        routing: { mode: 'suggest', activeProfile: 'constructor', profiles: baseProfiles },
+      }),
+    }
+  );
+  assert.equal(protoEval.matched_rules.includes('profile:constructor'), false);
 });

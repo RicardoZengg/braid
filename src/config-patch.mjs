@@ -49,6 +49,19 @@ export const ROUTING_SCENARIO_KEYS = new Set([
 ]);
 export const ROUTING_KEYS = new Set([
   'mode',
+  'activeProfile',
+  'profiles',
+  'candidates',
+  'scenarios',
+  'autoSafeScenarios',
+  'maxAutoDelegatesPerSession',
+  'denyPaths',
+  'denyPatterns',
+  'cooldown',
+]);
+const ROUTING_PROFILE_KEYS = new Set([
+  'label',
+  'mode',
   'candidates',
   'scenarios',
   'autoSafeScenarios',
@@ -407,6 +420,85 @@ function validateRoutingScenarioEntry(name, incoming) {
   return out;
 }
 
+const FORBIDDEN_ROUTING_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function validateRoutingMapKey(rawKey, label) {
+  const key = String(rawKey ?? '')
+    .trim()
+    .slice(0, 64);
+  if (!key || FORBIDDEN_ROUTING_KEYS.has(key)) {
+    throw new Error(`invalid ${label} key "${rawKey}"`);
+  }
+  return key;
+}
+
+function applyRoutingFields(target, src, prefix, allowedKeys) {
+  for (const [key, value] of Object.entries(src)) {
+    if (!allowedKeys.has(key)) throw new Error(`invalid ${prefix} key "${key}"`);
+    if (value === null) {
+      delete target[key];
+      continue;
+    }
+    if (key === 'label') {
+      if (typeof value !== 'string' || !value.trim()) {
+        throw new Error(`invalid ${prefix}.label (expected non-empty string)`);
+      }
+      target.label = value.trim().slice(0, 64);
+      continue;
+    }
+    if (key === 'mode') {
+      if (!isRoutingMode(value)) {
+        throw new Error(`invalid ${prefix}.mode "${value}" (expected off|suggest|auto_safe)`);
+      }
+      target.mode = value;
+      continue;
+    }
+    if (
+      key === 'candidates' ||
+      key === 'denyPaths' ||
+      key === 'denyPatterns' ||
+      key === 'autoSafeScenarios'
+    ) {
+      const list = normalizeRoutingStringList(value);
+      if (!list) throw new Error(`invalid ${prefix}.${key} (expected string array)`);
+      target[key] = list;
+      continue;
+    }
+    if (key === 'maxAutoDelegatesPerSession') {
+      if (!isValidAutoSafeDelegateLimit(value)) {
+        throw new Error(`invalid ${prefix}.maxAutoDelegatesPerSession (expected integer 1..20)`);
+      }
+      target[key] = value;
+      continue;
+    }
+    if (key === 'cooldown') {
+      target.cooldown = normalizeRoutingCooldown(value, target.cooldown, { strict: true });
+      continue;
+    }
+    if (key === 'scenarios') {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error(`invalid ${prefix}.scenarios (expected object)`);
+      }
+      const scenarios = { ...(target.scenarios || {}) };
+      for (const [rawName, entry] of Object.entries(value)) {
+        const name = validateRoutingMapKey(rawName, `${prefix}.scenarios`);
+        const validated = validateRoutingScenarioEntry(name, entry);
+        if (validated === null) {
+          delete scenarios[name];
+          continue;
+        }
+        const existing = Object.hasOwn(scenarios, name) ? scenarios[name] : {};
+        scenarios[name] = { ...existing, ...validated };
+        for (const field of Object.keys(validated)) {
+          if (validated[field] === null) delete scenarios[name][field];
+        }
+      }
+      if (Object.keys(scenarios).length) target.scenarios = scenarios;
+      else delete target.scenarios;
+    }
+  }
+}
+
 export function applyRoutingPatch(next, patch) {
   if (!Object.hasOwn(patch, 'routing')) return;
   const src = patch.routing;
@@ -418,60 +510,145 @@ export function applyRoutingPatch(next, patch) {
     throw new Error('invalid routing patch (expected object)');
   }
   const groupObj = { ...(next.routing || {}) };
+  const topFields = {};
+  let hasActivePatch = false;
+  let nextActiveValue;
+  const deletedProfiles = new Set();
   for (const [key, value] of Object.entries(src)) {
     if (!ROUTING_KEYS.has(key)) throw new Error(`invalid routing key "${key}"`);
-    if (value === null) {
-      delete groupObj[key];
+    if (key === 'activeProfile') {
+      hasActivePatch = true;
+      nextActiveValue = value;
       continue;
     }
-    if (key === 'mode') {
-      if (!isRoutingMode(value)) {
-        throw new Error(`invalid routing.mode "${value}" (expected off|suggest|auto_safe)`);
-      }
-      groupObj.mode = value;
-      continue;
-    }
-    if (
-      key === 'candidates' ||
-      key === 'denyPaths' ||
-      key === 'denyPatterns' ||
-      key === 'autoSafeScenarios'
-    ) {
-      const list = normalizeRoutingStringList(value);
-      if (!list) throw new Error(`invalid routing.${key} (expected string array)`);
-      groupObj[key] = list;
-      continue;
-    }
-    if (key === 'maxAutoDelegatesPerSession') {
-      if (!isValidAutoSafeDelegateLimit(value)) {
-        throw new Error('invalid routing.maxAutoDelegatesPerSession (expected integer 1..20)');
-      }
-      groupObj[key] = value;
-      continue;
-    }
-    if (key === 'cooldown') {
-      groupObj.cooldown = normalizeRoutingCooldown(value, groupObj.cooldown, { strict: true });
-      continue;
-    }
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      throw new Error('invalid routing.scenarios (expected object)');
-    }
-    const scenarios = { ...(groupObj.scenarios || {}) };
-    for (const [name, entry] of Object.entries(value)) {
-      const validated = validateRoutingScenarioEntry(name, entry);
-      if (validated === null) {
-        delete scenarios[name];
+    if (key === 'profiles') {
+      if (value === null) {
+        delete groupObj.profiles;
+        delete groupObj.activeProfile;
         continue;
       }
-      scenarios[name] = { ...(scenarios[name] || {}), ...validated };
-      for (const field of Object.keys(validated)) {
-        if (validated[field] === null) delete scenarios[name][field];
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('invalid routing.profiles (expected object)');
       }
+      const profiles = { ...(groupObj.profiles || {}) };
+      for (const [rawId, entry] of Object.entries(value)) {
+        const id = validateRoutingMapKey(rawId, 'routing.profiles');
+        if (entry === null) {
+          delete profiles[id];
+          deletedProfiles.add(id);
+          continue;
+        }
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          throw new Error(`invalid routing.profiles.${id} (expected object)`);
+        }
+        const existing = Object.hasOwn(profiles, id) ? profiles[id] : {};
+        const mergedProfile = { ...existing };
+        applyRoutingFields(mergedProfile, entry, `routing.profiles.${id}`, ROUTING_PROFILE_KEYS);
+        profiles[id] = mergedProfile;
+      }
+      if (Object.keys(profiles).length) groupObj.profiles = profiles;
+      else delete groupObj.profiles;
+      continue;
     }
-    groupObj.scenarios = scenarios;
+    topFields[key] = value;
   }
+  if (hasActivePatch) {
+    if (
+      nextActiveValue === null ||
+      (typeof nextActiveValue === 'string' && !nextActiveValue.trim())
+    ) {
+      delete groupObj.activeProfile;
+    } else if (typeof nextActiveValue === 'string') {
+      const id = validateRoutingMapKey(nextActiveValue, 'routing.activeProfile');
+      groupObj.activeProfile = id;
+    } else {
+      throw new Error('invalid routing.activeProfile (expected non-empty string or null)');
+    }
+  }
+  if (
+    groupObj.activeProfile &&
+    (deletedProfiles.has(groupObj.activeProfile) ||
+      (Object.hasOwn(src, 'profiles') &&
+        (!groupObj.profiles || !Object.hasOwn(groupObj.profiles, groupObj.activeProfile))))
+  ) {
+    delete groupObj.activeProfile;
+  }
+  applyRoutingFields(groupObj, topFields, 'routing', ROUTING_KEYS);
   if (Object.keys(groupObj).length) next.routing = groupObj;
   else delete next.routing;
+}
+
+function unionRoutingStringLists(a, b) {
+  const out = [];
+  for (const list of [a, b]) {
+    const normalized = normalizeRoutingStringList(list);
+    if (!normalized) continue;
+    for (const item of normalized) {
+      if (!out.includes(item)) out.push(item);
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolves the effective routing policy from top-level `routing` + `profiles[activeProfile]`.
+ * Master switch invariant: top-level `mode: 'off'` always disables routing.
+ */
+export function resolveEffectiveRouting(rawRouting) {
+  if (!rawRouting || typeof rawRouting !== 'object' || Array.isArray(rawRouting)) return {};
+  const activeId =
+    typeof rawRouting.activeProfile === 'string' && rawRouting.activeProfile.trim()
+      ? rawRouting.activeProfile.trim()
+      : null;
+  const profiles =
+    rawRouting.profiles &&
+    typeof rawRouting.profiles === 'object' &&
+    !Array.isArray(rawRouting.profiles)
+      ? rawRouting.profiles
+      : null;
+  const profile =
+    activeId &&
+    profiles &&
+    Object.hasOwn(profiles, activeId) &&
+    profiles[activeId] &&
+    typeof profiles[activeId] === 'object' &&
+    !Array.isArray(profiles[activeId])
+      ? profiles[activeId]
+      : null;
+  if (!profile) {
+    return activeId ? { ...rawRouting, activeProfile: null } : rawRouting;
+  }
+  const masterOff = rawRouting.mode === 'off';
+  const effectiveMode = masterOff
+    ? 'off'
+    : isRoutingMode(profile.mode)
+      ? profile.mode
+      : isRoutingMode(rawRouting.mode)
+        ? rawRouting.mode
+        : 'suggest';
+  return {
+    ...rawRouting,
+    activeProfile: activeId,
+    mode: effectiveMode,
+    candidates: Array.isArray(profile.candidates) ? profile.candidates : rawRouting.candidates,
+    scenarios:
+      profile.scenarios &&
+      typeof profile.scenarios === 'object' &&
+      !Array.isArray(profile.scenarios)
+        ? profile.scenarios
+        : rawRouting.scenarios,
+    autoSafeScenarios: Array.isArray(profile.autoSafeScenarios)
+      ? profile.autoSafeScenarios
+      : rawRouting.autoSafeScenarios,
+    maxAutoDelegatesPerSession:
+      profile.maxAutoDelegatesPerSession ?? rawRouting.maxAutoDelegatesPerSession,
+    cooldown:
+      profile.cooldown && typeof profile.cooldown === 'object' && !Array.isArray(profile.cooldown)
+        ? { ...(rawRouting.cooldown || {}), ...profile.cooldown }
+        : rawRouting.cooldown,
+    denyPaths: unionRoutingStringLists(rawRouting.denyPaths, profile.denyPaths),
+    denyPatterns: unionRoutingStringLists(rawRouting.denyPatterns, profile.denyPatterns),
+  };
 }
 
 // `send`/`stall` may be `none` (no wall clock / disabled); `ask` stays finite.

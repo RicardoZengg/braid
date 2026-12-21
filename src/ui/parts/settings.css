@@ -1177,3 +1177,344 @@
     padding-left: 0;
   }
 }
+
+/* Policy Routing visual configuration panel (token-only chrome) */
+.braid-rt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.braid-rt-master-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 16px;
+}
+
+.braid-rt-master-card.is-enabled {
+  border-color: var(--braid-accent);
+  background: var(--braid-accent-tint);
+}
+
+.braid-rt-master-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.braid-rt-master-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.braid-rt-master-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--braid-ink);
+}
+
+.braid-rt-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.braid-rt-profile-card {
+  border: 1px solid var(--braid-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--braid-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.braid-rt-profile-card.is-selected {
+  border-color: var(--braid-accent);
+}
+
+.braid-rt-profile-card.is-active {
+  border-color: var(--braid-accent);
+  background: var(--braid-accent-tint);
+}
+
+.braid-rt-profile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.braid-rt-profile-select {
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  cursor: pointer;
+  color: var(--braid-ink);
+}
+
+.braid-rt-profile-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--braid-ink);
+}
+
+.braid-rt-profile-id {
+  font-size: 11px;
+  color: var(--braid-secondary);
+}
+
+.braid-rt-profile-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.braid-rt-scenario.is-disabled {
+  opacity: 0.62;
+}
+
+.braid-rt-scenario-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.braid-rt-cand-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.braid-rt-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.braid-rt-cand-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--braid-border);
+  border-radius: 9px;
+  padding: 3px 6px;
+  background: var(--braid-surface-subtle);
+}
+
+.braid-rt-cand-item.is-active {
+  border-color: var(--braid-accent);
+  background: var(--braid-accent-tint);
+}
+
+.braid-rt-cand-toggle {
+  border: none;
+  background: transparent;
+  color: var(--braid-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.braid-rt-order-btn {
+  min-width: 22px;
+  padding: 1px 5px;
+  font-size: 11px;
+}
+
+.braid-rt-hint {
+  font-size: 12px;
+  color: var(--braid-secondary);
+}
+
+.braid-rt-add-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.braid-rt-input,
+.braid-rt-select,
+.braid-rt-textarea {
+  border: 1px solid var(--braid-border);
+  border-radius: 8px;
+  background: var(--braid-surface);
+  color: var(--braid-ink);
+  font-size: 12.5px;
+  padding: 6px 9px;
+  font-family: inherit;
+}
+
+.braid-rt-input:focus,
+.braid-rt-select:focus,
+.braid-rt-textarea:focus {
+  outline: none;
+  border-color: var(--braid-accent);
+}
+
+.braid-rt-textarea {
+  resize: vertical;
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--braid-mono);
+  font-size: 12px;
+}
+
+.braid-rt-scenario {
+  border: 1px solid var(--braid-border);
+  border-radius: 10px;
+  padding: 11px 12px;
+  background: var(--braid-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.braid-rt-scenario-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.braid-rt-scenario-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--braid-ink);
+}
+
+.braid-rt-scenario-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.braid-rt-inline-label {
+  font-size: 12px;
+  color: var(--braid-secondary);
+}
+
+.braid-rt-scenario-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.braid-rt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.braid-rt-field-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--braid-secondary);
+}
+
+.braid-rt-chip.is-active {
+  border-color: var(--braid-accent);
+  background: var(--braid-accent-tint);
+  color: var(--braid-accent-ink);
+}
+
+.braid-rt-num-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.braid-rt-deny-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.braid-rt-runtime-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.braid-rt-runtime-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.braid-rt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.braid-rt-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--braid-border);
+  border-radius: 8px;
+  background: var(--braid-surface-subtle);
+}
+
+.braid-rt-list-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.braid-rt-reason {
+  font-size: 11.5px;
+  color: var(--braid-secondary);
+  word-break: break-word;
+}
+
+.braid-rt-snippet {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--braid-border);
+  background: var(--braid-surface-subtle);
+  color: var(--braid-ink);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--braid-mono);
+}
+
+.braid-rt-snippet-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+@container braid-settings (max-width: 640px) {
+  .braid-rt-num-grid,
+  .braid-rt-deny-grid,
+  .braid-rt-scenario-fields {
+    grid-template-columns: 1fr;
+  }
+}

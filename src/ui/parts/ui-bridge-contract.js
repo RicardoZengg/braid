@@ -233,6 +233,8 @@ function createControlAdapter(config) {
     },
     getSettings: (o) => gr('settings:get', { includeTargets: Boolean(o && o.includeTargets) }),
     patchSettings: (patch) => gw('settings:patch', { patch }),
+    getRoutingStatus: () => gr('routing:status', {}),
+    resetRoutingState: (o) => gw('routing:reset', o || {}),
     checkUpdate: () => wr('update:check', {}),
     applyUpdate: (o) => wr('update:apply', o || {}),
   };

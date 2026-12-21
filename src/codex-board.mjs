@@ -258,6 +258,8 @@ const SETTINGS_ACTIONS = new Set([
   'models',
   'settings:get',
   'settings:patch',
+  'routing:status',
+  'routing:reset',
   'config',
   'doctor',
   'update:check',

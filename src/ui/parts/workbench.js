@@ -227,6 +227,7 @@ function mountWorkbench(container, adapter) {
 
   let inspectorCtrl = null;
   let settingsCtrl = null;
+  let routingCtrl = null;
   let openDispatchHandle = null;
   let sseReleaseTimer = null;
   let missedEvents = false;
@@ -512,6 +513,7 @@ function mountWorkbench(container, adapter) {
       writeSavedLang(st.lang);
       if (inspectorCtrl) inspectorCtrl.refresh();
       if (settingsCtrl) switchNav('settings');
+      if (routingCtrl) routingCtrl.setLang(st.lang);
     },
   });
 
@@ -525,10 +527,11 @@ function mountWorkbench(container, adapter) {
     st.selectedThreadIds.clear();
     st.batchDeleteArmed = false;
     st.batchDeleteArmedFor = '';
-    const nextNav = ['settings', 'ledger', 'needs_you', 'completed'].includes(next)
+    const nextNav = ['settings', 'routing', 'ledger', 'needs_you', 'completed'].includes(next)
       ? next
       : 'tasks';
-    if (nextNav !== 'settings') st.lastTaskNav = nextNav;
+    const isSystemNav = nextNav === 'settings' || nextNav === 'routing';
+    if (!isSystemNav) st.lastTaskNav = nextNav;
     st.nav = nextNav;
     if (sidebarUi && typeof sidebarUi.resetScroll === 'function') sidebarUi.resetScroll();
     if (inspectorCtrl) {
@@ -539,10 +542,14 @@ function mountWorkbench(container, adapter) {
       settingsCtrl.destroy();
       settingsCtrl = null;
     }
+    if (routingCtrl) {
+      routingCtrl.destroy();
+      routingCtrl = null;
+    }
     stage.textContent = '';
-    if (st.nav === 'settings') stage.classList.add('is-scroll');
+    if (isSystemNav) stage.classList.add('is-scroll');
     else stage.classList.remove('is-scroll');
-    if (st.nav !== 'settings') {
+    if (!isSystemNav) {
       inspectorCtrl = createInspectorController(stage, {
         adapter,
         diffCache: st.diffCache,
@@ -583,6 +590,24 @@ function mountWorkbench(container, adapter) {
       chooseVisibleJob();
       renderSidebar();
       inspectorCtrl.setJob(st.jobs.find((j) => j.id === st.selectedId));
+    } else if (st.nav === 'routing') {
+      renderSidebar();
+      loadUiPrefsOnce(st, adapter, (ui) => {
+        if (ui.palette) st.palette = ui.palette;
+        if (ui.theme) st.themeMode = ui.theme;
+        applyBraidAppearance(st.palette, st.themeMode, root);
+      });
+      routingCtrl = mountRoutingPanel(stage, adapter, {
+        embedded: true,
+        initialEnabledAgents: st.enabledAgents,
+        initialUiPrefs: st.uiPrefs,
+        onSettingsChanged: (res) => {
+          if (res && res.enabled_agents) {
+            st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);
+          }
+          void refreshBoard();
+        },
+      });
     } else {
       renderSidebar();
       loadUiPrefsOnce(st, adapter, (ui) => {
@@ -631,7 +656,7 @@ function mountWorkbench(container, adapter) {
       }
     }
     const { stats, byTurn } = st.sessionTree;
-    if (!st.userPickedNav && st.nav !== 'settings') {
+    if (!st.userPickedNav && st.nav !== 'settings' && st.nav !== 'routing') {
       st.nav = stats.tasks
         ? 'tasks'
         : stats.needs_you
@@ -860,7 +885,7 @@ function mountWorkbench(container, adapter) {
       typeof target.classList.contains === 'function' &&
       target.classList.contains('braid-wb-search')
     );
-    if (st.nav === 'settings') {
+    if (st.nav === 'settings' || st.nav === 'routing') {
       if (ev.key === 'Escape' && !typing && !hasOpenModelMenu()) {
         ev.preventDefault?.();
         switchNav(st.lastTaskNav || 'tasks');
@@ -1064,6 +1089,10 @@ function mountWorkbench(container, adapter) {
       if (settingsCtrl) {
         settingsCtrl.destroy();
         settingsCtrl = null;
+      }
+      if (routingCtrl) {
+        routingCtrl.destroy();
+        routingCtrl = null;
       }
       if (openDispatchHandle && typeof openDispatchHandle.close === 'function') {
         openDispatchHandle.close();

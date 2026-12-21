@@ -472,6 +472,14 @@ const SLIDERS_GLYPH_SVG =
   '<circle cx="10.5" cy="8" r="1.4" fill="var(--braid-surface)"/>' +
   '<circle cx="5.5" cy="11.5" r="1.4" fill="var(--braid-surface)"/></svg>';
 
+const ROUTE_GLYPH_SVG =
+  '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" ' +
+  'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<circle cx="3.8" cy="4.2" r="1.5"/>' +
+  '<circle cx="12.2" cy="4.2" r="1.5"/>' +
+  '<circle cx="12.2" cy="11.8" r="1.5"/>' +
+  '<path d="M5.3 4.2h5.4M5.3 4.2C7.6 4.2 7.4 11.8 10.7 11.8"/></svg>';
+
 const SEARCH_GLYPH_SVG =
   '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" ' +
   'stroke-width="1.45" stroke-linecap="round" aria-hidden="true">' +

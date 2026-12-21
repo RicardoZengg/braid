@@ -12,6 +12,7 @@ import {
 import { getDriver } from './drivers/index.mjs';
 import { captureGitBaseline, collectGitManifest, gitHeadSha } from './flow/git-delta.mjs';
 import { isTimeoutReason } from './job-diagnostics.mjs';
+import { resolveEffectiveRouting } from './config-patch.mjs';
 import { recordChannelOutcome, resolveEffectiveRoutingDepth } from './routing-state.mjs';
 import { atomicJSON, runStreaming } from './stream-worker.mjs';
 import { formatVerificationFooter, runWorkspaceVerification } from './verify-runner.mjs';
@@ -388,10 +389,11 @@ export async function cmdWorker(jobId) {
       if (reason === 'canceled') return;
       let cooldownConfig = null;
       try {
-        cooldownConfig = loadEffectiveConfig({
+        const cfg = loadEffectiveConfig({
           workspaceRoot: spec?.root,
           explicitConfigPath: spec?.explicit_config_path || null,
-        }).config.routing?.cooldown;
+        }).config;
+        cooldownConfig = resolveEffectiveRouting(cfg.routing)?.cooldown;
       } catch {}
       noteChannelOutcome(
         spec,
@@ -477,7 +479,7 @@ export async function cmdWorker(jobId) {
         gitBaseline,
         runResult,
         root,
-        cooldownConfig: effectiveConfig.routing?.cooldown,
+        cooldownConfig: resolveEffectiveRouting(effectiveConfig.routing)?.cooldown,
       });
     },
   });

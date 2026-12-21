@@ -633,6 +633,9 @@ Antigravity 和 DSH 已支持模型列表、默认模型保存、手动刷新和
 - **工作台重型新视图与装饰性阅读功能**：重型 Quick Composer / Flow Launcher 编排面板、双栏并排 Compare 视图、三范围 Split Diff + 文件树导航、全线程 `1 → N` 长文连续渲染、6 语言零依赖语法高亮 + 全量行号 + 长回复 TOC + 任意 `file:line` 胶囊、持久化 `1–N` 自动续问派发队列、全站大面积快捷键 / 快捷追问胶囊。
 - **重型 Flow 平台与自然语言建流（原旧 `v1.4`）**：函数式 JS 静态词法拓扑扫描与三源实时 Flow Page（以及已下线的宿主插件侧 Flow 审批卡片）、独立 Flow Catalog 目录、8 套预设流矩阵与统一 `quick|standard|full` 开关、`debate` / `divide*` / `allowedPaths`（事后检查≠执行时写隔离）/ 自动注入 `.braid/brief.md`、`braid flow generate` / `improve` 与函数式任意 JS 拓扑静态 `dry-run`。
 - **软路由远期延后项（不进 `v1.7.0`）**：跨宿主长期模型质量分 / 黑盒强项排名、复杂衰减统计面板、独立路由数据库、常驻 router 进程，以及自动合并冲突 Worktree 或伪造原生线程中间轮次复制。
+- **插件设置页可视化配置与宿主规则引导（2026-12-21 用户反馈落地）**：
+  - **已落地 · 工作台「策略路由」独立配置视图**：在工作台左侧 `系统` 分组挂载 `策略路由`（`routing-panel.js`，懒加载，零 MCP 预算增量），支持可视化配置 `mode`（`off` / `suggest` / `auto_safe`）、候选链排序、场景规则与 `autoSafe` 白名单、限额、`denyPaths`/`denyPatterns`、冷却阈值、实时冷却状态查看与一键重置（`routing:status` / `routing:reset`），以及一键复制宿主 `AGENTS.md` / `GEMINI.md` 预授权规则片段。
+  - **保持克制 · 并行 DAG 不做图形配置页**：声明式并行 DAG 维持 `.braid/flows/*.mjs` 代码定义 + `braid flow validate` 预检 + Inspector `Trace` 轻量审批/取消/重跑控制台，不引入图形化 DAG 编排器或重型独立 Flow Page。
 - **运行中任务实时纠偏与双向交互（`braid steer` · `v1.8+` 候选）**：支持在子任务执行期间直接发送新指令以纠正方向——通用层先提供 `braid steer <job-id> --prompt "..."` 与工作台运行中卡片输入框（对一次性单轮 CLI 自动原子编排 `cancel` 保留 `conversation_id` 与文件改动 → 同会话 `continue` 注入新指令；任务已结束时等价于 `continue`）；协议层待上游驱动开放双向长连接协议（如 Codex `app-server` JSON-RPC / 双向 stdio）后无缝升级为无中断实时注入。
 - **未启用宿主与低边际收益外围项**：Claude Code / Grok Build 宿主插件体验扩展（UI 默认已收敛隐藏，仅维持底层驱动与配置兼容）、独立用量账本与派发前美元预算硬暂停、自定义 `.braid/redact.json` 脱敏规则、横向接入更多原生 CLI（`opencode` / `pi` 等）、无中心 SSH/Tailscale 跨机委派与 GitHub PR 评论自动联动。
 

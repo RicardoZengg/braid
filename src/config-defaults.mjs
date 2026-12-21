@@ -38,6 +38,8 @@ export const BUILTIN_CONFIG = {
   dshReportReinject: false,
   routing: {
     mode: 'suggest', // Legal values: 'off' | 'suggest' | 'auto_safe' (explicit opt-in only)
+    activeProfile: null,
+    profiles: {},
     candidates: [],
     scenarios: {},
     autoSafeScenarios: [],
