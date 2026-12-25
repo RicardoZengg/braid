@@ -210,22 +210,28 @@ function renderSettingsAgentsTab(ctx, tr) {
     frag.appendChild(disabledWrap);
   }
 
-  const secondaryRow = el('div', 'braid-set-form-row braid-set-secondary-card');
-  const secondaryInfo = el('div', 'braid-set-agent-info');
-  secondaryInfo.appendChild(el('span', 'braid-set-form-label', tr.setShowSecondaryAgents));
-  secondaryInfo.appendChild(el('div', 'braid-set-agent-sub', tr.setShowSecondaryAgentsDesc));
-  secondaryRow.appendChild(secondaryInfo);
-  const secondaryToggle = buildSettingsToggle(
-    showSecondaryAgentsEnabled(st.uiPrefs),
-    tr.setShowSecondaryAgents,
-    (next) => {
-      void ctx.applyPatch({ ui: { showSecondaryAgents: next } });
-    }
-  );
-  secondaryToggle.setAttribute('data-action', 'toggle-secondary-agents');
-  secondaryToggle.setAttribute('data-setting', 'showSecondaryAgents');
-  secondaryRow.appendChild(secondaryToggle);
-  frag.appendChild(secondaryRow);
+  const secondaryIds = AGENT_IDS.filter((id) => !PRIMARY_AGENT_IDS.includes(id));
+  const allSecondaryEnabled =
+    showSecondaryAgentsEnabled(st.uiPrefs) &&
+    secondaryIds.every((id) => st.enabledAgents[id] !== false);
+  if (!allSecondaryEnabled) {
+    const secondaryRow = el('div', 'braid-set-form-row braid-set-secondary-card');
+    const secondaryInfo = el('div', 'braid-set-agent-info');
+    secondaryInfo.appendChild(el('span', 'braid-set-form-label', tr.setShowSecondaryAgents));
+    secondaryInfo.appendChild(el('div', 'braid-set-agent-sub', tr.setShowSecondaryAgentsDesc));
+    secondaryRow.appendChild(secondaryInfo);
+    const secondaryToggle = buildSettingsToggle(
+      showSecondaryAgentsEnabled(st.uiPrefs),
+      tr.setShowSecondaryAgents,
+      (next) => {
+        void ctx.applyPatch({ ui: { showSecondaryAgents: next } });
+      }
+    );
+    secondaryToggle.setAttribute('data-action', 'toggle-secondary-agents');
+    secondaryToggle.setAttribute('data-setting', 'showSecondaryAgents');
+    secondaryRow.appendChild(secondaryToggle);
+    frag.appendChild(secondaryRow);
+  }
 
   if (Object.keys(slotMap).length > 0) ctx.ensureModelPicker(slotMap, savedSlotMap);
   return frag;

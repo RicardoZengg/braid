@@ -75,6 +75,7 @@ function makeFinishedJob(repo, id, overrides = {}) {
   fs.mkdirSync(jobsDir, { recursive: true });
   const resultFile = path.join(jobsDir, `${id}.result.md`);
   fs.writeFileSync(resultFile, `Finished work token ${SECRET}\n\n- M  src/a.mjs\n`);
+  const now = Date.now();
   return {
     id,
     target: 'agy',
@@ -85,8 +86,8 @@ function makeFinishedJob(repo, id, overrides = {}) {
     model: 'gemini-4-neon',
     effort: 'high',
     caller_host: 'cli',
-    started_at: '2026-12-19T01:00:00.000Z',
-    finished_at: '2026-12-19T01:01:00.000Z',
+    started_at: new Date(now - 60_000).toISOString(),
+    finished_at: new Date(now).toISOString(),
     prompt_preview: 'Investigate fork evidence',
     result_file: resultFile,
     workspace_delta: ['M  src/a.mjs'],
@@ -398,7 +399,7 @@ test('worktree delivery summary is redacted with verify evidence', async () => {
         command: `npm test && echo ${SECRET}`,
         exit_code: 0,
       },
-      finished_at: '2026-12-19T05:00:00.000Z',
+      finished_at: new Date().toISOString(),
     });
     writeState(repo, [job]);
 

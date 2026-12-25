@@ -276,6 +276,9 @@ test('braid flow trace renders the staged DAG from job.workflow', async () => {
     const specFile = path.join(jobsDir, 'flow-dag.spec.json');
     fs.writeFileSync(specFile, JSON.stringify({ workflow_definition: dagWorkflow }));
     const id = 'flow-dag';
+    const now = Date.now();
+    const startedAt = new Date(now - 120_000).toISOString();
+    const finishedAt = new Date(now).toISOString();
     updateState((state) => {
       state.jobs.push({
         id,
@@ -283,8 +286,8 @@ test('braid flow trace renders the staged DAG from job.workflow', async () => {
         status: 'done',
         cwd: repo,
         model: 'dagflow',
-        started_at: '2026-12-18T00:00:00.000Z',
-        finished_at: '2026-12-18T00:02:00.000Z',
+        started_at: startedAt,
+        finished_at: finishedAt,
         spec_file: specFile,
         result_file: path.join(jobsDir, `${id}.result.md`),
         log_file: path.join(jobsDir, `${id}.log`),
@@ -299,8 +302,8 @@ test('braid flow trace renders the staged DAG from job.workflow', async () => {
         version: 1,
         flowId: id,
         flowName: 'dagflow',
-        startedAt: '2026-12-18T00:00:00.000Z',
-        finishedAt: '2026-12-18T00:02:00.000Z',
+        startedAt,
+        finishedAt,
         steps: [
           {
             stage: 'gamma',
@@ -309,8 +312,8 @@ test('braid flow trace renders the staged DAG from job.workflow', async () => {
             model: 'gpt-6',
             status: 'error',
             round: 3,
-            startedAt: '2026-12-18T00:00:00.000Z',
-            finishedAt: '2026-12-18T00:02:00.000Z',
+            startedAt,
+            finishedAt,
           },
         ],
       })

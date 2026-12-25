@@ -9,10 +9,22 @@ const ROUTING_SCENARIO_PRESETS = {
     effort: 'high',
     autoSafe: true,
   },
+  architect: {
+    candidates: ['agy', 'codex'],
+    requireIsolation: 'readonly',
+    effort: 'high',
+    autoSafe: false,
+  },
   implement: {
-    candidates: ['dsh', 'codex'],
+    candidates: ['claude', 'dsh'],
     requireIsolation: 'worktree',
     effort: 'high',
+    autoSafe: true,
+  },
+  search: {
+    candidates: ['grok', 'agy'],
+    requireIsolation: 'readonly',
+    effort: 'medium',
     autoSafe: true,
   },
 };
@@ -290,6 +302,10 @@ function mountRoutingPanel(container, adapter, opts) {
     if (!res || typeof res !== 'object') return;
     if (res.enabled_agents && typeof res.enabled_agents === 'object') {
       st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);
+    }
+    const uiCfg = res.ui || res.config?.ui || null;
+    if (uiCfg && typeof uiCfg === 'object') {
+      st.uiPrefs = Object.assign({}, st.uiPrefs, uiCfg);
     }
     const routingCfg = res.routing || res.config?.routing || null;
     if (routingCfg) {

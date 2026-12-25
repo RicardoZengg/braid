@@ -50,7 +50,11 @@ function watchFamilyDir(dirPath, caches, accept = () => true) {
 }
 
 function ensureFamilyWatchers(commonDir) {
-  watchFamilyDir(path.join(braidHomeDir(), 'repo-index'), [commonDirCache, registeredTrajectories]);
+  watchFamilyDir(path.join(braidHomeDir(), 'repo-index'), [
+    commonDirCache,
+    registeredTrajectories,
+    nestedRepoCache,
+  ]);
   if (!commonDir) return;
   // The common dir itself only matters for the `worktrees` entry appearing or disappearing.
   watchFamilyDir(
@@ -372,9 +376,43 @@ function listNestedRepoTrajectories() {
   return entries;
 }
 
+function listRepoIndexEntries() {
+  const cached = nestedRepoCache.get('repo-index');
+  if (cached && Date.now() - cached.at < WORKTREE_CACHE_TTL_MS) return cached.entries;
+  const dir = path.join(braidHomeDir(), 'repo-index');
+  let listed = [];
+  try {
+    listed = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {}
+  const entries = [];
+  for (const ent of listed) {
+    if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+    const parsed = readRepoIndex(path.join(dir, ent.name));
+    if (!parsed.common_git_dir) continue;
+    const commonGitDir = canonicalizeExistingPath(parsed.common_git_dir);
+    const repoRoot =
+      path.basename(commonGitDir) === '.git' ? path.dirname(commonGitDir) : commonGitDir;
+    entries.push({
+      common_git_dir: commonGitDir,
+      repo_root: canonicalizeExistingPath(repoRoot),
+      trajectories: parsed.trajectories,
+    });
+  }
+  nestedRepoCache.set('repo-index', { entries, at: Date.now() });
+  watchFamilyDir(dir, [commonDirCache, registeredTrajectories, nestedRepoCache]);
+  return entries;
+}
+
+function normalizePathKey(p) {
+  const norm = canonicalizeExistingPath(p);
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
 function isStrictDescendantDir(parentRoot, childRoot) {
   if (!childRoot) return false;
-  const rel = path.relative(parentRoot, childRoot);
+  const parent = process.platform === 'win32' ? parentRoot.toLowerCase() : parentRoot;
+  const child = process.platform === 'win32' ? childRoot.toLowerCase() : childRoot;
+  const rel = path.relative(parent, child);
   if (!rel || path.isAbsolute(rel)) return false;
   return rel.split(path.sep)[0] !== '..';
 }
@@ -390,13 +428,14 @@ export function resolveFamilyTrajectories(workspaceRoot) {
   };
 
   const byTrajDir = new Map([[primaryTrajDir, primaryEntry]]);
-  const addSibling = (wtRoot, trajDir) => {
+  const addSibling = (wtRoot, trajDir, nestedRepoName = null) => {
     if (!trajDir || byTrajDir.has(trajDir)) return;
     byTrajDir.set(trajDir, {
       workspace_root: wtRoot,
       trajectory_dir: trajDir,
       is_primary: false,
       worktree_name: path.basename(wtRoot) || wtRoot,
+      ...(nestedRepoName ? { nested_repo_name: nestedRepoName } : {}),
     });
   };
   const addNested = (childRoot, trajDir) => {
@@ -413,7 +452,9 @@ export function resolveFamilyTrajectories(workspaceRoot) {
   };
 
   const commonDir = gitCommonDir(primaryRoot);
+  const seenCommonDirs = new Set();
   if (commonDir) {
+    seenCommonDirs.add(normalizePathKey(commonDir));
     for (const wtRoot of listRepoWorktreeRoots(primaryRoot, commonDir)) {
       addSibling(wtRoot, workspaceTrajectoryDir(wtRoot));
     }
@@ -425,8 +466,45 @@ export function resolveFamilyTrajectories(workspaceRoot) {
     }
   }
 
+  const addNestedRepoWorktrees = (nestedRoot, nestedCommonDir, indexedTrajectories) => {
+    const commonKey = normalizePathKey(nestedCommonDir);
+    if (seenCommonDirs.has(commonKey)) return;
+    seenCommonDirs.add(commonKey);
+    const nestedName = path.relative(primaryRoot, nestedRoot).split(path.sep).join('/');
+    const includeMember = (memberRoot, trajDir) => {
+      if (!memberRoot || !trajDir) return;
+      if (isStrictDescendantDir(primaryRoot, memberRoot)) addNested(memberRoot, trajDir);
+      else addSibling(memberRoot, trajDir, nestedName);
+    };
+    if (fs.existsSync(nestedRoot)) {
+      for (const wtRoot of listRepoWorktreeRoots(nestedRoot, nestedCommonDir)) {
+        includeMember(wtRoot, workspaceTrajectoryDir(wtRoot));
+      }
+    }
+    for (const item of indexedTrajectories || []) {
+      if (item && item.trajectory_dir && item.workspace_root) {
+        includeMember(item.workspace_root, item.trajectory_dir);
+      }
+    }
+  };
+
   for (const item of listNestedRepoTrajectories()) {
+    if (!isStrictDescendantDir(primaryRoot, item.workspace_root)) continue;
     addNested(item.workspace_root, item.trajectory_dir);
+    const childCommon = gitCommonDir(item.workspace_root);
+    if (childCommon) {
+      addNestedRepoWorktrees(
+        item.workspace_root,
+        childCommon,
+        readRepoIndex(repoIndexFilePath(childCommon)).trajectories
+      );
+    }
+  }
+
+  // Also include nested repos whose only trajectories live in out-of-tree linked worktrees.
+  for (const idx of listRepoIndexEntries()) {
+    if (!isStrictDescendantDir(primaryRoot, idx.repo_root)) continue;
+    addNestedRepoWorktrees(idx.repo_root, idx.common_git_dir, idx.trajectories);
   }
 
   return [...byTrajDir.values()];

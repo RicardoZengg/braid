@@ -14,8 +14,11 @@ import {
   discoverTargetModelsAsync,
   effortsForTarget,
   parseAgyModels,
+  parseClaudeModelCapabilities,
   parseCodexModelsCache,
   parseDshProfileModels,
+  parseGrokConfigToml,
+  parseGrokModelsOutput,
 } from '../../src/model-catalog.mjs';
 import {
   isAgentEnabled,
@@ -282,6 +285,76 @@ test('discoverTargetModels reads claude settings and keeps the aliases', () => {
   });
 });
 
+test('discoverTargetModels reads claude modelPicker options, env models, and capabilities', () => {
+  withTempDir((home, cachePath) => {
+    const claudeDir = path.join(home, '.claude');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(claudeDir, 'settings.json'),
+      JSON.stringify({
+        model: 'group/deepseek-v4.1-flash[1m]',
+        env: {
+          ANTHROPIC_DEFAULT_OPUS_MODEL: 'group/deepseek-v4.1-flash[1m]',
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: 'group/hy4',
+          ANTHROPIC_MODEL: 'custom/proxy-model',
+          CLAUDE_CODE_MODEL_CAPABILITIES:
+            'group/deepseek-v4.1-flash=effort,xhigh_effort,max_effort;group/hy4=effort',
+        },
+        modelPicker: {
+          replaceBuiltInOptions: true,
+          options: [
+            {
+              model: 'group/deepseek-v4.1-flash[1m]',
+              label: 'DeepSeek-V4.1-Flash · routing group',
+            },
+            { model: 'group/hy4', label: 'Hy4.1 flash · routing group' },
+            { model: 'opus', label: 'DeepSeek-V4.1-Flash · routing group (Opus)' },
+            { model: 'haiku', label: 'Hy4.1 flash (Haiku)' },
+          ],
+        },
+      })
+    );
+    const result = discoverTargetModels('claude', {
+      cachePath,
+      deps: { home, resolveBinary: () => null },
+    });
+    assert.equal(result.source, 'claude settings');
+    const byId = Object.fromEntries(result.models.map((m) => [m.id, m]));
+    assert.equal(
+      byId['group/deepseek-v4.1-flash[1m]']?.label,
+      'DeepSeek-V4.1-Flash · routing group'
+    );
+    assert.deepEqual(byId['group/deepseek-v4.1-flash[1m]']?.efforts, [
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    assert.equal(byId['group/hy4']?.label, 'Hy4.1 flash · routing group');
+    assert.deepEqual(byId['group/hy4']?.efforts, ['low', 'medium', 'high']);
+    assert.equal(byId.opus?.label, 'DeepSeek-V4.1-Flash · routing group (Opus)');
+    assert.deepEqual(byId.haiku?.efforts, ['low', 'medium', 'high']);
+    assert.ok(byId['custom/proxy-model'], 'env ANTHROPIC_MODEL should be discovered');
+    assert.equal(byId.fable, undefined, 'replaceBuiltInOptions should suppress undeclared aliases');
+    assert.equal(parseClaudeModelCapabilities('a=effort').get('a')?.join(','), 'low,medium,high');
+
+    // Bare `model` in settings.local.json must not clobber friendly label from settings.json.
+    fs.writeFileSync(
+      path.join(claudeDir, 'settings.local.json'),
+      JSON.stringify({ model: 'group/deepseek-v4.1-flash[1m]' })
+    );
+    const merged = discoverTargetModels('claude', {
+      cachePath,
+      deps: { home, resolveBinary: () => null },
+    });
+    assert.equal(
+      merged.models.find((m) => m.id === 'group/deepseek-v4.1-flash[1m]')?.label,
+      'DeepSeek-V4.1-Flash · routing group'
+    );
+  });
+});
+
 test('discoverTargetModels caches and honours refresh', () => {
   withTempDir((home) => {
     const cachePath = path.join(home, 'models-cache.json');
@@ -422,13 +495,18 @@ test('discoverTargetModels keeps builtin codex ids when no catalog exists', () =
 test('discoverTargetModels only caches probe-based targets', () =>
   withTempDir((home, cachePath) => {
     const deps = { home, resolveBinary: () => null, run: () => ({ status: 1, stdout: '' }) };
-    for (const target of ['codex', 'dsh', 'claude', 'grok']) {
+    for (const target of ['codex', 'dsh', 'claude']) {
       discoverTargetModels(target, { cachePath, deps });
       assert.equal(discoverTargetModels(target, { cachePath, deps }).cached, false);
     }
-    discoverTargetModels('agy', { cachePath, deps });
-    assert.equal(discoverTargetModels('agy', { cachePath, deps }).cached, true);
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(cachePath, 'utf8')).targets), ['agy']);
+    for (const target of ['agy', 'grok']) {
+      discoverTargetModels(target, { cachePath, deps });
+      assert.equal(discoverTargetModels(target, { cachePath, deps }).cached, true);
+    }
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(cachePath, 'utf8')).targets).sort(), [
+      'agy',
+      'grok',
+    ]);
   }));
 
 test('discoverAllModels returns an envelope with every requested target', () =>
@@ -444,7 +522,7 @@ test('discoverAllModels returns an envelope with every requested target', () =>
 
 test('discoverTargetModels supports grok settings and builtin models', () => {
   assert.ok(MODEL_TARGETS.includes('grok'));
-  assert.deepEqual(effortsForTarget('grok'), ['low', 'medium', 'high']);
+  assert.deepEqual(effortsForTarget('grok'), ['low', 'medium', 'high', 'xhigh']);
   withTempDir((home, cachePath) => {
     const deps = { home, resolveBinary: () => null };
     const fallback = discoverTargetModels('grok', { cachePath, deps });
@@ -470,6 +548,124 @@ test('discoverTargetModels supports grok settings and builtin models', () => {
     }
   });
 });
+
+test('parseGrokConfigToml and parseGrokModelsOutput parse custom TOML and CLI output', () => {
+  const toml = [
+    '[model."magpie/runtime/grok-4.7"]',
+    'model = "runtime/grok-4.7"',
+    'name = "Grok 4.7 #1 · RunTime" # trailing comment',
+    'reasoning_efforts = ["low", "medium", "high", "xhigh"]',
+    '',
+    '[model."magpie/runtime/grok-4.7".notice]',
+    'name = "should-not-overwrite"',
+    '',
+    '[model.local-llama]',
+    "name = 'Local Llama'",
+    'reasoning_efforts = [',
+    '  "low",',
+    '  "bogus",',
+    '  "high",',
+    ']',
+    '',
+    '[model.broken-array]',
+    'name = "Broken"',
+    'reasoning_efforts = "high"',
+    '',
+    '[models]',
+    'default = "magpie/runtime/grok-4.7"',
+  ].join('\n');
+  const cfg = parseGrokConfigToml(toml);
+  assert.equal(cfg.defaultModel, 'magpie/runtime/grok-4.7');
+  assert.deepEqual(cfg.models, [
+    {
+      id: 'magpie/runtime/grok-4.7',
+      label: 'Grok 4.7 #1 · RunTime',
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+    },
+    { id: 'local-llama', label: 'Local Llama', efforts: ['low', 'high'] },
+    { id: 'broken-array', label: 'Broken', efforts: null },
+  ]);
+
+  const cliOut = [
+    "Model 'magpie/runtime/grok-4.7' is using its own API key.",
+    '',
+    'Default model: magpie/runtime/grok-4.7',
+    '',
+    'Available models:',
+    '  - grok-4.6',
+    '  - grok-4.5',
+    '  * magpie/runtime/grok-4.7 (default)',
+  ].join('\n');
+  assert.deepEqual(parseGrokModelsOutput(cliOut), {
+    defaultModel: 'magpie/runtime/grok-4.7',
+    models: ['grok-4.6', 'grok-4.5', 'magpie/runtime/grok-4.7'],
+  });
+});
+
+test('discoverTargetModels merges grok config.toml with probe and live cache overlay', () =>
+  withTempDir((home, cachePath) => {
+    const grokDir = path.join(home, '.grok');
+    fs.mkdirSync(grokDir, { recursive: true });
+    const configFile = path.join(grokDir, 'config.toml');
+    fs.writeFileSync(
+      configFile,
+      [
+        '[model."magpie/runtime/grok-4.7"]',
+        'name = "Grok 4.7 · RunTime"',
+        'reasoning_efforts = ["low", "medium", "high", "xhigh"]',
+        '[models]',
+        'default = "magpie/runtime/grok-4.7"',
+      ].join('\n')
+    );
+    let calls = 0;
+    const deps = {
+      home,
+      resolveBinary: (t) => (t === 'grok' ? '/fake/grok' : null),
+      run: () => {
+        calls += 1;
+        return {
+          status: 0,
+          stdout: [
+            'Default model: magpie/runtime/grok-4.7',
+            'Available models:',
+            '  - grok-4.6',
+            '  - grok-4.5',
+            '  * magpie/runtime/grok-4.7 (default)',
+          ].join('\n'),
+        };
+      },
+    };
+    const probed = discoverTargetModels('grok', { cachePath, deps, now: 1000 });
+    assert.equal(probed.source, 'grok models');
+    assert.equal(calls, 1);
+    assert.deepEqual(
+      probed.models.map((m) => m.id),
+      ['magpie/runtime/grok-4.7', 'grok-4.6', 'grok-4.5']
+    );
+    assert.equal(probed.models[0].label, 'Grok 4.7 · RunTime');
+    assert.deepEqual(probed.models[0].efforts, ['low', 'medium', 'high', 'xhigh']);
+
+    // Adding a third-party model to config.toml must appear immediately even on a warm cache hit.
+    fs.appendFileSync(
+      configFile,
+      '\n[model.proxied-claude]\nname = "Proxied Claude"\nreasoning_efforts = ["low", "high"]\n'
+    );
+    const cached = discoverTargetModels('grok', { cachePath, deps, now: 2000 });
+    assert.equal(cached.cached, true);
+    assert.equal(calls, 1);
+    const added = cached.models.find((m) => m.id === 'proxied-claude');
+    assert.deepEqual(added, {
+      id: 'proxied-claude',
+      label: 'Proxied Claude',
+      efforts: ['low', 'high'],
+    });
+
+    // Removing a previously configured model invalidates the warm cache and re-probes cleanly.
+    fs.writeFileSync(configFile, '[models]\ndefault = "grok-4.6"\n');
+    const afterRemove = discoverTargetModels('grok', { cachePath, deps, now: 3000 });
+    assert.equal(afterRemove.cached, false);
+    assert.equal(calls, 2);
+  }));
 
 test('degraded agy cache expires after MODELS_DEGRADED_CACHE_TTL_MS while healthy lasts 6h', () =>
   withTempDir((home, cachePath) => {
@@ -540,15 +736,15 @@ test('discoverTargetModelsAsync deduplicates in-flight probes and fast warms cac
     const cacheB = path.join(home, 'cache-b.json');
     const depsB = makeDeps();
     const fastRes = await discoverAllModelsAsync({
-      targets: ['agy', 'grok'],
+      targets: ['agy', 'claude'],
       fast: true,
       cachePath: cacheB,
       deps: depsB,
       now: 1000,
     });
     assert.equal(fastRes.ok, true);
-    assert.equal(fastRes.targets.grok.pending_probe, undefined);
-    assert.ok(fastRes.targets.grok.models.some((m) => m.id === 'grok-4.7'));
+    assert.equal(fastRes.targets.claude.pending_probe, undefined);
+    assert.ok(fastRes.targets.claude.models.some((m) => m.id === 'sonnet'));
     assert.equal(fastRes.targets.agy.pending_probe, true);
     assert.equal(fastRes.targets.agy.cached, false);
     assert.equal(fastRes.targets.agy.source, 'agy aliases');

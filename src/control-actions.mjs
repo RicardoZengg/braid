@@ -992,6 +992,7 @@ function handleRoutingStatus({ workspace }) {
       ok: true,
       now,
       routing: loaded.config.routing,
+      ui: loaded.config.ui,
       overrides: loaded.overrides,
       config_path: globalConfigFilePath(),
       enabled_agents: enabledAgentsMap(loaded.config),

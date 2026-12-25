@@ -8,9 +8,10 @@ import { deleteWorkspaceJobs, archiveWorkspaceJobs } from '../../src/job-manage.
 import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { clearRepoFamilyCaches, resolveFamilyTrajectories } from '../../src/repo-family.mjs';
 import { listWorkspaceBoard, readBoardJobDetail } from '../../src/sidebar-state.mjs';
+import { createManagedWorktree } from '../../src/worktree.mjs';
 import { rmTree } from '../helpers/windows.mjs';
 
-function initRepo(dir) {
+function initRepo(dir, { withCommit = false } = {}) {
   fs.mkdirSync(dir, { recursive: true });
   const init = spawnSync('git', ['-c', 'core.fsmonitor=false', 'init', '-q'], {
     cwd: dir,
@@ -18,6 +19,21 @@ function initRepo(dir) {
     windowsHide: true,
   });
   assert.equal(init.status, 0, init.stderr || 'git init failed');
+  if (withCommit) {
+    fs.writeFileSync(path.join(dir, 'README.md'), 'init\n');
+    const add = spawnSync('git', ['add', 'README.md'], {
+      cwd: dir,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(add.status, 0, add.stderr || 'git add failed');
+    const commit = spawnSync(
+      'git',
+      ['-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '-q', '-m', 'init'],
+      { cwd: dir, encoding: 'utf8', windowsHide: true }
+    );
+    assert.equal(commit.status, 0, commit.stderr || 'git commit failed');
+  }
   return fs.realpathSync.native(dir);
 }
 
@@ -128,6 +144,88 @@ test('the parent board reads, archives and deletes nested child repo jobs', asyn
       readState(child).jobs.map((job) => job.id),
       ['child-run-1'],
       'delete must land in the child trajectory state'
+    );
+  });
+});
+
+test('parent workspace includes out-of-tree worktree jobs of nested child repos', async () => {
+  await withNestedEnv(async ({ parent, sibling }) => {
+    const child = initRepo(path.join(parent, 'nested-wt-repo'), { withCommit: true });
+    const siblingCommitted = initRepo(path.join(sibling, 'sub'), { withCommit: true });
+
+    // Create managed out-of-tree worktrees for both the nested child repo and an unrelated repo.
+    // Note: `child` has NO direct trajectory of its own yet — only its linked worktree does!
+    const childWt = createManagedWorktree(child, { name: 'wt-nested1' });
+    assert.ok(childWt.path, 'child worktree creation must return path');
+    const siblingWt = createManagedWorktree(siblingCommitted, { name: 'wt-other1' });
+    assert.ok(siblingWt.path, 'sibling worktree creation must return path');
+
+    updateState(
+      (state) =>
+        state.jobs.push(
+          makeJob('dsh-nested-wt-1', {
+            cwd: childWt.path,
+            worktree_path: childWt.path,
+            worktree_name: childWt.name,
+            caller_session_id: 'sess-parent-1',
+            caller_host: 'agy',
+          }),
+          makeJob('dsh-nested-wt-done', {
+            status: 'done',
+            finished_at: new Date().toISOString(),
+            cwd: childWt.path,
+            worktree_path: childWt.path,
+            worktree_name: childWt.name,
+            caller_session_id: 'sess-parent-1',
+            caller_host: 'agy',
+          })
+        ),
+      childWt.path
+    );
+    updateState(
+      (state) =>
+        state.jobs.push(
+          makeJob('dsh-sibling-wt-1', {
+            cwd: siblingWt.path,
+            worktree_path: siblingWt.path,
+            worktree_name: siblingWt.name,
+          })
+        ),
+      siblingWt.path
+    );
+
+    const family = resolveFamilyTrajectories(parent);
+    const wtEntry = family.find((entry) => entry.worktree_name === 'wt-nested1');
+    assert.ok(wtEntry, 'nested child repo worktree must join parent family');
+    assert.equal(wtEntry.is_primary, false);
+    assert.equal(wtEntry.nested_repo_name, 'nested-wt-repo');
+    assert.equal(
+      family.some((entry) => entry.worktree_name === 'wt-other1'),
+      false,
+      'unrelated repo worktree must stay out of parent family'
+    );
+
+    const board = listWorkspaceBoard(parent, {
+      callerSessionId: 'sess-parent-1',
+      currentHost: 'agy',
+    });
+    assert.deepEqual(board.jobs.map((j) => j.id).sort(), ['dsh-nested-wt-1', 'dsh-nested-wt-done']);
+    const liveItem = board.jobs.find((j) => j.id === 'dsh-nested-wt-1');
+    assert.equal(liveItem.worktree_name, 'wt-nested1');
+    assert.equal(liveItem.caller_match, true);
+
+    const detail = readBoardJobDetail(parent, 'dsh-nested-wt-1');
+    assert.equal(detail.ok, true);
+    assert.equal(detail.job_id, 'dsh-nested-wt-1');
+
+    const archived = archiveWorkspaceJobs(parent, { ids: ['dsh-nested-wt-done'], archived: true });
+    assert.deepEqual(archived.updated, ['dsh-nested-wt-done']);
+
+    const deleted = await deleteWorkspaceJobs(parent, { ids: ['dsh-nested-wt-done'] });
+    assert.deepEqual(deleted.deleted, ['dsh-nested-wt-done']);
+    assert.deepEqual(
+      readState(childWt.path).jobs.map((j) => j.id),
+      ['dsh-nested-wt-1']
     );
   });
 });

@@ -31,3 +31,32 @@ Load only the guide for the phase you are in:
 ## Base Verification Gate
 
 Run `npm run lint`, `npm run format:check`, and `npm test` before finishing any change (plus `node bin/braid.mjs install` whenever installer/skill templates or `src/mcp/` change, and `npm run sync:ui` whenever `src/ui/` or `dsh/client-bridge.js` changes).
+
+## Pirten 会话自动交接规则（仅限 Codex CLI）
+
+本节仅适用于模型供应商为 Pirten 的 Codex CLI 会话。Pirten 单会话上限为 100 次调用或 250K 输入 tokens，且未启用上下文压缩。
+
+### 计数与触发
+
+长任务中持续跟踪当前会话累计助手/工具轮次和输入上下文用量。正常阶段持续推进开发、验证与排查。满足以下任一条件时立即交接：
+
+- 累计助手/工具轮次达到 **78～80 轮**。
+- 估算输入上下文接近 **180K～200K tokens**。长日志或大文件较多时提前交接。
+
+### 写入交接文件并停止
+
+立即将手头的最小改动收尾到可编译或可定位问题的状态，避免开启新的大规模重构。在项目根目录创建或覆盖 `HANDOFF.md`，按顺序写全以下五节：
+
+1. **当前总目标与验收标准**：用一句话说明最终目标和通过条件。
+2. **已完成改动清单**：逐项列出修改过的文件路径、关键函数或符号及改动要点。
+3. **已运行验证与真实结果**：列出执行过的命令、通过项、仍失败的项目，并原样摘录关键报错。
+4. **未完成事项与下一步第一条指令**：按顺序写明新会话接手后立即执行的 1～3 步。
+5. **关键约束与已排雷结论**：明确不可触碰的边界，以及已尝试但行不通的方案。
+
+写完后向用户原样发送以下提示，随后停止当前会话的工作：
+
+> 当前会话已接近 80 轮安全交接点，我已把完整进度、文件清单与下一步指令写入 `HANDOFF.md`。请新开一个会话，首句直接发送：`阅读 HANDOFF.md 继续执行`，即可无缝续接。
+
+### 新会话接手
+
+当用户要求阅读 `HANDOFF.md` 继续执行时，先完整读取项目根目录的 `HANDOFF.md` 及其中提到的关键文件，再从「下一步第一条指令」继续，避免重复已完成的改动。全部任务验收通过后，可按需更新或清理 `HANDOFF.md`。

@@ -3,7 +3,23 @@ import { DRIVER_CAPABILITIES, effortsForDriver } from './driver-capabilities.mjs
 import { effortsForAgyModel, isAgyEffortFamily } from './drivers/agy-protocol.mjs';
 
 export const EFFORT_SUFFIX_RE = /^(.*)-(low|medium|high|xhigh)$/i;
+const CLAUDE_CONTEXT_SUFFIX_RE = /\[\d+[mk]\]$/iu;
+const CLAUDE_ALIAS_ENV_KEYS = {
+  opus: 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  sonnet: 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  haiku: 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  fable: 'ANTHROPIC_DEFAULT_FABLE_MODEL',
+};
+const CLAUDE_ENV_MODEL_KEYS = [
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'ANTHROPIC_DEFAULT_FABLE_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+];
 const EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const KNOWN_EFFORTS = new Set(EFFORT_ORDER);
 export const CODEX_EFFORTS = DRIVER_CAPABILITIES.codex.efforts;
 export const CLAUDE_EFFORTS = DRIVER_CAPABILITIES.claude.efforts;
 export const DSH_FALLBACK_EFFORTS = DRIVER_CAPABILITIES.dsh.efforts;
@@ -200,4 +216,272 @@ export function mergeModelLists(lists) {
     }
   }
   return [...byId.values()];
+}
+
+export function parseClaudeModelCapabilities(raw) {
+  const map = new Map();
+  for (const part of String(raw || '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim().toLowerCase();
+    const tokens = new Set(
+      part
+        .slice(eq + 1)
+        .split(',')
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (!key || !tokens.size) continue;
+    const hasEffort =
+      tokens.has('effort') || tokens.has('xhigh_effort') || tokens.has('max_effort');
+    if (!hasEffort) continue;
+    const efforts = ['low', 'medium', 'high'];
+    if (tokens.has('xhigh_effort')) efforts.push('xhigh');
+    if (tokens.has('max_effort')) efforts.push('max');
+    map.set(key, sortEfforts(efforts));
+  }
+  return map;
+}
+
+function lookupClaudeEfforts(id, env, capabilities) {
+  if (!capabilities.size) return [...CLAUDE_EFFORTS];
+  const tryLookup = (candidate) => {
+    const norm = String(candidate || '')
+      .trim()
+      .toLowerCase();
+    if (!norm) return null;
+    const direct = capabilities.get(norm);
+    if (direct) return [...direct];
+    const stripped = norm.replace(CLAUDE_CONTEXT_SUFFIX_RE, '');
+    if (stripped !== norm && capabilities.has(stripped)) return [...capabilities.get(stripped)];
+    return null;
+  };
+  const own = tryLookup(id);
+  if (own) return own;
+  const bareAlias = String(id || '')
+    .trim()
+    .toLowerCase()
+    .replace(CLAUDE_CONTEXT_SUFFIX_RE, '');
+  const aliasEnvKey = CLAUDE_ALIAS_ENV_KEYS[bareAlias];
+  if (aliasEnvKey && env[aliasEnvKey]) {
+    const aliased = tryLookup(env[aliasEnvKey]);
+    if (aliased) return aliased;
+  }
+  return [...CLAUDE_EFFORTS];
+}
+
+function collectClaudeSettingsEntries(settingsList) {
+  const env = {};
+  const declared = [];
+  let hasPickerOptions = false;
+  let replaceBuiltInOptions = null;
+  const pushEntry = (rawId, rawLabel) => {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id) return;
+    const label = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : id;
+    declared.push({ id, label });
+  };
+  for (const settings of settingsList || []) {
+    if (!settings || typeof settings !== 'object') continue;
+    if (settings.env && typeof settings.env === 'object') {
+      for (const [k, v] of Object.entries(settings.env)) {
+        if (!Object.hasOwn(env, k) && typeof v === 'string' && v.trim()) env[k] = v.trim();
+      }
+    }
+    const picker = settings.modelPicker;
+    if (Array.isArray(picker?.options) && picker.options.length) {
+      hasPickerOptions = true;
+      if (replaceBuiltInOptions === null && typeof picker.replaceBuiltInOptions === 'boolean') {
+        replaceBuiltInOptions = picker.replaceBuiltInOptions;
+      }
+      for (const opt of picker.options) {
+        if (typeof opt === 'string') pushEntry(opt, opt);
+        else if (opt && typeof opt === 'object') pushEntry(opt.model || opt.id, opt.label);
+      }
+    }
+    if (Array.isArray(settings.availableModels)) {
+      for (const item of settings.availableModels) {
+        if (typeof item === 'string') pushEntry(item, item);
+        else if (item && typeof item === 'object') pushEntry(item.model || item.id, item.label);
+      }
+    }
+    if (typeof settings.model === 'string') pushEntry(settings.model, settings.model);
+  }
+  for (const key of CLAUDE_ENV_MODEL_KEYS) {
+    if (env[key]) pushEntry(env[key], env[key]);
+  }
+  return { env, declared, hasPickerOptions, replaceBuiltInOptions: replaceBuiltInOptions === true };
+}
+
+export function parseClaudeSettingsModels(settingsList, builtinModels = []) {
+  const { env, declared, hasPickerOptions, replaceBuiltInOptions } =
+    collectClaudeSettingsEntries(settingsList);
+  const capabilities = parseClaudeModelCapabilities(env.CLAUDE_CODE_MODEL_CAPABILITIES);
+  const byId = new Map();
+  const add = (id, label) => {
+    if (!id) return;
+    const existing = byId.get(id);
+    if (existing) {
+      if (existing.label === existing.id && label && label !== id) existing.label = label;
+      return;
+    }
+    byId.set(id, { id, label: label || id, efforts: lookupClaudeEfforts(id, env, capabilities) });
+  };
+  for (const entry of declared) add(entry.id, entry.label);
+  if (!(replaceBuiltInOptions && hasPickerOptions)) {
+    for (const model of builtinModels) add(model.id, model.label);
+  }
+  return { hasSettingsModels: declared.length > 0, models: [...byId.values()] };
+}
+
+function stripTomlComment(line) {
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function decodeTomlString(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  if (text.startsWith('"') && text.endsWith('"') && text.length >= 2) {
+    return text.slice(1, -1).replace(/\\(["\\])/gu, '$1');
+  }
+  if (text.startsWith("'") && text.endsWith("'") && text.length >= 2) {
+    return text.slice(1, -1);
+  }
+  return text;
+}
+
+function parseTomlStringArray(raw) {
+  const values = [];
+  const tokenRe = /"((?:[^"\\]|\\.)*)"|'([^']*)'/gu;
+  let match;
+  while ((match = tokenRe.exec(raw)) !== null) {
+    const val = match[1] !== undefined ? match[1].replace(/\\(["\\])/gu, '$1') : match[2];
+    if (val.trim()) values.push(val.trim());
+  }
+  return values;
+}
+
+function matchGrokModelHeader(body) {
+  const quoted = /^\[model\."((?:[^"\\]|\\.)+)"\]$/u.exec(body);
+  if (quoted) return quoted[1].replace(/\\(["\\])/gu, '$1').trim();
+  const literal = /^\[model\.'([^']+)'\]$/u.exec(body);
+  if (literal) return literal[1].trim();
+  const bare = /^\[model\.([A-Za-z0-9_-]+)\]$/u.exec(body);
+  if (bare) return bare[1].trim();
+  return null;
+}
+
+function parseValidGrokEfforts(raw) {
+  const known = parseTomlStringArray(raw)
+    .map((e) => e.toLowerCase())
+    .filter((e) => KNOWN_EFFORTS.has(e));
+  return sortEfforts(known);
+}
+
+function applyGrokModelField(entry, key, val) {
+  if (key === 'name') {
+    const label = decodeTomlString(val);
+    if (label) entry.label = label;
+    return null;
+  }
+  if (key !== 'reasoning_efforts' || !val.startsWith('[')) return null;
+  if (val.includes(']')) {
+    const efforts = parseValidGrokEfforts(val);
+    if (efforts.length) entry.efforts = efforts;
+    return null;
+  }
+  return val;
+}
+
+export function parseGrokConfigToml(tomlText) {
+  let section = null;
+  let defaultModel = null;
+  let pendingArray = null;
+  const byId = new Map();
+
+  for (const rawLine of String(tomlText || '').split(/\r?\n/u)) {
+    const body = stripTomlComment(rawLine).trim();
+    if (!body) continue;
+    if (pendingArray !== null && section?.kind === 'model' && !body.startsWith('[')) {
+      pendingArray += ` ${body}`;
+      if (body.includes(']')) {
+        const efforts = parseValidGrokEfforts(pendingArray);
+        if (efforts.length) section.entry.efforts = efforts;
+        pendingArray = null;
+      }
+      continue;
+    }
+    if (body.startsWith('[') && body.endsWith(']')) {
+      pendingArray = null;
+      if (body === '[models]') {
+        section = { kind: 'models' };
+      } else {
+        const id = matchGrokModelHeader(body);
+        if (id) {
+          if (!byId.has(id)) byId.set(id, { id, label: id, efforts: null });
+          section = { kind: 'model', entry: byId.get(id) };
+        } else {
+          section = null;
+        }
+      }
+      continue;
+    }
+    const eq = body.indexOf('=');
+    if (eq <= 0 || !section) continue;
+    const key = body.slice(0, eq).trim();
+    const val = body.slice(eq + 1).trim();
+    if (section.kind === 'models' && key === 'default') {
+      const parsed = decodeTomlString(val);
+      if (parsed) defaultModel = parsed;
+    } else if (section.kind === 'model') {
+      pendingArray = applyGrokModelField(section.entry, key, val);
+    }
+  }
+
+  return { defaultModel, models: [...byId.values()] };
+}
+
+export function parseGrokModelsOutput(stdout) {
+  let defaultModel = null;
+  let inAvailable = false;
+  const models = [];
+  const seen = new Set();
+  for (const rawLine of stripVTControlCharacters(String(stdout || '')).split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const defaultMatch = /^Default model:\s*(\S+)/iu.exec(trimmed);
+    if (defaultMatch) {
+      defaultModel = defaultMatch[1].trim();
+      continue;
+    }
+    if (/^Available models:\s*$/iu.test(trimmed)) {
+      inAvailable = true;
+      continue;
+    }
+    if (!inAvailable) continue;
+    const itemMatch = /^[-*]\s+(\S+)(?:\s+\([^)]*\))*$/iu.exec(trimmed);
+    if (!itemMatch) continue;
+    const id = itemMatch[1].trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      models.push(id);
+    }
+  }
+  return { defaultModel, models };
 }

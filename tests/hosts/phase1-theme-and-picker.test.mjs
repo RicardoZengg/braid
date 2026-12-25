@@ -453,19 +453,25 @@ test('v1.6 settings: default shows only AGY/DSH/Codex and the toggle opts in', a
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const patches = [];
     let ui = { showSecondaryAgents: false };
+    let enabledAgents = { ...ALL_AGENTS };
     const adapter = {
       host: 'dsh',
       getInitialState: () => ({ workspaceLabel: '/ws', sessionId: 's1' }),
       getSettings: async () => ({
         ok: true,
         config: { ui: { ...ui } },
-        enabled_agents: { ...ALL_AGENTS },
+        enabled_agents: { ...enabledAgents },
         targets: {},
       }),
       patchSettings: async (patch) => {
         patches.push(patch);
         ui = { ...ui, ...(patch.ui || {}) };
-        return { ok: true, config: { ui: { ...ui } }, enabled_agents: { ...ALL_AGENTS } };
+        if (patch.agents) {
+          for (const [id, entry] of Object.entries(patch.agents)) {
+            if (entry && typeof entry.enabled === 'boolean') enabledAgents[id] = entry.enabled;
+          }
+        }
+        return { ok: true, config: { ui: { ...ui } }, enabled_agents: { ...enabledAgents } };
       },
       listModels: async () => ({ ok: true, targets: {}, defaults: {} }),
     };
@@ -485,15 +491,28 @@ test('v1.6 settings: default shows only AGY/DSH/Codex and the toggle opts in', a
     await flushMicrotasks();
 
     assert.deepEqual(patches[0], { ui: { showSecondaryAgents: true } });
+    // Both Claude and Grok are enabled, so the secondary-agent toggle hides itself.
+    assert.equal(
+      container.querySelector('[data-action="toggle-secondary-agents"]'),
+      null,
+      'toggle should hide once both secondary agents are visible and enabled'
+    );
+    assert.deepEqual(
+      container.querySelectorAll('.braid-set-agent-card').map((node) => node.dataset.agentId),
+      ['agy', 'codex', 'claude', 'dsh', 'grok']
+    );
+
+    // Turning off Grok brings the toggle back so the user can hide secondary agents again.
+    const grokCard = container.querySelector('[data-agent-id="grok"]');
+    const grokToggle = grokCard.querySelector('.braid-set-toggle');
+    grokToggle.click();
+    await flushMicrotasks();
+    assert.deepEqual(patches[1], { agents: { grok: { enabled: false } } });
     assert.equal(
       container
         .querySelector('[data-action="toggle-secondary-agents"]')
         .getAttribute('aria-checked'),
       'true'
-    );
-    assert.deepEqual(
-      container.querySelectorAll('.braid-set-agent-card').map((node) => node.dataset.agentId),
-      ['agy', 'codex', 'claude', 'dsh', 'grok']
     );
     settings.destroy();
   });

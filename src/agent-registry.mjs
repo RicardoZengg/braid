@@ -368,7 +368,7 @@ export const AGENT_SPECS = Object.freeze({
       'Grok Build CLI (`grok`) was not found. Install from https://x.ai/cli and verify with ' +
       '`grok --version`.',
     capabilities: Object.freeze({
-      efforts: Object.freeze(['low', 'medium', 'high']),
+      efforts: Object.freeze(['low', 'medium', 'high', 'xhigh']),
       supportsResume: true,
       supportsSandbox: true,
       readonly: true,

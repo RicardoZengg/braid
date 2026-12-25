@@ -14,8 +14,12 @@ import {
   effortsForTarget,
   mergeModelLists,
   parseAgyModels,
+  parseClaudeModelCapabilities,
+  parseClaudeSettingsModels,
   parseCodexModelsCache,
   parseDshProfileModels,
+  parseGrokConfigToml,
+  parseGrokModelsOutput,
   sortEfforts,
 } from './model-parsers.mjs';
 import { buildSpawnCommand, resolveTargetBinary, runSpawnCommandAsync } from './targets.mjs';
@@ -25,8 +29,12 @@ export {
   effortsForTarget,
   mergeModelLists,
   parseAgyModels,
+  parseClaudeModelCapabilities,
+  parseClaudeSettingsModels,
   parseCodexModelsCache,
   parseDshProfileModels,
+  parseGrokConfigToml,
+  parseGrokModelsOutput,
   sortEfforts,
 };
 
@@ -34,7 +42,7 @@ export const MODEL_TARGETS = [...AGENT_IDS];
 export const MODELS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 export const MODELS_DEGRADED_CACHE_TTL_MS = 60 * 1000;
 export const MODELS_PROBE_TIMEOUT_MS = 20 * 1000;
-export const MODELS_CACHE_VERSION = 2;
+export const MODELS_CACHE_VERSION = 3;
 
 // Where a target's model list comes from decides whether it may be cached: a network probe
 // costs seconds, while local config is cheap to re-read and the owning app can rewrite it
@@ -44,7 +52,7 @@ const MODEL_SOURCES = {
   codex: 'files',
   dsh: 'files',
   claude: 'files',
-  grok: 'files',
+  grok: 'probe',
 };
 const inFlightProbes = new Map();
 
@@ -158,52 +166,177 @@ function builtinMappedModels(target, efforts) {
   return models;
 }
 
-function probeJsonSettingsModels(files, efforts, builtin, labelPrefix, readFile) {
-  const declared = [];
-  let current = null;
-  for (const file of files) {
-    try {
-      const settings = JSON.parse(readFile(file));
-      if (Array.isArray(settings?.availableModels)) declared.push(...settings.availableModels);
-      if (!current && typeof settings?.model === 'string' && settings.model.trim()) {
-        current = settings.model.trim();
-      }
-    } catch {}
-  }
-  const fromSettings = declared
-    .filter((id) => typeof id === 'string' && id.trim())
-    .map((id) => ({ id: id.trim(), label: id.trim(), efforts: [...efforts] }));
-  if (current) fromSettings.push({ id: current, label: current, efforts: [...efforts] });
-  const models = mergeModelLists([fromSettings, builtin]);
-  return {
-    source: fromSettings.length ? `${labelPrefix} settings` : `${labelPrefix} aliases`,
-    models,
-  };
+function claudeHomeDir(home) {
+  return home === os.homedir() && process.env.CLAUDE_CONFIG_DIR
+    ? process.env.CLAUDE_CONFIG_DIR
+    : path.join(home, '.claude');
 }
 
-// Claude Code ships no model listing command: it takes aliases plus whatever
-// `availableModels` permits in settings, so read those and keep the known aliases.
+function grokHomeDir(home) {
+  return home === os.homedir() && process.env.GROK_HOME
+    ? process.env.GROK_HOME
+    : path.join(home, '.grok');
+}
+
+function readJsonFiles(files, readFile) {
+  const parsed = [];
+  for (const file of files) {
+    try {
+      const obj = JSON.parse(readFile(file));
+      if (obj && typeof obj === 'object') parsed.push(obj);
+    } catch {}
+  }
+  return parsed;
+}
+
+// Claude Code ships no model listing command: it takes `modelPicker.options`, `availableModels`,
+// configured `model` / `ANTHROPIC_*_MODEL` env vars, plus known aliases unless replaced.
 function probeClaudeModels(deps, readFile) {
-  const files = [claudeManagedSettingsPath(), path.join(deps.home, '.claude', 'settings.json')];
-  return probeJsonSettingsModels(
-    files,
-    CLAUDE_EFFORTS,
-    builtinMappedModels('claude', CLAUDE_EFFORTS),
-    'claude',
-    readFile
+  const claudeHome = claudeHomeDir(deps.home);
+  const files = [
+    ...(deps.home === os.homedir() ? [claudeManagedSettingsPath()] : []),
+    path.join(claudeHome, 'settings.local.json'),
+    path.join(claudeHome, 'settings.json'),
+  ];
+  const { hasSettingsModels, models } = parseClaudeSettingsModels(
+    readJsonFiles(files, readFile),
+    builtinMappedModels('claude', CLAUDE_EFFORTS)
   );
+  return {
+    source: hasSettingsModels ? 'claude settings' : 'claude aliases',
+    models,
+  };
 }
 
 function builtinGrokModels() {
   return builtinMappedModels('grok', GROK_EFFORTS);
 }
 
-function probeGrokModels(deps, readFile) {
-  const files = [
-    path.join(deps.home, '.grok', 'settings.json'),
-    path.join(deps.home, '.grok', 'config.json'),
+function readGrokFileModels(deps) {
+  const grokHome = grokHomeDir(deps.home);
+  const tomlFiles = [
+    path.join(grokHome, 'config.toml'),
+    path.join(grokHome, 'managed_config.toml'),
+    ...(deps.home === os.homedir() && process.platform !== 'win32'
+      ? ['/etc/grok/managed_config.toml']
+      : []),
   ];
-  return probeJsonSettingsModels(files, GROK_EFFORTS, builtinGrokModels(), 'grok', readFile);
+  const byId = new Map();
+  let defaultModel = null;
+  let hasToml = false;
+  for (const file of tomlFiles) {
+    try {
+      const parsed = parseGrokConfigToml(deps.readFile(file));
+      if (!defaultModel && parsed.defaultModel) defaultModel = parsed.defaultModel;
+      if (parsed.defaultModel || parsed.models.length) hasToml = true;
+      for (const entry of parsed.models) {
+        const existing = byId.get(entry.id);
+        if (!existing) {
+          byId.set(entry.id, { ...entry, efforts: entry.efforts ? [...entry.efforts] : null });
+        } else {
+          if (existing.label === existing.id && entry.label !== entry.id) {
+            existing.label = entry.label;
+          }
+          if (!existing.efforts && entry.efforts) existing.efforts = [...entry.efforts];
+        }
+      }
+    } catch {}
+  }
+
+  let hasLegacyJson = false;
+  const legacyFiles = [path.join(grokHome, 'settings.json'), path.join(grokHome, 'config.json')];
+  for (const settings of readJsonFiles(legacyFiles, deps.readFile)) {
+    const ids = [];
+    if (Array.isArray(settings.availableModels)) ids.push(...settings.availableModels);
+    if (typeof settings.model === 'string' && settings.model.trim()) {
+      ids.push(settings.model.trim());
+      if (!defaultModel) defaultModel = settings.model.trim();
+    }
+    for (const rawId of ids) {
+      const id = typeof rawId === 'string' ? rawId.trim() : '';
+      if (!id) continue;
+      hasLegacyJson = true;
+      if (!byId.has(id)) byId.set(id, { id, label: id, efforts: null });
+    }
+  }
+
+  const ordered = [];
+  if (defaultModel) {
+    const hit = byId.get(defaultModel) || { id: defaultModel, label: defaultModel, efforts: null };
+    ordered.push(hit);
+    byId.delete(defaultModel);
+  }
+  ordered.push(...byId.values());
+  return { defaultModel, models: ordered, hasToml, hasLegacyJson };
+}
+
+function grokFileSource(fileInfo) {
+  if (fileInfo.hasToml) return 'grok config';
+  if (fileInfo.hasLegacyJson) return 'grok settings';
+  return 'grok aliases';
+}
+
+function mergeGrokEntries(fileInfo, extraEntries) {
+  const byId = new Map();
+  for (const entry of fileInfo.models) {
+    byId.set(entry.id, {
+      id: entry.id,
+      label: entry.label || entry.id,
+      efforts: entry.efforts?.length ? [...entry.efforts] : [...GROK_EFFORTS],
+    });
+  }
+  for (const entry of extraEntries) {
+    if (!entry?.id || byId.has(entry.id)) continue;
+    byId.set(entry.id, {
+      id: entry.id,
+      label: entry.label || entry.id,
+      efforts: entry.efforts?.length ? [...entry.efforts] : [...GROK_EFFORTS],
+    });
+  }
+  return [...byId.values()];
+}
+
+function buildGrokFallback(deps, warning) {
+  const fileInfo = readGrokFileModels(deps);
+  return {
+    source: grokFileSource(fileInfo),
+    models: mergeGrokEntries(fileInfo, builtinGrokModels()),
+    ...(warning ? { warning } : {}),
+  };
+}
+
+function parseGrokProbeResult(res, deps) {
+  const fileInfo = readGrokFileModels(deps);
+  const parsed = res?.status === 0 ? parseGrokModelsOutput(res.stdout) : { models: [] };
+  if (!parsed.models.length) {
+    return {
+      source: grokFileSource(fileInfo),
+      models: mergeGrokEntries(fileInfo, builtinGrokModels()),
+      warning: 'grok models failed',
+    };
+  }
+  const orderedIds = parsed.defaultModel
+    ? [parsed.defaultModel, ...parsed.models.filter((id) => id !== parsed.defaultModel)]
+    : parsed.models;
+  const cliEntries = orderedIds.map((id) => ({ id, label: id, efforts: [...GROK_EFFORTS] }));
+  return {
+    source: 'grok models',
+    models: mergeGrokEntries(fileInfo, cliEntries),
+    config_model_ids: fileInfo.models.map((m) => m.id),
+  };
+}
+
+function hydrateCachedGrok(hit, deps) {
+  if (hit.source !== 'grok models') {
+    const rebuilt = buildGrokFallback(deps, hit.warning);
+    return { ...hit, ...rebuilt };
+  }
+  const fileInfo = readGrokFileModels(deps);
+  const liveIds = new Set(fileInfo.models.map((m) => m.id));
+  const prevConfigIds = Array.isArray(hit.config_model_ids) ? hit.config_model_ids : [];
+  if (prevConfigIds.some((id) => !liveIds.has(id))) return null;
+  if (!fileInfo.models.length) return hit;
+  return { ...hit, models: mergeGrokEntries(fileInfo, hit.models || []) };
 }
 
 // agy lists every variant it can run; when the probe cannot reach the service keep the
@@ -273,6 +406,7 @@ function probeCodexModels(home, readFile) {
 
 export const TARGET_MODEL_PROBES = {
   agy: {
+    fastFallback: () => ({ source: 'agy aliases', models: builtinAgyModels() }),
     probeSync(deps) {
       const binary = deps.resolveBinary('agy');
       if (!binary) {
@@ -305,7 +439,26 @@ export const TARGET_MODEL_PROBES = {
   codex: { probeSync: (deps) => probeCodexModels(deps.home, deps.readFile) },
   dsh: { probeSync: (deps) => probeDshModels(deps, deps.readFile) },
   claude: { probeSync: (deps) => probeClaudeModels(deps, deps.readFile) },
-  grok: { probeSync: (deps) => probeGrokModels(deps, deps.readFile) },
+  grok: {
+    fastFallback: (deps) => buildGrokFallback(deps),
+    hydrateCached: (hit, deps) => hydrateCachedGrok(hit, deps),
+    probeSync(deps) {
+      const binary = deps.resolveBinary('grok');
+      if (!binary) return buildGrokFallback(deps, 'grok binary not found');
+      return parseGrokProbeResult(deps.run(binary, ['models']), deps);
+    },
+    async probeAsync(deps) {
+      const binary = deps.resolveBinary('grok');
+      if (!binary) return buildGrokFallback(deps, 'grok binary not found');
+      let res;
+      try {
+        res = await deps.runAsync(binary, ['models']);
+      } catch {
+        res = { status: 1, stdout: '', stderr: '' };
+      }
+      return parseGrokProbeResult(res, deps);
+    },
+  },
 };
 
 function probeTarget(target, deps) {
@@ -395,8 +548,10 @@ function resolveDiscoveryContext(target, options = {}) {
 
 export function discoverTargetModels(target, options = {}) {
   const ctx = resolveDiscoveryContext(target, options);
+  const probe = TARGET_MODEL_PROBES[target];
   if (!ctx.refresh && isCacheHitFresh(ctx.hit, ctx.now)) {
-    return { target, ...ctx.hit, cached: true };
+    const hit = probe?.hydrateCached ? probe.hydrateCached(ctx.hit, ctx.resolved) : ctx.hit;
+    if (hit) return { target, ...hit, cached: true };
   }
   const probed = probeTarget(target, ctx.resolved);
   const result = { target, ...probed, fetched_at: ctx.now, cached: false };
@@ -435,17 +590,29 @@ function startProbeFlight(target, ctx) {
 
 export async function discoverTargetModelsAsync(target, options = {}) {
   const ctx = resolveDiscoveryContext(target, options);
+  const probe = TARGET_MODEL_PROBES[target];
   if (!ctx.refresh && isCacheHitFresh(ctx.hit, ctx.now)) {
-    return { target, ...ctx.hit, cached: true };
+    const hit = probe?.hydrateCached ? probe.hydrateCached(ctx.hit, ctx.resolved) : ctx.hit;
+    if (hit) return { target, ...hit, cached: true };
   }
   if (ctx.useCache) {
     const flight = startProbeFlight(target, ctx);
     if (ctx.fast && !ctx.refresh) {
       flight.catch(() => {});
+      const hydrated = ctx.hit
+        ? probe?.hydrateCached
+          ? probe.hydrateCached(ctx.hit, ctx.resolved)
+          : ctx.hit
+        : null;
+      const fallback =
+        hydrated ||
+        (probe?.fastFallback
+          ? probe.fastFallback(ctx.resolved)
+          : { source: 'unknown', models: [] });
       return {
         target,
-        ...(ctx.hit || { source: 'agy aliases', models: builtinAgyModels() }),
-        cached: Boolean(ctx.hit),
+        ...fallback,
+        cached: Boolean(hydrated),
         pending_probe: true,
       };
     }

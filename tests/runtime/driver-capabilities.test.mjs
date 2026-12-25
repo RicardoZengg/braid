@@ -60,7 +60,7 @@ const EXPECTED_CAPABILITIES = {
     effortEncodedInModel: false,
   },
   grok: {
-    efforts: ['low', 'medium', 'high'],
+    efforts: ['low', 'medium', 'high', 'xhigh'],
     supportsResume: true,
     supportsSandbox: true,
     readonly: true,

@@ -14,14 +14,15 @@ const WS_A = '/repo/ws-alpha';
 const WS_B = '/repo/ws-beta';
 
 function makeJob(id, extra = {}) {
+  const now = Date.now();
   return {
     id,
     target: 'agy',
     status: 'done',
     model: 'gemini-4-neon',
     effort: 'high',
-    started_at: '2026-12-16T10:00:00Z',
-    finished_at: '2026-12-16T10:01:00Z',
+    started_at: new Date(now - 60_000).toISOString(),
+    finished_at: new Date(now).toISOString(),
     elapsed_ms: 60_000,
     conversation_id: `conv-${id}`,
     ...extra,

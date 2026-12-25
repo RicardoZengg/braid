@@ -192,9 +192,11 @@ test('Workbench System nav mounts routing panel lazily and emits valid patches',
       assert.equal(calls.status, 1, 'opening routing nav fetches routing:status on demand');
       assert.ok(container.querySelector('[data-routing-panel="true"]'));
 
-      // Switch mode to auto_safe, add review preset, remove legacy scenario, and save.
+      // Switch mode to auto_safe, add review/implement/search presets, remove legacy, and save.
       container.querySelector('[data-routing-mode="auto_safe"]').click();
       container.querySelector('[data-add-preset="review"]').click();
+      container.querySelector('[data-add-preset="implement"]').click();
+      container.querySelector('[data-add-preset="search"]').click();
       container.querySelector('[data-remove-scenario="legacy"]').click();
       container.querySelector('[data-action="routing-save"]').click();
       await flushMicrotasks();
@@ -206,7 +208,11 @@ test('Workbench System nav mounts routing panel lazily and emits valid patches',
       assert.equal(patch.routing.scenarios.legacy, null);
       assert.equal(patch.routing.scenarios.review.requireIsolation, 'readonly');
       assert.equal(patch.routing.scenarios.review.autoSafe, true);
+      assert.deepEqual(patch.routing.scenarios.implement.candidates, ['claude', 'dsh']);
+      assert.deepEqual(patch.routing.scenarios.search.candidates, ['grok', 'agy']);
       assert.ok(patch.routing.autoSafeScenarios.includes('review'));
+      assert.ok(patch.routing.autoSafeScenarios.includes('implement'));
+      assert.ok(patch.routing.autoSafeScenarios.includes('search'));
       assert.equal(patch.routing.autoSafeScenarios.includes('legacy'), false);
 
       // Clear one cooldown and copy host pre-authorization rule snippet.
