@@ -113,7 +113,9 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId, s
           head.status === 'attention' ||
           head.workflow_phase === 'waiting_approval');
       const allArch = turns.every((j) => Boolean(j.archived_at));
-      const waiting = Boolean(head.workflow_phase === 'waiting_approval');
+      const waiting = Boolean(
+        head.waiting_approval_count || head.workflow_phase === 'waiting_approval'
+      );
       if (allArch) stats.archived += 1;
       threads.push({
         thread_key: tKey,
@@ -132,6 +134,7 @@ function buildClientSessionTreeFallback(jobs, sessionTitles, currentSessionId, s
         turn_count: turns.length,
         turn_ids: turns.map((j) => j.id),
         waiting_approval: waiting,
+        waiting_approval_count: head.waiting_approval_count || 0,
       });
     }
     threads.sort((a, b) => String(b.latest_at || '').localeCompare(String(a.latest_at || '')));

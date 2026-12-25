@@ -293,7 +293,12 @@ function launchRetryJob({
     parentJobId: flowJobId,
     flowStage: stage.key,
     flowRole: `${taskDef.key}:r${decision.next_round}`,
-    workflowTask: { flow_id: flowJobId, stage_key: stage.key, task_key: taskDef.key },
+    workflowTask: {
+      flow_id: flowJobId,
+      stage_key: stage.key,
+      task_key: taskDef.key,
+      execution_seq: wf.execution_seq,
+    },
     ownerPid: ctx?.ownerPid || process.pid,
     ownerIdentity: ctx?.ownerIdentity || null,
   };
@@ -523,6 +528,7 @@ export function processRetryableTaskOutcomes(
       appendAttempt(attempts, decision.attempt);
       tState.phase = 'running';
       tState.job_id = claim.jobId;
+      tState.execution_seq = expectedSeq;
       tState.round = decision.next_round;
       tState.retry_mode = decision.mode;
       tState.active_target = decision.target;

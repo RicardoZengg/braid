@@ -10,7 +10,7 @@ import {
   loadState,
   pidAlive,
   repoRoot,
-  unlinkJobArtifacts,
+  retryArtifactCleanup,
   updateState,
 } from './job-store.mjs';
 import {
@@ -22,7 +22,7 @@ import {
   trajectoriesRootDir,
 } from './trajectory-manage.mjs';
 import { clearRepoFamilyCaches } from './repo-family.mjs';
-import { replaceFile } from './state-lock.mjs';
+import { replaceFile, withStateLock } from './state-lock.mjs';
 import { listManagedWorktrees } from './worktree.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -92,6 +92,7 @@ export function inspectLocalHygiene(workspaceRoot = process.cwd()) {
   return {
     workspace: root,
     trajectory_bytes: measureDirBytes(stateDir),
+    pending_artifacts: state.pending_artifacts?.length || 0,
     jobs: { total: jobs.length, running, crashed, archived },
     state_lock: lock,
     managed_worktrees: wtSummary,
@@ -125,26 +126,27 @@ function fixDeadRepoIndexes(dryRun) {
     report.matched_entries += index.dead;
     if (dryRun) continue;
     try {
-      // 保留扫描后被其他进程更新的索引。
-      if (fs.readFileSync(index.path, 'utf8') !== index.raw) continue;
-      if (index.alive.length === 0) {
-        fs.unlinkSync(index.path);
-        report.removed_files.push(index.path);
-      } else {
-        const tmp = `${index.path}.tmp-${randomUUID()}`;
-        try {
-          fs.writeFileSync(
-            tmp,
-            JSON.stringify({ ...index.data, trajectories: index.alive }, null, 2) + '\n',
-            { flag: 'wx' }
-          );
-          replaceFile(tmp, index.path);
-        } finally {
-          fs.rmSync(tmp, { force: true });
+      withStateLock(`${index.path}.lock`, () => {
+        if (fs.readFileSync(index.path, 'utf8') !== index.raw) return;
+        if (index.alive.length === 0) {
+          fs.unlinkSync(index.path);
+          report.removed_files.push(index.path);
+        } else {
+          const tmp = `${index.path}.tmp-${randomUUID()}`;
+          try {
+            fs.writeFileSync(
+              tmp,
+              JSON.stringify({ ...index.data, trajectories: index.alive }, null, 2) + '\n',
+              { flag: 'wx' }
+            );
+            replaceFile(tmp, index.path);
+          } finally {
+            fs.rmSync(tmp, { force: true });
+          }
+          report.updated_files.push(index.path);
         }
-        report.updated_files.push(index.path);
-      }
-      report.removed_entries += index.dead;
+        report.removed_entries += index.dead;
+      });
     } catch {}
   }
   if (report.removed_entries) clearRepoFamilyCaches();
@@ -229,25 +231,48 @@ function fixEmptyTrajectories(root, dryRun) {
   return report;
 }
 
+function fixJobArtifacts(dryRun) {
+  const report = { matched: [], removed: [], failed: [] };
+  const dir = trajectoriesRootDir();
+  if (!fs.existsSync(dir)) return report;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const safe = resolveSafeTrajectoryDir(entry.name);
+    if (!safe.ok || fs.existsSync(path.join(safe.trajDir, 'state.lock'))) continue;
+    const snapshot = readTrajectoryStateStrict(safe.trajDir);
+    if (!snapshot.ok || !snapshot.state?.pending_artifacts?.length) continue;
+    const result = retryArtifactCleanup(safe.trajDir, { dryRun });
+    if (!result) continue;
+    report.matched.push(...result.matched);
+    report.removed.push(...result.removed);
+    report.failed.push(...result.failed);
+  }
+  return report;
+}
+
 export function applyDoctorFixes(workspaceRoot = process.cwd(), { dryRun = false } = {}) {
   const root = repoRoot(workspaceRoot);
   // Order matters: dead locks first (they block empty-trajectory deletion), then the
   // trajectories, then repo-index entries that point at the deleted dirs.
   const staleLocks = fixStaleStateLocks(root, Boolean(dryRun));
+  const jobArtifacts = fixJobArtifacts(Boolean(dryRun));
   const emptyTrajectories = fixEmptyTrajectories(root, Boolean(dryRun));
   const deadRepoIndexes = fixDeadRepoIndexes(Boolean(dryRun));
   return {
     ok: true,
     dry_run: Boolean(dryRun),
     workspace: root,
+    job_artifacts: jobArtifacts,
     empty_trajectories: emptyTrajectories,
     stale_locks: staleLocks,
     dead_repo_indexes: deadRepoIndexes,
     total_fixable:
+      jobArtifacts.matched.length +
       emptyTrajectories.matched.length +
       staleLocks.matched.length +
       deadRepoIndexes.matched_entries,
     total_applied:
+      jobArtifacts.removed.length +
       emptyTrajectories.removed.length +
       staleLocks.removed.length +
       deadRepoIndexes.removed_entries,
@@ -312,10 +337,6 @@ export function pruneExpiredJobs(
     evalList(state.jobs);
     const dropSet = new Set(matched.map((j) => j.id));
     if (dropSet.size === 0) return;
-    for (const j of matched) {
-      unlinkJobArtifacts(j);
-      if (state.sessions) delete state.sessions[j.id];
-    }
     state.jobs = (state.jobs || []).filter((j) => !dropSet.has(j.id));
     deletedIds = [...dropSet];
   }, root);

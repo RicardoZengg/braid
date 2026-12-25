@@ -276,6 +276,7 @@ export const TOOLS = [
       properties: {
         cwd: CWD_PROP,
         scenario: { type: 'string' },
+        session: { type: 'string' },
         prompt: { type: 'string' },
         caller_host: { type: 'string' },
         readonly: { type: 'boolean' },
@@ -558,7 +559,10 @@ const TOOL_HANDLERS = {
     const fast = await runInProcess(braidBin, 'braid_status', args, cwd, env);
     if (fast) return formatTextOutcome(fast, fast.exitCode === 1);
     const cliArgs = args.id ? ['status', String(args.id)] : ['status'];
-    const res = await runCliAsync(braidBin, cliArgs, { cwd, env });
+    const res = await runCliAsync(braidBin, cliArgs, {
+      cwd,
+      env: { ...env, BRAID_MCP_STATUS_VIEW: args.verbose ? 'verbose' : 'compact' },
+    });
     return formatTextOutcome(res, res.exitCode === 1);
   },
 

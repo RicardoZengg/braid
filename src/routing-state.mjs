@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { braidHomeDir } from './config.mjs';
+import { braidHomeDir, workspaceTrajectoryDir } from './config.mjs';
 import { redactSensitiveText } from './guardrails.mjs';
+import { normalizeHostId } from './host-registry.mjs';
+import { repoRoot } from './job-store.mjs';
 import { atomicJSON } from './stream-worker.mjs';
 import { readTextRetry, withStateLock } from './state-lock.mjs';
 
@@ -56,6 +58,26 @@ export function normalizeSessionKey(value) {
   return !key || key === '__proto__' || key === 'constructor' || key === 'prototype'
     ? 'default'
     : key;
+}
+
+/** 无会话标识时同一宿主在同一仓库内共用限额，子目录不能另开额度。 */
+export function resolveRoutingSession(request, env = process.env) {
+  let host = normalizeHostId(request.callerHost) || normalizeHostId(env.BRAID_CALLER_HOST);
+  const explicit = request.sessionId?.trim() || request.sessionKey?.trim();
+  let id = explicit || env.BRAID_CALLER_SESSION_ID?.trim();
+  if (!id && (!host || host === 'agy') && env.ANTIGRAVITY_CONVERSATION_ID?.trim()) {
+    id = env.ANTIGRAVITY_CONVERSATION_ID.trim();
+    host = 'agy';
+  }
+  if (id) return { host, id, key: normalizeSessionKey(id), scope: explicit ? 'explicit' : 'host' };
+  const root = repoRoot(request.cwd || process.cwd());
+  const workspace = path.basename(workspaceTrajectoryDir(root)).slice(-16);
+  return {
+    host,
+    id: null,
+    key: `workspace:${workspace}:${host || 'cli'}`,
+    scope: 'host_workspace',
+  };
 }
 
 function sanitizeCooldownReason(reason, fallback = null) {

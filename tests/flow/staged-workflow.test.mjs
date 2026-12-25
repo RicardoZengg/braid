@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { buildWorkflowApprovalEvidence } from '../../src/flow/approval-evidence.mjs';
 import {
   approveStagedWorkflow,
   buildInitialWorkflowState,
@@ -559,6 +560,57 @@ test('a required gate rechecks missing evidence on resume before approval', asyn
     assert.equal(recovered.error, null);
     assert.equal(recovered.stages[1].error, null);
     assert.equal(recovered.tasks['fix/code'].verification.ok, true);
+  });
+});
+
+test('required approval checks dependency rounds and accepts legacy tasks', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const workflow = buildInitialWorkflowState(gatedWorkflow(true));
+    workflow.execution_seq = 3;
+    workflow.phase = 'waiting_approval';
+    workflow.stages[0].phase = 'done';
+    workflow.stages[1].phase = 'waiting_approval';
+    Object.assign(workflow.tasks['fix/code'], { phase: 'done', job_id: 'child', execution_seq: 2 });
+    const parent = saveFlowJob(repo, 'flow-gate', { status: 'attention', workflow });
+    const child = saveFlowJob(repo, 'child', {
+      target: 'codex',
+      workflow: null,
+      status: 'done',
+      workflow_task: { flow_id: parent.id, stage_key: 'fix', task_key: 'code', execution_seq: 1 },
+      verification: { command: 'npm test', ok: true },
+    });
+    fs.writeFileSync(child.result_file, 'Fixed');
+    const dependency = () =>
+      buildWorkflowApprovalEvidence(parent, null, repo).approvals[0].dependencies[0].tasks[0];
+    assert.equal(dependency().issue, 'stale');
+    const rejected = approveStagedWorkflow(parent.id, 'review', { root: repo });
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.error, /verify_gate_blocked.*fix\/code/u);
+    assert.equal(loadState(repo).jobs[0].workflow.stages[1].approved_at, null);
+
+    child.workflow_task.execution_seq = 2;
+    updateJob(child.id, { workflow_task: child.workflow_task }, repo);
+    assert.equal(dependency().execution_seq, 2);
+    assert.equal(dependency().summary_excerpt, 'Fixed');
+    delete child.workflow_task.execution_seq;
+    updateJob(child.id, { workflow_task: child.workflow_task }, repo);
+    assert.equal(dependency().issue, undefined);
+    assert.equal(approveStagedWorkflow(parent.id, 'review', { root: repo }).ok, true);
+  });
+});
+
+test('an approval gate honors the same recovered branch as the scheduler', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const def = gatedWorkflow(true);
+    def.stages[0].onFail = { goto: 'review' };
+    const initial = buildInitialWorkflowState(def);
+    Object.assign(initial.tasks['fix/code'], { phase: 'running', job_id: 'child' });
+    const { next } = reduceStagedWorkflow(def, initial, { 'fix/code': { status: 'error' } });
+    assert.equal(next.stages[0].fallback_routed, true);
+    assert.equal(next.waiting_stage, 'review');
+    const job = saveFlowJob(repo, 'flow-fallback', { status: 'attention', workflow: next });
+    const approval = approveStagedWorkflow(job.id, 'review', { root: repo });
+    assert.equal(approval.ok, true, approval.error);
   });
 });
 

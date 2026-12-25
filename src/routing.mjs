@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { AGENT_SPECS } from './agent-registry.mjs';
+import { MAX_INLINE_BYTES } from './cli-args.mjs';
 import {
   isRoutingMode,
   isValidAutoSafeDelegateLimit,
@@ -9,13 +10,12 @@ import {
 } from './config-patch.mjs';
 import { isAgentEnabled, loadEffectiveConfig } from './config.mjs';
 import { detectSensitiveMatches, redactSensitiveText } from './guardrails.mjs';
-import { normalizeHostId } from './host-registry.mjs';
 import {
-  normalizeSessionKey,
   readRoutingState,
   releaseSessionAutoDelegate,
   reserveSessionAutoDelegate,
   resolveEffectiveRoutingDepth,
+  resolveRoutingSession,
   routingChannelKey,
 } from './routing-state.mjs';
 import { resolveTargetBinary } from './targets.mjs';
@@ -150,10 +150,6 @@ function resolveNow(deps) {
   return Number.isFinite(Number(value)) ? Number(value) : Date.now();
 }
 
-function resolveSessionKey(request) {
-  return normalizeSessionKey(request.sessionId ?? request.sessionKey);
-}
-
 function chooseAutoSafeIsolation(candidate, isolationReq, request) {
   const options = Array.isArray(candidate.isolation_options) ? candidate.isolation_options : [];
   const wantsWorktree = Boolean(request.worktree) || isolationReq.worktree;
@@ -245,6 +241,16 @@ function keepLocalResult({
  */
 export function evaluateRoute(request = {}, deps = {}) {
   const req = request && typeof request === 'object' && !Array.isArray(request) ? request : {};
+  const session = resolveRoutingSession(req, deps.env);
+  return evaluateSessionRoute(req, deps, session);
+}
+
+function evaluateSessionRoute(req, deps, session) {
+  const evaluation = evaluatePolicy(req, deps, session);
+  return { ...evaluation, session_scope: session.scope };
+}
+
+function evaluatePolicy(req, deps, session) {
   const workspaceRoot = req.cwd ? String(req.cwd) : process.cwd();
   const cwd = resolveRouteCwd(req.cwd);
   const config = deps.config ?? loadEffectiveConfig({ workspaceRoot }).config;
@@ -267,7 +273,6 @@ export function evaluateRoute(request = {}, deps = {}) {
     globalMode === 'off' || scenarioMode === 'off' ? 'off' : scenarioMode || globalMode;
   const effectiveDepth = resolveEffectiveRoutingDepth(req.depth, deps.env);
   const now = resolveNow(deps);
-  const sessionKey = resolveSessionKey(req);
   const rawLimit = routing.maxAutoDelegatesPerSession;
   const limit =
     Number.isInteger(rawLimit) && rawLimit <= 0
@@ -290,7 +295,7 @@ export function evaluateRoute(request = {}, deps = {}) {
     return stateSnapshot;
   };
   const sessions = routingState().sessions || {};
-  const currentSession = sessions[sessionKey];
+  const currentSession = sessions[session.key];
   const used =
     Number.isInteger(currentSession?.count) && currentSession.count > 0 ? currentSession.count : 0;
   const sessionBudget = { used, limit, remaining: Math.max(0, limit - used) };
@@ -302,7 +307,7 @@ export function evaluateRoute(request = {}, deps = {}) {
     types: detected.types,
     has_secrets: detected.count > 0 || redactedPrompt !== prompt,
   };
-  const normalizedCallerHost = normalizeHostId(req.callerHost);
+  const normalizedCallerHost = session.host;
   const isolationReq = collectIsolationRequirement(req, scenarioCfg);
   const requiredIsolation = isolationLabel(isolationReq);
 
@@ -581,16 +586,23 @@ export function evaluateRoute(request = {}, deps = {}) {
  */
 export async function dispatchAutoSafeRoute(request = {}, deps = {}) {
   const req = request && typeof request === 'object' && !Array.isArray(request) ? request : {};
-  const evaluation = evaluateRoute(req, deps);
+  const session = resolveRoutingSession(req, deps.env);
+  const evaluation = evaluateSessionRoute(req, deps, session);
+  const prompt = typeof req.prompt === 'string' ? req.prompt : '';
+  if (!prompt.trim() || Buffer.byteLength(prompt, 'utf8') > MAX_INLINE_BYTES) {
+    const error = !prompt.trim()
+      ? 'route --execute requires a non-empty task via --prompt, --prompt-file, or --stdin'
+      : `task prompt exceeds ${MAX_INLINE_BYTES} bytes ceiling`;
+    return { dispatched: false, reason: 'invalid_prompt', error, evaluation };
+  }
   if (evaluation.decision !== 'auto_safe') {
-    const blocked = { ...evaluation, dispatched: false };
-    if (evaluation.matched_rules.includes('session_budget_exhausted')) {
-      blocked.reason = 'session_budget_exhausted';
-    }
-    return blocked;
+    const reason = evaluation.matched_rules.includes('session_budget_exhausted')
+      ? 'session_budget_exhausted'
+      : 'policy_denied';
+    return { ...evaluation, dispatched: false, reason };
   }
   const now = resolveNow(deps);
-  const sessionKey = resolveSessionKey(req);
+  const sessionKey = session.key;
   const reserved = reserveSessionAutoDelegate({
     sessionKey,
     maxPerSession: evaluation.session_budget?.limit ?? 3,
@@ -616,13 +628,13 @@ export async function dispatchAutoSafeRoute(request = {}, deps = {}) {
   const target = evaluation.recommended.target;
   const options = {
     to: target,
-    prompt: typeof req.prompt === 'string' ? req.prompt : '',
+    prompt,
     cwd: req.cwd || process.cwd(),
     explicitConfigPath: req.configPath || null,
     model: req.model || evaluation.recommended.model || undefined,
     effort: req.effort || evaluation.recommended.effort || undefined,
-    callerHost: req.callerHost || null,
-    callerSessionId: req.sessionId || req.sessionKey || null,
+    callerHost: session.host,
+    callerSessionId: session.id,
   };
   const requiresReadonly =
     req.requireReadonly === true ||
@@ -643,11 +655,16 @@ export async function dispatchAutoSafeRoute(request = {}, deps = {}) {
         : (await import('./dispatch-service.mjs')).dispatchSend;
     const sent = await dispatchSend(options);
     const job = sent?.record || sent;
-    if ((isolation === 'readonly' || requiresReadonly) && job?.readonly !== true) {
-      throw new Error('readonly isolation was not applied to the dispatched job');
+    if (!job?.id) throw new Error('dispatch did not return a job');
+    if (options.readonly && job.readonly !== true) {
+      throw Object.assign(new Error('readonly isolation was not applied to the dispatched job'), {
+        reason: 'isolation_failed',
+      });
     }
-    if (isolation === 'worktree' && !job?.worktree_path) {
-      throw new Error('worktree isolation was not created for the dispatched job');
+    if (isolation === 'worktree' && !job.worktree_path) {
+      throw Object.assign(new Error('worktree isolation was not created for the dispatched job'), {
+        reason: 'isolation_failed',
+      });
     }
     return { dispatched: true, decision: 'auto_safe', evaluation, job };
   } catch (error) {
@@ -657,8 +674,8 @@ export async function dispatchAutoSafeRoute(request = {}, deps = {}) {
     return {
       dispatched: false,
       decision: 'auto_safe',
-      reason: 'isolation_failed',
-      error: error?.message || String(error),
+      reason: error?.reason === 'isolation_failed' ? 'isolation_failed' : 'launch_failed',
+      error: redactSensitiveText(error?.message || String(error)),
       evaluation,
     };
   }

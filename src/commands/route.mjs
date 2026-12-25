@@ -59,6 +59,7 @@ function formatRouteText(result) {
     const reason = result.reason ? ` (${result.reason})` : '';
     lines.push(`dispatched: ${result.dispatched === true}${reason}`);
   }
+  if (result.error) lines.push(`error: ${result.error}`);
   if (result.job_id) lines.push(`job_id: ${result.job_id}`);
   if (result.matched_rules.length) {
     lines.push(`matched_rules: ${result.matched_rules.join(', ')}`);
@@ -90,7 +91,7 @@ function routeRequest(opts, cwd) {
     worktree: opts.worktree,
     effort: opts.effort || null,
     files: parseRouteFiles(opts.files),
-    sessionId: opts.session || process.env.BRAID_CALLER_SESSION_ID || null,
+    sessionId: opts.session || null,
     configPath: opts.config || null,
   };
 }
@@ -165,7 +166,10 @@ export async function cmdRoute(opts) {
     const outcome = await dispatchAutoSafeRoute(request, { config });
     result = { ...(outcome.evaluation || outcome), dispatched: outcome.dispatched === true };
     if (outcome.reason) result.reason = outcome.reason;
-    if (outcome.error) result.error = outcome.error;
+    if (outcome.error) {
+      result.error = outcome.error;
+      process.exitCode = 1;
+    }
     if (outcome.job) {
       result.job_id = outcome.job.id;
       result.job = outcome.job;

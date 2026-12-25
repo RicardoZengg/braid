@@ -32,9 +32,9 @@ Load only the guide for the phase you are in:
 
 Run `npm run lint`, `npm run format:check`, and `npm test` before finishing any change (plus `node bin/braid.mjs install` whenever installer/skill templates or `src/mcp/` change, and `npm run sync:ui` whenever `src/ui/` or `dsh/client-bridge.js` changes).
 
-## Pirten 会话自动交接规则（仅限 Codex CLI）
+## Pirten 会话自动交接规则
 
-本节仅适用于模型供应商为 Pirten 的 Codex CLI 会话。Pirten 单会话上限为 100 次调用或 250K 输入 tokens，且未启用上下文压缩。
+本节仅适用于模型供应商为 Pirten会话。Pirten 单会话上限为 100 次调用或 250K 输入 tokens，且未启用上下文压缩。
 
 ### 计数与触发
 

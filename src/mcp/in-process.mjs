@@ -8,22 +8,6 @@ const DISCOVERY_ENV_KEYS = ['BRAID_HOME', 'BRAID_CONFIG', 'BRAID_CONFIG_DIR'];
 // `braid_models` probes harness binaries, so their overrides must reach the CLI too.
 const BINARY_ENV_KEYS = ['AGY_BIN', 'CODEX_BIN', 'CLAUDE_BIN', 'DSH_BIN', 'GROK_BIN'];
 const MODEL_ENV_KEYS = [...DISCOVERY_ENV_KEYS, ...BINARY_ENV_KEYS, 'BRAID_ROUTING_DEPTH'];
-const COMPACT_HEADER = 'id | target | access | status | started | finished';
-const VERBOSE_HEADER =
-  'id | target | access | status | started | finished | model | effort | branch | reason';
-const SLIM_JOB_FIELDS = [
-  'id',
-  'target',
-  'status',
-  'model',
-  'effort',
-  'readonly',
-  'started_at',
-  'finished_at',
-  'reason',
-  'worktree_branch',
-  'verification',
-];
 const coreCache = new Map();
 
 function cliFailure(message, exitCode = 1) {
@@ -73,29 +57,6 @@ async function loadCore(srcDir) {
   }
 }
 
-function slimJob(job) {
-  const slim = {};
-  for (const key of SLIM_JOB_FIELDS) {
-    if (job[key] !== undefined && job[key] !== null) slim[key] = job[key];
-  }
-  const threadId = job.thread_id || job.conversation_id;
-  if (threadId) slim.thread_id = threadId;
-  const flowId = job.flow_id || job.workflow_task?.flow_id;
-  if (flowId) slim.flow_id = flowId;
-  const phase = job.workflow_phase || job.workflow?.phase;
-  if (phase) slim.workflow_phase = phase;
-  return slim;
-}
-
-function formatStatusRow(job, verbose) {
-  const access = job.readonly ? 'readonly' : 'writable';
-  const cells = [job.id, job.target, access, job.status, job.started_at, job.finished_at || '-'];
-  if (verbose) {
-    cells.push(job.model || '-', job.effort || '-', job.worktree_branch || '-', job.reason || '-');
-  }
-  return cells.join(' | ');
-}
-
 // Mirrors `renderJobResponse(job, { observeOnly: true })` without touching stdout/exitCode.
 function observeOutcome(core, args, cwd) {
   const { jobStore, diagnostics, cliArgs } = core;
@@ -121,29 +82,11 @@ function observeOutcome(core, args, cwd) {
   return { text: JSON.stringify(observation), exitCode: cliArgs.JOB_EXIT_CODES[status] ?? 1 };
 }
 
-function statusOutcome(core, args, cwd) {
-  const { jobStore, cliArgs } = core;
-  const root = jobStore.repoRoot(cwd);
+async function statusOutcome(core, args, cwd) {
+  const { jobStatusOutcome } = await importModule(core.srcDir, 'job-status.mjs');
   const id = args.id ? String(args.id) : null;
-  if (id) {
-    const found = jobStore.lookupJob(id, root);
-    if (!found) return cliFailure(`no job "${id}" in this repository`);
-    const job = { ...found.job, status: jobStore.liveJobStatus(found.job) };
-    return {
-      text: JSON.stringify(args.verbose ? job : slimJob(job), null, 2),
-      exitCode: cliArgs.JOB_EXIT_CODES[job.status] ?? 1,
-    };
-  }
-  const state = jobStore.loadState(root);
-  jobStore.refreshJobs(state);
-  const jobs = (state.jobs || []).slice(-20);
-  if (!jobs.length) return { text: 'No braid jobs recorded in this repository.', exitCode: 0 };
-  const verbose = Boolean(args.verbose);
-  const lines = jobs.map((job) => formatStatusRow(job, verbose));
-  return {
-    text: [verbose ? VERBOSE_HEADER : COMPACT_HEADER, ...lines].join('\n'),
-    exitCode: 0,
-  };
+  const outcome = jobStatusOutcome(cwd, id, args.verbose ? 'verbose' : 'compact');
+  return outcome.error ? cliFailure(outcome.error) : outcome;
 }
 
 async function modelsOutcome(core, args, cwd) {
@@ -244,19 +187,16 @@ async function routeOutcome(core, args, cwd, env) {
       cwd,
       scenario: args.scenario ? String(args.scenario) : 'default',
       prompt: args.prompt !== undefined && args.prompt !== null ? String(args.prompt) : '',
-      callerHost:
-        args.caller_host || env?.BRAID_CALLER_HOST || process.env.BRAID_CALLER_HOST || null,
+      callerHost: args.caller_host || null,
       requireReadonly: args.readonly === true,
       requireWorktree:
         args.worktree === true ||
         (typeof args.worktree === 'string' && args.worktree.trim() !== ''),
       effort: args.effort ? String(args.effort) : null,
       files,
-      sessionId: args.session
-        ? String(args.session)
-        : env?.BRAID_CALLER_SESSION_ID || process.env.BRAID_CALLER_SESSION_ID || null,
+      sessionId: args.session ? String(args.session) : null,
     },
-    { config }
+    { config, env: env ? { ...process.env, ...env } : process.env }
   );
   return { text: JSON.stringify(result, null, 2), exitCode: 0 };
 }
@@ -272,6 +212,7 @@ function flowOutcome(core, args, cwd) {
     return cliFailure(`job "${id}" is not a staged flow`);
   }
   const snapshot = core.flowStatus.buildFlowStatusSnapshot(found.job, {
+    root: found.root,
     status: core.jobStore.liveJobStatus(found.job),
   });
   return { text: JSON.stringify(snapshot, null, 2), exitCode: snapshot.ok ? 0 : 1 };

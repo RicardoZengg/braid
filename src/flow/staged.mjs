@@ -41,14 +41,16 @@ function normalizeTaskInputs(rawInputs, key, priorStageTasks) {
     const tKey = inp?.taskKey ? assertKey(inp.taskKey, `input.taskKey in task "${key}"`) : null;
     if (!priorStageTasks.has(sKey)) {
       throw new FlowError('unknown_stage', {
-        why: `Task "${key}" references unknown or forward stage "${sKey}".`,
+        why:
+          `Task "${key}" references unknown or forward stage "${sKey}" in inputs ` +
+          `(${sKey}/${tKey || '*'}). Check dependsOn.`,
         expected: 'a stage declared earlier in `stages`',
         nextSteps: ['move the referenced stage before this task or fix the input'],
       });
     }
     if (tKey && !priorStageTasks.get(sKey).has(tKey)) {
       throw new FlowError('unknown_stage', {
-        why: `Task "${key}" references unknown task "${sKey}/${tKey}".`,
+        why: `Task "${key}" references unknown task "${sKey}/${tKey}" in inputs. Check dependsOn.`,
         expected: 'a task declared in that earlier stage',
         nextSteps: ['fix the input task key'],
       });
@@ -129,7 +131,7 @@ function normalizeTaskRetry(rawTask, key) {
   return { maxRounds, onFail, handoffContextPercent, handoffTo };
 }
 
-function normalizeTask(rawTask, stageIdx, priorStageTasks) {
+function normalizeTask(rawTask, stageIdx, priorStageTasks, stageKey) {
   if (!rawTask || typeof rawTask !== 'object' || Array.isArray(rawTask)) {
     throw new FlowError('invalid_stage:task', {
       why: `Stage #${stageIdx} task must be an object.`,
@@ -167,7 +169,7 @@ function normalizeTask(rawTask, stageIdx, priorStageTasks) {
     pool: rawTask.pool ? assertKey(rawTask.pool, `pool in task "${key}"`) : driver.id,
     prompt,
     schema,
-    inputs: normalizeTaskInputs(rawTask.inputs, key, priorStageTasks),
+    inputs: normalizeTaskInputs(rawTask.inputs, taskSlotKey(stageKey, key), priorStageTasks),
   };
   const retry = normalizeTaskRetry(rawTask, key);
   if (retry) normalized.retry = retry;
@@ -482,7 +484,7 @@ export function validateStagedWorkflowDefinition(raw) {
     const taskKeys = new Set();
     const tasks = [];
     for (const rt of rs.tasks) {
-      const task = normalizeTask(rt, i, priorStageTasks);
+      const task = normalizeTask(rt, i, priorStageTasks, key);
       if (taskKeys.has(task.key)) {
         throw new FlowError('invalid_stage_key:duplicate', {
           why: `Duplicate task key "${task.key}" in stage "${key}".`,
@@ -519,6 +521,23 @@ export function validateStagedWorkflowDefinition(raw) {
     stages.push(stage);
   }
   attachStageOnFail(raw.stages, stages);
+  for (const stage of stages) {
+    if (!stage.tasks.some((task) => task.inputs.length)) continue;
+    const ancestors = stageAncestors({ stages }, stage.key);
+    for (const task of stage.tasks) {
+      for (const input of task.inputs) {
+        if (ancestors.has(input.stageKey)) continue;
+        const source = taskSlotKey(input.stageKey, input.taskKey || '*');
+        throw new FlowError('invalid_stage:input_dependency', {
+          why:
+            `Stage "${stage.key}" task "${task.key}" input "${source}" ` +
+            `has no dependsOn path to "${input.stageKey}".`,
+          expected: 'inputs from direct or transitive dependencies',
+          nextSteps: [`include "${input.stageKey}" in the dependencies of "${stage.key}"`],
+        });
+      }
+    }
+  }
   if (parallelStages) validateParallelWriteIsolation({ stages, pools });
   const canonical = JSON.stringify({
     stages,
@@ -540,6 +559,7 @@ export function validateStagedWorkflowDefinition(raw) {
 export function effectiveStageDependencies(def, stageIndex) {
   const stage = def.stages[stageIndex];
   if (Array.isArray(stage?.dependsOn)) return stage.dependsOn;
+  if (Array.isArray(stage?.depends_on)) return stage.depends_on;
   return stageIndex > 0 ? [def.stages[stageIndex - 1].key] : [];
 }
 
@@ -560,14 +580,17 @@ export function stageIsolationInfo(stageDef) {
   return { readonly, worktrees, maxRetries };
 }
 
+export function waitingStageKeys(wf) {
+  if (!wf || ['done', 'canceled', 'failed'].includes(wf.phase)) return [];
+  const pending = (wf.stages || []).filter((s) => s.phase === 'waiting_approval' && !s.approved_at);
+  if (pending.length) return pending.map((s) => s.key);
+  const keys = wf.waiting_stages?.length ? wf.waiting_stages : [wf.waiting_stage];
+  return [...new Set(keys.filter((key) => typeof key === 'string' && key))];
+}
+
 /** Normalize legacy single `waiting_stage` plus multi-stage `waiting_stages` in place. */
 export function normalizeWaitingStages(wf) {
-  let list = Array.isArray(wf.waiting_stages)
-    ? wf.waiting_stages.filter((key) => typeof key === 'string' && key)
-    : [];
-  if (list.length === 0 && typeof wf.waiting_stage === 'string' && wf.waiting_stage) {
-    list = [wf.waiting_stage];
-  }
+  const list = waitingStageKeys(wf);
   wf.waiting_stages = list;
   wf.waiting_stage = list[0] || null;
   return list;
@@ -859,15 +882,23 @@ export function evaluateTaskRetryDecision(taskDef, tState, obs, { contextPercent
   return { action: 'retry', next_round: currentRound + 1, mode, target, reason, attempt };
 }
 
-function findUnmetVerification(def, wf, gateStageKey, allowedStageKeys = null) {
+// 调度和人工审批只验证依赖路径上实际执行且未被回退替代的阶段。
+export function verificationSourceStages(wf, gateStageKey, def = wf) {
+  const sources = stageAncestors(def, gateStageKey);
+  for (const stage of wf.stages) {
+    if (stage.phase === 'skipped' || (stage.phase === 'failed' && stage.fallback_routed)) {
+      sources.delete(stage.key);
+    }
+  }
+  return sources;
+}
+
+function findUnmetVerification(def, wf, gateStageKey) {
+  const sources = verificationSourceStages(wf, gateStageKey, def);
   let missing = null;
   for (const stage of def.stages) {
     if (stage.key === gateStageKey) break;
-    if (allowedStageKeys && !allowedStageKeys.has(stage.key)) continue;
-    const sState = wf.stages?.find((s) => s.key === stage.key);
-    // A skipped or fallback-recovered branch contributes no evidence and must not block a gate.
-    if (sState?.phase === 'skipped') continue;
-    if (sState?.phase === 'failed' && sState.fallback_routed === true) continue;
+    if (!sources.has(stage.key)) continue;
     for (const task of stage.tasks) {
       if (!task.verify) continue;
       const tState = wf.tasks[taskSlotKey(stage.key, task.key)];
@@ -1158,8 +1189,7 @@ function reduceParallelStagedWorkflow(def, next, stageOutputs, options) {
         sState.error = null;
         sState.phase = 'pending';
       }
-      const ancestors = stageAncestors(def, stageDef.key);
-      const issue = findUnmetVerification(def, next, stageDef.key, ancestors);
+      const issue = findUnmetVerification(def, next, stageDef.key);
       if (issue) {
         if (issue.reason === 'missing' && !options.verificationExpired) {
           waitingForVerification = true;

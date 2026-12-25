@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { AGENT_SPECS } from '../../src/agent-registry.mjs';
 import { applyConfigPatch } from '../../src/config-patch.mjs';
-import { loadEffectiveConfig } from '../../src/config.mjs';
+import { loadEffectiveConfig, workspaceTrajectoryDir } from '../../src/config.mjs';
 import { callTool, TOOLS } from '../../src/mcp/tools.mjs';
 import { runInProcess } from '../../src/mcp/in-process.mjs';
 import { appTools } from '../../src/mcp/codex-app.mjs';
@@ -23,7 +25,7 @@ import {
   reserveSessionAutoDelegate,
 } from '../../src/routing-state.mjs';
 import { BRAID_BIN, FAKE_FILES } from '../helpers/paths.mjs';
-import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { runBraidInHome, withTempWorkspace, withTempWorkspaces } from '../helpers/sidebar.mjs';
 
 const ALL_AGENTS = Object.fromEntries(
   Object.keys(AGENT_SPECS).map((id) => [id, { enabled: true }])
@@ -1008,14 +1010,15 @@ test('Wave 4 session budget is atomic and worktree failure rolls it back', async
       {
         ...deps,
         dispatchSend: (options) => {
-          assert.equal(options.worktree, 'auto');
+          assert.equal(options.worktree, true);
           assert.equal(options.readonly, undefined);
-          throw new Error('worktree create failed');
+          return { record: { id: 'missing-isolation', target: 'agy' } };
         },
       }
     );
     assert.equal(failed.dispatched, false);
     assert.equal(failed.reason, 'isolation_failed');
+    assert.match(failed.error, /worktree isolation/u);
     assert.equal(readRoutingState({ now: Date.now() }).sessions['worktree-session'], undefined);
 
     const retry = await dispatchAutoSafeRoute(
@@ -1187,7 +1190,153 @@ test('Wave 4 braid_route MCP stays read-only inside the schema budget', async ()
     const route = TOOLS.find((tool) => tool.name === 'braid_route');
     assert.ok(route);
     assert.equal(route.inputSchema.properties.execute, undefined);
-    assert.equal(route.inputSchema.properties.session, undefined);
+    assert.equal(route.inputSchema.properties.session?.type, 'string');
+    assert.equal(route.inputSchema.required.includes('session'), false);
+  });
+});
+
+test('session reservation admits one process per session at limit one', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const moduleUrl = new URL('../../src/routing-state.mjs', import.meta.url).href;
+    const source = [
+      'import { reserveSessionAutoDelegate } from ' + JSON.stringify(moduleUrl) + ';',
+      'console.log(reserveSessionAutoDelegate({sessionKey: process.argv[1], maxPerSession: 1}).ok)',
+    ].join('\n');
+    const reserve = async (id) => {
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        ['--input-type=module', '-e', source, id],
+        {
+          cwd: repo,
+          windowsHide: true,
+          env: { ...process.env, ...fakeEnv(), BRAID_HOME: home, BRAID_CONFIG_DIR: home },
+        }
+      );
+      return JSON.parse(stdout);
+    };
+    const [a, b, c] = await Promise.all([reserve('one'), reserve('one'), reserve('two')]);
+    assert.notEqual(a, b);
+    assert.equal(c, true);
+    assert.equal(readRoutingState().sessions.one.count, 1);
+  });
+});
+
+test('route shares budgets across CLI and MCP with explicit ID priority', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    fs.writeFileSync(
+      path.join(home, 'config.json'),
+      JSON.stringify({
+        routing: {
+          mode: 'auto_safe',
+          candidates: ['codex'],
+          autoSafeScenarios: ['review'],
+          maxAutoDelegatesPerSession: 1,
+        },
+      })
+    );
+    reserveSessionAutoDelegate({ sessionKey: 'host', maxPerSession: 1 });
+    const env = { BRAID_CALLER_HOST: 'dsh', BRAID_CALLER_SESSION_ID: 'host' };
+    const before = fs.readFileSync(path.join(home, 'routing-state.json'), 'utf8');
+    await withFakeBinaryEnv(async () => {
+      for (const session of [undefined, 'independent', '  ']) {
+        const args = { cwd: repo, scenario: 'review', session };
+        const fast = await runInProcess(BRAID_BIN, 'braid_route', args, repo, env);
+        const fallbackEnv = { ...env, BRAID_CONFIG_DIR: path.join(home, 'force-fallback') };
+        assert.equal(await runInProcess(BRAID_BIN, 'braid_route', args, repo, fallbackEnv), null);
+        const fallback = await callTool(BRAID_BIN, 'braid_route', args, { env: fallbackEnv });
+        const cli = runBraidInHome(
+          ['route', '--json', '--scenario', 'review', ...(session ? ['--session', session] : [])],
+          { cwd: repo, home, env: { ...fakeEnv(), ...env } }
+        );
+        const report = JSON.parse(fast.stdout);
+        assert.deepEqual(JSON.parse(fallback.content[0].text), report);
+        assert.deepEqual(JSON.parse(cli.stdout), report);
+        assert.equal(report.session_budget.used, session?.trim() ? 0 : 1);
+      }
+    });
+    assert.equal(fs.readFileSync(path.join(home, 'routing-state.json'), 'utf8'), before);
+    assert.equal(fs.existsSync(path.join(workspaceTrajectoryDir(repo), 'state.json')), false);
+  });
+});
+
+test('route without session ID scopes the budget by host and workspace', async () => {
+  await withTempWorkspaces(2, async ({ repos: [a, b] }) => {
+    const deps = {
+      config: makeConfig({
+        routing: {
+          mode: 'auto_safe',
+          candidates: ['agy'],
+          autoSafeScenarios: ['review'],
+          maxAutoDelegatesPerSession: 1,
+        },
+      }),
+      resolveBinary: binaryMap(),
+      env: {},
+      dispatchSend: () => ({ record: { id: 'job', readonly: true } }),
+    };
+    const request = { cwd: a, callerHost: 'codex', scenario: 'review', prompt: 'review' };
+    assert.equal((await dispatchAutoSafeRoute(request, deps)).dispatched, true);
+    const subdir = path.join(a, 'nested');
+    fs.mkdirSync(subdir);
+    const same = evaluateRoute({ ...request, cwd: subdir }, deps);
+    assert.equal(same.session_budget.used, 1);
+    assert.equal(evaluateRoute({ ...request, callerHost: 'dsh' }, deps).session_budget.used, 0);
+    assert.equal(evaluateRoute({ ...request, cwd: b }, deps).session_budget.used, 0);
+    assert.equal(same.session_scope, 'host_workspace');
+  });
+});
+
+test('route --execute distinguishes empty tasks, policy, isolation and launch errors', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const routing = {
+      mode: 'auto_safe',
+      candidates: ['codex'],
+      autoSafeScenarios: ['review'],
+      maxAutoDelegatesPerSession: 1,
+    };
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ routing }));
+    const opts = { cwd: repo, home, env: fakeEnv() };
+    const execute = (...extra) => {
+      const res = runBraidInHome(
+        ['route', '--scenario', 'review', '--execute', '--json', '--session', 'retry', ...extra],
+        opts
+      );
+      return { ...JSON.parse(res.stdout), code: res.code };
+    };
+    for (const args of [[], ['--prompt', '  ']]) {
+      const empty = execute(...args);
+      assert.equal(empty.code, 1);
+      assert.equal(empty.reason, 'invalid_prompt');
+      assert.match(empty.error, /--prompt/u);
+    }
+    assert.equal(fs.existsSync(path.join(home, 'routing-state.json')), false);
+    const denied = execute('--prompt', 'audit', '--caller-host', 'codex');
+    assert.equal(denied.reason, 'policy_denied');
+    assert.equal(denied.dispatched, false);
+    assert.equal(fs.existsSync(path.join(home, 'routing-state.json')), false);
+    // An unborn repository cannot create an isolated worktree.
+    const isolation = execute('--prompt', 'audit', '--worktree');
+    assert.equal(isolation.code, 1);
+    assert.equal(isolation.reason, 'isolation_failed');
+    assert.equal(readRoutingState().sessions.retry, undefined);
+    const dir = workspaceTrajectoryDir(repo);
+    fs.mkdirSync(dir, { recursive: true });
+    const jobs = path.join(dir, 'jobs');
+    fs.writeFileSync(jobs, 'simulate an unavailable jobs directory');
+    const failed = execute('--prompt', 'audit', '--readonly');
+    assert.equal(failed.code, 1);
+    assert.equal(failed.reason, 'launch_failed');
+    assert.equal(readRoutingState().sessions.retry, undefined);
+    fs.unlinkSync(jobs);
+    for (const id of ['retry', 'another']) {
+      const success = execute('--prompt', 'audit', '--session', id, '--readonly');
+      assert.equal(success.dispatched, true, success.error);
+      const waited = runBraidInHome(['wait', success.job_id, '--timeout', '20s'], opts);
+      assert.equal(waited.code, 0, waited.stderr);
+      assert.equal(success.job.caller_session_id, id);
+      assert.equal(readRoutingState().sessions[id].count, 1);
+    }
+    assert.equal(execute('--prompt', 'audit').reason, 'session_budget_exhausted');
   });
 });
 

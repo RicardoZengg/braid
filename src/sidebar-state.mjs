@@ -6,6 +6,7 @@ import {
   cancelTrajectoryJobTree,
   hasRunningDescendants,
 } from './commands/lifecycle.mjs';
+import { waitingStageKeys } from './flow/staged.mjs';
 import {
   extractSessionRefsFromJobs,
   isJobVisibleToHost,
@@ -20,7 +21,6 @@ import {
 } from './job-store.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import {
-  buildFlowChildCountIndex,
   buildSessionTree,
   buildThreadSizeIndex,
   collectFlowChildIds,
@@ -97,13 +97,30 @@ export function listWorkspaceBoard(
         primaryDir: trajectoryDir,
       }
     : collectFamilyJobs(workspace);
-  const familyEntries = allFamilyEntries.filter(
-    (item) =>
-      item.job?.target !== 'flow' && (!currentHost || isJobVisibleToHost(item.job, currentHost))
+  const visible = allFamilyEntries.filter(({ job }) => isJobVisibleToHost(job, currentHost));
+  const rawJobs = visible.map(({ job }) => job);
+  const flowCounts = new Map();
+  const groupedChildren = new Set();
+  for (const job of rawJobs) {
+    if (job.target !== 'flow' || !job.workflow) continue;
+    const waiting = waitingStageKeys(job.workflow);
+    const children = collectFlowChildIds(rawJobs, job);
+    const status = liveJobStatus(job);
+    const actionable =
+      waiting.length > 0 ||
+      job.workflow.phase === 'canceled' ||
+      ['running', 'attention', 'error'].includes(status);
+    if (!actionable && children.length === 0) continue;
+    flowCounts.set(job.id, {
+      flow_child_count: children.length,
+      waiting_approval_count: waiting.length,
+    });
+    for (const id of children) groupedChildren.add(id);
+  }
+  const familyEntries = visible.filter(({ job }) =>
+    job.target === 'flow' ? flowCounts.has(job.id) : !groupedChildren.has(job.id)
   );
-  const rawJobs = familyEntries.map((item) => item.job);
-  const threadSizes = buildThreadSizeIndex(rawJobs);
-  const flowCounts = buildFlowChildCountIndex(rawJobs);
+  const threadSizes = buildThreadSizeIndex(familyEntries.map(({ job }) => job));
   const jobs = familyEntries.map(({ job, entry }) => {
     const item = buildBoardJobItem(job, normalizedCaller, entry);
     guardStaleBusy(item, job, { thresholdMs: staleBusyThresholdMs });
@@ -112,7 +129,7 @@ export function listWorkspaceBoard(
       // Family rows (sibling worktree or nested repo) stay operable from the parent board.
       trajectory_id: entry?.trajectory_dir ? path.basename(entry.trajectory_dir) : null,
       thread_size: threadSizes.get(job.id) || 1,
-      flow_child_count: job.target === 'flow' ? flowCounts.get(job.id) || 0 : 0,
+      ...(flowCounts.get(job.id) || { flow_child_count: 0 }),
     };
   });
   jobs.sort(compareBoardJobs);

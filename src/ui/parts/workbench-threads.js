@@ -392,6 +392,15 @@ function createWorkbenchThreads(ctx) {
       wsHint.title = thread.ws_label;
       mLeft.appendChild(wsHint);
     }
+    if (thread.waiting_approval_count) {
+      const count = el(
+        'span',
+        'braid-pill-tag',
+        tr.flowApprovalPendingTag + ' · ' + thread.waiting_approval_count
+      );
+      count.setAttribute('data-waiting-approvals', String(thread.waiting_approval_count));
+      mLeft.appendChild(count);
+    }
     if (thread.turn_count > 1) {
       mLeft.appendChild(el('span', 'braid-pill-tag', tr.threadBadge(thread.turn_count)));
     }
@@ -432,6 +441,7 @@ function createWorkbenchThreads(ctx) {
       st.expandedTurns.has(thread.head_job_id) ? 1 : 0,
       thread.status || '',
       thread.waiting_approval ? 1 : 0,
+      thread.waiting_approval_count || 0,
       thread.prompt_preview || '',
       thread.target || '',
       thread.model || '',

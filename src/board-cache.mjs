@@ -373,6 +373,7 @@ const ETAG_JOB_KEYS = [
   'stuck_notice',
   'thread_size',
   'flow_child_count',
+  'waiting_approval_count',
   'archived_at',
   'workspace_delta_count',
   // Callback/reinjection receipts settle after the job does, so their status is board-visible.

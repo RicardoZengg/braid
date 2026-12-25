@@ -44,11 +44,17 @@ function validateSendOptions({ to, prompt, restricted, unrestricted, model, effo
 
 /** `--worktree` from a monorepo package must run in the same package inside the worktree. */
 function anchorWorktreeCwd(invokeCwd, root, { worktree, mirrorEnv, baseCommit, onNotice }) {
-  const worktreeMeta = createManagedWorktree(root, {
-    name: typeof worktree === 'string' ? worktree : null,
-    mirrorEnv: Boolean(mirrorEnv),
-    baseCommit: baseCommit || null,
-  });
+  let worktreeMeta;
+  try {
+    worktreeMeta = createManagedWorktree(root, {
+      name: typeof worktree === 'string' ? worktree : null,
+      mirrorEnv: Boolean(mirrorEnv),
+      baseCommit: baseCommit || null,
+    });
+  } catch (error) {
+    error.reason = 'isolation_failed';
+    throw error;
+  }
   const anchor = resolveWorktreeAnchoredCwd(invokeCwd, root, worktreeMeta.path);
   if (anchor.missing_in_head && typeof onNotice === 'function') {
     onNotice(

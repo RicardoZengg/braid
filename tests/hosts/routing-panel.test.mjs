@@ -6,10 +6,231 @@ import { Readable } from 'node:stream';
 import { boardAction } from '../../src/codex-board.mjs';
 import { applyConfigPatch } from '../../src/config-patch.mjs';
 import { executeControlAction } from '../../src/control-actions.mjs';
+import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { recordChannelOutcome, reserveSessionAutoDelegate } from '../../src/routing-state.mjs';
 import { servePostRoute } from '../../src/sidecar/routes.mjs';
 import { flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
-import { withTempWorkspace } from '../helpers/sidebar.mjs';
+import { withTempWorkspace, withTempWorkspaces } from '../helpers/sidebar.mjs';
+
+function inputNumber(container, field, value) {
+  const input = container.querySelector('[data-routing-' + field + '="true"]');
+  input.value = String(value);
+  input.emit('input');
+}
+
+test('routing panel saves only the global threshold across two workspaces', async () => {
+  await withTempWorkspaces(2, async ({ repos: [a, b], home }) => {
+    const file = path.join(home, 'config.json');
+    const globalRouting = {
+      mode: 'suggest',
+      candidates: ['codex'],
+      maxAutoDelegatesPerSession: -1,
+      denyPaths: ['private/'],
+      cooldown: { windowMs: 65000 },
+    };
+    const project = { mode: 'auto_safe', candidates: ['agy'], denyPaths: ['internal/'] };
+    fs.writeFileSync(file, JSON.stringify({ routing: globalRouting }));
+    fs.writeFileSync(path.join(a, 'braid.config.json'), JSON.stringify({ routing: project }));
+    const status = async (workspace) =>
+      (await executeControlAction({ workspace, action: 'routing:status' })).body;
+    await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+      const requests = [];
+      const adapter = BraidBoard.createControlAdapter({
+        host: 'agy',
+        invoke: async (action, payload) => {
+          if (action === 'settings:patch') requests.push(payload);
+          return (await executeControlAction({ action, payload, workspace: a })).body;
+        },
+      });
+      const panel = BraidBoard.mountRoutingPanel(container, adapter);
+      await flushMicrotasks();
+      inputNumber(container, 'cd-threshold', 6);
+      container.querySelector('[data-action="routing-save"]').click();
+      await flushMicrotasks();
+      assert.deepEqual(requests[0].patch, { routing: { cooldown: { failureThreshold: 6 } } });
+      assert.equal(requests[0].scope, 'global');
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).routing, {
+        ...globalRouting,
+        cooldown: { windowMs: 65000, failureThreshold: 6 },
+      });
+      const first = await status(a);
+      const second = await status(b);
+      assert.equal(first.routing.mode, 'auto_safe');
+      assert.deepEqual(first.routing.candidates, ['agy']);
+      assert.deepEqual(first.routing.denyPaths, ['private/', 'internal/']);
+      assert.equal(second.routing.mode, 'suggest');
+      assert.deepEqual(second.routing.candidates, ['codex']);
+      assert.equal(second.routing.maxAutoDelegatesPerSession, 0);
+      assert.equal(second.routing.cooldown.failureThreshold, 6);
+      assert.equal(first.global_routing.mode, 'suggest');
+      assert.equal(first.effective_routing.mode, 'auto_safe');
+      assert.equal(first.overrides['routing.mode'].scope, 'workspace');
+      assert.ok(container.querySelector('[data-routing-overrides]'));
+      panel.destroy();
+    });
+  });
+});
+
+test('Codex routing status uses the selected trajectory for project overrides', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    fs.writeFileSync(
+      path.join(home, 'config.json'),
+      JSON.stringify({ routing: { mode: 'suggest' } })
+    );
+    const project = { mode: 'auto_safe', candidates: ['agy'] };
+    fs.writeFileSync(path.join(repo, 'braid.config.json'), JSON.stringify({ routing: project }));
+    updateState((state) => state.jobs.push({ id: 'first', status: 'done', target: 'agy' }), repo);
+    const trajectoryId = path.basename(workspaceStateDir(repo));
+    const action = 'routing:status';
+    const selected = await boardAction({ surface: 'global', action, payload: { trajectoryId } });
+    assert.equal(selected.global_routing.mode, 'suggest');
+    assert.equal(selected.effective_routing.mode, 'auto_safe');
+    assert.deepEqual(selected.routing_overrides[0].routing, project);
+    const global = await boardAction({ surface: 'global', action });
+    assert.equal(global.effective_routing.mode, 'suggest');
+  });
+});
+
+test('routing panel blocks failed loads and invalid limits, retaining failed drafts', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const patches = [];
+    let available = false;
+    const routing = { maxAutoDelegatesPerSession: 0 };
+    const panel = BraidBoard.mountRoutingPanel(container, {
+      getRoutingStatus: async () => (available ? { routing } : { ok: false, error: 'offline' }),
+      patchSettings: async (patch) => {
+        patches.push(patch);
+        if (patches.length === 1) return { ok: false, error: 'save failed' };
+        Object.assign(routing, patch.routing);
+        return { ok: true, config: { routing } };
+      },
+    });
+    await flushMicrotasks();
+    const save = () => container.querySelector('[data-action="routing-save"]');
+    const limit = () => container.querySelector('[data-routing-max-session="true"]');
+    assert.ok(!save() || save().disabled);
+    assert.equal(limit(), null);
+    available = true;
+    panel.reload();
+    await flushMicrotasks();
+    assert.equal(limit().value, '0');
+    for (const value of ['', ' ', 'abc', '1.5', 0, -1, 21]) {
+      inputNumber(container, 'max-session', value);
+      save().click();
+      await flushMicrotasks();
+      assert.equal(limit().getAttribute('aria-invalid'), 'true');
+      assert.equal(patches.length, 0);
+    }
+    inputNumber(container, 'max-session', 1);
+    save().click();
+    await flushMicrotasks();
+    assert.equal(limit().value, '1');
+    save().click();
+    await flushMicrotasks();
+    inputNumber(container, 'max-session', 20);
+    save().click();
+    await flushMicrotasks();
+    assert.deepEqual(
+      patches,
+      [1, 1, 20].map((value) => ({ routing: { maxAutoDelegatesPerSession: value } }))
+    );
+    panel.destroy();
+  });
+});
+
+test('sparse profile changes restore inheritance and reject stale revisions', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const file = path.join(home, 'config.json');
+    const routing = {
+      mode: 'suggest',
+      maxAutoDelegatesPerSession: 0,
+      activeProfile: 'daily',
+      profiles: {
+        daily: { scenarios: { review: { mode: 'suggest', candidates: ['agy'] } } },
+        legacy: { mode: 'off' },
+      },
+    };
+    fs.writeFileSync(file, JSON.stringify({ routing }));
+    const invoke = (action, payload) => executeControlAction({ action, payload, workspace: repo });
+    const initial = (await invoke('routing:status')).body;
+    await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+      const requests = [];
+      const adapter = BraidBoard.createControlAdapter({
+        host: 'agy',
+        invoke: async (action, payload) => {
+          if (action === 'settings:patch') requests.push(payload.patch);
+          return (await invoke(action, payload)).body;
+        },
+      });
+      const panel = BraidBoard.mountRoutingPanel(container, adapter);
+      await flushMicrotasks();
+      const mode = container.querySelector('[data-scenario-mode="review"]');
+      mode.value = '';
+      mode.emit('change');
+      container.querySelector('[data-remove-profile="legacy"]').click();
+      container.querySelector('[data-action="routing-save"]').click();
+      await flushMicrotasks();
+      assert.deepEqual(requests, [
+        {
+          routing: {
+            profiles: {
+              daily: { scenarios: { review: { mode: null } } },
+              legacy: null,
+            },
+          },
+        },
+      ]);
+      const conflict = await invoke('settings:patch', {
+        routing_revision: initial.routing_revision,
+        patch: { routing: { mode: 'off' } },
+      });
+      assert.equal(conflict.status, 409);
+      assert.equal(conflict.body.code, 'ROUTING_CONFLICT');
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).routing, {
+        ...routing,
+        profiles: { daily: { scenarios: { review: { candidates: ['agy'] } } } },
+      });
+      panel.destroy();
+    });
+  });
+});
+
+test('routing saves preserve edits made while a request is pending', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const patches = [];
+    const routing = { maxAutoDelegatesPerSession: 1 };
+    let release;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const panel = BraidBoard.mountRoutingPanel(container, {
+      getRoutingStatus: async () => ({ global_routing: routing }),
+      patchSettings: async (patch) => {
+        patches.push(patch.routing);
+        if (patches.length === 1) await pending;
+        Object.assign(routing, patch.routing);
+        return { ok: true };
+      },
+    });
+    await flushMicrotasks();
+    const save = () => container.querySelector('[data-action="routing-save"]').click();
+    inputNumber(container, 'max-session', 2);
+    save();
+    inputNumber(container, 'max-session', 3);
+    save();
+    assert.equal(patches.length, 1);
+    release();
+    await flushMicrotasks();
+    save();
+    await flushMicrotasks();
+    assert.deepEqual(patches, [
+      { maxAutoDelegatesPerSession: 2 },
+      { maxAutoDelegatesPerSession: 3 },
+    ]);
+    assert.equal(routing.maxAutoDelegatesPerSession, 3);
+    panel.destroy();
+  });
+});
 
 test('routing:status and routing:reset work across control plane, Sidecar, Codex', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
@@ -204,7 +425,9 @@ test('Workbench System nav mounts routing panel lazily and emits valid patches',
       assert.equal(calls.patches.length, 1);
       const patch = calls.patches[0];
       assert.equal(patch.routing.mode, 'auto_safe');
-      assert.deepEqual(patch.routing.candidates, ['dsh', 'codex']);
+      assert.equal(Object.hasOwn(patch.routing, 'candidates'), false);
+      const saved = applyConfigPatch({ routing: { candidates: ['dsh', 'codex'] } }, patch);
+      assert.deepEqual(saved.routing.candidates, ['dsh', 'codex']);
       assert.equal(patch.routing.scenarios.legacy, null);
       assert.equal(patch.routing.scenarios.review.requireIsolation, 'readonly');
       assert.equal(patch.routing.scenarios.review.autoSafe, true);
@@ -236,13 +459,14 @@ test('Workbench System nav mounts routing panel lazily and emits valid patches',
 test('routing panel master switch, profile toggles, and scenario mode work', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const patches = [];
+    let savedRouting;
     const adapter = BraidBoard.createControlAdapter({
       host: 'agy',
       invoke: async (action, payload) => {
         if (action === 'routing:status') {
           return {
             ok: true,
-            routing: {
+            routing: savedRouting ?? {
               mode: 'auto_safe',
               activeProfile: 'balanced',
               candidates: ['dsh', 'codex'],
@@ -288,8 +512,8 @@ test('routing panel master switch, profile toggles, and scenario mode work', asy
         }
         if (action === 'settings:patch') {
           patches.push(payload.patch);
-          const merged = {};
-          applyConfigPatch(merged, payload.patch);
+          const merged = applyConfigPatch({ routing: savedRouting || {} }, payload.patch);
+          savedRouting = merged.routing;
           return { ok: true, config: merged };
         }
         return { ok: true };
@@ -309,7 +533,7 @@ test('routing panel master switch, profile toggles, and scenario mode work', asy
 
     assert.equal(patches.length, 1);
     assert.equal(patches[0].routing.activeProfile, 'flagship');
-    assert.equal(patches[0].routing.mode, 'suggest');
+    assert.equal(Object.hasOwn(patches[0].routing, 'mode'), false);
     assert.equal(patches[0].routing.profiles.flagship.scenarios.review.mode, 'off');
     assert.equal(
       Object.hasOwn(patches[0].routing, 'denyPatterns'),
@@ -324,7 +548,8 @@ test('routing panel master switch, profile toggles, and scenario mode work', asy
 
     assert.equal(patches.length, 2);
     assert.equal(patches[1].routing.mode, 'off');
-    assert.equal(patches[1].routing.activeProfile, 'flagship');
+    assert.deepEqual(patches[1].routing, { mode: 'off' });
+    assert.equal(savedRouting.activeProfile, 'flagship');
 
     panel.destroy();
   });
