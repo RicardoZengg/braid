@@ -230,7 +230,10 @@ function buildThreadRecord(threadKey, turns) {
     flow_id: head.flow_id || null,
     flow_child_count: head.flow_child_count || 0,
     workflow_phase: head.workflow_phase || null,
-    waiting_approval: Boolean(head.workflow_phase === 'waiting_approval'),
+    waiting_approval: Boolean(
+      head.waiting_approval_count || head.workflow_phase === 'waiting_approval'
+    ),
+    waiting_approval_count: head.waiting_approval_count || 0,
   };
 }
 
@@ -354,7 +357,10 @@ export function collectFlowChildIds(allJobs, seedJob) {
     const parentId = queue.shift();
     for (const j of allJobs) {
       if (visited.has(j.id)) continue;
-      if (j.parent_job_id === parentId || (seedJob.target === 'flow' && j.flow_id === seedJob.id)) {
+      if (
+        j.parent_job_id === parentId ||
+        (seedJob.target === 'flow' && (j.flow_id || j.workflow_task?.flow_id) === seedJob.id)
+      ) {
         visited.add(j.id);
         children.push(j.id);
         queue.push(j.id);

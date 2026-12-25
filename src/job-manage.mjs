@@ -12,10 +12,10 @@ import { checkAllInstalledContracts } from './contract-check.mjs';
 import { loadJobMap, readJobWorkspaceDiff, resolveTargetWorkspace } from './job-diff.mjs';
 import { isJobVisibleToHost } from './host-sessions.mjs';
 import {
+  collectActiveFlowIds,
   liveJobStatus,
   loadTrajectoryJobs,
   repoRoot,
-  unlinkJobArtifacts,
   updateState,
   updateTrajectoryState,
 } from './job-store.mjs';
@@ -141,18 +141,22 @@ export async function deleteWorkspaceJobs(
     const mutate = (state) => {
       const kept = [];
       const gone = [];
+      const activeFlows = collectActiveFlowIds(state.jobs);
       for (const job of state.jobs || []) {
         if (!idSet.has(job.id)) {
           kept.push(job);
           continue;
         }
-        if (liveJobStatus(job) === 'running') {
-          skippedRunning.push({ id: job.id, target: job.target, status: 'running' });
+        if (
+          liveJobStatus(job) === 'running' ||
+          activeFlows.has(job.id) ||
+          activeFlows.has(job.workflow_task?.flow_id) ||
+          activeFlows.has(job.parent_job_id)
+        ) {
+          skippedRunning.push({ id: job.id, target: job.target, status: liveJobStatus(job) });
           kept.push(job);
           continue;
         }
-        unlinkJobArtifacts(job);
-        if (state.sessions) delete state.sessions[job.id];
         gone.push(job.id);
       }
       state.jobs = kept;

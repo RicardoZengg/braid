@@ -132,7 +132,7 @@ export function releaseWorkerCwd() {
   } catch {}
 }
 
-export function recordWorkerFailure(jobId, error, root, endHead = null) {
+export function recordWorkerFailure(jobId, error, root, endHead = null, expectedSeq = null) {
   const existing = loadState(root).jobs?.find((j) => j.id === jobId);
   if (!existing) throw error;
   const keepExplicitError = error?.reason === 'incomplete_teardown';
@@ -166,8 +166,10 @@ export function recordWorkerFailure(jobId, error, root, endHead = null) {
         ...(error.native ? { native: error.native } : {}),
       };
     },
-    root
+    root,
+    { expectedSeq }
   );
+  if (!job) return null;
   process.exitCode = JOB_EXIT_CODES[job.status] ?? 1;
   return job;
 }
@@ -320,7 +322,9 @@ export async function runWorkerLifecycle(
   } catch (error) {
     if (onError) await onError({ error, job, spec, root });
     const endHead = spec?.cwd ? gitHeadSha(spec.cwd) : null;
-    const failedJob = recordWorkerFailure(jobId, error, root, endHead);
+    const expectedSeq = job.target === 'flow' ? (job.workflow?.execution_seq ?? 1) : null;
+    const failedJob = recordWorkerFailure(jobId, error, root, endHead, expectedSeq);
+    if (!failedJob) return;
     await runPostFinishHooks(failedJob, {
       root,
       explicitConfigPath: spec?.explicit_config_path || null,

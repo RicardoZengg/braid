@@ -5,13 +5,15 @@ import { cancelJobTree, settleFlowDescendants } from '../commands/lifecycle.mjs'
 import { redactSensitiveText } from '../guardrails.mjs';
 import { buildFlowRecoveryHint } from '../job-diagnostics.mjs';
 import {
-  extractWorkspaceDeltaPaths,
   liveJobStatus,
   lookupJob,
+  pidAlive,
+  recoverWorkerExit,
   updateState,
 } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { signalGroup } from '../process-tree.mjs';
+import { buildWorkflowApprovalEvidence } from './approval-evidence.mjs';
 import {
   cleanupManagedWorktree,
   createManagedWorktree,
@@ -40,7 +42,6 @@ import {
   reduceStagedWorkflow,
   renderStageTaskPrompt,
   stageIsolationInfo,
-  taskSlotKey,
   validateStagedWorkflowDefinition,
 } from './staged.mjs';
 import {
@@ -205,7 +206,12 @@ function dispatchSingleStagedTask({
         parentJobId: flowJobId,
         flowStage: item.stageKey,
         flowRole: item.task.key,
-        workflowTask: { flow_id: flowJobId, stage_key: item.stageKey, task_key: item.task.key },
+        workflowTask: {
+          flow_id: flowJobId,
+          stage_key: item.stageKey,
+          task_key: item.task.key,
+          execution_seq: expectedSeq,
+        },
         ownerPid: ctx?.ownerPid || process.pid,
         ownerIdentity: ctx?.ownerIdentity || null,
       },
@@ -235,58 +241,39 @@ function evidenceExcerpt(value, limit = 240) {
   return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
 }
 
-function approvalEvidence(flowJobId, def, wf, root, waitingStageKey = wf.waiting_stage) {
-  const waitingIndex = wf.stages.findIndex((stage) => stage.key === waitingStageKey);
-  const previous = wf.stages
-    .slice(0, Math.max(0, waitingIndex))
-    .reverse()
-    .find((stage) => stage.phase === 'done');
-  if (!previous) return 'Prior stage evidence: no completed stage.\n';
-  const observations = collectChildObservations(flowJobId, root);
-  const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root);
-  const stage = def.stages.find((entry) => entry.key === previous.key);
-  const files = new Set();
-  const tasks = stage.tasks.map((task) => {
-    const slot = taskSlotKey(stage.key, task.key);
-    const observation = observations[slot];
-    const job = observation?.job;
-    for (const file of extractWorkspaceDeltaPaths(job)) files.add(file);
-    const verification = job?.verification;
-    const verify = verification
-      ? `; --verify ${verification.ok ? 'PASS' : 'FAIL'}: ${evidenceExcerpt(verification.command)}`
-      : '';
+function renderApprovalDependency(stage) {
+  const lines = stage.tasks.map((task) => {
+    const v = task.verification;
+    const verify = v ? `; --verify ${v.ok ? 'PASS' : 'FAIL'}: ${evidenceExcerpt(v.command)}` : '';
+    const issue = task.issue ? ` (${task.issue})` : '';
+    const source = task.execution_seq ? `; exec#${task.execution_seq}` : '';
     return (
-      `- ${task.key}: ${observation?.status || wf.tasks[slot]?.phase || 'unknown'}; ` +
-      `${job?.target || task.target}/${job?.model || task.model || 'default'}${verify}\n` +
-      `  Output: ${evidenceExcerpt(outputs[stage.key]?.[task.key])}`
+      `- ${task.task_key}: ${task.status}; ${task.target}/${task.model || 'default'}` +
+      `${verify}${source}${issue}\n` +
+      `  Output: ${evidenceExcerpt(task.summary_excerpt)}`
     );
   });
-  const taskText = tasks.join('\n');
-  const changed = [...files].filter(Boolean);
-  // 审批证据会写进 flow 结果和 UI，先脱敏再拼装。
-  return redactSensitiveText(
-    `Prior stage: ${evidenceExcerpt(previous.title)} (${previous.key})\n` +
-      (taskText.length > 4000
-        ? taskText.slice(0, 4000) + '\n[Task evidence truncated]'
-        : taskText) +
-      '\nChanged files: ' +
-      (changed
-        .slice(0, 15)
-        .map((file) => evidenceExcerpt(file, 160))
-        .join(', ') || 'none recorded') +
-      (changed.length > 15 ? ` (+${changed.length - 15} more)` : '') +
-      '\n'
+  const text = lines.join('\n') || (stage.phase === 'done' ? 'missing' : stage.phase);
+  const changed = stage.changed_files.slice(0, 15).map((file) => evidenceExcerpt(file, 160));
+  const more = stage.changed_files_total - changed.length;
+  return (
+    `Prior stage: ${evidenceExcerpt(stage.title)} (${stage.key})\n` +
+    (text.length > 4000 ? text.slice(0, 4000) + '\n[Task evidence truncated]' : text) +
+    '\nChanged files: ' +
+    (changed.join(', ') || 'none recorded') +
+    (more > 0 ? ` (+${more} more)` : '') +
+    '\n'
   );
 }
 
 function handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx) {
   if (wf.phase === 'waiting_approval') {
-    const waitingKeys =
-      Array.isArray(wf.waiting_stages) && wf.waiting_stages.length > 0
-        ? wf.waiting_stages
-        : wf.waiting_stage
-          ? [wf.waiting_stage]
-          : [];
+    const { approvals } = buildWorkflowApprovalEvidence(
+      { id: flowJobId, workflow: wf },
+      null,
+      root
+    );
+    const waitingKeys = approvals.map((item) => item.waiting_stage.key);
     for (const key of waitingKeys) {
       publishFlowStage(ctx, {
         phase: `waiting_approval:${key}`,
@@ -295,11 +282,12 @@ function handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx) {
       });
     }
     const primary = waitingKeys[0] || wf.waiting_stage;
-    const text = waitingKeys
+    const text = approvals
       .map(
-        (key) =>
+        ({ waiting_stage: { key }, dependencies }) =>
           `Workflow ${flowJobId} paused before stage "${key}" awaiting approval.\n` +
-          approvalEvidence(flowJobId, def, wf, root, key) +
+          (dependencies.map(renderApprovalDependency).join('') ||
+            'Prior stage evidence: no completed stage.\n') +
           `Approve & resume: braid flow approve ${flowJobId} ${key}\n`
       )
       .join('');
@@ -409,7 +397,13 @@ export async function runStagedWorkflow({
     wf = reduced.next;
     // 等待期间工作流不变时不要再整文件写 state.json。
     if (JSON.stringify(wf) !== savedWf) {
-      if (saveWorkflowCheckpoint(flowJobId, wf, root, { expectedSeq })?.stale) {
+      const saved = saveWorkflowCheckpoint(flowJobId, wf, root, { expectedSeq });
+      if (saved?.approvalChanged) {
+        wf = saved.workflow;
+        savedWf = JSON.stringify(wf);
+        continue;
+      }
+      if (saved?.stale) {
         // A newer generation owns the record now: leave it untouched and exit without a trace.
         return { kind: 'staged_superseded' };
       }
@@ -527,6 +521,13 @@ export async function cancelStagedFlowRun(
     cancelJobTree(flowId, targetRoot);
   } catch {}
   const settled = await settleFlowDescendants(flowId, targetRoot, graceMs);
+  // 子 worker 可能已退出，父进程在收到退出通知前就因取消而终止。
+  for (const id of activeIds) {
+    const child = lookupJob(id, targetRoot);
+    if (child?.job.status === 'running' && !pidAlive(child.job.pid)) {
+      recoverWorkerExit(id, child.root, child.job.pid, child.job.workflow?.execution_seq ?? 1);
+    }
+  }
   if (canceled.was_running) {
     const deadline = Date.now() + graceMs;
     while (Date.now() < deadline) {
@@ -537,8 +538,8 @@ export async function cancelStagedFlowRun(
     // If the worker exited superseded after the seq bump, settle the row as canceled.
     updateState((state) => {
       const current = (state.jobs || []).find((j) => j.id === flowId);
-      if (!current) return;
-      if (liveJobStatus(current) !== 'running' && current.status === 'running') {
+      if (!current || current.workflow?.execution_seq !== canceled.execution_seq) return;
+      if (current.status === 'running' && current.workflow?.phase === 'canceled') {
         current.status = 'canceled';
         current.reason = 'canceled';
         current.finished_at = new Date().toISOString();

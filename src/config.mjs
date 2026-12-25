@@ -151,12 +151,15 @@ export function enabledAgentsMap(config) {
   return out;
 }
 
-function readJsonIfExists(filePath) {
+function readJsonIfExists(filePath, strict = false) {
   if (!filePath || !fs.existsSync(filePath)) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-  } catch {
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    if (strict) throw new Error('expected a JSON object');
+    return null;
+  } catch (err) {
+    if (strict) throw new Error(`cannot read or parse config file: ${filePath}`, { cause: err });
     return null;
   }
 }
@@ -537,13 +540,21 @@ function nonWorkspaceConfigCandidates(workspaceRoot) {
 export function loadEffectiveConfig({
   workspaceRoot = process.cwd(),
   explicitConfigPath = null,
+  includeRoutingLayers = false,
 } = {}) {
   let merged = structuredClone(BUILTIN_CONFIG);
   const loadedFiles = [];
   const sources = [];
   const overrides = {};
+  const routingLayers = [];
 
   const applyLayer = (scope, filePath, data) => {
+    if (includeRoutingLayers && data.routing !== undefined) {
+      if (!data.routing || typeof data.routing !== 'object' || Array.isArray(data.routing)) {
+        throw new Error(`invalid routing configuration in ${filePath}`);
+      }
+      routingLayers.push({ scope, path: filePath, routing: data.routing });
+    }
     const res = mergeConfigLayer(merged, data, { filePath, scope, overrides });
     merged = res.merged;
     loadedFiles.push(filePath);
@@ -551,12 +562,12 @@ export function loadEffectiveConfig({
   };
 
   for (const candidate of nonWorkspaceConfigCandidates(workspaceRoot)) {
-    const data = readJsonIfExists(candidate.path);
+    const data = readJsonIfExists(candidate.path, includeRoutingLayers);
     if (data) applyLayer(candidate.scope, candidate.path, data);
   }
 
   for (const wsCandidate of workspaceConfigCandidates(workspaceRoot)) {
-    const data = readJsonIfExists(wsCandidate);
+    const data = readJsonIfExists(wsCandidate, includeRoutingLayers);
     if (data) {
       applyLayer('workspace', wsCandidate, data);
       break;
@@ -579,6 +590,7 @@ export function loadEffectiveConfig({
 
   return {
     config: merged,
+    ...(includeRoutingLayers ? { routingLayers } : {}),
     loadedFiles,
     sources,
     overrides,
@@ -698,7 +710,13 @@ export function setGlobalConfigValue(assignment) {
   return { path: file, group, target, key, value };
 }
 
-export function patchGlobalConfig(patch) {
+export function routingRevision(routing) {
+  return createHash('sha256')
+    .update(JSON.stringify(routing ?? {}))
+    .digest('hex');
+}
+
+export function patchGlobalConfig(patch, { expectedRoutingRevision } = {}) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
     throw new Error('config patch must be a JSON object');
   }
@@ -706,7 +724,16 @@ export function patchGlobalConfig(patch) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let saved = null;
   withStateLock(`${file}.lock`, () => {
-    const next = applyConfigPatch({ ...readGlobalConfigObject(file) }, patch);
+    const latest = readGlobalConfigObject(file);
+    if (
+      expectedRoutingRevision !== undefined &&
+      expectedRoutingRevision !== routingRevision(latest.routing)
+    ) {
+      const err = new Error('Routing configuration changed. Reload and review your changes.');
+      err.code = 'ROUTING_CONFLICT';
+      throw err;
+    }
+    const next = applyConfigPatch(latest, patch);
     writeGlobalConfigAtomic(file, next);
     saved = next;
   });

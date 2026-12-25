@@ -6,6 +6,7 @@ import {
   isSameDirPath,
   loadEffectiveConfig,
   patchGlobalConfig,
+  routingRevision,
   setGlobalConfigValue,
   workspaceTrajectoryDir,
 } from './config.mjs';
@@ -211,7 +212,12 @@ function handleSettingsPatch(workspace, payload) {
     };
   }
   try {
-    const applied = patchGlobalConfig(patch);
+    if (payload?.scope !== undefined && payload.scope !== 'global') {
+      throw new Error('settings:patch only supports global settings.');
+    }
+    const applied = patchGlobalConfig(patch, {
+      expectedRoutingRevision: payload?.routing_revision,
+    });
     const opts = { workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null };
     const loaded = loadEffectiveConfig(opts);
     return {
@@ -220,11 +226,17 @@ function handleSettingsPatch(workspace, payload) {
       body: {
         ok: true,
         path: applied.path,
+        ...(Object.hasOwn(patch, 'routing') && {
+          routing_revision: routingRevision(applied.config.routing),
+        }),
         config: loaded.config,
         enabled_agents: enabledAgentsMap(loaded.config),
       },
     };
   } catch (err) {
+    if (err.code === 'ROUTING_CONFLICT') {
+      return { ok: false, status: 409, body: { ok: false, code: err.code, error: err.message } };
+    }
     return { ok: false, status: 400, body: { ok: false, error: err.message } };
   }
 }
@@ -765,7 +777,7 @@ async function handleFlowApprove({ workspace, payload }) {
   if (resolved.error) return resolved.error;
   const { id, found } = resolved;
   const rawStage = payload?.stageKey ?? payload?.stage;
-  const stageKey = typeof rawStage === 'string' && rawStage.trim() ? rawStage.trim() : null;
+  const stageKey = typeof rawStage === 'string' ? rawStage.trim() : '';
   const resume = resumeStagedFlowWorker(id, found.root, {
     approveStageKey: stageKey,
     approvedVia: 'ui',
@@ -973,10 +985,26 @@ function collectRunningJobs() {
   return running;
 }
 
-function handleRoutingStatus({ workspace }) {
+function handleRoutingStatus({ workspace, payload }) {
   const now = Date.now();
-  const opts = { workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null };
-  const loaded = loadEffectiveConfig(opts);
+  let routingWorkspace = workspace;
+  const trajectoryId = String(payload?.trajectoryId || '').trim();
+  if (trajectoryId) {
+    const scope = resolveControlWorkspace({ trajectoryId });
+    if (!scope.ok) return { ok: false, status: 404, body: { ok: false, error: scope.error } };
+    routingWorkspace = scope.workspace;
+  }
+  const opts = {
+    workspaceRoot: routingWorkspace ? resolveBoardWorkspace(routingWorkspace) : null,
+  };
+  let loaded;
+  try {
+    loaded = loadEffectiveConfig({ ...opts, includeRoutingLayers: true });
+  } catch (err) {
+    return { ok: false, status: 400, body: { ok: false, error: err.message } };
+  }
+  const globalRouting =
+    loaded.routingLayers.find((layer) => layer.scope === 'global')?.routing ?? {};
   const effectiveRouting = resolveEffectiveRouting(loaded.config.routing);
   const state = readRoutingState({ now });
   const cooldowns = getActiveCooldowns({ now });
@@ -992,6 +1020,10 @@ function handleRoutingStatus({ workspace }) {
       ok: true,
       now,
       routing: loaded.config.routing,
+      global_routing: globalRouting,
+      routing_revision: routingRevision(globalRouting),
+      routing_overrides: loaded.routingLayers.filter((layer) => layer.scope !== 'global'),
+      effective_routing: effectiveRouting,
       ui: loaded.config.ui,
       overrides: loaded.overrides,
       config_path: globalConfigFilePath(),

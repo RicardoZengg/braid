@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { workspaceTrajectoryDir } from '../../src/config.mjs';
 import { apply as applyDshPlugin } from '../../dsh/index.mjs';
 import { terminateVerifiedWorker } from '../../src/commands/lifecycle.mjs';
 import { pidAlive } from '../../src/job-store.mjs';
@@ -11,7 +13,9 @@ import { processIdentity } from '../../src/process-tree.mjs';
 import {
   clearRepoFamilyCaches,
   gitCommonDir,
+  lookupWorkspaceRootInRepoIndex,
   registerRepoTrajectory,
+  removeTrajectoryFromRepoIndex,
   repoIndexFilePath,
 } from '../../src/repo-family.mjs';
 import {
@@ -91,6 +95,55 @@ function sendAndWaitAgy(cwd, home, prompt, sessionId = 'sess-shared') {
   assert.equal(runBraidInHome(['wait', jobId, '--timeout', '25s'], { cwd, home }).code, 0);
   return jobId;
 }
+
+test('repo-index serializes worktree registration and removal during lookup', async () => {
+  await withWorktreeFixture(async ({ tmp, home, mainRepo, wtDir }) => {
+    const other = path.join(tmp, 'wt-other');
+    runGit(['worktree', 'add', '-q', '-b', 'other', other], mainRepo);
+    const index = registerRepoTrajectory(mainRepo);
+    const mainTrajectory = workspaceTrajectoryDir(mainRepo);
+    // 暂停在子进程读取索引之后、替换之前，让主进程争用同一索引。
+    const moduleUrl = new URL('../../src/repo-family.mjs', import.meta.url).href;
+    const script = `
+      import fs from 'node:fs';
+      import { registerRepoTrajectory } from ${JSON.stringify(moduleUrl)};
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (to === process.argv[2]) {
+          process.stdout.write('ready');
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+        }
+        return rename(from, to);
+      };
+      registerRepoTrajectory(process.argv[1]);
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, wtDir, index], {
+      env: { ...process.env, BRAID_HOME: home, BRAID_CONFIG_DIR: home },
+      windowsHide: true,
+    });
+    const closed = once(child, 'close');
+    try {
+      const [signal] = await Promise.race([once(child.stdout, 'data'), closed]);
+      assert.equal(String(signal), 'ready');
+      assert.equal(
+        lookupWorkspaceRootInRepoIndex(mainTrajectory),
+        fs.realpathSync.native(mainRepo)
+      );
+      assert.equal(removeTrajectoryFromRepoIndex(mainTrajectory), 1);
+      registerRepoTrajectory(other);
+    } finally {
+      const [code] = await closed;
+      assert.equal(code, 0);
+    }
+    assert.equal(lookupWorkspaceRootInRepoIndex(mainTrajectory), null);
+    for (const member of [wtDir, other]) {
+      assert.equal(
+        lookupWorkspaceRootInRepoIndex(workspaceTrajectoryDir(member)),
+        fs.realpathSync.native(member)
+      );
+    }
+  });
+});
 
 test('repo-family aggregates main + linked worktrees (even after worktree removal)', async () => {
   await withWorktreeFixture(async ({ home, mainRepo, wtDir }) => {

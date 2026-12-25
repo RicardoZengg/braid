@@ -11,6 +11,7 @@ import {
 import { processIdentity, sameBorn } from '../process-tree.mjs';
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
 import { DEFAULT_CANCEL_GRACE_MS } from '../cli-args.mjs';
+import { cancelStagedWorkflowCheckpoint } from '../flow/checkpoint.mjs';
 
 function checkMatchingWorkerIdentity(targetJob, preChecked) {
   const identity = targetJob.worker_identity;
@@ -190,8 +191,25 @@ export async function settleFlowDescendants(
 }
 
 export function cancelJobTree(id, root, opts) {
-  const res = requestSafeJobCancellation(id, root, opts);
+  let res = requestSafeJobCancellation(id, root, opts);
   if (!res.ok) return res;
+  if (
+    !res.changed &&
+    res.status === 'attention' &&
+    res.job?.target === 'flow' &&
+    res.job.workflow?.phase === 'waiting_approval'
+  ) {
+    const canceled = cancelStagedWorkflowCheckpoint(id, root);
+    if (!canceled.ok) return { ...res, ok: false, error: canceled.error };
+    if (!canceled.already_terminal) {
+      res = {
+        ...res,
+        changed: true,
+        status: canceled.status,
+        job: { ...res.job, status: canceled.status, pid: null },
+      };
+    }
+  }
   const { canceled: descendants, failed: descendantErrors } = cancelFlowDescendants(id, root, opts);
   if (res.changed) terminateVerifiedWorker(res.job);
   if (descendantErrors.length > 0) {
@@ -237,6 +255,22 @@ export async function cancelTrajectoryJobTree(
     return { ok: false, job_id: id, status: null, message: `no job "${id}" in this trajectory` };
   }
   const status = liveJobStatus(target);
+  if (
+    status === 'attention' &&
+    target.target === 'flow' &&
+    target.workflow?.phase === 'waiting_approval'
+  ) {
+    const canceled = cancelStagedWorkflowCheckpoint(id, null, { trajectoryDir });
+    if (!canceled.ok) {
+      return { ok: false, job_id: id, status, message: canceled.error };
+    }
+    return {
+      ok: true,
+      job_id: id,
+      status: canceled.status,
+      message: 'Job ' + id + ' is ' + canceled.status + '.',
+    };
+  }
   if (status !== 'running') {
     return {
       ok: true,

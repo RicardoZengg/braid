@@ -1,5 +1,7 @@
 /* Read-only staged workflow status snapshot shared by `braid flow status` and the MCP fast path. */
 import fs from 'node:fs';
+import { buildWorkflowApprovalEvidence } from './approval-evidence.mjs';
+import { effectiveStageDependencies, waitingStageKeys } from './staged.mjs';
 
 const TERMINAL_JOB_STATUSES = new Set(['done', 'error', 'canceled', 'attention', 'crashed']);
 const RESULT_PREVIEW_BYTES = 1600;
@@ -26,13 +28,13 @@ function readResultPreview(file) {
   }
 }
 
-export function buildFlowStatusSnapshot(job, { status = null } = {}) {
+export function buildFlowStatusSnapshot(job, { status = null, root } = {}) {
   const wf = job?.workflow;
   if (!job || !wf) {
     return { ok: false, error: `Job "${job?.id || ''}" is not a staged checkpointed workflow.` };
   }
   const jobStatus = status || job.status || null;
-  const stages = (Array.isArray(wf.stages) ? wf.stages : []).map((s) => {
+  const stages = (Array.isArray(wf.stages) ? wf.stages : []).map((s, index) => {
     const prefix = `${s.key}/`;
     const tasks = [];
     let rounds = 0;
@@ -56,7 +58,7 @@ export function buildFlowStatusSnapshot(job, { status = null } = {}) {
       title: s.title || s.key,
       phase: s.phase || 'pending',
       requires_approval: Boolean(s.requires_approval ?? s.requiresApproval),
-      depends_on: Array.isArray(s.depends_on) ? s.depends_on : [],
+      depends_on: effectiveStageDependencies(wf, index),
       ...(s.readonly ? { readonly: true } : {}),
       ...(Array.isArray(s.worktrees) && s.worktrees.length ? { worktrees: s.worktrees } : {}),
       approved_at: s.approved_at || null,
@@ -69,13 +71,8 @@ export function buildFlowStatusSnapshot(job, { status = null } = {}) {
       tasks,
     };
   });
-  const stageWaiting = stages.filter((s) => s.phase === 'waiting_approval').map((s) => s.key);
-  const legacyWaiting = Array.isArray(wf.waiting_stages)
-    ? wf.waiting_stages.filter((key) => typeof key === 'string' && key)
-    : typeof wf.waiting_stage === 'string' && wf.waiting_stage
-      ? [wf.waiting_stage]
-      : [];
-  const waitingStages = stageWaiting.length > 0 ? stageWaiting : legacyWaiting;
+  const waitingStages = waitingStageKeys(wf);
+  const evidence = waitingStages.length ? buildWorkflowApprovalEvidence(job, null, root) : null;
   const terminal = TERMINAL_JOB_STATUSES.has(jobStatus);
   let terminalSummary = null;
   if (terminal) {
@@ -91,6 +88,7 @@ export function buildFlowStatusSnapshot(job, { status = null } = {}) {
     execution_seq: wf.execution_seq || null,
     waiting_stage: waitingStages[0] || null,
     waiting_stages: waitingStages,
+    ...(evidence ? { workflow_approval_evidence: evidence } : {}),
     stages,
     terminal_summary: terminalSummary,
   };

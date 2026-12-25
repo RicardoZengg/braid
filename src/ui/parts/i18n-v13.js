@@ -857,6 +857,12 @@ Object.assign(I18N.zh, {
   rtSubtitle: '配置场景路由、隔离策略、短期冷却与宿主预授权规则',
   rtLoading: '正在读取策略路由配置…',
   rtLoadFailed: '读取策略路由配置失败',
+  rtGlobalScope: (path) => '保存到全局配置 · ' + path,
+  rtOverrides: (mode, agents) => '只读覆盖项 · 当前生效 ' + mode + ' · ' + agents,
+  rtConflict: '全局路由配置已更改，请核对草稿后重新加载。',
+  rtReload: '放弃草稿并重载',
+  rtInvalidLimit: '单会话自动派发上限须为 1 到 20 的整数',
+  rtLimitDisabled: '自动派发已禁用',
   rtSaveBtn: '保存配置',
   rtSavingBtn: '保存中…',
   rtSavedToast: '策略路由配置已保存',
@@ -927,7 +933,7 @@ Object.assign(I18N.zh, {
   rtHostRuleSnippet:
     '- Braid 或子 Agent 须获用户授权及宿主许可；遇到预计耗时 >2 分钟的独立只读代码审查或独立分支实现，' +
     '已预授权优先调用 `braid_route` 评估，若决策为 `auto_safe` 直接用 ' +
-    '`braid route --scenario <场景> --execute` 派发并汇总结果，若为 `suggest` 则先向用户呈现建议，' +
+    '对应场景与任务派发并汇总结果，例如 `braid route --scenario review --readonly --prompt "Review this diff" --execute`。若为 `suggest` 则先向用户呈现建议，' +
     '若为 `keep_local` 则本地完成。',
   rtCopySnippetBtn: '一键复制规则',
   rtSnippetCopiedToast: '已复制宿主预授权规则',
@@ -939,6 +945,12 @@ Object.assign(I18N.en, {
   rtSubtitle: 'Configure scenario routing, isolation guardrails, cooldowns, and host rules',
   rtLoading: 'Loading policy routing configuration…',
   rtLoadFailed: 'Failed to load policy routing configuration',
+  rtGlobalScope: (path) => 'Save to global configuration · ' + path,
+  rtOverrides: (mode, agents) => 'Read-only overrides · Effective ' + mode + ' · ' + agents,
+  rtConflict: 'Global routing changed. Review the draft before reloading.',
+  rtReload: 'Discard draft and reload',
+  rtInvalidLimit: 'Enter a whole number from 1 to 20 for the session limit',
+  rtLimitDisabled: 'Automatic delegation disabled',
   rtSaveBtn: 'Save changes',
   rtSavingBtn: 'Saving…',
   rtSavedToast: 'Policy routing configuration saved',
@@ -1019,7 +1031,7 @@ Object.assign(I18N.en, {
   rtHostRuleSnippet:
     '- For independent read-only code reviews or isolated branch work expected to take >2 min, ' +
     'you are pre-authorized to call `braid_route` first: if `auto_safe`, dispatch with ' +
-    '`braid route --scenario <scenario> --execute` and summarize; if `suggest`, present the ' +
+    'the matching scenario and prompt, e.g. `braid route --scenario review --readonly --prompt "Review this diff" --execute` and summarize; if `suggest`, present the ' +
     'recommendation; if `keep_local`, handle locally.',
   rtCopySnippetBtn: 'Copy rule',
   rtSnippetCopiedToast: 'Copied host rule snippet',

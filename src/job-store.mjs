@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { loadEffectiveConfig, workspaceTrajectoryDir } from './config.mjs';
 import { sh } from './envelope.mjs';
+import { cleanJobArtifacts, planArtifactCleanup } from './job-artifacts.mjs';
 import { registerRepoTrajectory, resolveFamilyTrajectories } from './repo-family.mjs';
 import { fileExistsRetry, readTextRetry, replaceFile, withStateLock } from './state-lock.mjs';
 import { atomicJSON } from './stream-worker.mjs';
@@ -145,44 +146,6 @@ export function refreshJobs(state) {
   for (const job of state.jobs || []) job.status = liveJobStatus(job);
 }
 
-function unlinkFlowRosterArtifacts(old) {
-  if (old.target !== 'flow' || !old.spec_file || !old.id) return;
-  const jobsDir = path.dirname(old.spec_file);
-  const rosterPrefix = `${old.id}-`;
-  const stagePrefix = `${old.id}.`;
-  try {
-    for (const name of fs.readdirSync(jobsDir)) {
-      const isRoster = name.startsWith(rosterPrefix) && name.endsWith('.roster.json');
-      const isStageResult = name.startsWith(stagePrefix) && name.endsWith('.result.json');
-      if (isRoster || isStageResult) {
-        try {
-          fs.unlinkSync(path.join(jobsDir, name));
-        } catch {}
-      }
-    }
-  } catch {}
-}
-
-export function unlinkJobArtifacts(old) {
-  const artifacts = [
-    old.spec_file,
-    old.spec_file ? `${old.spec_file}.cancel` : null,
-    old.events_file,
-    old.progress_file,
-    old.result_file,
-    old.result_file ? `${old.result_file}.status.json` : null,
-    old.spec_file ? old.spec_file.replace(/\.spec\.json$/u, '.trace.json') : null,
-    old.log_file,
-  ];
-  for (const f of artifacts) {
-    if (!f) continue;
-    try {
-      fs.unlinkSync(f);
-    } catch {}
-  }
-  unlinkFlowRosterArtifacts(old);
-}
-
 function terminalCompletedMs(job) {
   const direct = Date.parse(job.finished_at || '');
   if (Number.isFinite(direct)) return direct;
@@ -307,14 +270,17 @@ function pruneOldJobs(
   if (maxRetainedDays > 0 && kept.length > 0) {
     const expired = expiredJobIds(kept, maxRetainedDays, nowMs, collectThreadRoots(kept));
     if (expired.size > 0) {
-      for (const job of kept) if (expired.has(job.id)) unlinkJobArtifacts(job);
       kept = kept.filter((job) => !expired.has(job.id));
     }
   }
   const activeFlowIds = collectActiveFlowIds(kept);
+  const rootOf = collectThreadRoots(kept);
+  const pinned = new Set(
+    kept.filter((job) => isJobProtectedFromPrune(job, activeFlowIds)).map((job) => rootOf(job.id))
+  );
   const terminal = [];
   for (let i = 0; i < kept.length; i++) {
-    if (!isJobProtectedFromPrune(kept[i], activeFlowIds)) {
+    if (!pinned.has(rootOf(kept[i].id))) {
       terminal.push({
         job: kept[i],
         idx: i,
@@ -327,19 +293,55 @@ function pruneOldJobs(
   terminal.sort((a, b) => a.completedMs - b.completedMs || a.seq - b.seq || a.idx - b.idx);
   const evictable = terminal.slice(0, terminal.length - maxRetained).map((e) => e.job);
   const evictedIds = new Set(evictable.map((j) => j.id));
-  for (const old of evictable) unlinkJobArtifacts(old);
   return kept.filter((j) => !evictedIds.has(j.id));
 }
 
 function writeStateFile(file, state) {
   const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
-  replaceFile(tmp, file);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
+    replaceFile(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
-function dropEvictedSessions(state, before) {
+// 计划和记录删除一起落盘。持锁完成清理，崩溃后 doctor 可从已提交状态安全重试。
+function commitState(file, state, before) {
   const kept = new Set(state.jobs.map((job) => job.id));
-  for (const job of before) if (!kept.has(job.id)) delete state.sessions[job.id];
+  const removed = before.filter((job) => !kept.has(job.id));
+  for (const job of removed) delete state.sessions[job.id];
+  const dir = path.dirname(file);
+  const plan = removed.length ? planArtifactCleanup(dir, removed) : [];
+  if (plan.length) state.pending_artifacts = [...(state.pending_artifacts || []), ...plan];
+  writeStateFile(file, state);
+  if (plan.length) settleArtifacts(file, state);
+}
+
+function settleArtifacts(file, state, dryRun = false) {
+  const plan = state.pending_artifacts;
+  const report = cleanJobArtifacts(path.dirname(file), state.jobs, plan, dryRun);
+  if (!dryRun && report.failed.length !== plan.length) {
+    if (report.failed.length) state.pending_artifacts = report.failed;
+    else delete state.pending_artifacts;
+    // 删除已提交，记账失败时保留磁盘上的原始计划，下次按身份重新核对。
+    try {
+      writeStateFile(file, state);
+    } catch (error) {
+      process.stderr.write(`braid warning: pending artifact cleanup: ${error.message}\n`);
+    }
+  }
+  return report;
+}
+
+export function retryArtifactCleanup(dir, { dryRun = false } = {}) {
+  const file = path.join(dir, 'state.json');
+  const inspect = () => {
+    const state = loadStateFile(file);
+    if (!Array.isArray(state.pending_artifacts) || !state.pending_artifacts.length) return null;
+    return settleArtifacts(file, state, dryRun);
+  };
+  return dryRun ? inspect() : withStateLock(path.join(dir, 'state.lock'), inspect);
 }
 
 export function updateState(mutator, root = repoRoot()) {
@@ -354,11 +356,11 @@ export function updateState(mutator, root = repoRoot()) {
     if (root && typeof root === 'string') {
       state.workspace_root = path.normalize(path.resolve(root));
     }
-    const result = mutator(state);
     const before = state.jobs;
-    state.jobs = pruneOldJobs(before, maxRetained, maxRetainedDays);
-    dropEvictedSessions(state, before);
-    writeStateFile(file, state);
+    const result = mutator(state);
+    const candidates = state.jobs;
+    state.jobs = pruneOldJobs(candidates, maxRetained, maxRetainedDays);
+    commitState(file, state, before === candidates ? before : before.concat(candidates));
     try {
       registerRepoTrajectory(root);
     } catch {}
@@ -401,8 +403,9 @@ export function updateTrajectoryState(trajDir, mutator) {
     const state = loadStateFile(file);
     state.jobs ||= [];
     state.sessions ||= {};
+    const before = state.jobs;
     const result = mutator(state);
-    writeStateFile(file, state);
+    commitState(file, state, before);
     return result;
   });
 }
@@ -545,13 +548,7 @@ export function updateJob(jobId, fields, root) {
   }, root);
 }
 
-export function finishJob(jobId, bodyOrBuilder, fieldsOrBuilder, root) {
-  const current = findJob(jobId, root);
-  const finishedAt = new Date().toISOString();
-  const extra = typeof fieldsOrBuilder === 'function' ? fieldsOrBuilder(current) : fieldsOrBuilder;
-  const preview = { ...current, ...extra, finished_at: finishedAt };
-  const body = typeof bodyOrBuilder === 'function' ? bodyOrBuilder(preview) : bodyOrBuilder;
-
+export function writeJobResult(current, body, preview) {
   const tmpResult = `${current.result_file}.tmp-${process.pid}`;
   fs.writeFileSync(tmpResult, body);
   replaceFile(tmpResult, current.result_file);
@@ -562,18 +559,43 @@ export function finishJob(jobId, bodyOrBuilder, fieldsOrBuilder, root) {
     ...(preview.verification ? { verification: preview.verification } : {}),
     reason: preview.reason || null,
     ...(preview.failure_certainty ? { failure_certainty: preview.failure_certainty } : {}),
-    finished_at: finishedAt,
+    finished_at: preview.finished_at,
     warnings: Boolean(preview.warnings),
     ...(preview.native ? { native: preview.native } : {}),
   });
+}
 
+export function finishJob(
+  jobId,
+  bodyOrBuilder,
+  fieldsOrBuilder,
+  root,
+  { expectedSeq = null } = {}
+) {
+  function publish(current) {
+    const extra =
+      typeof fieldsOrBuilder === 'function' ? fieldsOrBuilder(current) : fieldsOrBuilder;
+    const fields = { ...extra, finished_at: new Date().toISOString() };
+    const preview = { ...current, ...fields };
+    const body = typeof bodyOrBuilder === 'function' ? bodyOrBuilder(preview) : bodyOrBuilder;
+    writeJobResult(current, body, preview);
+    return fields;
+  }
+
+  // 分段流必须在同一锁内核对轮次并发布结果，避免旧轮次覆盖取消或重跑的终态。
+  const current = expectedSeq === null ? findJob(jobId, root) : null;
+  const published = current ? publish(current) : null;
   return updateState((state) => {
     const job = state.jobs.find((j) => j.id === jobId);
     if (!job) return null;
-    if (job.workflow?.execution_seq !== current.workflow?.execution_seq) return preview;
+    if (expectedSeq !== null && (job.workflow?.execution_seq ?? 1) !== expectedSeq) return null;
+    if (current && job.workflow?.execution_seq !== current.workflow?.execution_seq) {
+      return { ...current, ...published };
+    }
+    const fields = published ?? publish(job);
     const seq = (Number.isInteger(state.completed_seq) ? state.completed_seq : 0) + 1;
     state.completed_seq = seq;
-    Object.assign(job, extra, { finished_at: finishedAt, completed_seq: seq });
+    Object.assign(job, fields, { completed_seq: seq });
     return job;
   }, root);
 }

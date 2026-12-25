@@ -8,13 +8,15 @@ import {
   lookupJob,
   makeJobId,
   updateState,
+  updateTrajectoryState,
   workspaceStateDir,
+  writeJobResult,
 } from '../job-store.mjs';
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
 import { stripDeliverableFooter } from '../envelope.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import { atomicJSON } from '../stream-worker.mjs';
-import { formatVerificationFooter } from '../verify-runner.mjs';
+import { computeVerificationFreshness, formatVerificationFooter } from '../verify-runner.mjs';
 import { FlowError } from './errors.mjs';
 import {
   computeAffectedStages,
@@ -22,6 +24,7 @@ import {
   normalizeWaitingStages,
   stageIsolationInfo,
   taskSlotKey,
+  verificationSourceStages,
 } from './staged.mjs';
 
 export function buildInitialWorkflowState(def) {
@@ -51,6 +54,7 @@ export function buildInitialWorkflowState(def) {
         stage_key: s.key,
         task_key: t.key,
         target: t.target,
+        ...(t.verify ? { verify: t.verify } : {}),
         pool: t.pool,
         phase: 'pending',
         job_id: null,
@@ -124,7 +128,17 @@ export function saveWorkflowCheckpoint(flowId, workflow, root, { expectedSeq = n
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
     if (!job) return null;
-    if (expectedSeq !== null && job.workflow?.execution_seq !== expectedSeq) return { stale: true };
+    if (expectedSeq !== null && (job.workflow?.execution_seq ?? 1) !== expectedSeq)
+      return { stale: true };
+    // 同一轮并行分支的审批可能发生在读取快照与保存之间，重新归约以保留审批。
+    if (
+      expectedSeq !== null &&
+      job.workflow?.stages?.some(
+        (stage) =>
+          stage.approved_at && !workflow.stages.some((s) => s.key === stage.key && s.approved_at)
+      )
+    )
+      return { approvalChanged: true, workflow: job.workflow };
     job.workflow = workflow;
     return job.workflow;
   }, root);
@@ -134,8 +148,8 @@ export function saveWorkflowCheckpoint(flowId, workflow, root, { expectedSeq = n
  * Cancel a staged flow checkpoint. Bumping `execution_seq` first makes any in-flight worker's
  * next checkpoint write stale, so a late worker can never clobber the canceled record.
  */
-export function cancelStagedWorkflowCheckpoint(flowId, root) {
-  return updateState((state) => {
+export function cancelStagedWorkflowCheckpoint(flowId, root, { trajectoryDir = null } = {}) {
+  const cancel = (state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
     if (!job) return { ok: false, notFound: true, error: `Flow job "${flowId}" not found.` };
     const status = liveJobStatus(job);
@@ -182,6 +196,14 @@ export function cancelStagedWorkflowCheckpoint(flowId, root) {
       for (const task of Object.values(wf.tasks || {})) {
         if (['running', 'claimed'].includes(task.phase)) task.phase = 'canceled';
       }
+      if (job.result_file) {
+        writeJobResult(job, 'Workflow ' + flowId + ' canceled by user.\n', {
+          workflow: wf,
+          status: 'canceled',
+          reason: 'canceled',
+          finished_at: canceledAt,
+        });
+      }
     }
     if (status !== 'running') {
       job.status = 'canceled';
@@ -198,7 +220,8 @@ export function cancelStagedWorkflowCheckpoint(flowId, root) {
       was_running: status === 'running',
       child_job_ids: childJobIds,
     };
-  }, root);
+  };
+  return trajectoryDir ? updateTrajectoryState(trajectoryDir, cancel) : updateState(cancel, root);
 }
 
 /**
@@ -216,7 +239,7 @@ export function claimStagedTaskIntent(
   const slot = taskSlotKey(stageKey, taskKey);
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
-    if (expectedSeq !== null && job?.workflow?.execution_seq !== expectedSeq) {
+    if (expectedSeq !== null && (job?.workflow?.execution_seq ?? 1) !== expectedSeq) {
       return { claimed: false, stale: true };
     }
     const tState = job?.workflow?.tasks?.[slot];
@@ -224,6 +247,7 @@ export function claimStagedTaskIntent(
     const jobId = makeJobId(target);
     tState.phase = 'claimed';
     tState.job_id = jobId;
+    tState.execution_seq = job.workflow.execution_seq ?? 1;
     tState.claimed_at = new Date().toISOString();
     return { claimed: true, jobId };
   }, root);
@@ -240,7 +264,7 @@ export function markStagedTaskRunning(
   const slot = taskSlotKey(stageKey, taskKey);
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
-    if (expectedSeq !== null && job?.workflow?.execution_seq !== expectedSeq) {
+    if (expectedSeq !== null && (job?.workflow?.execution_seq ?? 1) !== expectedSeq) {
       return { stale: true };
     }
     const tState = job?.workflow?.tasks?.[slot];
@@ -277,7 +301,7 @@ export function claimStagedTaskRetry(
   const slot = taskSlotKey(stageKey, taskKey);
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
-    if (expectedSeq !== null && job?.workflow?.execution_seq !== expectedSeq) {
+    if (expectedSeq !== null && (job?.workflow?.execution_seq ?? 1) !== expectedSeq) {
       return { claimed: false, stale: true };
     }
     const tState = job?.workflow?.tasks?.[slot];
@@ -286,6 +310,7 @@ export function claimStagedTaskRetry(
     const jobId = makeJobId(target);
     tState.phase = 'claimed';
     tState.job_id = jobId;
+    tState.execution_seq = job.workflow.execution_seq ?? 1;
     tState.round = round;
     tState.retry_mode = mode;
     tState.active_target = target;
@@ -308,7 +333,7 @@ export function recordStagedTaskStop(
   const slot = taskSlotKey(stageKey, taskKey);
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
-    if (expectedSeq !== null && job?.workflow?.execution_seq !== expectedSeq) {
+    if (expectedSeq !== null && (job?.workflow?.execution_seq ?? 1) !== expectedSeq) {
       return { ok: false, stale: true };
     }
     const tState = job?.workflow?.tasks?.[slot];
@@ -401,7 +426,36 @@ export function readVerifiedStageResult(resultRef, meta = {}) {
   }
 }
 
-function approveStageInWorkflow(wf, requestedStageKey, approvedVia) {
+// 重跑只重置受影响的任务。复用的上游证据属于该任务的轮次，旧记录可能没有轮次。
+export function isStaleTaskExecution(task, child) {
+  const seq = child?.workflow_task?.execution_seq;
+  return seq != null && task.execution_seq != null && seq !== task.execution_seq;
+}
+
+function missingVerification(wf, stage, root) {
+  if (stage.verify_gate !== 'required') return null;
+  const sources = verificationSourceStages(wf, stage.key);
+  const { byId } = collectFamilyJobs(root);
+  const memo = new Map();
+  for (const [slot, task] of Object.entries(wf.tasks || {})) {
+    if (!task.verify || !sources.has(task.stage_key) || task.phase === 'skipped') continue;
+    const child = byId.get(task.job_id);
+    const verification = child?.verification;
+    if (
+      isStaleTaskExecution(task, child) ||
+      !verification?.ok ||
+      verification.command !== task.verify ||
+      computeVerificationFreshness(verification, child.cwd || root, memo) === 'stale'
+    )
+      return slot;
+  }
+  return null;
+}
+
+function approveStageInWorkflow(wf, requestedStageKey, approvedVia, root) {
+  if (['canceled', 'failed', 'done'].includes(wf.phase)) {
+    return { ok: false, error: `Workflow is ${wf.phase} and cannot be approved.` };
+  }
   const waiting = normalizeWaitingStages(wf);
   const requested =
     typeof requestedStageKey === 'string' ? requestedStageKey.trim() : requestedStageKey || '';
@@ -432,6 +486,12 @@ function approveStageInWorkflow(wf, requestedStageKey, approvedVia) {
       error: `Stage "${stage.key}" is not waiting for approval (workflow phase: ${wf.phase}).`,
     };
   }
+  const blocked = missingVerification(wf, stage, root);
+  if (blocked)
+    return {
+      ok: false,
+      error: 'verify_gate_blocked: missing, failed or stale verification for ' + blocked,
+    };
   stage.approved_at = new Date().toISOString();
   stage.approved_via = approvedVia;
   stage.phase = 'pending';
@@ -452,7 +512,7 @@ export function approveStagedWorkflow(flowId, stageKey, { approvedVia = 'cli', r
       return { ok: false, error: `Job "${flowId}" is not a staged checkpointed workflow.` };
     }
     const wf = job.workflow;
-    const approval = approveStageInWorkflow(wf, stageKey, approvedVia);
+    const approval = approveStageInWorkflow(wf, stageKey, approvedVia, targetRoot);
     if (!approval.ok) return approval;
     if (!approval.already_approved && liveJobStatus(job) !== 'running') {
       wf.execution_seq = (Number(wf.execution_seq) || 1) + 1;
@@ -526,7 +586,7 @@ export function claimStagedFlowResume(
     let approvedStage = null;
     let alreadyApproved = false;
     if (approveStageKey !== null || wf.phase === 'waiting_approval') {
-      const approval = approveStageInWorkflow(wf, approveStageKey, approvedVia);
+      const approval = approveStageInWorkflow(wf, approveStageKey, approvedVia, root);
       if (!approval.ok) return approval;
       approvedStage = approval.stage_key;
       alreadyApproved = approval.already_approved;
@@ -534,7 +594,7 @@ export function claimStagedFlowResume(
     const busy =
       liveJobStatus(job) === 'running' ||
       (job.status === 'running' && resumeClaimFresh(wf, Date.now(), claimTtlMs));
-    if (busy) {
+    if (busy || (alreadyApproved && wf.phase === 'waiting_approval')) {
       return {
         ok: true,
         claimed: false,
@@ -646,6 +706,7 @@ export function claimStagedFlowRerun(
       tState.result_ref = null;
       tState.error = null;
       delete tState.verification;
+      delete tState.execution_seq;
       delete tState.attempts;
       delete tState.round;
       delete tState.retry_mode;

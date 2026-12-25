@@ -232,7 +232,7 @@ function createControlAdapter(config) {
       return gw('config', { target: p.target, key: p.key, value: p.value });
     },
     getSettings: (o) => gr('settings:get', { includeTargets: Boolean(o && o.includeTargets) }),
-    patchSettings: (patch) => gw('settings:patch', { patch }),
+    patchSettings: (patch, options) => gw('settings:patch', { ...options, patch }),
     getRoutingStatus: () => gr('routing:status', {}),
     resetRoutingState: (o) => gw('routing:reset', o || {}),
     checkUpdate: () => wr('update:check', {}),

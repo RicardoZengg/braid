@@ -7,6 +7,7 @@ import {
   JOB_EXIT_CODES,
   parseOptionalStallTimeout,
 } from '../cli-args.mjs';
+import { jobStatusOutcome } from '../job-status.mjs';
 import { fileExistsRetry, readTextRetry } from '../state-lock.mjs';
 import {
   findJob,
@@ -358,34 +359,11 @@ export async function cmdResult(opts) {
 }
 
 export function cmdStatus(opts) {
-  const root = repoRoot();
   const id = opts._[0] || opts.id || null;
-
-  if (id) {
-    const found = lookupJob(id, root);
-    if (!found) die(`no job "${id}" in this repository`);
-    const job = { ...found.job, status: liveJobStatus(found.job) };
-    process.stdout.write(JSON.stringify(job, null, 2) + '\n');
-    process.exitCode = JOB_EXIT_CODES[job.status] ?? 1;
-    return;
-  }
-
-  const state = loadState(root);
-  refreshJobs(state);
-  const jobs = state.jobs || [];
-
-  if (!jobs.length) {
-    process.stdout.write('No braid jobs recorded in this repository.\n');
-    return;
-  }
-  process.stdout.write('id | target | access | status | started | finished\n');
-  for (const j of jobs.slice(-20)) {
-    const access = j.readonly ? 'readonly' : 'writable';
-    const finished = j.finished_at || '-';
-    process.stdout.write(
-      `${j.id} | ${j.target} | ${access} | ${j.status} | ${j.started_at} | ${finished}\n`
-    );
-  }
+  const outcome = jobStatusOutcome(process.cwd(), id, process.env.BRAID_MCP_STATUS_VIEW);
+  if (outcome.error) die(outcome.error);
+  process.stdout.write(outcome.text + '\n');
+  process.exitCode = outcome.exitCode;
 }
 
 async function waitForCancelTreeSettlement(id, targetRoot, rootChanged) {

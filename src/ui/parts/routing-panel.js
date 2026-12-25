@@ -68,12 +68,7 @@ function cloneRoutingDraft(raw, fallback) {
     Number.isInteger(cd.durationMs) && cd.durationMs > 0 ? cd.durationMs : fbDurationMs;
   const fbMode =
     fb.mode === 'off' || fb.mode === 'suggest' || fb.mode === 'auto_safe' ? fb.mode : 'suggest';
-  const fbLimit =
-    Number.isInteger(fb.maxAutoDelegatesPerSession) &&
-    fb.maxAutoDelegatesPerSession >= 1 &&
-    fb.maxAutoDelegatesPerSession <= 20
-      ? fb.maxAutoDelegatesPerSession
-      : 3;
+  const limit = src.maxAutoDelegatesPerSession ?? fb.maxAutoDelegatesPerSession ?? 3;
   const fbThreshold =
     Number.isInteger(fbCd.failureThreshold) &&
     fbCd.failureThreshold >= 1 &&
@@ -84,12 +79,8 @@ function cloneRoutingDraft(raw, fallback) {
     mode:
       src.mode === 'off' || src.mode === 'suggest' || src.mode === 'auto_safe' ? src.mode : fbMode,
     candidates: Array.isArray(src.candidates) ? [...src.candidates] : [],
-    maxAutoDelegatesPerSession:
-      Number.isInteger(src.maxAutoDelegatesPerSession) &&
-      src.maxAutoDelegatesPerSession >= 1 &&
-      src.maxAutoDelegatesPerSession <= 20
-        ? src.maxAutoDelegatesPerSession
-        : fbLimit,
+    maxAutoDelegatesPerSession: Number.isInteger(limit) && limit <= 0 ? 0 : limit,
+    limitEdited: false,
     denyPathsText: Array.isArray(src.denyPaths) ? src.denyPaths.join('\n') : '',
     denyPatternsText: Array.isArray(src.denyPatterns) ? src.denyPatterns.join('\n') : '',
     cooldown: {
@@ -108,14 +99,9 @@ function cloneRoutingDraft(raw, fallback) {
   };
 }
 
-function buildRoutingDraftFields(draft, initialScenarioNames) {
+function buildRoutingDraftFields(draft) {
   const autoSafeScenarios = [...draft.extraAutoSafe];
   const scenarios = {};
-  for (const prevName of initialScenarioNames) {
-    if (!Object.hasOwn(draft.scenarios, prevName)) {
-      scenarios[prevName] = null;
-    }
-  }
   for (const [name, entry] of Object.entries(draft.scenarios)) {
     const cleanName = String(name || '').trim();
     if (!cleanName) continue;
@@ -134,10 +120,6 @@ function buildRoutingDraftFields(draft, initialScenarioNames) {
       autoSafeScenarios.push(cleanName);
     }
   }
-  const limit = Math.max(
-    1,
-    Math.min(20, Math.round(Number(draft.maxAutoDelegatesPerSession) || 3))
-  );
   const threshold = Math.max(
     1,
     Math.min(10, Math.round(Number(draft.cooldown.failureThreshold) || 2))
@@ -148,7 +130,7 @@ function buildRoutingDraftFields(draft, initialScenarioNames) {
     mode: draft.mode,
     candidates: [...draft.candidates],
     autoSafeScenarios,
-    maxAutoDelegatesPerSession: limit,
+    maxAutoDelegatesPerSession: Number(draft.maxAutoDelegatesPerSession),
     denyPaths: parseRoutingLineList(draft.denyPathsText),
     denyPatterns: parseRoutingLineList(draft.denyPatternsText),
     cooldown: {
@@ -161,64 +143,43 @@ function buildRoutingDraftFields(draft, initialScenarioNames) {
   };
 }
 
-function buildRoutingPatchPayload(st) {
-  const activeProf =
-    st.activeProfile && Object.hasOwn(st.profiles, st.activeProfile)
-      ? st.profiles[st.activeProfile]
-      : null;
-  const hasProfiles = Object.keys(st.profiles).length > 0 || st.initialProfileIds.length > 0;
-  if (hasProfiles && activeProf) {
-    const activeMode =
-      activeProf.draft.mode === 'off' ? st.lastEnabledMode || 'suggest' : activeProf.draft.mode;
-    const profilesPatch = {};
-    for (const prevId of st.initialProfileIds) {
-      if (!Object.hasOwn(st.profiles, prevId)) {
-        profilesPatch[prevId] = null;
-      }
+function routingDraftSnapshot(st) {
+  const routing = buildRoutingDraftFields(st.draft);
+  routing.activeProfile = st.activeProfile;
+  routing.profiles = {};
+  for (const [id, prof] of Object.entries(st.profiles)) {
+    const fields = buildRoutingDraftFields(prof.draft);
+    // A cloned profile inherits a disabled limit. Explicit edits must be in 1..20.
+    if (!prof.draft.limitEdited && fields.maxAutoDelegatesPerSession <= 0) {
+      delete fields.maxAutoDelegatesPerSession;
     }
-    for (const [id, prof] of Object.entries(st.profiles)) {
-      const fields = buildRoutingDraftFields(prof.draft, prof.initialScenarioNames);
-      profilesPatch[id] = {
-        label: prof.label || id,
-        ...fields,
-      };
-    }
-    return {
-      routing: {
-        mode: st.masterEnabled ? activeMode : 'off',
-        activeProfile: st.activeProfile,
-        profiles: profilesPatch,
-      },
-    };
+    routing.profiles[id] = { label: prof.label, ...fields };
   }
-  const topFields = buildRoutingDraftFields(st.draft, st.initialScenarioNames);
-  const topMode = st.masterEnabled
-    ? st.draft.mode === 'off'
-      ? st.lastEnabledMode || 'suggest'
-      : st.draft.mode
-    : 'off';
-  const routingPatch = {
-    ...topFields,
-    mode: topMode,
-  };
-  if (hasProfiles) {
-    const profilesPatch = {};
-    for (const prevId of st.initialProfileIds) {
-      if (!Object.hasOwn(st.profiles, prevId)) {
-        profilesPatch[prevId] = null;
-      }
-    }
-    for (const [id, prof] of Object.entries(st.profiles)) {
-      const fields = buildRoutingDraftFields(prof.draft, prof.initialScenarioNames);
-      profilesPatch[id] = {
-        label: prof.label || id,
-        ...fields,
-      };
-    }
-    routingPatch.activeProfile = null;
-    routingPatch.profiles = profilesPatch;
+  routing.mode = st.masterEnabled ? routing.mode : 'off';
+  return routing;
+}
+
+// Compare equally normalized snapshots so untouched defaults and inherited values stay sparse.
+function changedRoutingFields(before, after) {
+  const patch = {};
+  for (const key of Object.keys(before)) {
+    if (!Object.hasOwn(after, key)) patch[key] = null;
   }
-  return { routing: routingPatch };
+  for (const [key, value] of Object.entries(after)) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const nested = changedRoutingFields(before[key] || {}, value);
+      if (Object.keys(nested).length) patch[key] = nested;
+    } else if (JSON.stringify(value) !== JSON.stringify(before[key])) {
+      patch[key] = value;
+    }
+  }
+  return patch;
+}
+
+function invalidRoutingLimit(draft) {
+  const limit = Number(draft.maxAutoDelegatesPerSession);
+  if (!draft.limitEdited && limit === 0) return false;
+  return !Number.isInteger(limit) || limit < 1 || limit > 20;
 }
 
 function mountRoutingPanel(container, adapter, opts) {
@@ -241,9 +202,13 @@ function mountRoutingPanel(container, adapter, opts) {
     lastEnabledMode: 'suggest',
     activeProfile: null,
     profiles: {},
-    initialProfileIds: [],
+    baseline: null,
+    revision: undefined,
+    editSeq: 0,
+    loadSeq: 0,
+    overrides: [],
+    effective: null,
     draft: cloneRoutingDraft(null),
-    initialScenarioNames: [],
     newProfileName: '',
     enabledAgents: Object.assign(
       defaultEnabledAgents(),
@@ -279,6 +244,7 @@ function mountRoutingPanel(container, adapter, opts) {
   }
 
   function markDirty() {
+    st.editSeq += 1;
     st.dirty = true;
     st.saveError = '';
   }
@@ -307,10 +273,12 @@ function mountRoutingPanel(container, adapter, opts) {
     if (uiCfg && typeof uiCfg === 'object') {
       st.uiPrefs = Object.assign({}, st.uiPrefs, uiCfg);
     }
-    const routingCfg = res.routing || res.config?.routing || null;
+    const routingCfg = res.global_routing ?? res.routing ?? res.config?.routing;
     if (routingCfg) {
+      st.revision = res.routing_revision;
+      st.overrides = res.routing_overrides || [];
+      st.effective = res.effective_routing || res.routing;
       st.draft = cloneRoutingDraft(routingCfg);
-      st.initialScenarioNames = Object.keys(st.draft.scenarios);
       const rawProfiles =
         routingCfg.profiles &&
         typeof routingCfg.profiles === 'object' &&
@@ -324,11 +292,9 @@ function mountRoutingPanel(container, adapter, opts) {
         nextProfiles[id] = {
           label: typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim() : id,
           draft: pDraft,
-          initialScenarioNames: Object.keys(pDraft.scenarios),
         };
       }
       st.profiles = nextProfiles;
-      st.initialProfileIds = Object.keys(nextProfiles);
       const reqActive =
         typeof routingCfg.activeProfile === 'string' ? routingCfg.activeProfile.trim() : '';
       st.activeProfile = reqActive && Object.hasOwn(nextProfiles, reqActive) ? reqActive : null;
@@ -340,6 +306,7 @@ function mountRoutingPanel(container, adapter, opts) {
           : routingCfg.mode && routingCfg.mode !== 'off'
             ? routingCfg.mode
             : 'suggest';
+      st.baseline = routingDraftSnapshot(st);
       st.dirty = false;
     }
     if (Array.isArray(res.cooldowns)) st.cooldowns = res.cooldowns;
@@ -352,36 +319,41 @@ function mountRoutingPanel(container, adapter, opts) {
     if (typeof res.config_path === 'string' && res.config_path) st.configPath = res.config_path;
   }
 
-  async function loadRouting(force = false) {
-    if (!adapter) {
-      st.loading = false;
-      render();
-      return;
+  async function readRouting() {
+    const res =
+      typeof adapter?.getRoutingStatus === 'function'
+        ? await adapter.getRoutingStatus()
+        : await adapter?.getSettings?.({ includeTargets: false });
+    const routing = res?.global_routing ?? res?.routing ?? res?.config?.routing;
+    if (res?.ok === false || !routing || typeof routing !== 'object' || Array.isArray(routing)) {
+      throw new Error(res?.error || t().rtLoadFailed);
     }
+    // Older bridges may expose only the merged project policy.
+    if (
+      !res.global_routing &&
+      Object.entries(res.overrides || {}).some(
+        ([key, field]) => key.startsWith('routing.') && field.scope !== 'global'
+      )
+    ) {
+      throw new Error(t().rtLoadFailed);
+    }
+    return res;
+  }
+
+  async function loadRouting() {
+    if (st.saving) return;
+    const seq = ++st.loadSeq;
     st.loading = true;
     st.loadError = '';
+    st.saveError = '';
     render();
     try {
-      let res = null;
-      if (typeof adapter.getRoutingStatus === 'function') {
-        res = await adapter.getRoutingStatus();
-      } else if (typeof adapter.getSettings === 'function') {
-        res = await adapter.getSettings({ includeTargets: false });
-      }
-      if (st.destroyed) return;
-      if (res && res.ok === false) {
-        st.loadError = res.error || t().rtLoadFailed;
-      } else if (res) {
-        if (force || !st.dirty) applyLoadedPayload(res);
-        else {
-          if (Array.isArray(res.cooldowns)) st.cooldowns = res.cooldowns;
-          if (Array.isArray(res.sessions)) st.sessions = res.sessions;
-        }
-      }
+      const res = await readRouting();
+      if (!st.destroyed && seq === st.loadSeq) applyLoadedPayload(res);
     } catch (err) {
-      if (!st.destroyed) st.loadError = (err && err.message) || t().rtLoadFailed;
+      if (seq === st.loadSeq) st.loadError = err.message || t().rtLoadFailed;
     } finally {
-      if (!st.destroyed) {
+      if (!st.destroyed && seq === st.loadSeq) {
         st.loading = false;
         render();
       }
@@ -389,36 +361,54 @@ function mountRoutingPanel(container, adapter, opts) {
   }
 
   async function saveRouting() {
-    if (st.saving || !adapter || typeof adapter.patchSettings !== 'function') return;
+    if (
+      st.saving ||
+      st.loading ||
+      st.loadError ||
+      !st.baseline ||
+      !st.dirty ||
+      !adapter?.patchSettings
+    )
+      return;
+    const invalidProfile = Object.values(st.profiles).find((p) => invalidRoutingLimit(p.draft));
+    if (invalidProfile || invalidRoutingLimit(st.draft)) {
+      st.saveError = [invalidProfile?.label, t().rtInvalidLimit].filter(Boolean).join(' · ');
+      render();
+      return;
+    }
+    const snapshot = routingDraftSnapshot(st);
+    const routing = changedRoutingFields(st.baseline, snapshot);
+    if (!Object.keys(routing).length) {
+      st.dirty = false;
+      render();
+      return;
+    }
+    const seq = st.editSeq;
     st.saving = true;
     st.saveError = '';
     render();
     try {
-      const patch = buildRoutingPatchPayload(st);
-      const res = await adapter.patchSettings(patch);
+      const res = await adapter.patchSettings(
+        { routing },
+        { scope: 'global', routing_revision: st.revision }
+      );
       if (st.destroyed) return;
       if (!res || res.ok === false) {
-        st.saveError = (res && res.error) || t().rtSaveFailed;
+        st.saveError =
+          res?.code === 'ROUTING_CONFLICT' ? t().rtConflict : res?.error || t().rtSaveFailed;
         showBraidToast(st.saveError, 'error');
         return;
       }
-      applyLoadedPayload(res);
-      st.dirty = false;
-      showBraidToast(t().rtSavedToast, 'ok');
+      st.baseline = snapshot;
+      st.revision = res.routing_revision;
       if (typeof onSettingsChanged === 'function') onSettingsChanged(res);
-      if (typeof adapter.getRoutingStatus === 'function') {
-        const statusRes = await adapter.getRoutingStatus();
-        if (!st.destroyed && statusRes && statusRes.ok !== false) {
-          if (Array.isArray(statusRes.cooldowns)) st.cooldowns = statusRes.cooldowns;
-          if (Array.isArray(statusRes.sessions)) st.sessions = statusRes.sessions;
-          if (Number.isInteger(statusRes.max_auto_delegates_per_session)) {
-            st.maxPerSession = statusRes.max_auto_delegates_per_session;
-          }
-        }
-      }
+      const fresh = await readRouting();
+      if (st.destroyed) return;
+      if (seq === st.editSeq) applyLoadedPayload(fresh);
+      showBraidToast(t().rtSavedToast, 'ok');
     } catch (err) {
       if (!st.destroyed) {
-        st.saveError = (err && err.message) || t().rtSaveFailed;
+        st.saveError = err.status === 409 ? t().rtConflict : err.message || t().rtSaveFailed;
         showBraidToast(st.saveError, 'error');
       }
     } finally {
@@ -484,12 +474,11 @@ function mountRoutingPanel(container, adapter, opts) {
       showBraidToast(t().rtProfileExists(id), 'error');
       return;
     }
-    const cloned = cloneRoutingDraft(buildRoutingDraftFields(currentDraft(), []));
+    const cloned = cloneRoutingDraft(buildRoutingDraftFields(currentDraft()));
     if (cloned.mode === 'off') cloned.mode = st.lastEnabledMode || 'suggest';
     st.profiles[id] = {
       label: label.slice(0, 64),
       draft: cloned,
-      initialScenarioNames: [],
     };
     st.activeProfile = id;
     st.newProfileName = '';
@@ -628,12 +617,11 @@ function mountRoutingPanel(container, adapter, opts) {
         delBtn.type = 'button';
         delBtn.setAttribute('data-remove-profile', id);
         delBtn.addEventListener('click', () => {
-          const prevDraft = cloneRoutingDraft(buildRoutingDraftFields(prof.draft, []));
           delete st.profiles[id];
           const remaining = Object.keys(st.profiles);
           if (st.activeProfile === id) {
             st.activeProfile = remaining.length > 0 ? remaining[0] : null;
-            if (!st.activeProfile) st.draft = prevDraft;
+            if (!st.activeProfile) st.masterEnabled = st.draft.mode !== 'off';
           }
           markDirty();
           render();
@@ -960,11 +948,27 @@ function mountRoutingPanel(container, adapter, opts) {
       inp.max = String(max);
       inp.value = String(value);
       inp.setAttribute(attr, 'true');
+      const isLimit = attr === 'data-routing-max-session';
+      const hint = el('span', 'braid-rt-hint');
+      function updateLimitHint() {
+        const invalid = invalidRoutingLimit(draft);
+        inp.setAttribute('aria-invalid', String(invalid));
+        hint.textContent = invalid
+          ? tr.rtInvalidLimit
+          : !draft.limitEdited && value === 0
+            ? tr.rtLimitDisabled
+            : '';
+      }
       inp.addEventListener('input', () => {
-        onVal(Number(inp.value));
+        onVal(isLimit ? inp.value : Number(inp.value));
+        if (isLimit) updateLimitHint();
         markDirty();
       });
       wrap.appendChild(inp);
+      if (isLimit) {
+        updateLimitHint();
+        wrap.appendChild(hint);
+      }
       numRow.appendChild(wrap);
     };
 
@@ -976,6 +980,7 @@ function mountRoutingPanel(container, adapter, opts) {
       'data-routing-max-session',
       (v) => {
         draft.maxAutoDelegatesPerSession = v;
+        draft.limitEdited = true;
       }
     );
     addNumField(
@@ -1170,7 +1175,7 @@ function mountRoutingPanel(container, adapter, opts) {
     const hdrActions = el('div', 'braid-set-hdr-actions');
     const saveBtn = el('button', `braid-set-cta${st.dirty ? ' is-primary' : ''}`);
     saveBtn.type = 'button';
-    saveBtn.disabled = st.saving || st.loading;
+    saveBtn.disabled = st.saving || st.loading || Boolean(st.loadError);
     saveBtn.setAttribute('data-action', 'routing-save');
     saveBtn.textContent = st.saving ? tr.rtSavingBtn : tr.rtSaveBtn;
     saveBtn.addEventListener('click', () => void saveRouting());
@@ -1191,19 +1196,37 @@ function mountRoutingPanel(container, adapter, opts) {
       const warn = el('div', 'braid-set-warnbar');
       warn.setAttribute('role', 'status');
       warn.appendChild(el('span', 'braid-set-warnbar-text', st.saveError || st.loadError));
-      if (st.loadError) {
-        const retry = el('button', 'braid-mini-btn braid-set-warnbar-retry', tr.setLoadRetry);
+      if (st.loadError || st.saveError === tr.rtConflict) {
+        const retry = el(
+          'button',
+          'braid-mini-btn braid-set-warnbar-retry',
+          st.loadError ? tr.setLoadRetry : tr.rtReload
+        );
         retry.type = 'button';
-        retry.addEventListener('click', () => void loadRouting(true));
+        retry.addEventListener('click', () => void loadRouting());
         warn.appendChild(retry);
       }
       root.appendChild(warn);
     }
 
+    if (st.loadError) return;
     const body = el('div', 'braid-set-body braid-rt-body');
-    if (st.loading && !st.dirty) {
+    if (st.loading) {
       body.appendChild(el('div', 'braid-rt-hint', tr.rtLoading));
     } else {
+      body.appendChild(el('div', 'braid-rt-hint', tr.rtGlobalScope(st.configPath)));
+      if (st.overrides.length) {
+        const info = el('details', 'braid-rt-hint');
+        info.setAttribute('data-routing-overrides', 'true');
+        info.appendChild(
+          el('summary', '', tr.rtOverrides(st.effective.mode, st.effective.candidates.join(', ')))
+        );
+        for (const layer of st.overrides) {
+          info.appendChild(el('div', '', layer.scope + ' · ' + layer.path));
+          info.appendChild(el('pre', 'braid-mono', JSON.stringify(layer.routing, null, 2)));
+        }
+        body.appendChild(info);
+      }
       body.appendChild(renderMasterSwitchCard(tr));
       body.appendChild(renderProfilesCard(tr));
       body.appendChild(renderModeCard(tr));
@@ -1217,10 +1240,10 @@ function mountRoutingPanel(container, adapter, opts) {
   }
 
   render();
-  void loadRouting(true);
+  void loadRouting();
 
   return {
-    reload: () => void loadRouting(true),
+    reload: () => void loadRouting(),
     setLang(nextLang) {
       st.lang = nextLang === 'en' ? 'en' : 'zh';
       render();

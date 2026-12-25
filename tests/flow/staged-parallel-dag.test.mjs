@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { boardAction } from '../../src/codex-board.mjs';
+import { cancelBoardJob, listWorkspaceBoard } from '../../src/sidebar-state.mjs';
+import { readBoardJobDetail } from '../../src/sidebar-detail.mjs';
 import { executeControlAction } from '../../src/control-actions.mjs';
 import { servePostRoute } from '../../src/sidecar/routes.mjs';
 import {
@@ -71,6 +73,160 @@ function textOf(res) {
 function parallelStages(...stages) {
   return validateStagedWorkflowDefinition({ parallelStages: true, stages });
 }
+
+test('stage inputs require direct or transitive dependencies', () => {
+  const build = { key: 'build', dependsOn: [], tasks: [oneTask('code', { readonly: true })] };
+  const docs = { key: 'docs', dependsOn: [], tasks: [oneTask('write', { readonly: true })] };
+  const ship = {
+    key: 'ship',
+    dependsOn: ['docs'],
+    tasks: [oneTask('send', { readonly: true, inputs: [{ stageKey: 'build', taskKey: 'code' }] })],
+  };
+  assert.throws(() => parallelStages(build, docs, ship), /ship.*send.*build\/code.*dependsOn/u);
+  assert.doesNotThrow(() => parallelStages(build, { ...docs, dependsOn: ['build'] }, ship));
+});
+
+test('parallel approvals follow DAG edges across CLI, board and Inspector', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const stage = (key, dependsOn, requiresApproval = false) => ({
+      key,
+      dependsOn,
+      requiresApproval,
+      tasks: [oneTask(key, { readonly: true })],
+    });
+    const workflow = {
+      parallelStages: true,
+      stages: [
+        stage('build', []),
+        stage('docs', []),
+        stage('ship', ['build'], true),
+        stage('publish', ['docs'], true),
+        stage('release', ['build', 'docs'], true),
+      ],
+    };
+    const flowPath = path.join(repo, 'approvals.mjs');
+    fs.writeFileSync(flowPath, 'export const workflow = ' + JSON.stringify(workflow));
+    const cli = (...args) => runBraidInHome(args, { cwd: repo, home });
+    const started = cli('flow', flowPath, '--json', '--prompt', 'parallel');
+    assert.equal(started.code, 0, started.stderr);
+    const id = JSON.parse(started.stdout).flow_id;
+    const wait = cli('wait', id, '--timeout', '60s');
+    assert.equal(wait.code, 5, wait.stderr);
+    assert.match(wait.stdout, /stage "ship" awaiting approval.\s+Prior stage: build/u);
+    const board = listWorkspaceBoard(repo);
+    assert.deepEqual(
+      board.jobs.map((j) => j.id),
+      [id]
+    );
+    assert.equal(board.jobs[0].waiting_approval_count, 3);
+    assert.equal(board.jobs[0].flow_child_count, 2);
+    const detail = readBoardJobDetail(repo, id);
+    const evidence = detail.workflow_approval_evidence;
+    assert.deepEqual(
+      evidence.approvals.map((item) => item.dependencies.map((s) => s.key)),
+      [['build'], ['docs'], ['build', 'docs']]
+    );
+    const status = JSON.parse(cli('flow', 'status', id, '--json').stdout);
+    assert.deepEqual(status.workflow_approval_evidence, evidence);
+    const request = { action: 'status', cwd: repo, id };
+    const mcp = await callTool(BRAID_BIN, 'braid_flow', request);
+    assert.equal(mcp.isError, false);
+    assert.deepEqual(JSON.parse(mcp.content[0].text).workflow_approval_evidence, evidence);
+    const approved = cli('flow', 'approve', id, 'ship', '--json');
+    assert.equal(approved.code, 0, approved.stderr);
+    assert.equal(cli('wait', id, '--timeout', '60s').code, 5);
+    const again = listWorkspaceBoard(repo);
+    assert.equal(again.jobs[0].waiting_approval_count, 2);
+    assert.equal(again.jobs[0].flow_child_count, 3);
+    await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+      const wb = BraidBoard.mountWorkbench(container, {
+        host: 'agy',
+        getInitialState: () => ({ workspaceLabel: repo }),
+        fetchBoard: async () => again,
+        fetchDetail: async () => readBoardJobDetail(repo, id),
+      });
+      await flushMicrotasks();
+      container.querySelector('[data-ins-tab="trace"]').click();
+      await flushMicrotasks();
+      assert.ok(container.querySelector('[data-waiting-approvals="2"]'));
+      assert.ok(container.querySelector('[data-flow-waiting="publish,release"]'));
+      assert.equal(container.querySelectorAll('[data-action="flow-approve"]').length, 2);
+      assert.ok(container.querySelector('[data-approval-evidence="publish"]'));
+      wb.destroy();
+    });
+    assert.equal(cli('flow', 'cancel', id).code, 0);
+    const lateApproval = cli('flow', 'approve', id, '--json');
+    assert.notEqual(lateApproval.code, 0);
+    assert.match(lateApproval.stderr, /canceled/u);
+    assert.equal(cli('wait', id, '--timeout', '10s').code, 4);
+    assert.match(cli('result', id).stdout, /canceled/iu);
+    assert.doesNotMatch(cli('result', id).stdout, /Approve & resume/u);
+    const canceled = JSON.parse(cli('flow', 'status', id, '--json').stdout);
+    assert.match(canceled.terminal_summary, /canceled/iu);
+    assert.deepEqual(canceled.waiting_stages, []);
+    assert.equal(readBoardJobDetail(repo, id).job.status, 'canceled');
+    const finalBoard = listWorkspaceBoard(repo);
+    assert.equal(finalBoard.jobs.find((job) => job.id === id).status, 'canceled');
+  });
+});
+
+test('generic CLI and board cancellation settle paused workflows exactly once', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const cli = (...args) => runBraidInHome(args, { cwd: repo, home });
+    const def = parallelStages({ key: 'ship', requiresApproval: true, tasks: [oneTask()] });
+    for (const entry of ['cli', 'board', 'trajectory']) {
+      const id = 'flow-paused-' + entry;
+      const workflow = reduceStagedWorkflow(def, buildInitialWorkflowState(def)).next;
+      const job = saveFlowJob(repo, id, { workflow });
+      fs.writeFileSync(job.result_file, 'Approve & resume');
+      if (entry === 'cli') {
+        assert.equal(cli('cancel', id).code, 0);
+      } else {
+        const trajectoryDir = entry === 'trajectory' ? workspaceStateDir(repo) : null;
+        const result = await cancelBoardJob(repo, id, { trajectoryDir });
+        assert.equal(result.status, 'canceled');
+      }
+      assert.equal(cli('wait', id, '--timeout', '3s').code, 4, entry);
+      assert.equal(cli('cancel', id).code, 0);
+      const saved = loadState(repo).jobs.find((j) => j.id === id);
+      assert.equal(saved.workflow.execution_seq, 2);
+      assert.equal(saved.workflow.phase, 'canceled');
+      assert.deepEqual(saved.workflow.waiting_stages, []);
+      assert.match(fs.readFileSync(job.result_file, 'utf8'), /canceled/u);
+    }
+  });
+});
+
+test('actionable workflows keep the host-visible parent while active', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const id = 'flow-visible';
+    saveFlowJob(repo, id, { caller_host: 'codex' });
+    updateState((state) => {
+      state.jobs.push({
+        id: 'child',
+        target: 'agy',
+        status: 'done',
+        flow_id: id,
+        caller_host: 'codex',
+      });
+    }, repo);
+    for (const phase of ['running', 'attention', 'failed']) {
+      updateState((state) => {
+        const parent = state.jobs[0];
+        parent.workflow.phase = phase;
+        parent.status = phase === 'failed' ? 'error' : phase;
+        parent.pid = phase === 'running' ? process.pid : null;
+      }, repo);
+      const board = listWorkspaceBoard(repo, { currentHost: 'codex' });
+      assert.deepEqual(
+        board.jobs.map((job) => job.id),
+        [id]
+      );
+      assert.equal(board.jobs[0].flow_child_count, 1);
+      assert.deepEqual(listWorkspaceBoard(repo, { currentHost: 'dsh' }).jobs, []);
+    }
+  });
+});
 
 test('static parallel write isolation rejects shared writes and preserves legacy hashes', () => {
   const sharedWrite = [

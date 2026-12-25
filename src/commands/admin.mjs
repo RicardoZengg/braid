@@ -146,6 +146,7 @@ function printDoctorFixes(report) {
   process.stdout.write(
     `\n${verb} ${report.empty_trajectories[field].length} empty trajectories, ` +
       `${report.stale_locks[field].length} stale locks, ` +
+      `${report.job_artifacts[field].length} job artifacts, ` +
       `${report.dead_repo_indexes[entries]} dead repo-index entries.\n`
   );
   for (const line of report.manual_guidance) process.stdout.write(`  ${line}\n`);
@@ -211,6 +212,7 @@ export async function cmdDoctor(opts) {
     `  hygiene  jobs=${hygiene.jobs.total} (running=${hygiene.jobs.running}, ` +
       `crashed=${hygiene.jobs.crashed}, archived=${hygiene.jobs.archived}) ` +
       `worktrees=${hygiene.managed_worktrees.total} ` +
+      `pending_artifacts=${hygiene.pending_artifacts} ` +
       `lock=${hygiene.state_lock.stale ? 'STALE' : 'ok'} storage=${kb}KB\n`
   );
   printStaleOverridesWarning(staleOverrides);

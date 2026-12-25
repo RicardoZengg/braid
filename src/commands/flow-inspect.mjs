@@ -201,10 +201,10 @@ export function cmdFlowSpawn(opts, workerName) {
 export async function cmdFlowApproveOrResume(opts, first) {
   const flowId = opts._[1] || opts.id;
   if (!flowId) die(`\`flow ${first}\` requires \`<flow-id>\``);
-  const stageKey = first === 'approve' ? opts._[2] || null : null;
   const cwdRoot = repoRoot(process.cwd());
   const res = resumeStagedFlowWorker(flowId, cwdRoot, {
-    approveStageKey: first === 'approve' ? stageKey : null,
+    // 空串表示批准唯一待审阶段，null 表示显式 resume。
+    approveStageKey: first === 'approve' ? opts._[2] || '' : null,
     approvedVia: 'cli',
   });
   if (!res.ok) {
@@ -287,6 +287,7 @@ export function cmdFlowStatus(opts) {
     die(`job "${flowId}" is not a staged checkpointed workflow`);
   }
   const snapshot = buildFlowStatusSnapshot(found.job, {
+    root: found.root,
     status: liveJobStatus(found.job),
   });
   if (opts.json) {

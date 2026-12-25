@@ -31,7 +31,7 @@ function createInspectorTrace(ctx) {
   }
 
   async function runFlowAction(action, payload, toastKey, tr) {
-    if (!st.job) return;
+    if (!st.job || st.flowActionPending) return;
     const targetId = st.job.id;
     const methodName =
       action === 'approve' ? 'approveFlow' : action === 'cancel' ? 'cancelFlow' : 'rerunFlow';
@@ -68,6 +68,35 @@ function createInspectorTrace(ctx) {
       st.flowActionPending = '';
       if (!st.destroyed && st.job && st.job.id === targetId) render({ force: true });
     }
+  }
+
+  function renderApprovalEvidence(key, tr) {
+    const evidence = st.detail?.workflow_approval_evidence;
+    const approval = evidence?.approvals?.find((item) => item.waiting_stage.key === key);
+    const deps =
+      approval?.dependencies ||
+      (evidence?.waiting_stage?.key === key && evidence.previous_stage
+        ? [evidence.previous_stage]
+        : []);
+    if (!deps.length) return null;
+    const group = el('div', 'braid-ins-muted');
+    group.setAttribute('data-approval-evidence', key);
+    for (const dep of deps) {
+      group.appendChild(el('div', '', tr.flowDependsTag(dep.key) + ' · ' + dep.phase));
+      for (const task of dep.tasks || []) {
+        const parts = [task.task_key, task.job_id, task.issue || task.status];
+        if (task.verification)
+          parts.push(
+            task.verification.command,
+            task.verification.ok ? tr.statusDone : tr.statusFailed
+          );
+        if (task.summary_excerpt) parts.push(task.summary_excerpt);
+        group.appendChild(el('div', '', parts.filter(Boolean).join(' · ')));
+      }
+      if (dep.changed_files?.length)
+        group.appendChild(el('div', 'braid-mono', dep.changed_files.join(', ')));
+    }
+    return group;
   }
 
   function renderFlowPanel(tr) {
@@ -188,6 +217,8 @@ function createInspectorTrace(ctx) {
 
       const rowActions = el('div', 'braid-flow-row-actions');
       if (waitingSet.has(stage.key) || stage.phase === 'waiting_approval') {
+        const evidence = renderApprovalEvidence(stage.key, tr);
+        if (evidence) main.appendChild(evidence);
         const approveBtn = el('button', 'braid-mini-btn is-primary', tr.flowApproveBtn);
         approveBtn.type = 'button';
         approveBtn.disabled = busy;

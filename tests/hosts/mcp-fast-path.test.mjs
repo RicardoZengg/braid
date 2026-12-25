@@ -391,6 +391,47 @@ test('braid_status slims single-job records unless verbose: true', async () => {
   });
 });
 
+test('braid_status uses the same fields, redaction and errors on both MCP paths', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const secret = 'ghp_' + 'b'.repeat(24);
+    const id = 'codex-status';
+    const job = seedJob(repo, id, {
+      reason: secret,
+      native: { output: secret },
+      status: 'attention',
+    });
+    const env = { BRAID_CONFIG_DIR: path.join(home, 'force-fallback') };
+    for (const query of [{ id }, { id, verbose: true }, {}, { verbose: true }, { id: 'missing' }]) {
+      const args = { cwd: repo, ...query };
+      const direct = await runInProcess(BRAID_BIN, 'braid_status', args, repo);
+      assert.equal(direct.exitCode, query.id === id ? 5 : query.id ? 1 : 0);
+      assert.equal(await runInProcess(BRAID_BIN, 'braid_status', args, repo, env), null);
+      const fast = await callTool(BRAID_BIN, 'braid_status', args);
+      const fallback = await callTool(BRAID_BIN, 'braid_status', args, { env });
+      assert.deepEqual(fallback, fast);
+      assert.equal(fast.isError, query.id === 'missing');
+      const text = textOf(fast);
+      assert.equal(text.includes(secret), false);
+      if (query.id === id) {
+        const result = JSON.parse(text);
+        assert.equal(result.reason, '[REDACTED:GITHUB_TOKEN]');
+        assert.equal('native' in result, Boolean(query.verbose));
+      } else if (!query.id) {
+        assert.equal(text.includes(' | branch | reason'), Boolean(query.verbose));
+      } else {
+        assert.match(text, /no job "missing" in this repository/u);
+      }
+    }
+    const cli = spawnSync(process.execPath, [BRAID_BIN, 'status', id], {
+      cwd: repo,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(cli.status, 5);
+    assert.deepEqual(JSON.parse(cli.stdout), job);
+  });
+});
+
 test('MCP tool schema stays inside the v1.3 byte budget', () => {
   const bytes = Buffer.byteLength(JSON.stringify(TOOLS));
   assert.ok(bytes <= BUDGET_BYTES, `TOOLS schema ${bytes} bytes must stay <= ${BUDGET_BYTES}`);

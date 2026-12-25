@@ -5,8 +5,12 @@ import { extractWorkspaceDeltaPaths, liveJobStatus } from '../job-store.mjs';
 import { excerpt } from '../observation.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import { computeVerificationFreshness } from '../verify-runner.mjs';
-import { readVerifiedStageResult } from './checkpoint.mjs';
-import { taskSlotKey } from './staged.mjs';
+import {
+  collectChildObservations,
+  isStaleTaskExecution,
+  readVerifiedStageResult,
+} from './checkpoint.mjs';
+import { effectiveStageDependencies, waitingStageKeys } from './staged.mjs';
 
 const MAX_EXCERPT_BYTES = 280;
 const MAX_TASK_FILES = 12;
@@ -37,28 +41,13 @@ function collectDeltaPaths(job) {
   return extractWorkspaceDeltaPaths(job);
 }
 
-function findPriorDoneStage(stages, waitingStageKey) {
-  const idx = stages.findIndex(
-    (s) => s.phase === 'waiting_approval' || (waitingStageKey && s.key === waitingStageKey)
-  );
-  if (idx <= 0) return null;
-  for (let i = idx - 1; i >= 0; i -= 1) {
-    if (stages[i].phase === 'done') return stages[i];
+function indexChildren(rawJob, familyEntries, root) {
+  const children = familyEntries || Object.values(collectChildObservations(rawJob.id, root));
+  const byId = new Map();
+  for (const { job } of children) {
+    if (job?.id && (!job.flow_id || job.flow_id === rawJob.id)) byId.set(job.id, job);
   }
-  return null;
-}
-
-function indexFlowStageChildren(familyEntries, flowId, stageKey) {
-  const byJobId = new Map();
-  const bySlot = new Map();
-  for (const { job } of familyEntries || []) {
-    if (!job?.id) continue;
-    byJobId.set(job.id, job);
-    if (job.flow_id === flowId && job.flow_stage === stageKey && job.flow_role) {
-      bySlot.set(taskSlotKey(stageKey, job.flow_role), job);
-    }
-  }
-  return { byJobId, bySlot };
+  return byId;
 }
 
 function buildVerificationSummary(job, fallbackWorkspace, freshnessMemo) {
@@ -73,83 +62,103 @@ function buildVerificationSummary(job, fallbackWorkspace, freshnessMemo) {
   };
 }
 
-function summarizeStageTask(taskKey, tState, job, fallbackWorkspace, freshnessMemo) {
-  const changed = collectDeltaPaths(job);
+function summarizeStageTask(taskKey, task, job, root, freshnessMemo) {
+  const seq = job?.workflow_task?.execution_seq;
+  const stale = isStaleTaskExecution(task, job);
+  if (stale) job = null;
+  const verification = buildVerificationSummary(job, root, freshnessMemo);
+  const summary = stale ? '' : readTaskSummaryExcerpt(task, job);
+  let issue = null;
+  if (stale || verification?.freshness === 'stale') issue = 'stale';
+  else if (verification?.ok === false) issue = 'verification_failed';
+  else if (task.verify && verification?.command !== task.verify) issue = 'verification_missing';
+  else if (!summary) issue = 'missing';
   return {
     task_key: taskKey,
-    job_id: job?.id || tState?.job_id || null,
-    target: job?.target || tState?.target || null,
+    job_id: task.job_id || null,
+    execution_seq: task.execution_seq ?? seq ?? null,
+    target: job?.target || task.target || null,
     model: job?.model || null,
-    status: job ? liveJobStatus(job) : tState?.phase || 'done',
-    summary_excerpt: readTaskSummaryExcerpt(tState, job),
-    changed_files: changed.slice(0, MAX_TASK_FILES),
-    verification: buildVerificationSummary(job, fallbackWorkspace, freshnessMemo),
+    status: job ? liveJobStatus(job) : task.phase || 'missing',
+    summary_excerpt: summary,
+    changed_files: collectDeltaPaths(job).slice(0, MAX_TASK_FILES),
+    verification,
+    ...(issue ? { issue } : {}),
   };
 }
 
-function collectPreviousStageEvidence(
-  rawJob,
-  previous,
-  familyEntries,
-  fallbackWorkspace,
-  freshnessMemo
-) {
-  const { byJobId, bySlot } = indexFlowStageChildren(familyEntries, rawJob.id, previous.key);
-  const prefix = `${previous.key}/`;
+function stageEvidence(wf, key, byId, root, freshnessMemo) {
+  const stage = wf.stages.find((s) => s.key === key);
   const tasks = [];
-  const allFiles = [];
-  const verifications = [];
-
-  for (const [slot, tState] of Object.entries(rawJob.workflow?.tasks || {})) {
-    if (!slot.startsWith(prefix)) continue;
-    const taskKey = slot.slice(prefix.length);
-    const job = (tState?.job_id ? byJobId.get(tState.job_id) : null) || bySlot.get(slot) || null;
-    const summary = summarizeStageTask(taskKey, tState, job, fallbackWorkspace, freshnessMemo);
-    tasks.push(summary);
-    for (const fp of collectDeltaPaths(job)) {
-      if (!allFiles.includes(fp)) allFiles.push(fp);
-    }
-    if (summary.verification) {
-      verifications.push({ task_key: taskKey, job_id: summary.job_id, ...summary.verification });
+  const files = new Set();
+  if (stage?.phase === 'done') {
+    for (const [slot, task] of Object.entries(wf.tasks || {})) {
+      if (!slot.startsWith(key + '/')) continue;
+      const job = byId.get(task.job_id);
+      const item = summarizeStageTask(slot.slice(key.length + 1), task, job, root, freshnessMemo);
+      tasks.push(item);
+      if (item.issue !== 'stale') {
+        for (const path of collectDeltaPaths(job)) files.add(redactSensitiveText(path));
+      }
     }
   }
-  return { tasks, allFiles, verifications };
+  return {
+    key,
+    title: redactSensitiveText(stage?.title || key),
+    phase: stage?.phase || 'missing',
+    tasks,
+    changed_files: [...files].slice(0, MAX_TOTAL_FILES),
+    changed_files_total: files.size,
+  };
 }
 
 export function buildWorkflowApprovalEvidence(
   rawJob,
   familyEntries,
-  fallbackWorkspace,
-  freshnessMemo = null
+  root,
+  freshnessMemo = new Map()
 ) {
   const wf = rawJob?.workflow;
-  if (!wf || wf.phase !== 'waiting_approval' || !Array.isArray(wf.stages)) return null;
-  const waitingStage =
-    wf.stages.find((s) => s.phase === 'waiting_approval' || s.key === wf.waiting_stage) || null;
-  if (!waitingStage) return null;
-  const waitingMeta = { key: waitingStage.key, title: waitingStage.title || waitingStage.key };
-  const previous = findPriorDoneStage(wf.stages, waitingStage.key);
-  if (!previous) {
-    return {
-      waiting_stage: waitingMeta,
-      previous_stage: null,
-      changed_files: [],
-      changed_files_total: 0,
-      verifications: [],
-    };
+  const waiting = waitingStageKeys(wf);
+  if (!waiting.length || !Array.isArray(wf.stages)) return null;
+  const byId = indexChildren(rawJob, familyEntries, root);
+  const evidenceByKey = new Map();
+  const approvals = [];
+  for (const key of waiting) {
+    const i = wf.stages.findIndex((stage) => stage.key === key);
+    if (i < 0) continue;
+    const dependencies = effectiveStageDependencies(wf, i).map((dep) => {
+      if (!evidenceByKey.has(dep)) {
+        evidenceByKey.set(dep, stageEvidence(wf, dep, byId, root, freshnessMemo));
+      }
+      return evidenceByKey.get(dep);
+    });
+    const title = redactSensitiveText(wf.stages[i].title || key);
+    approvals.push({ waiting_stage: { key, title }, dependencies });
   }
-  const { tasks, allFiles, verifications } = collectPreviousStageEvidence(
-    rawJob,
-    previous,
-    familyEntries,
-    fallbackWorkspace,
-    freshnessMemo
+  if (!approvals.length) return null;
+  // 旧客户端只读取第一个待审阶段的单前驱字段。
+  const primary = approvals[0];
+  const files = [...new Set(primary.dependencies.flatMap((dep) => dep.changed_files))];
+  const verifications = primary.dependencies.flatMap((stage) =>
+    stage.tasks
+      .filter((task) => task.verification)
+      .map((task) => ({
+        stage_key: stage.key,
+        task_key: task.task_key,
+        job_id: task.job_id,
+        ...task.verification,
+      }))
   );
   return {
-    waiting_stage: waitingMeta,
-    previous_stage: { key: previous.key, title: previous.title || previous.key, tasks },
-    changed_files: allFiles.slice(0, MAX_TOTAL_FILES),
-    changed_files_total: allFiles.length,
+    approvals,
+    waiting_stage: primary.waiting_stage,
+    previous_stage: primary.dependencies[0] || null,
+    changed_files: files.slice(0, MAX_TOTAL_FILES),
+    changed_files_total:
+      primary.dependencies.length === 1
+        ? primary.dependencies[0].changed_files_total
+        : files.length,
     verifications,
   };
 }

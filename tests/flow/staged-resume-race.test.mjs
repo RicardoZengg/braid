@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   attachStagedFlowResumePid,
+  cancelStagedWorkflowCheckpoint,
   claimStagedFlowResume,
   releaseStagedFlowResumeClaim,
   saveWorkflowCheckpoint,
@@ -268,5 +269,32 @@ test('approval inside the claim keeps approved_stage, already_approved and one b
     assert.equal(second.already_approved, true);
     assert.equal(second.approved_stage, 'ship');
     assert.equal(readJob(repo, 'flow-approve').workflow.execution_seq, 4);
+  });
+});
+
+test('replaying an approval after cancel cannot reclaim the parent worker', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const id = 'flow-canceled-approval';
+    saveFlowJob(repo, id, {
+      status: 'attention',
+      workflow: {
+        phase: 'waiting_approval',
+        waiting_stage: 'publish',
+        execution_seq: 2,
+        stages: [
+          { key: 'ship', phase: 'done', approved_at: new Date().toISOString() },
+          { key: 'publish', phase: 'waiting_approval' },
+        ],
+        tasks: {},
+      },
+    });
+    const canceled = cancelStagedWorkflowCheckpoint(id, repo);
+    assert.equal(canceled.ok, true);
+    const replay = claimStagedFlowResume(id, repo, { approveStageKey: 'ship' });
+    assert.equal(replay.ok, false);
+    assert.match(replay.error, /canceled/u);
+    const saved = readJob(repo, id);
+    assert.equal(saved.status, 'canceled');
+    assert.equal(saved.workflow.execution_seq, canceled.execution_seq);
   });
 });

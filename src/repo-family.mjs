@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { braidHomeDir, realpathNative, workspaceTrajectoryDir } from './config.mjs';
 import { sh } from './envelope.mjs';
-import { readTextRetry, replaceFile } from './state-lock.mjs';
+import { readTextRetry, replaceFile, withStateLock } from './state-lock.mjs';
 
 const WORKTREE_CACHE_TTL_MS = 120000;
 const commonDirCache = new Map();
@@ -182,39 +182,47 @@ function readRepoIndex(filePath) {
   return { common_git_dir: null, trajectories: [] };
 }
 
+function writeRepoIndex(indexFile, commonDir, trajectories) {
+  const tmpFile = `${indexFile}.tmp-${process.pid}`;
+  try {
+    fs.writeFileSync(
+      tmpFile,
+      JSON.stringify({ common_git_dir: commonDir, trajectories }, null, 2) + '\n'
+    );
+    replaceFile(tmpFile, indexFile);
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+}
+
 export function registerRepoTrajectory(workspaceRoot) {
   if (!workspaceRoot) return null;
   const canonicalRoot = canonicalizeExistingPath(workspaceRoot);
   const trajDir = workspaceTrajectoryDir(canonicalRoot);
   const cachedIndex = registeredTrajectories.get(trajDir);
   if (cachedIndex && fs.existsSync(cachedIndex)) return cachedIndex;
-
   const commonDir = gitCommonDir(canonicalRoot);
   if (!commonDir) return null;
-
   const indexFile = repoIndexFilePath(commonDir);
-  const existing = readRepoIndex(indexFile);
-  const found = existing.trajectories.find(
-    (item) => item.trajectory_dir === trajDir && item.workspace_root === canonicalRoot
-  );
-  if (found) {
+  const matches = (item) =>
+    item.trajectory_dir === trajDir && item.workspace_root === canonicalRoot;
+  // 只读命中时避免锁目录事件反复重置 SSE 的刷新定时器。写入前在锁内再次确认。
+  if (readRepoIndex(indexFile).trajectories.some(matches)) {
     registeredTrajectories.set(trajDir, indexFile);
     return indexFile;
   }
-
-  const nextEntries = existing.trajectories.filter((item) => item.trajectory_dir !== trajDir);
-  nextEntries.push({
-    workspace_root: canonicalRoot,
-    trajectory_dir: trajDir,
-    updated_at: new Date().toISOString(),
-  });
   fs.mkdirSync(path.dirname(indexFile), { recursive: true });
-  const tmpFile = `${indexFile}.tmp-${process.pid}`;
-  fs.writeFileSync(
-    tmpFile,
-    JSON.stringify({ common_git_dir: commonDir, trajectories: nextEntries }, null, 2) + '\n'
-  );
-  replaceFile(tmpFile, indexFile);
+  withStateLock(`${indexFile}.lock`, () => {
+    const { trajectories } = readRepoIndex(indexFile);
+    if (trajectories.some(matches)) return;
+    const next = trajectories.filter((item) => item.trajectory_dir !== trajDir);
+    next.push({
+      workspace_root: canonicalRoot,
+      trajectory_dir: trajDir,
+      updated_at: new Date().toISOString(),
+    });
+    writeRepoIndex(indexFile, commonDir, next);
+  });
   registeredTrajectories.set(trajDir, indexFile);
   return indexFile;
 }
@@ -313,24 +321,17 @@ export function removeTrajectoryFromRepoIndex(trajDir) {
   for (const ent of entries) {
     if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
     const indexFile = path.join(indexDir, ent.name);
-    const parsed = readRepoIndex(indexFile);
-    const next = parsed.trajectories.filter(
-      (item) => !item || !sameNormalizedPath(item.trajectory_dir, trajDir)
-    );
-    if (next.length === parsed.trajectories.length) continue;
-    removed += parsed.trajectories.length - next.length;
     try {
-      if (next.length === 0) {
-        fs.unlinkSync(indexFile);
-      } else {
-        const tmpFile = `${indexFile}.tmp-${process.pid}`;
-        fs.writeFileSync(
-          tmpFile,
-          JSON.stringify({ common_git_dir: parsed.common_git_dir, trajectories: next }, null, 2) +
-            '\n'
+      withStateLock(`${indexFile}.lock`, () => {
+        const parsed = readRepoIndex(indexFile);
+        const next = parsed.trajectories.filter(
+          (item) => !item || !sameNormalizedPath(item.trajectory_dir, trajDir)
         );
-        replaceFile(tmpFile, indexFile);
-      }
+        if (next.length === parsed.trajectories.length) return;
+        if (next.length) writeRepoIndex(indexFile, parsed.common_git_dir, next);
+        else fs.unlinkSync(indexFile);
+        removed += parsed.trajectories.length - next.length;
+      });
     } catch {}
   }
   clearRepoFamilyCaches();

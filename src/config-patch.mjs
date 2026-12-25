@@ -122,6 +122,10 @@ export function normalizeRoutingCooldown(value, base = null, { strict = false } 
       if (strict) throw new Error(`invalid routing.cooldown key "${key}"`);
       continue;
     }
+    if (strict && raw === null) {
+      delete merged[key];
+      continue;
+    }
     if (key === 'enabled') {
       if (typeof raw !== 'boolean') {
         if (strict) throw new Error('invalid routing.cooldown.enabled (expected boolean)');

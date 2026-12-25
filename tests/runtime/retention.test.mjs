@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { BUILTIN_CONFIG } from '../../src/config-defaults.mjs';
 import { loadEffectiveConfig, patchGlobalConfig } from '../../src/config.mjs';
+import { applyDoctorFixes, planDoctorFixes, pruneExpiredJobs } from '../../src/doctor-hygiene.mjs';
+import { deleteWorkspaceJobs } from '../../src/job-manage.mjs';
 import { maybePruneExpiredJobs, updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
 import { withTempWorkspace } from '../helpers/sidebar.mjs';
@@ -38,6 +40,100 @@ function readState(repo) {
 function writeRawState(repo, state) {
   fs.writeFileSync(stateFile(repo), JSON.stringify(state, null, 2) + '\n');
 }
+
+function seedFlow(repo) {
+  const dir = path.join(workspaceStateDir(repo), 'jobs');
+  const flow = makeJob('old', {
+    target: 'flow',
+    spec_file: path.join(dir, 'old.spec.json'),
+    log_file: path.join(dir, 'old.log'),
+    result_file: path.join(dir, 'old.result.md'),
+    events_file: path.join(dir, 'old.events.jsonl'),
+    progress_file: path.join(dir, 'old.progress.json'),
+  });
+  const files = [
+    flow.spec_file,
+    flow.log_file,
+    flow.result_file,
+    flow.events_file,
+    flow.progress_file,
+    flow.result_file + '.status.json',
+    path.join(dir, 'old.trace.json'),
+    path.join(dir, 'old.build.test.result.json'),
+    path.join(dir, 'old-one.roster.json'),
+  ];
+  for (const file of files) fs.writeFileSync(file, 'original');
+  const fresh = makeJob('fresh', { finished_at: isoDaysAgo(0) });
+  writeRawState(repo, { jobs: [flow, fresh], sessions: { old: 'original' } });
+  return { files, flow, fresh };
+}
+
+for (const mode of ['manual', 'trajectory', 'age', 'count', 'prune']) {
+  for (const failure of ['ENOSPC', 'rename']) {
+    test(`${mode} cleanup preserves committed artifacts after ${failure}`, async (t) => {
+      await withTempWorkspace(async ({ repo }) => {
+        writeWorkspaceConfig(repo, { maxRetainedDays: mode === 'age' ? 5 : 0, maxRetainedJobs: 1 });
+        const { files } = seedFlow(repo);
+        const original = readState(repo);
+        const statePath = stateFile(repo);
+        const method = failure === 'ENOSPC' ? 'writeFileSync' : 'renameSync';
+        const native = fs[method];
+        t.mock.method(fs, method, (from, to, ...args) => {
+          if (method === 'renameSync' ? to === statePath : from.startsWith(statePath + '.tmp-')) {
+            throw Object.assign(new Error(failure), { code: failure });
+          }
+          return native(from, to, ...args);
+        });
+        await assert.rejects(
+          async () => {
+            if (mode === 'prune') return pruneExpiredJobs(repo, { olderThan: '1d' });
+            if (mode === 'manual' || mode === 'trajectory') {
+              const trajectoryDir = mode === 'trajectory' ? workspaceStateDir(repo) : null;
+              return deleteWorkspaceJobs(repo, { ids: ['old'], trajectoryDir });
+            }
+            updateState(() => {}, repo);
+          },
+          { code: failure }
+        );
+        assert.deepEqual(readState(repo), original);
+        for (const file of files) assert.equal(fs.readFileSync(file, 'utf8'), 'original');
+      });
+    });
+  }
+}
+
+test('doctor retries cleanup and protects replaced and shared files', async (t) => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { files, flow, fresh } = seedFlow(repo);
+    fresh.events_file = flow.events_file;
+    fresh.workflow = { tasks: { test: { result_ref: files[7] } } };
+    writeRawState(repo, { jobs: [flow, fresh] });
+    const locked = new Set([flow.log_file, flow.result_file, flow.progress_file]);
+    const unlink = fs.unlinkSync;
+    const failure = t.mock.method(fs, 'unlinkSync', (file) => {
+      if (locked.has(file)) throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+      return unlink(file);
+    });
+    const result = await deleteWorkspaceJobs(repo, { ids: [flow.id] });
+    failure.mock.restore();
+    assert.deepEqual(result.deleted, [flow.id]);
+    assert.deepEqual(readState(repo).jobs, [fresh]);
+    assert.equal(fs.existsSync(flow.spec_file), false);
+    assert.equal(fs.readFileSync(flow.events_file, 'utf8'), 'original');
+    assert.equal(fs.readFileSync(files[7], 'utf8'), 'original');
+    assert.equal(planDoctorFixes(repo).job_artifacts.matched.length, 3);
+    assert.equal(fs.existsSync(flow.log_file), true);
+    fs.writeFileSync(flow.result_file, 'replacement');
+    updateState((state) => {
+      state.jobs[0].progress_file = flow.progress_file;
+    }, repo);
+    assert.equal(applyDoctorFixes(repo).job_artifacts.removed.length, 1);
+    assert.equal(fs.existsSync(flow.log_file), false);
+    assert.equal(fs.readFileSync(flow.result_file, 'utf8'), 'replacement');
+    assert.equal(fs.readFileSync(flow.progress_file, 'utf8'), 'original');
+    assert.equal(applyDoctorFixes(repo).total_applied, 0);
+  });
+});
 
 test('maxRetainedDays defaults to 5 and accepts 0..365, null resets it', async () => {
   await withTempWorkspace(async ({ repo }) => {

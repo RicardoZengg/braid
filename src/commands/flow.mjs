@@ -272,7 +272,10 @@ export async function cmdFlowWorker(flowJobId) {
         : isBlocked
           ? { status: 'attention', reason: 'blocked', warnings: true }
           : { status: 'done', warnings: false };
-      const finishedFlow = finishJob(flowJobId, body, finishMeta, root);
+      const finishedFlow = finishJob(flowJobId, body, finishMeta, root, {
+        expectedSeq: job.workflow?.execution_seq ?? 1,
+      });
+      if (!finishedFlow) return;
       await runPostFinishHooks(finishedFlow, {
         root,
         explicitConfigPath: spec.explicit_config_path || null,
