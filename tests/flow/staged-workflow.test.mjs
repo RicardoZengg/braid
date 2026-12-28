@@ -24,6 +24,7 @@ import {
 } from '../../src/job-store.mjs';
 import { readTerminalObservation } from '../../src/job-diagnostics.mjs';
 import { resumeStagedFlowWorker, runStagedWorkflow } from '../../src/flow/staged-runner.mjs';
+import { captureWorkspaceFingerprint } from '../../src/verify-runner.mjs';
 import { recordWorkerFailure } from '../../src/worker-shared.mjs';
 import { traceFilePath } from '../../src/flow/trace.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
@@ -434,13 +435,16 @@ test('resumeStagedFlowWorker rejects done flows and clears stale cancel state', 
     assert.match(doneRes.error, /already finished/u);
 
     fs.writeFileSync(`${canceled.spec_file}.cancel`, '1');
-    const resumed = resumeStagedFlowWorker('flow-canceled', repo);
+    const workerIdentity = { pid: 4321, born: new Date().toISOString() };
+    const resumed = resumeStagedFlowWorker('flow-canceled', repo, {
+      spawnWorker: () => ({ pid: workerIdentity.pid, workerIdentity }),
+    });
     assert.equal(resumed.ok, true, resumed.error);
     assert.equal(fs.existsSync(`${canceled.spec_file}.cancel`), false);
     const after = loadState(repo).jobs.find((entry) => entry.id === 'flow-canceled');
     assert.equal(after.status, 'running');
     assert.equal(after.cancel_requested_at, null);
-    assert.equal(after.worker_identity, null);
+    assert.deepEqual(after.worker_identity, workerIdentity);
     assert.equal(after.worker_started_at, null);
   });
 });
@@ -592,6 +596,26 @@ test('required approval checks dependency rounds and accepts legacy tasks', asyn
     updateJob(child.id, { workflow_task: child.workflow_task }, repo);
     assert.equal(dependency().execution_seq, 2);
     assert.equal(dependency().summary_excerpt, 'Fixed');
+    assert.equal(dependency().issue, 'verification_missing');
+    assert.equal(approveStagedWorkflow(parent.id, 'review', { root: repo }).ok, false);
+    const verified = {
+      ...child.verification,
+      verified_at: new Date().toISOString(),
+      ...captureWorkspaceFingerprint(repo),
+    };
+    updateJob(child.id, { verification: verified }, repo);
+    assert.equal(dependency().verification.freshness, 'current');
+    for (const invalid of [
+      { verified_at: 'invalid' },
+      { exit_code: 1 },
+      { timed_out: true },
+      { ok: 'false' },
+    ]) {
+      updateJob(child.id, { verification: { ...verified, ...invalid } }, repo);
+      assert.ok(dependency().issue, JSON.stringify(invalid));
+      assert.equal(approveStagedWorkflow(parent.id, 'review', { root: repo }).ok, false);
+    }
+    updateJob(child.id, { verification: verified }, repo);
     delete child.workflow_task.execution_seq;
     updateJob(child.id, { workflow_task: child.workflow_task }, repo);
     assert.equal(dependency().issue, undefined);

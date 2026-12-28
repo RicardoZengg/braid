@@ -2,11 +2,59 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { BRAID_BIN, FAKE_FILES } from './paths.mjs';
+import { loadState } from '../../src/job-store.mjs';
 import { rmTree } from './windows.mjs';
 
 const { agy: FAKE_AGY, codex: FAKE_CODEX } = FAKE_FILES;
+
+// 保留入口默认的 PID 检查和进程表解析，只替换系统命令的返回值。
+export function mockWorkerTable(t, readBorn) {
+  const native = childProcess.spawnSync;
+  const table = t.mock.method(childProcess, 'spawnSync', (cmd, args, ...rest) => {
+    const windows = cmd === 'powershell' && args.at(-1).includes('GetProcesses()');
+    if (!windows && !(cmd === 'ps' && args[0] === '-axo')) return native(cmd, args, ...rest);
+    const born = readBorn();
+    const stdout = born ? `${process.pid} 1 ${windows ? '' : '1 '}${born}\n` : '';
+    return { status: 0, stdout };
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    table.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+export function recoveryTarget(job, evidence) {
+  return {
+    trajectoryId: job.trajectory_id,
+    executionId: job.execution_id,
+    recoveryRevision: job.recovery.revision,
+    ...(evidence?.approval_revision && { approvalRevision: evidence.approval_revision }),
+  };
+}
+
+// Windows 的 worker 身份由子进程异步发布；等目标启动后再取取消快照。
+export async function cancelTarget(readJob) {
+  const deadline = Date.now() + 15000;
+  do {
+    const job = await readJob();
+    if (job?.worker_state === 'matched' && job.execution_started_at) {
+      if (process.platform !== 'win32') return recoveryTarget(job);
+      // 两次相同版本可能都早于首次异步取证，等假驱动的身份落盘再读列表。
+      const target = loadState(job.workspace_root).jobs.find((item) => item.id === job.id);
+      if (target?.target_identity?.born && target.target_identity.pid === target.target_pid) {
+        const fresh = await readJob();
+        if (fresh?.worker_state === 'matched' && fresh.execution_id === job.execution_id)
+          return recoveryTarget(fresh);
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  assert.fail('Worker did not publish a matched startup record');
+}
 
 export async function withTempWorkspaces(count, fn) {
   const repos = [];
@@ -61,7 +109,14 @@ export function runBraidInHome(args, { cwd, home, env = {} }) {
       CODEX_BIN: FAKE_CODEX,
       BRAID_CALLER_HOST: '',
       BRAID_CALLER_SESSION_ID: '',
+      BRAID_CALLER_SESSION_TITLE: '',
       ANTIGRAVITY_CONVERSATION_ID: '',
+      ANTIGRAVITY_LS_ADDRESS: '',
+      ANTIGRAVITY_CSRF_TOKEN: '',
+      ANTIGRAVITY_SIDECAR_WEB_PORT: '',
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: '',
+      CODEX_THREAD_ID: '',
+      DSH_SESSION_ID: '',
       ...env,
     },
   });

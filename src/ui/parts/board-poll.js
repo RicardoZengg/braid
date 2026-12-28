@@ -114,13 +114,41 @@ function createBoardPoll(ctx) {
       clearTimeout(state.pollTimer);
       state.pollTimer = null;
     }
+    const rev = state.scopeRev;
     state.inFlight = true;
     try {
-      const board = await adapter.fetchBoard({});
-      if (state.destroyed) return;
+      const response = await adapter.fetchBoard({});
+      if (state.destroyed || rev !== state.scopeRev) return;
+      if (!Array.isArray(response?.jobs) || response.ok === false)
+        throw new Error(t().wbBoardLoadFailed);
+      const board = omitRemovedJobs(
+        mergeBoardPage(response, { jobs: state.jobs, trajectory_id: state.trajectoryId }),
+        state.boardRemovals
+      );
+      state.boardStale = false;
       state.lastRefreshAt = Date.now();
-      const prevStatuses = new Map(state.jobs.map((j) => [j.id, j.status]));
-      state.jobs = Array.isArray(board && board.jobs) ? board.jobs : [];
+      const identity = (job) =>
+        JSON.stringify([job.trajectory_id, job.id, job.execution_id, job.execution_seq]);
+      const prevStatuses = new Map(state.jobs.map((j) => [identity(j), j.status]));
+      const counts = new Map();
+      for (const j of board.jobs) counts.set(j.id, (counts.get(j.id) || 0) + 1);
+      state.jobs = board.jobs.map((job) => {
+        const duplicate = counts.get(job.id) > 1;
+        const prior = state.details.get(job.id)?.job;
+        // 投递回执变化只使详情过期，不能丢掉同一执行的续问草稿。
+        const changed = duplicate || !prevStatuses.has(identity(job));
+        if (changed) state.followupDrafts?.delete(job.id);
+        if (changed || (prior && prior.recovery?.revision !== job.recovery?.revision)) {
+          state.details.delete(job.id);
+        }
+        if (duplicate) state.expanded.delete(job.id);
+        return {
+          ...job,
+          _ambiguous: duplicate,
+          _boardKey: duplicate ? `${job.trajectory_id}::${job.id}` : job.id,
+        };
+      });
+      state.trajectoryId = board?.trajectory_id;
       state.sessionTree = resolveSessionTree(board, state.jobs);
       applyBoardPrefs(state, board?.ui);
       if (board && typeof board.workspace === 'string') state.workspace = board.workspace;
@@ -130,7 +158,7 @@ function createBoardPoll(ctx) {
       }
       const trNow = t();
       for (const job of state.jobs) {
-        if (prevStatuses.get(job.id) === 'running' && job.status !== 'running') {
+        if (prevStatuses.get(identity(job)) === 'running' && job.status !== 'running') {
           if (typeof notifyBraidJobFinished === 'function') {
             notifyBraidJobFinished(job, state.uiPrefs, trNow);
           }
@@ -147,9 +175,9 @@ function createBoardPoll(ctx) {
           state.detailQueued.delete(id);
           continue;
         }
-        const prev = prevStatuses.get(id);
+        const prev = prevStatuses.get(identity(job));
         const nextDelivery = deliveryStamp(job);
-        const prevDelivery = lastDeliveryStamps.get(id);
+        const prevDelivery = lastDeliveryStamps.get(identity(job));
         if (
           !state.details.has(id) ||
           job.status === 'running' ||
@@ -163,23 +191,29 @@ function createBoardPoll(ctx) {
       }
       lastDeliveryStamps.clear();
       for (const job of state.jobs) {
-        lastDeliveryStamps.set(job.id, deliveryStamp(job));
+        lastDeliveryStamps.set(identity(job), deliveryStamp(job));
       }
-    } catch (err) {
-      if (!state.destroyed) {
-        state.error = (err && err.message) || 'Unable to load workspace tasks.';
-        ctx.renderHeaderAndCaps();
+    } catch {
+      if (!state.destroyed && rev === state.scopeRev) {
+        state.boardStale = true;
+        state.error = t().wbBoardLoadFailed;
+        ctx.clearInlineDeleteConfirm();
+        state.cascadeDeleteId = null;
+        ctx.renderAll();
       }
     } finally {
-      state.inFlight = false;
-      if (!state.destroyed) {
-        if (state.queuedRefresh && isVisible()) {
-          state.queuedRefresh = false;
-          void refresh();
-        } else {
-          state.queuedRefresh = false;
-          ctx.renderHeaderAndCaps();
-          scheduleNextPoll();
+      if (rev === state.scopeRev) {
+        state.inFlight = false;
+        state.boardRemovals.length = 0;
+        if (!state.destroyed) {
+          if (state.queuedRefresh && isVisible()) {
+            state.queuedRefresh = false;
+            void refresh();
+          } else {
+            state.queuedRefresh = false;
+            ctx.renderHeaderAndCaps();
+            scheduleNextPoll();
+          }
         }
       }
     }
@@ -232,14 +266,15 @@ function createBoardPoll(ctx) {
       clearTimeout(state.sseReleaseTimer);
       state.sseReleaseTimer = null;
     }
-    if (!state.unsubscribeEvents) state.unsubscribeEvents = attachEvents();
-    // Reveal: one catch-up refresh when the paused window may have missed events.
     const catchUp = shouldCatchUp();
+    if (catchUp && !state.inFlight) missedEvents = false;
+    if (!state.unsubscribeEvents) state.unsubscribeEvents = attachEvents();
     state.missedWhileHidden = false;
     if (catchUp && !state.inFlight) void refresh();
     else if (!state.pollTimer) scheduleNextPoll();
   }
 
+  let missedEvents = false;
   function attachEvents() {
     if (!adapter || typeof adapter.subscribeEvents !== 'function') return null;
     return adapter.subscribeEvents(
@@ -248,7 +283,12 @@ function createBoardPoll(ctx) {
         sseRefreshThrottler.trigger();
       },
       (connected) => {
+        if (!connected && state.sseConnected) missedEvents = true;
         state.sseConnected = Boolean(connected);
+        if (connected && missedEvents) {
+          missedEvents = false;
+          if (!state.destroyed && isVisible()) void refresh();
+        }
         if (!state.destroyed && isVisible()) scheduleNextPoll();
       }
     );

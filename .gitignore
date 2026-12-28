@@ -2,3 +2,5 @@ node_modules/
 .braid/*
 !.braid/flows/
 .DS_Store
+.ccpanes/
+.claude/settings.local.json

@@ -1,27 +1,25 @@
 import path from 'node:path';
-import { computeBoardEtag, guardStaleBusy, readBoardPreferences } from './board-cache.mjs';
 import {
-  cancelFlowDescendants,
-  cancelJobTree,
-  cancelTrajectoryJobTree,
-  hasRunningDescendants,
-} from './commands/lifecycle.mjs';
+  boardDigest,
+  boardFileStamp,
+  etagMatches,
+  computeBoardEtag,
+  readBoardPreferences,
+} from './board-cache.mjs';
+import { cancelAndWait } from './commands/cancel-tree.mjs';
 import { waitingStageKeys } from './flow/staged.mjs';
 import {
   extractSessionRefsFromJobs,
   isJobVisibleToHost,
   resolveHostSessions,
 } from './host-sessions.mjs';
-import {
-  liveJobStatus,
-  loadState,
-  loadTrajectoryJobs,
-  maybePruneExpiredJobs,
-  pidAlive,
-} from './job-store.mjs';
+import { liveJobStatus, loadTrajectoryJobs } from './job-store.mjs';
+import { recoveryScope } from './recovery.mjs';
+import { createWorkerProbe } from './process-tree.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import {
   buildSessionTree,
+  classifyWorktreePath,
   buildThreadSizeIndex,
   collectFlowChildIds,
   collectThreadJobIds,
@@ -39,6 +37,7 @@ import {
   extractReinjectFields,
   readBoardJobDetail,
   readIncrementalDetail,
+  readNativeTelemetry,
   resolveBoardRoot,
   resolveBoardWorkspace,
 } from './sidebar-detail.mjs';
@@ -75,6 +74,30 @@ function compareBoardJobs(a, b) {
   return String(b.id || '').localeCompare(String(a.id || ''));
 }
 
+// 仅缓存已验证的输入摘要与标题引用，不缓存任务正文。非终态必须重新探测 worker。
+const boardVersions = new Map();
+function settledVersion(entries, scope) {
+  if (
+    entries.some(
+      ({ job }) => !['done', 'attention', 'error', 'canceled', 'crashed'].includes(job.status)
+    )
+  )
+    return null;
+  try {
+    const files = entries.map(({ job, entry }) => [
+      boardFileStamp(job.spec_file),
+      boardFileStamp(job.progress_file),
+      boardFileStamp(job.result_file),
+      boardFileStamp(job.result_file && job.result_file + '.status.json'),
+      entry.worktree_name && classifyWorktreePath(entry.workspace_root),
+      readNativeTelemetry(job),
+    ]);
+    return boardDigest([scope, entries, files]);
+  } catch {
+    return null;
+  }
+}
+
 export function listWorkspaceBoard(
   workspaceInput,
   {
@@ -83,12 +106,12 @@ export function listWorkspaceBoard(
     jobFilter = null,
     trajectoryDir = null,
     liveTitles = {},
+    ifNoneMatch = undefined,
     staleBusyThresholdMs = undefined,
+    probe = createWorkerProbe(),
   } = {}
 ) {
   const workspace = resolveBoardRoot(workspaceInput, trajectoryDir);
-  // Opening the board is the only trigger when a workspace went quiet: sweep expired jobs here.
-  if (!trajectoryDir && workspace) maybePruneExpiredJobs(workspace);
   const normalizedCaller =
     typeof callerSessionId === 'string' && callerSessionId.trim() ? callerSessionId.trim() : null;
   const { entries: allFamilyEntries, primaryDir } = trajectoryDir
@@ -98,45 +121,6 @@ export function listWorkspaceBoard(
       }
     : collectFamilyJobs(workspace);
   const visible = allFamilyEntries.filter(({ job }) => isJobVisibleToHost(job, currentHost));
-  const rawJobs = visible.map(({ job }) => job);
-  const flowCounts = new Map();
-  const groupedChildren = new Set();
-  for (const job of rawJobs) {
-    if (job.target !== 'flow' || !job.workflow) continue;
-    const waiting = waitingStageKeys(job.workflow);
-    const children = collectFlowChildIds(rawJobs, job);
-    const status = liveJobStatus(job);
-    const actionable =
-      waiting.length > 0 ||
-      job.workflow.phase === 'canceled' ||
-      ['running', 'attention', 'error'].includes(status);
-    if (!actionable && children.length === 0) continue;
-    flowCounts.set(job.id, {
-      flow_child_count: children.length,
-      waiting_approval_count: waiting.length,
-    });
-    for (const id of children) groupedChildren.add(id);
-  }
-  const familyEntries = visible.filter(({ job }) =>
-    job.target === 'flow' ? flowCounts.has(job.id) : !groupedChildren.has(job.id)
-  );
-  const threadSizes = buildThreadSizeIndex(familyEntries.map(({ job }) => job));
-  const jobs = familyEntries.map(({ job, entry }) => {
-    const item = buildBoardJobItem(job, normalizedCaller, entry);
-    guardStaleBusy(item, job, { thresholdMs: staleBusyThresholdMs });
-    return {
-      ...item,
-      // Family rows (sibling worktree or nested repo) stay operable from the parent board.
-      trajectory_id: entry?.trajectory_dir ? path.basename(entry.trajectory_dir) : null,
-      thread_size: threadSizes.get(job.id) || 1,
-      ...(flowCounts.get(job.id) || { flow_child_count: 0 }),
-    };
-  });
-  jobs.sort(compareBoardJobs);
-  const resolved = resolveHostSessions(extractSessionRefsFromJobs(jobs), {
-    liveTitles,
-    currentHost,
-  });
   const noteDirs = [];
   const addNoteDir = (dir) => {
     if (dir && !noteDirs.includes(dir)) noteDirs.push(dir);
@@ -150,6 +134,78 @@ export function listWorkspaceBoard(
       if (!(key in sessionNotes)) sessionNotes[key] = note;
     }
   }
+  const prefs = readBoardPreferences(workspace);
+  const project = deriveProjectKey(workspace);
+  const version =
+    ifNoneMatch === undefined || jobFilter
+      ? null
+      : settledVersion(visible, [
+          workspace,
+          primaryDir,
+          trajectoryDir,
+          currentHost,
+          normalizedCaller,
+          project,
+          prefs,
+          sessionNotes,
+        ]);
+  const cached = version && boardVersions.get(version);
+  if (cached && etagMatches(ifNoneMatch, cached.etag)) {
+    const titles = resolveHostSessions(cached.refs, { liveTitles, currentHost });
+    if (boardDigest(titles) === cached.titles) return { not_modified: true, etag: cached.etag };
+  }
+  const rawJobs = visible.map(({ job }) => job);
+  const byId = new Map();
+  for (const job of rawJobs) byId.set(job.id, byId.has(job.id) ? null : job);
+  const flowCounts = new Map();
+  const groupedChildren = new Set();
+  for (const job of rawJobs) {
+    if (job.target !== 'flow' || !job.workflow) continue;
+    const waiting = waitingStageKeys(job.workflow);
+    const children = byId.get(job.id)
+      ? collectFlowChildIds(rawJobs, job).filter((id) => byId.get(id))
+      : [];
+    const status = liveJobStatus(job, probe);
+    const actionable =
+      waiting.length > 0 ||
+      job.verification ||
+      job.report_reinject ||
+      job.callback_receipts?.length ||
+      job.workflow.phase === 'canceled' ||
+      ['running', 'attention', 'error', 'crashed', 'canceled'].includes(status);
+    if (!actionable && children.length === 0) continue;
+    flowCounts.set(job, {
+      flow_child_count: children.length,
+      waiting_approval_count: waiting.length,
+    });
+    for (const id of children) groupedChildren.add(id);
+  }
+  const familyEntries = visible.filter(({ job }) =>
+    job.target === 'flow' ? flowCounts.has(job) : !groupedChildren.has(job.id)
+  );
+  const turns = new Map();
+  for (const { job, entry } of familyEntries) {
+    if (!turns.has(entry.trajectory_dir)) turns.set(entry.trajectory_dir, []);
+    turns.get(entry.trajectory_dir).push(job);
+  }
+  const threadSizes = new Map();
+  for (const [dir, jobs] of turns) threadSizes.set(dir, buildThreadSizeIndex(jobs));
+  const jobs = familyEntries.map(({ job, entry }) => {
+    const item = buildBoardJobItem(job, normalizedCaller, entry, probe, staleBusyThresholdMs);
+    item.recovery.blocked ||= recoveryScope(job, currentHost, normalizedCaller);
+    return {
+      ...item,
+      // Family rows (sibling worktree or nested repo) stay operable from the parent board.
+      thread_size: threadSizes.get(entry.trajectory_dir).get(job.id) || 1,
+      ...(flowCounts.get(job) || { flow_child_count: 0 }),
+    };
+  });
+  jobs.sort(compareBoardJobs);
+  const refs = extractSessionRefsFromJobs(jobs);
+  const resolved = resolveHostSessions(refs, {
+    liveTitles,
+    currentHost,
+  });
   const sessionTree = buildSessionTree(jobs, {
     hostSessionsByKey: resolved.byKey,
     currentSessionId: normalizedCaller,
@@ -160,9 +216,9 @@ export function listWorkspaceBoard(
     workspace,
     // Pins sessionless workbench mutations to the workspace this list was rendered for.
     trajectory_id: primaryDir ? path.basename(primaryDir) : null,
-    project: deriveProjectKey(workspace),
+    project,
     caller_session_id: normalizedCaller,
-    ...readBoardPreferences(workspace),
+    ...prefs,
     updated_at: new Date().toISOString(),
     session_titles: resolved.flat,
     host_sessions: resolved.byKey,
@@ -170,7 +226,12 @@ export function listWorkspaceBoard(
     session_tree: sessionTree,
     jobs,
   };
-  return { ...board, etag: computeBoardEtag(board) };
+  const etag = computeBoardEtag(board);
+  if (version) {
+    boardVersions.set(version, { etag, refs, titles: boardDigest(resolved) });
+    if (boardVersions.size > 32) boardVersions.delete(boardVersions.keys().next().value);
+  }
+  return { ...board, etag };
 }
 
 const cancelFail = (id, status, message, extra) => ({
@@ -181,65 +242,23 @@ const cancelFail = (id, status, message, extra) => ({
   ...extra,
 });
 
-async function awaitJobTermination(workspace, targetId, waitMs) {
-  const deadline = Date.now() + Math.max(0, waitMs);
-  let lastDescError = null;
-  while (Date.now() < deadline) {
-    const { failed } = cancelFlowDescendants(targetId, workspace);
-    if (failed.length) lastDescError = failed.map((e) => `${e.id}: ${e.error}`).join('; ');
-    const current = (loadState(workspace).jobs || []).find((j) => j.id === targetId);
-    const status = current ? liveJobStatus(current) : 'canceled';
-    const settled =
-      status !== 'running' &&
-      !pidAlive(current?.pid) &&
-      !hasRunningDescendants(targetId, workspace);
-    if (settled) {
-      const msg =
-        status === 'canceled' ? `Canceled job ${targetId}.` : `Job ${targetId} is ${status}.`;
-      return { ok: true, job_id: targetId, status, message: msg };
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  if (lastDescError) {
-    return cancelFail(targetId, 'running', `Failed to cancel descendant job(s): ${lastDescError}`);
-  }
-  const hasDesc = hasRunningDescendants(targetId, workspace);
-  const tail = hasDesc ? 'descendant job(s) are still running.' : 'worker has not exited yet.';
-  return cancelFail(
-    targetId,
-    'running',
-    `Cancellation requested for job ${targetId}, but ${tail}`,
-    {
-      cancel_requested: true,
-    }
-  );
-}
-
-function tryCancelJobTree(targetId, targetWorkspace) {
-  try {
-    return cancelJobTree(targetId, targetWorkspace);
-  } catch (err) {
-    return { ok: false, status: null, error: err?.message || 'Failed to request cancellation.' };
-  }
-}
-
 export async function cancelBoardJob(
   workspaceInput,
   jobId,
-  { waitMs = DEFAULT_CANCEL_GRACE_MS, trajectoryDir = null } = {}
+  { waitMs = DEFAULT_CANCEL_GRACE_MS, trajectoryDir = null, ...probeOptions } = {}
 ) {
   const targetId = typeof jobId === 'string' ? jobId.trim() : '';
   if (!targetId) return cancelFail(null, null, 'Job ID is required.');
-  if (trajectoryDir) return cancelTrajectoryJobTree(trajectoryDir, targetId, { waitMs });
-  const workspace = resolveBoardWorkspace(workspaceInput);
-  const targetWorkspace = findJobInFamily(workspace, targetId)?.entry?.workspace_root || workspace;
-  const req = tryCancelJobTree(targetId, targetWorkspace);
-  if (!req.ok) return cancelFail(targetId, req.status || null, req.error || 'Unable to cancel.');
-  const hasDesc =
-    Boolean(req.descendants?.length) || hasRunningDescendants(targetId, targetWorkspace);
-  if (!req.changed && !hasDesc) {
-    const message = `Job ${targetId} is not running (status: ${req.status}).`;
-    return { ok: true, job_id: targetId, status: req.status, message };
+  try {
+    const workspace = trajectoryDir ? null : resolveBoardWorkspace(workspaceInput);
+    const found = workspace ? findJobInFamily(workspace, targetId) : null;
+    return await cancelAndWait(targetId, found?.entry.workspace_root || workspace, {
+      ...probeOptions,
+      waitMs,
+      trajectoryDir,
+      expected: probeOptions.expected ?? found?.job,
+    });
+  } catch (err) {
+    return cancelFail(targetId, null, err.message);
   }
-  return awaitJobTermination(targetWorkspace, targetId, waitMs);
 }

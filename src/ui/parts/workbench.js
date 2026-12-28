@@ -36,6 +36,8 @@ function mountWorkbench(container, adapter) {
     diffCache: new Map(),
     batchArchiving: false,
     batchDeleting: false,
+    batchInFlight: null,
+    batchResult: null,
     batchDeleteArmed: false,
     batchDeleteArmedFor: '',
     filter: 'all',
@@ -46,7 +48,8 @@ function mountWorkbench(container, adapter) {
     pollTimer: null,
     lastRefreshAt: 0,
     missedWhileHidden: false,
-    inFlight: false,
+    inFlight: null,
+    boardRemovals: [],
     queuedRefresh: false,
   };
 
@@ -73,7 +76,27 @@ function mountWorkbench(container, adapter) {
     return null;
   }
 
+  function maxSidebarWidth(width = root.getBoundingClientRect?.().width || 1200) {
+    // 与 workbench-sidebar.css 的容器断点和宽度上限一致。
+    const compact = width <= 960;
+    return Math.max(
+      SIDEBAR_MIN_W,
+      Math.min(compact ? 260 : SIDEBAR_MAX_W, Math.floor(width * (compact ? 0.34 : 0.42)))
+    );
+  }
+
+  function announceWidth(px, width) {
+    const max = maxSidebarWidth(width);
+    const value = Math.min(
+      max,
+      Math.max(SIDEBAR_MIN_W, Math.round(px || sidebar.getBoundingClientRect?.().width || 232))
+    );
+    resizer.setAttribute('aria-valuemax', String(max));
+    resizer.setAttribute('aria-valuenow', String(value));
+  }
+
   function applySidebarWidth(px) {
+    announceWidth(px);
     if (!root.style || typeof root.style.setProperty !== 'function') return;
     if (px == null) {
       root.style.removeProperty('--braid-wb-sidebar-w');
@@ -85,6 +108,7 @@ function mountWorkbench(container, adapter) {
   const sidebar = el('aside', 'braid-wb-sidebar');
   const resizer = el('div', 'braid-wb-resizer');
   resizer.setAttribute('role', 'separator');
+  resizer.setAttribute('aria-valuemin', String(SIDEBAR_MIN_W));
   resizer.setAttribute('aria-orientation', 'vertical');
   resizer.setAttribute('data-action', 'resize-sidebar');
   resizer.tabIndex = 0;
@@ -97,7 +121,7 @@ function mountWorkbench(container, adapter) {
   root.appendChild(stage);
 
   const savedSidebarWidth = readSavedSidebarWidth();
-  if (savedSidebarWidth != null) applySidebarWidth(savedSidebarWidth);
+  applySidebarWidth(savedSidebarWidth);
 
   let drawerMode = false;
   let autoCollapsedByDrawer = false;
@@ -105,16 +129,25 @@ function mountWorkbench(container, adapter) {
 
   function syncBackdrop() {
     backdrop.hidden = !(drawerMode && !st.sidebarCollapsed);
+    stage.inert = !backdrop.hidden;
+    sidebar.inert = st.sidebarCollapsed;
+    resizer.tabIndex = drawerMode || st.sidebarCollapsed ? -1 : 0;
   }
 
   function setSidebarCollapsed(nextCollapsed, { fromDrawerAuto = false } = {}) {
+    const movingFocus = nextCollapsed && sidebar.contains?.(document.activeElement);
     st.sidebarCollapsed = Boolean(nextCollapsed);
     if (st.sidebarCollapsed) sidebar.classList.add('is-collapsed');
     else sidebar.classList.remove('is-collapsed');
     if (!fromDrawerAuto) autoCollapsedByDrawer = false;
     syncBackdrop();
     renderSidebarExpandAffordance();
-    if (inspectorCtrl) inspectorCtrl.refresh();
+    if (!fromDrawerAuto || movingFocus) {
+      const target = st.sidebarCollapsed
+        ? stage.querySelector('[data-action="expand-sidebar"]')
+        : sidebar.querySelector('[data-action="toggle-sidebar"]');
+      target?.focus?.();
+    }
   }
 
   backdrop.addEventListener('click', () => {
@@ -123,6 +156,7 @@ function mountWorkbench(container, adapter) {
 
   function syncContainerLayout(width) {
     if (!Number.isFinite(width) || width <= 0) return;
+    announceWidth(null, width);
     const nextDrawer = width <= DRAWER_BREAKPOINT_W;
     if (nextDrawer === drawerMode) return;
     drawerMode = nextDrawer;
@@ -166,8 +200,7 @@ function mountWorkbench(container, adapter) {
       const rect =
         typeof root.getBoundingClientRect === 'function' ? root.getBoundingClientRect() : null;
       const rootLeft = rect ? rect.left : 0;
-      const rootW = rect && rect.width > 0 ? rect.width : 1200;
-      const maxW = Math.max(SIDEBAR_MIN_W, Math.min(SIDEBAR_MAX_W, Math.floor(rootW * 0.42)));
+      const maxW = maxSidebarWidth(rect?.width || 1200);
       const raw = (moveEv?.clientX ?? 0) - rootLeft;
       if (raw < SIDEBAR_SNAP_COLLAPSE_W) return { collapse: true, width: SIDEBAR_MIN_W };
       return { collapse: false, width: Math.max(SIDEBAR_MIN_W, Math.min(maxW, raw)) };
@@ -213,7 +246,27 @@ function mountWorkbench(container, adapter) {
     };
   }
 
+  resizer.addEventListener('keydown', (ev) => {
+    if (drawerMode || st.sidebarCollapsed) return;
+    const width = Number(resizer.getAttribute('aria-valuenow'));
+    const max = maxSidebarWidth();
+    const next = { ArrowLeft: width - 10, ArrowRight: width + 10, Home: SIDEBAR_MIN_W, End: max }[
+      ev.key
+    ];
+    if (!Number.isFinite(next)) return;
+    ev.preventDefault();
+    ev.stopPropagation?.();
+    const value = Math.max(SIDEBAR_MIN_W, Math.min(max, next));
+    applySidebarWidth(value);
+    try {
+      globalThis.localStorage?.setItem?.(SIDEBAR_WIDTH_KEY, String(value));
+    } catch {}
+  });
   resizer.addEventListener('pointerdown', startSidebarResize);
+  sidebar.addEventListener('transitionend', (ev) => {
+    if (ev.target === sidebar && ev.propertyName === 'width' && !st.sidebarCollapsed)
+      announceWidth();
+  });
   resizer.addEventListener('dblclick', () => {
     try {
       globalThis.localStorage?.removeItem?.(SIDEBAR_WIDTH_KEY);
@@ -393,16 +446,98 @@ function mountWorkbench(container, adapter) {
     return false;
   }
 
-  function selectJob(jobId, exactTurn = false) {
+  // 列表不跑 Git。只记住已在详情查实的失效结果，不缓存“当前通过”。
+  const staleVerifications = new Set();
+  function verificationKey(job) {
+    return JSON.stringify([
+      job.trajectory_id,
+      job.id,
+      job.execution_id,
+      job.verification?.verified_at,
+    ]);
+  }
+
+  function applyVerification(job, tree, stale) {
+    const rec = job.recovery;
+    if (!rec || !['unchecked', 'stale'].includes(rec.verification)) return;
+    const verification = stale ? 'stale' : 'unchecked';
+    if (verification === rec.verification) return;
+    const reasons = rec.reasons.filter((r) => r !== 'verification');
+    if (stale) reasons.push('verification');
+    job.recovery = { ...rec, reasons, verification };
+    const entry = tree.byTurn.get(boardJobKey(job));
+    if (!entry || entry.thread.head_job_id !== boardJobKey(job)) return;
+    entry.thread.needs_attention = Boolean(reasons.length);
+    tree.stats[entry.nav]--;
+    entry.nav = threadBucket(entry.thread);
+    tree.stats[entry.nav]++;
+  }
+
+  function onRecoveryEvidence(item) {
+    if (!['stale', 'current'].includes(item.recovery.verification)) return;
+    const job = st.jobs.find(
+      (j) =>
+        j.id === item.id &&
+        j._trajectory_id === item.trajectory_id &&
+        j.execution_id === item.execution_id &&
+        j.recovery?.revision === item.recovery.revision
+    );
+    if (!job) return;
+    const key = verificationKey(item);
+    const stale = item.recovery.verification === 'stale';
+    if (stale === staleVerifications.has(key)) return;
+    if (stale) staleVerifications.add(key);
+    else staleVerifications.delete(key);
+    applyVerification(job, st.sessionTree, stale);
+    renderSidebar();
+  }
+
+  function selectJob(jobId, exactTurn = false, reason, expected) {
+    const job = st.jobs.find((item) => boardJobKey(item) === jobId);
+    if (
+      !job ||
+      (expected &&
+        (job._trajectory_id !== expected._trajectory_id ||
+          job.execution_id !== expected.execution_id ||
+          (reason && !job.recovery?.reasons.includes(reason))))
+    ) {
+      showBraidToast(t().recoveryStale, 'info');
+      return;
+    }
+    pendingFocusJob = null;
+    st.pendingSelectJobId = null;
     const entry = st.sessionTree.byTurn.get(jobId);
     const head = entry?.thread.head_job_id;
-    if (head && exactTurn) st.selectedTurns.set(head, jobId);
-    const saved = st.selectedTurns.get(jobId);
-    st.selectedId = saved && st.sessionTree.byTurn.get(saved) === entry ? saved : jobId;
+    if (head && exactTurn && entry.thread.turn_ids?.length > 1)
+      st.selectedTurns.set(head, draftKeyForJob(job));
+    const saved = !exactTurn && savedTurn(jobId);
+    st.selectedId = saved || jobId;
     st.userPickedNav = true;
+    const selected = st.jobs.find((j) => boardJobKey(j) === st.selectedId);
+    navigation.rememberJob(selected, entry);
+    st.pinnedRecovery =
+      (selected?.execution_id || selected?.execution_seq) &&
+      (expected || reason || selected.recovery?.reasons.length)
+        ? { job: selected, notified: false }
+        : null;
     patchSharedUi({ selectedJobId: st.selectedId });
     renderSidebar();
-    inspectorCtrl?.setJob(st.jobs.find((j) => j.id === st.selectedId));
+    inspectorCtrl?.setJob(
+      selected,
+      reason === 'approval' ? 'trace' : reason ? 'conversation' : undefined,
+      reason
+    );
+    if (drawerMode && !st.sidebarCollapsed) setSidebarCollapsed(true);
+  }
+
+  function savedTurn(head) {
+    const saved = st.selectedTurns.get(head);
+    if (!saved) return null;
+    const entry = st.sessionTree.byTurn.get(head);
+    const job = st.jobs.find(
+      (j) => st.sessionTree.byTurn.get(boardJobKey(j)) === entry && draftKeyForJob(j) === saved
+    );
+    return boardJobKey(job);
   }
 
   function chooseVisibleJob() {
@@ -410,8 +545,7 @@ function mountWorkbench(container, adapter) {
     const current = st.sessionTree.byTurn.get(st.selectedId)?.thread;
     if (!current || !groups.some((g) => g.threads.includes(current))) {
       const first = groups[0]?.threads[0].head_job_id;
-      const saved = st.selectedTurns.get(first);
-      st.selectedId = saved && st.sessionTree.byTurn.has(saved) ? saved : first || null;
+      st.selectedId = savedTurn(first) || first || null;
     }
   }
 
@@ -431,45 +565,105 @@ function mountWorkbench(container, adapter) {
 
   // A notification click (or any shared focus request) lands the sidebar on the exact card:
   // switch the tab, unfold whatever hides it, select the turn and scroll it into view.
-  function focusJobTarget(req) {
-    if (!req || !req.jobId) return false;
-    const entry = st.sessionTree.byTurn.get(req.jobId);
-    if (!entry) {
-      // The board has not loaded this job yet. While the tab is hidden we must do ZERO fetching;
-      // the request is resolved after the reveal refresh lands the job in `byTurn`.
+  function focusJobTarget(req, refreshed = false) {
+    if (st.destroyed || !req?.jobId) return false;
+    const matches = st.jobs.filter(
+      (job) =>
+        job.id === req.jobId &&
+        (!req.trajectoryId || job._trajectory_id === req.trajectoryId) &&
+        (!req.workspaceKey ||
+          st.sessionTree.byTurn.get(boardJobKey(job))?.sess.ws_key === req.workspaceKey)
+    );
+    pendingFocusJob = null;
+    if (!isVisible()) {
       pendingFocusJob = req;
-      if (isVisible()) void refreshBoard();
+      st.missedWhileHidden = true;
       return false;
     }
-    pendingFocusJob = null;
-    if (st.searchQuery) {
-      const filter = st.nav === 'ledger' ? st.filter : 'all';
-      const title = formatParentSessionTitle(entry.sess, t());
-      if (!threadMatchesFilter(entry.thread, filter, st.searchQuery, title)) {
-        if (sidebarUi && typeof sidebarUi.clearSearch === 'function') sidebarUi.clearSearch();
-        else st.searchQuery = '';
+    if (matches.length > 1) {
+      if (!navigation.open(null, req.jobId)) showBraidToast(t().wbCommandChoose, 'info');
+      return false;
+    }
+    const target = matches[0];
+    const key = boardJobKey(target);
+    const entry = st.sessionTree.byTurn.get(key);
+    if (!target || !entry || target._board_stale) {
+      if (refreshed) {
+        showBraidToast(
+          target?._board_stale || workspaces.loadFailed()
+            ? t().wbCommandRetry
+            : t().wbCommandUnavailable,
+          'info'
+        );
+      } else {
+        pendingFocusJob = req;
+        void refreshBoard();
+      }
+      return false;
+    }
+    const execution = target.execution_id || target.execution_seq || target.workflow?.execution_seq;
+    if (
+      (req.executionId && execution !== req.executionId) ||
+      (req.executionSeq != null && req.executionSeq !== target.execution_seq) ||
+      (req.parentKey && req.parentKey !== entry.sess.raw_key) ||
+      (req.parentHost && req.parentHost !== entry.sess.host) ||
+      (req.parentSession && req.parentSession !== entry.sess.session_id) ||
+      (req.reason && !target.recovery?.reasons.includes(req.reason))
+    ) {
+      showBraidToast(t().wbCommandUnavailable, 'info');
+      return false;
+    }
+    if (st.searchQuery || (entry.nav === 'ledger' && st.filter !== 'all')) {
+      if (
+        !workspaces.collectVisibleThreads().some((group) => group.threads.includes(entry.thread))
+      ) {
+        st.searchQuery = '';
+        st.filter = 'all';
       }
     }
-    const targetNav = entry.nav || req.nav || 'tasks';
     st.userPickedNav = true;
-    if (st.nav !== targetNav) switchNav(targetNav);
-    if (entry.sess?.ws_key) st.collapsedWorkspaces.delete(entry.sess.ws_key);
-    if (entry.sess?.key) st.collapsedSessions.delete(entry.sess.key);
-    st.sidebarCollapsed = false;
-    if (req.jobId !== entry.thread.head_job_id) st.expandedTurns.add(entry.thread.head_job_id);
-    selectJob(req.jobId, true);
-    renderSidebar();
-    sidebarUi?.scrollCardIntoView?.(entry.thread.head_job_id || req.jobId);
+    if (st.nav !== entry.nav) switchNav(entry.nav, key);
+    st.collapsedWorkspaces.delete(entry.sess.ws_key);
+    st.collapsedSessions.delete(entry.sess.key);
+    if (st.sidebarCollapsed && !drawerMode) setSidebarCollapsed(false);
+    if (entry.thread.turn_ids?.length > 1) st.expandedTurns.add(entry.thread.head_job_id);
+    selectJob(key, true, req.reason, target);
+    sidebarUi.scrollCardIntoView(entry.thread.head_job_id);
+    if (drawerMode) focusInspectorEntry();
+    else sidebar.querySelector('.braid-wb-card.is-selected')?.focus?.({ preventScroll: true });
+    if (!req.reason) inspectorCtrl?.focusReading();
     return true;
   }
 
-  // Multi-workspace aggregation owns the visible-thread tree and the per-trajectory batch routing.
+  const navigation = createWorkbenchNavigation({
+    st,
+    t,
+    host,
+    root,
+    canOpen: () => isVisible() && !hasOpenOverlay() && !hasOpenModelMenu(),
+    hasDeferredHistory: () => workspaces.hasDeferredHistory(),
+    loadFailed: () => Boolean(st.boardError) || workspaces.loadFailed(),
+    onFocusJob: focusJobTarget,
+    onSwitchNav: (next) => {
+      st.userPickedNav = true;
+      switchNav(next);
+    },
+    onRefresh: () => void refreshBoard({ history: workspaces.hasDeferredHistory() }),
+    onRerender: () => renderSidebar(),
+    restoreFocus: () => focusInspectorEntry(),
+  });
   const workspaces = createWorkbenchWorkspaces({
     st,
     t,
     adapter,
+    getWorkspaceCompare: navigation.compareWorkspaces,
+    pendingFocus: () => pendingFocusJob,
     onRerender: () => renderSidebar(),
     onRefresh: () => void refreshBoard(),
+    onBatchResult: (result) => {
+      st.batchResult = result;
+      if (!st.destroyed) renderSidebar();
+    },
   });
 
   // The sidebar owns its own DOM skeleton and reconciles it in place on every refresh.
@@ -481,15 +675,24 @@ function mountWorkbench(container, adapter) {
     toggleSidebar,
     toggleQuickTheme,
     openDispatchModal,
+    openCommandPalette: navigation.open,
+    onFocusJob: focusJobTarget,
+    isWorkspacePinned: navigation.isWorkspacePinned,
+    toggleWorkspacePinned: navigation.toggleWorkspacePinned,
     locateTask,
     selectJob,
     switchNav,
     runBatchArchive: workspaces.runBatchArchive,
     runBatchDelete: workspaces.runBatchDelete,
+    retryBatchResult: workspaces.retryBatchResult,
+    recheckBatchResult: workspaces.recheckBatchResult,
     refreshBoard,
     collectVisibleThreads: workspaces.collectVisibleThreads,
     collectVisibleWorkspaces: workspaces.collectVisibleWorkspaces,
     renderSidebarExpandAffordance,
+    onViewChange: () => {
+      pendingFocusJob = st.pendingSelectJobId = null;
+    },
     onSearchKeyDown: (ev, input) => handleSearchKeyDown(ev, input),
     onActivateThread: () => focusInspectorEntry(),
     onShowArchived: () => {
@@ -519,10 +722,12 @@ function mountWorkbench(container, adapter) {
 
   function renderSidebar() {
     if (st.destroyed) return;
+    resizer.setAttribute('aria-label', t().wbResizeSidebar);
     sidebarUi.render();
   }
 
-  function switchNav(next) {
+  function switchNav(next, exactKey) {
+    pendingFocusJob = null;
     st.selectMode = false;
     st.selectedThreadIds.clear();
     st.batchDeleteArmed = false;
@@ -533,6 +738,8 @@ function mountWorkbench(container, adapter) {
     const isSystemNav = nextNav === 'settings' || nextNav === 'routing';
     if (!isSystemNav) st.lastTaskNav = nextNav;
     st.nav = nextNav;
+    st.pinnedRecovery = null;
+    if (!exactKey && nextNav === 'ledger' && workspaces.hasDeferredHistory()) void refreshBoard();
     if (sidebarUi && typeof sidebarUi.resetScroll === 'function') sidebarUi.resetScroll();
     if (inspectorCtrl) {
       inspectorCtrl.destroy();
@@ -577,19 +784,35 @@ function mountWorkbench(container, adapter) {
           st.settingsTab = 'sessions';
           switchNav('settings');
         },
-        onSelectJobId: (id) => selectJob(id, true),
+        onRecoveryEvidence,
+        onSelectJobId: (id, hint) =>
+          focusJobTarget({
+            jobId: id,
+            trajectoryId:
+              hint?._trajectory_id ||
+              hint?.trajectory_id ||
+              st.jobs.find((j) => boardJobKey(j) === st.selectedId)?._trajectory_id,
+            executionId: hint?.execution_id,
+            executionSeq: hint?.execution_seq,
+          }),
         onDeleted: () => {
-          st.selectedId = null;
           void refreshBoard();
         },
         onChanged: (nextJobId) => {
-          if (typeof nextJobId === 'string' && nextJobId) st.selectedId = nextJobId;
+          if (typeof nextJobId === 'string' && nextJobId) {
+            st.pinnedRecovery = null;
+            pendingFocusJob = {
+              jobId: nextJobId,
+              trajectoryId: st.jobs.find((j) => boardJobKey(j) === st.selectedId)?._trajectory_id,
+            };
+          }
           void refreshBoard();
         },
       });
+      if (exactKey) return;
       chooseVisibleJob();
       renderSidebar();
-      inspectorCtrl.setJob(st.jobs.find((j) => j.id === st.selectedId));
+      inspectorCtrl.setJob(st.jobs.find((j) => boardJobKey(j) === st.selectedId));
     } else if (st.nav === 'routing') {
       renderSidebar();
       loadUiPrefsOnce(st, adapter, (ui) => {
@@ -599,6 +822,9 @@ function mountWorkbench(container, adapter) {
       });
       routingCtrl = mountRoutingPanel(stage, adapter, {
         embedded: true,
+        trajectoryId:
+          st.jobs.find((job) => boardJobKey(job) === st.selectedId)?._trajectory_id ||
+          st.workspaceBoards[0]?.trajectoryId,
         initialEnabledAgents: st.enabledAgents,
         initialUiPrefs: st.uiPrefs,
         onSettingsChanged: (res) => {
@@ -640,18 +866,44 @@ function mountWorkbench(container, adapter) {
 
   function applyBoard(merged, opts) {
     const partial = Boolean(opts && opts.partial);
-    const prev = (opts && opts.prevStatuses) || new Map(st.jobs.map((j) => [j.id, j.status]));
-    const notified = opts && opts.notified;
+    if (staleVerifications.size) {
+      for (const job of merged.jobs) {
+        if (staleVerifications.has(verificationKey(job)))
+          applyVerification(job, merged.sessionTree, true);
+      }
+    }
+    const prev = new Set(
+      st.jobs.filter((job) => job.status === 'running').map((job) => draftKeyForJob(job))
+    );
+    const oldThread = st.sessionTree.byTurn.get(st.selectedId)?.thread;
+    const pin = st.pinnedRecovery;
+    const previous = pin?.job || st.jobs.find((job) => boardJobKey(job) === st.selectedId);
+    const retained =
+      previous &&
+      merged.jobs.find(
+        (j) =>
+          j.id === previous.id &&
+          j._trajectory_id === previous._trajectory_id &&
+          (!pin || draftKeyForJob(j) === draftKeyForJob(previous))
+      );
+    const expired = pin && !retained;
+    const ambiguous = previous && !retained && merged.jobs.some((j) => j.id === previous.id);
+    if (retained) {
+      st.selectedId = boardJobKey(retained);
+      if (pin) {
+        pin.job = retained;
+        pin.notified = false;
+      }
+    }
+    const lost = oldThread && !merged.sessionTree.byTurn.has(st.selectedId);
+    const neighbor = lost ? visibleHeadJobIds().indexOf(oldThread.head_job_id) : -1;
     Object.assign(st, merged);
+    navigation.update();
     // 全局入口可能在首个任务出现前打开，此时只有后续加载的工作区有名称。
     if (st.workspaceBoards.length === 1) st.projectName = st.workspaceBoards[0].label;
     st.lastRefreshAt = Date.now();
     for (const job of st.jobs) {
-      if (prev.get(job.id) === 'running' && !isLiveRunning(job.status)) {
-        if (notified) {
-          if (notified.has(job.id)) continue;
-          notified.add(job.id);
-        }
+      if (prev.size && !isLiveRunning(job.status) && prev.has(draftKeyForJob(job))) {
         notifyBraidJobFinished(job, st.uiPrefs, t());
       }
     }
@@ -667,8 +919,30 @@ function mountWorkbench(container, adapter) {
       st.lastTaskNav = st.nav;
     }
     // While secondary workspaces catch up, keep the reader's selection, tab and scroll intact.
-    const keepSelection = partial && Boolean(st.selectedId) && !byTurn.has(st.selectedId);
-    if (!keepSelection) {
+    const keepSelection = Boolean(pendingFocusJob) || (partial && Boolean(previous) && !retained);
+    if (expired || ambiguous) {
+      st.selectedId = null;
+      // 分批返回可能暂时缺少目标；保留原轮次，完整刷新后再提示一次。
+      const held = (st.pinnedRecovery ||= { job: previous, notified: false });
+      if (!partial && !held.notified) {
+        held.notified = true;
+        showBraidToast(t().recoveryStale, 'info');
+      }
+      if (!partial) {
+        const replaced = st.jobs.some(
+          (job) => job.id === held.job.id && job._trajectory_id === held.job._trajectory_id
+        );
+        inspectorCtrl?.setJob(
+          replaced && held.job.recovery?.reasons.length ? { ...held.job, _board_stale: true } : null
+        );
+      }
+    } else if (!keepSelection) {
+      if (lost) {
+        const visible = visibleHeadJobIds();
+        const surviving = oldThread.turn_ids?.findLast((id) => byTurn.has(id));
+        st.selectedId =
+          surviving || (neighbor >= 0 && visible[Math.min(neighbor, visible.length - 1)]) || null;
+      }
       if (!byTurn.has(st.selectedId)) chooseVisibleJob();
       if (st.pendingSelectJobId && byTurn.has(st.pendingSelectJobId)) {
         const pendingId = st.pendingSelectJobId;
@@ -681,14 +955,14 @@ function mountWorkbench(container, adapter) {
       }
     }
     renderSidebar();
-    if (!keepSelection) {
-      const selectedJob = st.jobs.find((j) => j.id === st.selectedId);
-      if (selectedJob) inspectorCtrl?.setJob(selectedJob);
+    if (!keepSelection && !expired && !ambiguous) {
+      const selectedJob = st.jobs.find((j) => boardJobKey(j) === st.selectedId);
+      inspectorCtrl?.setJob(selectedJob);
     }
-    if (pendingFocusJob && byTurn.has(pendingFocusJob.jobId)) {
+    if (pendingFocusJob && !partial && !st.queuedRefresh) {
       const req = pendingFocusJob;
       pendingFocusJob = null;
-      focusJobTarget(req);
+      focusJobTarget(req, true);
     }
   }
 
@@ -703,21 +977,39 @@ function mountWorkbench(container, adapter) {
       .slice(0, 180);
   }
 
+  function boardFailed(err) {
+    navigation.close();
+    pendingFocusJob = null;
+    if (workspaces.accessLost(err)) {
+      st.pinnedRecovery = st.batchResult = null;
+      workspaces.reset();
+      applyBoard({
+        jobs: [],
+        workspaceBoards: [],
+        sessionTree: { sessions: [], stats: {}, byTurn: new Map() },
+      });
+    }
+    st.boardError = sanitizeBoardError(err) || t().wbBoardLoadFailed;
+    st.jobs = st.jobs.map((job) => ({ ...job, _board_stale: true }));
+    inspectorCtrl?.setJob(st.jobs.find((job) => boardJobKey(job) === st.selectedId));
+    renderSidebar();
+  }
+
   async function refreshBoard(opts) {
     if (st.destroyed || !adapter?.fetchBoard || (!opts?.force && !isVisible())) return;
     if (st.inFlight) {
-      st.queuedRefresh = true;
+      st.queuedRefresh = { history: Boolean(st.queuedRefresh?.history || opts?.history) };
       return;
     }
-    st.inFlight = true;
+    const request = {};
+    st.inFlight = request;
+    const current = () => !st.destroyed && st.inFlight === request;
     try {
       const prefetchedTraj = workspaces.prefetchTrajectories();
       const board = await adapter.fetchBoard({ scope: 'workspace' });
-      if (st.destroyed) return;
-      if (!board || board.ok === false) {
-        st.boardError = sanitizeBoardError(board) || t().wbBoardLoadFailed;
-        renderSidebar();
-        return;
+      if (!current()) return;
+      if (!Array.isArray(board?.jobs) || board.ok === false) {
+        return boardFailed(board);
       }
       st.boardError = '';
       st.projectName = board.project?.name || '';
@@ -725,23 +1017,25 @@ function mountWorkbench(container, adapter) {
         st.workspace = board.workspace;
         patchSharedUi({ workspace: st.workspace });
       }
+      st.navigationScope = [
+        st.workspace,
+        board.trajectory_id,
+        scope.sessionId || board.caller_session_id,
+      ];
       applyBoardPrefs(st, board.ui);
       if (board.enabled_agents)
         st.enabledAgents = Object.assign(defaultEnabledAgents(), board.enabled_agents);
-      await workspaces.loadBoard(board, applyBoard, prefetchedTraj);
+      await workspaces.loadBoard(board, applyBoard, prefetchedTraj, current, opts);
     } catch (err) {
-      if (!st.destroyed) {
-        st.boardError = sanitizeBoardError(err) || t().wbBoardLoadFailed;
-        renderSidebar();
-      }
+      if (current()) boardFailed(err);
     } finally {
-      st.inFlight = false;
-      if (!st.destroyed && st.queuedRefresh) {
+      if (current()) {
+        st.inFlight = null;
+        st.boardRemovals.length = 0;
+        const queued = st.queuedRefresh;
         st.queuedRefresh = false;
-        void refreshBoard();
-      } else {
-        st.queuedRefresh = false;
-        schedulePoll();
+        if (queued) void refreshBoard(queued);
+        else schedulePoll();
       }
     }
   }
@@ -868,8 +1162,17 @@ function mountWorkbench(container, adapter) {
   }
 
   function onKeyDown(ev) {
-    if (st.destroyed || !ev) return;
+    if (!ev || ev.defaultPrevented || !isVisible() || ev.isComposing || ev.keyCode === 229) return;
+    if (navigation.isOpen()) return navigation.onKeyDown(ev);
     if (hasOpenOverlay()) return;
+    if (drawerMode && !st.sidebarCollapsed) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        setSidebarCollapsed(true);
+        return;
+      }
+      if (ev.key === 'Tab') trapBraidTab(ev, sidebar);
+    }
     const target =
       ev.target ||
       (typeof document !== 'undefined' && document.activeElement ? document.activeElement : null);
@@ -879,6 +1182,19 @@ function mountWorkbench(container, adapter) {
       tag === 'textarea' ||
       tag === 'select' ||
       Boolean(target && target.isContentEditable);
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) {
+      if (
+        !typing &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        ev.key?.toLowerCase() === 'k' &&
+        navigation.open()
+      ) {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+      }
+      return;
+    }
     const isSearchInput = Boolean(
       target &&
       target.classList &&
@@ -910,7 +1226,9 @@ function mountWorkbench(container, adapter) {
       const waiting = workspaces.collectNeedsYouThreads();
       if (waiting.length > 0) {
         ev.preventDefault?.();
-        const curIdx = waiting.findIndex((th) => th.head_job_id === st.selectedId);
+        const curHead =
+          st.sessionTree.byTurn.get(st.selectedId)?.thread?.head_job_id || st.selectedId;
+        const curIdx = waiting.findIndex((th) => th.head_job_id === curHead);
         const targetThread = waiting[(curIdx + 1) % waiting.length];
         if (st.nav !== 'needs_you') switchNav('needs_you');
         selectJob(targetThread.head_job_id);
@@ -924,7 +1242,9 @@ function mountWorkbench(container, adapter) {
       const flat = visibleHeadJobIds();
       if (flat.length === 0) return;
       if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') ev.preventDefault?.();
-      const idx = flat.indexOf(st.selectedId);
+      const curHead =
+        st.sessionTree.byTurn.get(st.selectedId)?.thread?.head_job_id || st.selectedId;
+      const idx = flat.indexOf(curHead);
       const isDown = ev.key === 'ArrowDown' || ev.key === 'j';
       const nextIdx = isDown
         ? Math.min(flat.length - 1, idx + 1)
@@ -949,6 +1269,7 @@ function mountWorkbench(container, adapter) {
   function onVis(visible) {
     if (st.destroyed) return;
     if (visible === false) {
+      navigation.close(false);
       stopPoll();
       st.missedWhileHidden = true;
       if (!sseReleaseTimer) {
@@ -966,9 +1287,10 @@ function mountWorkbench(container, adapter) {
       clearTimeout(sseReleaseTimer);
       sseReleaseTimer = null;
     }
-    if (!unsubEvents) unsubEvents = attachEvents();
-    // Reveal: one catch-up refresh when the paused window may have missed events.
+    // 恢复可见时列表和详情各自补查，不再为同一次隐藏断流重复读取。
     const catchUp = shouldCatchUp();
+    if (catchUp) missedEvents = false;
+    if (!unsubEvents) unsubEvents = attachEvents();
     st.missedWhileHidden = false;
     if (catchUp) void refreshBoard();
     else schedulePoll();
@@ -978,11 +1300,38 @@ function mountWorkbench(container, adapter) {
     document.addEventListener('keydown', onKeyDown);
   }
 
+  let scope = { ...initial };
   const unsub =
     adapter && typeof adapter.subscribe === 'function'
       ? adapter.subscribe((patch) => {
           if (st.destroyed) return;
-          if (patch && patch.workspaceLabel) st.workspace = patch.workspaceLabel;
+          const next = { ...scope, ...patch };
+          if (scope.workspaceLabel !== next.workspaceLabel || scope.sessionId !== next.sessionId) {
+            navigation.close(false);
+            st.navigationScope = null;
+            st.batchResult = null;
+            st.expandedTurns.clear();
+            st.collapsedWorkspaces.clear();
+            st.collapsedSessions.clear();
+            scope = next;
+            st.workspace = next.workspaceLabel || '';
+            st.projectName = '';
+            st.inFlight = null;
+            st.queuedRefresh = false;
+            st.boardRemovals.length = 0;
+            st.pinnedRecovery = null;
+            st.pendingSelectJobId = pendingFocusJob = st.selectedId = null;
+            st.selectedTurns.clear();
+            st.selectedThreadIds.clear();
+            st.diffCache.clear();
+            staleVerifications.clear();
+            workspaces.reset();
+            applyBoard({
+              jobs: [],
+              workspaceBoards: [],
+              sessionTree: { sessions: [], stats: {}, byTurn: new Map() },
+            });
+          }
           if (isVisible()) void refreshBoard();
         })
       : null;
@@ -1006,7 +1355,7 @@ function mountWorkbench(container, adapter) {
         st.sseConnected = Boolean(connected);
         if (!st.destroyed) {
           if (inspectorCtrl && typeof inspectorCtrl.setSseLive === 'function') {
-            inspectorCtrl.setSseLive(st.sseConnected);
+            inspectorCtrl.setSseLive(st.sseConnected, missedEvents);
           }
           if (connected && missedEvents) {
             missedEvents = false;
@@ -1018,6 +1367,17 @@ function mountWorkbench(container, adapter) {
   }
   const unsubSharedUi = subscribeSharedUi((next, prev) => {
     if (st.destroyed) return;
+    if (next.jobsRemoved && next.jobsRemoved !== prev.jobsRemoved) {
+      if (next.jobsRemoved.ids.has(st.pendingSelectJobId)) st.pendingSelectJobId = null;
+      if (
+        pendingFocusJob &&
+        next.jobsRemoved.ids.has(pendingFocusJob.jobId) &&
+        (!pendingFocusJob.trajectoryId ||
+          pendingFocusJob.trajectoryId === next.jobsRemoved.trajectoryId)
+      )
+        pendingFocusJob = null;
+      workspaces.removeJobs(next.jobsRemoved, applyBoard);
+    }
     if (Boolean(next.updateAvailable) !== Boolean(prev.updateAvailable)) {
       st.updateAvailable = Boolean(next.updateAvailable);
       renderSidebar();
@@ -1060,6 +1420,7 @@ function mountWorkbench(container, adapter) {
       if (st.destroyed) return;
       st.destroyed = true;
       pendingFocusJob = null;
+      navigation.close(false);
       sseRefreshThrottler.cancel();
       stopPoll();
       visibilityMonitor.destroy();

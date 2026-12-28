@@ -13,6 +13,7 @@ export { durationToMs, JOB_EXIT_CODES, parseCliArgs, repoRoot, workspaceStateDir
 const SUBCOMMAND_HANDLERS = {
   send: async (opts) => (await import('./commands/dispatch.mjs')).cmdSend(opts),
   ask: async (opts) => (await import('./commands/dispatch.mjs')).cmdAsk(opts),
+  steer: async (opts) => (await import('./commands/steer.mjs')).cmdSteer(opts),
   continue: async (opts) => (await import('./commands/dispatch.mjs')).cmdContinue(opts),
   wait: async (opts) => (await import('./commands/lifecycle.mjs')).cmdWait(opts),
   observe: async (opts) => (await import('./commands/lifecycle.mjs')).cmdObserve(opts),

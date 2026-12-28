@@ -6,9 +6,14 @@ process.once('message', () => {
 });
 process.once('disconnect', async () => {
   if (finished) return;
-  const [id, root, pid, seq, explicitConfigPath] = process.argv.slice(2);
+  const [id, root, pid, seq, explicitConfigPath, launch] = process.argv.slice(2);
   const { recoverWorkerExit } = await import('./job-store.mjs');
-  const job = recoverWorkerExit(id, root, Number(pid), Number(seq));
+  const job = recoverWorkerExit(id, root, Number(pid), Number(seq), {
+    ...JSON.parse(launch),
+    id,
+    pid: Number(pid),
+    workflow: { execution_seq: Number(seq) },
+  });
   if (!job || job.callback_receipts?.length) return;
   const { runPostFinishHooks } = await import('./worker-shared.mjs');
   await runPostFinishHooks(job, { root, explicitConfigPath, resultText: job.reason || '' });

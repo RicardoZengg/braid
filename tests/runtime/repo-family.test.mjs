@@ -409,3 +409,136 @@ test('terminateVerifiedWorker skips SIGTERM until worker_started_at is published
     }
   }
 });
+
+test('M01-M03: worktree PID reuse, bounded recheck and one commit', async () => {
+  await withWorktreeFixture(async ({ mainRepo, wtDir, home }) => {
+    const prev = process.env.BRAID_CONFIG_DIR;
+    process.env.BRAID_CONFIG_DIR = home;
+    try {
+      const { updateState, workspaceStateDir, loadState, refreshJobs } =
+        await import('../../src/job-store.mjs');
+      const { createWorkerProbe } = await import('../../src/process-tree.mjs');
+      const { cancelTrajectoryJobTree } = await import('../../src/commands/cancel-tree.mjs');
+      const dir = workspaceStateDir(wtDir);
+      const file = path.join(dir, 'state.json');
+      const pid = 1750000000;
+      const a = new Date().toISOString();
+      const b = new Date(Date.parse(a) + 60000).toISOString();
+      let clock = Date.parse(b),
+        queries = 0;
+      const signals = [];
+      const opts = {
+        platform: 'linux',
+        now: () => clock,
+        kill: (n, sig) => {
+          if (sig !== 0) signals.push([n, sig]);
+        },
+        table: () => {
+          assert.equal(fs.existsSync(path.join(dir, 'state.lock')), false);
+          queries++;
+          return [
+            { pid, born: b },
+            { pid: pid + 1, parent: pid, born: b },
+          ];
+        },
+        sleep: async (ms) => {
+          clock += ms;
+        },
+      };
+      const jobs = ['main', 'wt', 'legacy', 'crash', 'success', 'unknown', 'child', 'race'].map(
+        (id) => ({
+          id,
+          target: 'agy',
+          pid,
+          status: 'running',
+          worker_started_at: a,
+          worker_identity: { pid, born: a },
+          started_at: a,
+          spec_file: path.join(dir, 'jobs', id + '.spec.json'),
+          result_file: path.join(dir, 'jobs', id + '.result.md'),
+          log_file: path.join(dir, 'jobs', id + '.log'),
+          ...(['crash', 'unknown', 'race'].includes(id) ? {} : { cancel_requested_at: a }),
+        })
+      );
+      for (const j of jobs) fs.writeFileSync(j.log_file, '');
+      const unknown = jobs.find((j) => j.id === 'unknown');
+      delete unknown.worker_identity;
+      delete unknown.worker_started_at;
+      const child = jobs.find((j) => j.id === 'child');
+      child.parent_job_id = 'legacy';
+      child.pid = pid + 2;
+      child.worker_identity = { pid: pid + 2, born: 'unknown' };
+      const success = jobs.find((j) => j.id === 'success');
+      fs.writeFileSync(success.result_file, 'done');
+      fs.writeFileSync(
+        success.result_file + '.status.json',
+        JSON.stringify({ status: 'done', finished_at: b })
+      );
+      updateState((s) => s.jobs.push(...jobs), wtDir);
+      const before = fs.readFileSync(file);
+      const view = loadState(wtDir);
+      refreshJobs(view, createWorkerProbe(opts));
+      assert.equal(queries, 1);
+      assert.deepEqual(
+        view.jobs.map((j) => j.status),
+        ['canceled', 'canceled', 'canceled', 'crashed', 'done', 'running', 'running', 'crashed']
+      );
+      assert.equal(view.jobs[3].reason, 'worker_crashed');
+      const board = listWorkspaceBoard(mainRepo, { probe: createWorkerProbe(opts) });
+      assert.equal(board.jobs.find((j) => j.id === 'crash').worker_check.state, 'reused');
+      assert.equal(queries, 2);
+      assert.deepEqual(fs.readFileSync(file), before);
+      for (const [root, id] of [
+        [mainRepo, 'main'],
+        [wtDir, 'wt'],
+      ]) {
+        const at = clock;
+        const res = await cancelBoardJob(root, id, opts);
+        assert.equal(res.ok, true, res.message);
+        assert.equal(res.status, 'canceled');
+        assert.match(res.message, /PID reused/);
+        assert.equal(clock, at);
+        const saved = loadState(wtDir).jobs.find((j) => j.id === id);
+        assert.equal(saved.reason, 'canceled');
+        assert.ok(saved.finished_at);
+        const stamp = fs.statSync(file, { bigint: true }).mtimeNs;
+        assert.equal((await cancelBoardJob(root, id, opts)).status, 'canceled');
+        assert.equal(fs.statSync(file, { bigint: true }).mtimeNs, stamp);
+      }
+      assert.equal((await cancelBoardJob(mainRepo, 'success', opts)).status, 'done');
+      const pending = await cancelTrajectoryJobTree(dir, 'legacy', { ...opts, waitMs: 0 });
+      assert.equal(pending.ok, false);
+      assert.equal(pending.status, 'canceled');
+      assert.equal(pending.remaining[0].id, 'child');
+      const start = clock;
+      const req = await cancelBoardJob(mainRepo, 'unknown', { ...opts, waitMs: 200 });
+      assert.equal(req.ok, false);
+      assert.equal(req.status, 'running');
+      assert.match(req.message, /unverified.*observe/);
+      assert.equal(clock - start, 200);
+      const recheck = await cancelBoardJob(mainRepo, 'unknown', {
+        ...opts,
+        kill: () => {
+          throw Object.assign(new Error(), { code: 'ESRCH' });
+        },
+      });
+      assert.equal(recheck.status, 'canceled');
+      assert.equal(clock - start, 200);
+      const race = await cancelBoardJob(mainRepo, 'race', {
+        ...opts,
+        table: () => {
+          updateState((s) => {
+            s.jobs.find((j) => j.id === 'race').workflow = { execution_seq: 2 };
+          }, wtDir);
+          return [{ pid, born: b }];
+        },
+      });
+      assert.equal(race.ok, false);
+      assert.equal(loadState(wtDir).jobs.at(-1).status, 'running');
+      assert.deepEqual(signals, []);
+    } finally {
+      if (prev === undefined) delete process.env.BRAID_CONFIG_DIR;
+      else process.env.BRAID_CONFIG_DIR = prev;
+    }
+  });
+});

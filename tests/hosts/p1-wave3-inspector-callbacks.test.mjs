@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
+import { listWorkspaceBoard, readBoardJobDetail } from '../../src/sidebar-state.mjs';
+import { recoveryTarget } from '../helpers/sidebar.mjs';
 import { executeControlAction } from '../../src/control-actions.mjs';
 import { dispatchJobCallbacks } from '../../src/job-callbacks.mjs';
 import { loadState, updateState } from '../../src/job-store.mjs';
@@ -338,21 +340,11 @@ test('P1-12 callback:retry retries failed webhook, blocks unknown/delivered', as
       const retryDone = new Promise((resolve) => {
         resolveRetry = resolve;
       });
-      let currentJob = loadState(repo).jobs[0];
       const adapter = {
         host: 'agy',
         getInitialState: () => ({ workspaceLabel: repo }),
-        fetchBoard: async () => ({ workspace: repo, jobs: [{ ...currentJob }] }),
-        fetchDetail: async () => ({
-          ok: true,
-          job_id: jobId,
-          job: { ...currentJob },
-          prompt: 'Mixed callback job',
-          result_text: 'Done with verify fail.',
-          verification: currentJob.verification,
-          report_reinject: currentJob.report_reinject,
-          callback_receipts: currentJob.callback_receipts,
-        }),
+        fetchBoard: async () => listWorkspaceBoard(repo),
+        fetchDetail: async (id, opts) => readBoardJobDetail(repo, id, opts),
         retryCallback: async (opts) => {
           retryCalls.push(opts);
           webhookStatus = 200;
@@ -361,8 +353,7 @@ test('P1-12 callback:retry retries failed webhook, blocks unknown/delivered', as
             workspace: repo,
             payload: opts,
           });
-          currentJob = res.body.job;
-          resolveRetry();
+          resolveRetry(res);
           return res.body;
         },
       };
@@ -370,6 +361,14 @@ test('P1-12 callback:retry retries failed webhook, blocks unknown/delivered', as
       await flushMicrotasks();
       await flushMicrotasks();
 
+      const center = container.querySelector('[data-recovery-center="verification"]');
+      assert.ok(center);
+      assert.equal(center.querySelectorAll('[data-recovery-reason]').length, 2);
+      center.querySelector('[data-recovery-reason="delivery"]').click();
+      await flushMicrotasks();
+      assert.ok(container.querySelector('[data-recovery-center="delivery"]'));
+      assert.equal(webhookHits, 1);
+      assert.equal(loadState(repo).jobs.length, 1);
       const partialEl = container.querySelector('[data-callback-status="partial"]');
       assert.ok(partialEl, 'shows partial callback status');
       assert.match(collectText(partialEl), /1\/2/u);
@@ -379,7 +378,22 @@ test('P1-12 callback:retry retries failed webhook, blocks unknown/delivered', as
 
       // Click retry -> only webhook re-fires, command stays at 1 execution
       retryBtns[0].click();
-      await retryDone;
+      const result = await retryDone;
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      assert.ok(retryCalls[0].attemptId, 'UI callback retry forwards receipt attemptId');
+      const board = listWorkspaceBoard(repo);
+      assert.equal(board.jobs.length, 1);
+      assert.deepEqual(board.jobs[0].recovery.reasons, ['verification']);
+      assert.equal(
+        (
+          await executeControlAction({
+            action: 'callback:retry',
+            workspace: repo,
+            payload: retryCalls[0],
+          })
+        ).body.reason,
+        'stale_snapshot'
+      );
       await flushMicrotasks();
       assert.equal(retryCalls.length, 1);
       assert.equal(retryCalls[0].kind, 'webhook');
@@ -392,7 +406,7 @@ test('P1-12 callback:retry retries failed webhook, blocks unknown/delivered', as
     const deliveredRes = await executeControlAction({
       action: 'callback:retry',
       workspace: repo,
-      payload: { id: jobId, kind: 'command' },
+      payload: { id: jobId, kind: 'command', ...recoveryTarget(listWorkspaceBoard(repo).jobs[0]) },
     });
     assert.equal(deliveredRes.status, 400);
 
@@ -403,7 +417,7 @@ test('P1-12 callback:retry retries failed webhook, blocks unknown/delivered', as
     const unknownRes = await executeControlAction({
       action: 'callback:retry',
       workspace: repo,
-      payload: { id: jobId, kind: 'webhook' },
+      payload: { id: jobId, kind: 'webhook', ...recoveryTarget(listWorkspaceBoard(repo).jobs[0]) },
     });
     assert.equal(unknownRes.status, 409);
   } finally {

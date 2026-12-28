@@ -55,30 +55,17 @@ function renderRecoveryDiagnosticsFoot(failure, tr, rawOpen, onToggleRaw) {
 }
 
 function createInspectorBanners(ctx) {
-  const {
-    st,
-    adapter,
-    activeTrajectoryId,
-    render,
-    emitCmd,
-    getEnabledAgents,
-    getUiPrefs,
-    onChanged,
-  } = ctx;
+  const { st, adapter, render, emitCmd, getEnabledAgents, getUiPrefs, onChanged } = ctx;
 
   function renderVerificationBanner(tr) {
     const v = (st.detail && st.detail.verification) || (st.job && st.job.verification) || null;
     if (!v) return null;
     const freshness = (st.detail && st.detail.verification_freshness) || null;
-    const isStale = freshness === 'stale';
-    const tone = !v.ok ? 'is-fail' : isStale ? 'is-stale' : 'is-pass';
-    const badgeText = !v.ok
-      ? `${tr.verifyFailedBadge} (exit ${v.exit_code})`
-      : isStale
-        ? tr.verifyStaleBadge
-        : tr.verifyPassedBadge;
+    const { state } = verificationTone(v, freshness);
+    const tone = `is-${state}`;
+    const badgeText = verificationBadgeText(v, freshness, tr);
     const box = el('div', `braid-verify-banner ${tone}`);
-    box.setAttribute('data-verify-state', !v.ok ? 'fail' : isStale ? 'stale' : 'pass');
+    box.setAttribute('data-verify-state', state);
     const row = el('div', 'braid-verify-row');
     row.appendChild(el('span', `braid-verify-badge ${tone}`, badgeText));
     row.appendChild(el('code', 'braid-verify-cmd braid-mono', v.command || ''));
@@ -123,21 +110,25 @@ function createInspectorBanners(ctx) {
       const contLabel = suggested ? tr.recContinueWithTimeout(suggested) : tr.recContinue;
       const contBtn = el('button', 'braid-ins-btn is-primary', contLabel);
       contBtn.type = 'button';
-      contBtn.disabled = Boolean(st.dispatchingAction);
+      if (ctx.recoveryBlocked('continue'))
+        contBtn.title = recoveryMessage(ctx.recoveryBlocked('continue'), tr);
+      contBtn.disabled = Boolean(ctx.recoveryBlocked('continue')) || Boolean(st.dispatchingAction);
       contBtn.addEventListener('click', async () => {
+        if (Boolean(ctx.recoveryBlocked('continue')) || st.dispatchingAction) return;
         if (!canDirect) {
           emitCmd((rec && rec.continue) || buildContinueCmd(st.job));
           return;
         }
-        st.dispatchingAction = true;
+        const current = ctx.beginAction();
         render();
         try {
           const res = await adapter.continueJob({
             id: st.job.id,
             prompt: 'Continue after inspecting partial workspace changes.',
             timeout: (rec && rec.suggested_timeout) || undefined,
-            trajectoryId: activeTrajectoryId(),
+            ...recoveryTarget(st.job, st.detail),
           });
+          if (!current()) return;
           if (res && res.ok) {
             showBraidToast(tr.quickFollowupSentToast, 'ok');
             if (typeof onChanged === 'function') onChanged(res.job_id);
@@ -145,10 +136,13 @@ function createInspectorBanners(ctx) {
             showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
           }
         } catch (err) {
+          if (!current()) return;
           showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
         } finally {
-          st.dispatchingAction = false;
-          if (!st.destroyed) render();
+          if (current()) {
+            st.dispatchingAction = null;
+            render();
+          }
         }
       });
       actions.appendChild(contBtn);
@@ -156,23 +150,28 @@ function createInspectorBanners(ctx) {
     const canRestart = Boolean(adapter && typeof adapter.restartJob === 'function');
     const retryLabel =
       !st.job.conversation_id && suggested ? tr.recRetryWithTimeout(suggested) : tr.recRetrySame;
-    const retryPrimary = certainty === 'definite' && !st.job.conversation_id;
+    const retryPrimary =
+      certainty === 'definite' && !st.job.conversation_id && !ctx.recoveryBlocked('restart');
     const retryBtn = el('button', `braid-ins-btn${retryPrimary ? ' is-primary' : ''}`, retryLabel);
     retryBtn.type = 'button';
-    retryBtn.disabled = Boolean(st.dispatchingAction);
+    if (ctx.recoveryBlocked('restart'))
+      retryBtn.title = recoveryMessage(ctx.recoveryBlocked('restart'), tr);
+    retryBtn.disabled = Boolean(ctx.recoveryBlocked('restart')) || Boolean(st.dispatchingAction);
     retryBtn.addEventListener('click', async () => {
+      if (Boolean(ctx.recoveryBlocked('restart')) || st.dispatchingAction) return;
       if (!canRestart) {
         emitCmd((rec && rec.restart) || `braid restart ${st.job.id}`);
         return;
       }
-      st.dispatchingAction = true;
+      const current = ctx.beginAction();
       render();
       try {
         const res = await adapter.restartJob({
           id: st.job.id,
           timeout: (rec && rec.suggested_timeout) || undefined,
-          trajectoryId: activeTrajectoryId(),
+          ...recoveryTarget(st.job, st.detail),
         });
+        if (!current()) return;
         if (res && res.ok) {
           showBraidToast(tr.directRestartSentToast, 'ok');
           if (typeof onChanged === 'function') onChanged(res.job_id);
@@ -180,10 +179,13 @@ function createInspectorBanners(ctx) {
           showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
         }
       } catch (err) {
+        if (!current()) return;
         showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
       } finally {
-        st.dispatchingAction = false;
-        if (!st.destroyed) render();
+        if (current()) {
+          st.dispatchingAction = null;
+          render();
+        }
       }
     });
     actions.appendChild(retryBtn);
@@ -192,6 +194,9 @@ function createInspectorBanners(ctx) {
     if (alts.length > 0) {
       const swBtn = el('button', 'braid-ins-btn', tr.recSwitchAgent);
       swBtn.type = 'button';
+      if (ctx.recoveryBlocked('handoff'))
+        swBtn.title = recoveryMessage(ctx.recoveryBlocked('handoff'), tr);
+      swBtn.disabled = Boolean(ctx.recoveryBlocked('handoff'));
       swBtn.setAttribute('data-action', 'switch-agent');
       swBtn.addEventListener('click', () => {
         st.showRetryMenu = !st.showRetryMenu;
@@ -206,7 +211,7 @@ function createInspectorBanners(ctx) {
       for (const alt of alts) {
         const b = el('button', 'braid-mini-btn', `→ ${alt}`);
         b.type = 'button';
-        b.disabled = Boolean(st.dispatchingAction);
+        b.disabled = Boolean(ctx.recoveryBlocked('handoff')) || Boolean(st.dispatchingAction);
         b.setAttribute('data-retry-agent', alt);
         b.addEventListener('click', () => void ctx.triggerHandoffTo(alt));
         altRow.appendChild(b);
@@ -224,36 +229,6 @@ function createInspectorBanners(ctx) {
     return box;
   }
 
-  // A stalled job still reads "running": cancel first, then restart (a live pid would race us).
-  async function cancelAndRetryStalled(tr) {
-    if (st.dispatchingAction) return;
-    st.dispatchingAction = true;
-    const jobId = st.job.id;
-    const opts = { trajectoryId: activeTrajectoryId() };
-    try {
-      const canCancel = adapter && typeof adapter.cancelJob === 'function';
-      const cancelRes = canCancel ? await adapter.cancelJob(jobId, opts) : null;
-      // A failed cancel must never fall through to restart: that would run two workers at once.
-      if (cancelRes && cancelRes.ok === false) {
-        showBraidToast(cancelRes.error || cancelRes.message || tr.diffReviewErrToast, 'error');
-        return;
-      }
-      if (adapter && typeof adapter.restartJob === 'function') {
-        const res = await adapter.restartJob({ id: jobId, ...opts });
-        if (res && res.ok) {
-          showBraidToast(tr.directRestartSentToast, 'ok');
-          if (typeof onChanged === 'function') onChanged(res.job_id);
-        } else showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
-        return;
-      }
-      emitCmd(`braid restart ${jobId}`);
-    } catch (err) {
-      showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
-    } finally {
-      st.dispatchingAction = false;
-    }
-  }
-
   function openTab(tab) {
     st.activeTab = tab;
     if (tab === 'diff') void ctx.ensureDiff();
@@ -263,6 +238,44 @@ function createInspectorBanners(ctx) {
   function openHandoff() {
     st.showHandoffMenu = true;
     render();
+  }
+
+  // A stalled job still reads "running": cancel first, then restart so a live worker cannot race
+  // a second execution. Keep this compatibility action alongside the read-only steer preview.
+  async function cancelAndRetryStalled(tr) {
+    if (st.dispatchingAction || ctx.recoveryBlocked('cancel') || ctx.recoveryBlocked('restart'))
+      return;
+    const current = ctx.beginAction();
+    const target = recoveryTarget(st.job, st.detail);
+    render();
+    try {
+      const cancelRes =
+        adapter && typeof adapter.cancelJob === 'function'
+          ? await adapter.cancelJob(st.job.id, target)
+          : null;
+      if (!current()) return;
+      if (!cancelRes?.ok) {
+        showBraidToast(cancelRes?.error || cancelRes?.message || tr.diffReviewErrToast, 'error');
+        return;
+      }
+      if (adapter && typeof adapter.restartJob === 'function') {
+        const res = await adapter.restartJob({ id: st.job.id, ...target });
+        if (!current()) return;
+        if (res && res.ok) {
+          showBraidToast(tr.directRestartSentToast, 'ok');
+          if (typeof onChanged === 'function') onChanged(res.job_id);
+        } else showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
+        return;
+      }
+      emitCmd(`braid restart ${st.job.id}`);
+    } catch (err) {
+      if (current()) showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
+    } finally {
+      if (current()) {
+        st.dispatchingAction = null;
+        render();
+      }
+    }
   }
 
   /** Inline reconnecting notice, stalled intervention strip and the high-context banner meter. */
@@ -292,11 +305,13 @@ function createInspectorBanners(ctx) {
       }
       note.appendChild(copy);
       out.push(note);
-    } else {
+    } else if (!reconnecting) {
       const stalled = renderStalledStrip(st.job, st.detail, tr, {
         onViewLog: () => openTab('trace'),
-        onCancelRetry: () => void cancelAndRetryStalled(tr),
-        onHandoff: openHandoff,
+        // 绑定执行的恢复操作不能拿取消前的版本重启；先复查终态，再显式选择重启。
+        onCancelRetry: st.job.recovery ? null : () => void cancelAndRetryStalled(tr),
+        onHandoff: st.job.recovery ? null : openHandoff,
+        onSteer: () => ctx.root.querySelector('.braid-followup-input')?.focus(),
       });
       if (stalled) out.push(stalled);
     }

@@ -8,6 +8,7 @@ import {
   repoRoot,
   stripWorkspaceDeltaPrefix,
 } from './job-store.mjs';
+import { steerExecutionId } from './steer.mjs';
 import { excerpt } from './observation.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import { resolveBoardWorkspace } from './sidebar-state.mjs';
@@ -24,10 +25,11 @@ export function resolveTargetWorkspace(workspaceInput, trajectoryDir) {
   return resolveBoardWorkspace(cwd);
 }
 
-function loadFamilyJobMap(workspace) {
+function loadFamilyJobMap(workspace, trajectoryId) {
   const byId = new Map();
   const allJobs = [];
   for (const entry of resolveFamilyTrajectories(workspace)) {
+    if (trajectoryId && path.basename(entry.trajectory_dir) !== trajectoryId) continue;
     for (const job of loadTrajectoryJobs(entry.trajectory_dir)) {
       if (!job?.id || byId.has(job.id)) continue;
       byId.set(job.id, { job, entry });
@@ -373,14 +375,21 @@ function readTurnModeDiff(root, job) {
 export function readJobWorkspaceDiff(
   workspaceInput,
   jobId,
-  { trajectoryDir = null, mode = 'workspace' } = {}
+  { trajectoryDir = null, mode = 'workspace', trajectoryId, executionId } = {}
 ) {
   const workspace = resolveTargetWorkspace(workspaceInput, trajectoryDir);
   const id = typeof jobId === 'string' ? jobId.trim() : '';
   if (!id) return { ok: false, workspace, job_id: null, error: 'Job ID is required.' };
-  const { byId } = loadJobMap(workspace, trajectoryDir);
+  const { byId } =
+    trajectoryId && !trajectoryDir
+      ? loadFamilyJobMap(workspace, trajectoryId)
+      : loadJobMap(workspace, trajectoryDir);
   const found = byId.get(id);
-  if (!found) {
+  if (
+    !found ||
+    (executionId && steerExecutionId(found.job) !== executionId) ||
+    (trajectoryId && path.basename(trajectoryDir || found.entry.trajectory_dir) !== trajectoryId)
+  ) {
     return {
       ok: false,
       workspace,

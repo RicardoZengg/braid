@@ -8,15 +8,17 @@ import {
   parseOptionalStallTimeout,
 } from '../cli-args.mjs';
 import { jobStatusOutcome } from '../job-status.mjs';
-import { fileExistsRetry, readTextRetry } from '../state-lock.mjs';
+import { readTextRetry } from '../state-lock.mjs';
 import {
-  findJob,
-  liveJobStatus,
+  currentExecution,
+  hasCurrentResult,
+  inspectJob,
+  sameExecution,
   loadState,
   lookupJob,
-  pidAlive,
   refreshJobs,
   repoRoot,
+  workspaceStateDir,
   resolveJob,
 } from '../job-store.mjs';
 import {
@@ -25,7 +27,7 @@ import {
   cancelTrajectoryJobTree,
   collectTransitiveDescendants,
   hasRunningDescendants,
-  listRunningDescendants,
+  cancelAndWait,
   requestSafeJobCancellation,
   settleFlowDescendants,
   terminateVerifiedWorker,
@@ -44,7 +46,7 @@ export {
 
 const SIGNAL_CANCEL_GRACE_MS = DEFAULT_CANCEL_GRACE_MS + 5_000;
 
-function attachSignalCancel(jobId, getRoot) {
+function attachSignalCancel(initial, getRoot) {
   const state = { triggered: false, signaledWorker: false, deadline: null };
   const controller = new AbortController();
   const onSignal = () => {
@@ -54,7 +56,11 @@ function attachSignalCancel(jobId, getRoot) {
     state.triggered = true;
     controller.abort();
     try {
-      const res = cancelJobTree(jobId, getRoot());
+      const res = cancelJobTree(initial.id, getRoot(), { expected: initial });
+      if (res.ok) {
+        state.requested = res.job;
+        state.trajectoryDir = workspaceStateDir(getRoot());
+      }
       if (res.ok && res.changed && res.job?.worker_started_at) {
         state.signaledWorker = true;
       }
@@ -76,30 +82,22 @@ function attachSignalCancel(jobId, getRoot) {
 // A signal-triggered cancel only escalates to the worker once, and only while it is still running.
 function terminateSignaledWorker(sig, job, status) {
   if (!sig?.state.triggered || sig.state.signaledWorker || status !== 'running') return;
-  if (!job.worker_started_at) return;
-  terminateVerifiedWorker(job);
+  if (
+    !job.worker_started_at ||
+    !job.cancel_requested_at ||
+    !sameExecution(job, sig.state.requested)
+  )
+    return;
+  terminateVerifiedWorker(job, { trajectoryDir: sig.state.trajectoryDir });
   sig.state.signaledWorker = true;
 }
 
 const APPROVAL_SETTLE_GRACE_MS = 5000;
 
-/**
- * A staged flow flips `workflow.phase` to `waiting_approval` while its worker is still writing the
- * pause report. Poll briefly for that report so `wait` returns the attention deliverable (exit 5)
- * instead of a mid-turn snapshot (exit 2) — and never blocks for the full timeout.
- */
-async function awaitApprovalSettlement(refresh, graceMs = APPROVAL_SETTLE_GRACE_MS) {
-  const deadline = Date.now() + graceMs;
-  while (Date.now() < deadline) {
-    if (refresh() !== 'running') return;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-}
-
 function readProgressSnapshot(job) {
   if (!job?.progress_file) return null;
   try {
-    return JSON.parse(readTextRetry(job.progress_file));
+    return currentExecution(job, JSON.parse(readTextRetry(job.progress_file)));
   } catch {
     return null;
   }
@@ -112,12 +110,16 @@ async function awaitJobSettlement({
   deadline,
   pollMs,
   job,
-  status,
   ownsWorker = false,
   stallMs,
+  identityRecheckMs,
 }) {
-  const { jobWatchPaths, watchWait } = await import('../watch-wait.mjs');
+  const { createWaitProbe, DEFAULT_WAIT_IDENTITY_RECHECK_MS, jobWatchPaths, watchWait } =
+    await import('../watch-wait.mjs');
   const { findWaitEarlyExit } = await import('../pending-decision.mjs');
+  const probe = createWaitProbe({
+    identityRecheckMs: identityRecheckMs ?? DEFAULT_WAIT_IDENTITY_RECHECK_MS,
+  });
   const pausedForApproval = () => job?.workflow?.phase === 'waiting_approval';
   let earlyExit = null;
   let lastAdvisoryAnchor = null;
@@ -137,21 +139,27 @@ async function awaitJobSettlement({
         '(continuing wait to keep Windows worker alive)\n'
     );
   };
-  while (status === 'running') {
+  let view = inspectJob(job, probe);
+  const refresh = () => {
+    job = findTarget(targetId);
+    if (!job) die('job record disappeared from state.json');
+    view = inspectJob(job, probe);
+  };
+  while (view.status === 'running') {
     const limit = sig?.state.deadline ?? deadline;
     if (limit - Date.now() <= 0) break;
     await watchWait({
       paths: jobWatchPaths(job),
+      watchFile: 'state.json',
       deadline: limit,
       signal: sig?.signal,
       fallbackMs: pollMs,
+      repeat: true,
       check: () => {
-        job = findTarget(targetId);
-        if (!job) die('job record disappeared from state.json');
-        status = liveJobStatus(job);
+        refresh();
         // A staged approval settles by itself into `attention`, whose deliverable already names
         // the approval command: early-exiting here would replace it with a thinner snapshot.
-        if (status !== 'running' || pausedForApproval()) return true;
+        if (view.status !== 'running' || pausedForApproval()) return true;
         // Progress files live under `jobs/`, which the trajectory watcher never sees, so this
         // rides the poll heartbeat instead of a filesystem event.
         const snapshot = readProgressSnapshot(job);
@@ -160,17 +168,18 @@ async function awaitJobSettlement({
         return Boolean(earlyExit);
       },
     });
-    terminateSignaledWorker(sig, job, status);
+    terminateSignaledWorker(sig, job, view.status);
     if (earlyExit) break;
-    if (status !== 'running' || !pausedForApproval()) continue;
-    await awaitApprovalSettlement(() => {
-      job = findTarget(targetId);
-      status = liveJobStatus(job);
-      return status;
-    });
+    if (view.status !== 'running' || !pausedForApproval()) continue;
+    // 等审批报告落盘，首次身份检查已经由上面的唤醒完成。
+    const grace = Date.now() + APPROVAL_SETTLE_GRACE_MS;
+    while (view.status === 'running' && pausedForApproval() && Date.now() < grace) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      refresh();
+    }
     break;
   }
-  return { job, status, earlyExit };
+  return { job, view, earlyExit };
 }
 
 function waitEarlyExitHint(earlyExit) {
@@ -186,13 +195,13 @@ function waitEarlyExitHint(earlyExit) {
   );
 }
 
-async function writeWaitEarlyExit(job, earlyExit) {
+async function writeWaitEarlyExit(job, earlyExit, view = { status: 'running' }) {
   const [{ readObservation }, { boundSnapshot }] = await Promise.all([
     import('../job-diagnostics.mjs'),
     import('../observation.mjs'),
   ]);
   const body = boundSnapshot({
-    ...readObservation(job),
+    ...readObservation(job, view),
     early_exit: true,
     early_exit_reason: earlyExit.reason,
     ...(earlyExit.decision ? { pending_decision: earlyExit.decision } : {}),
@@ -205,7 +214,14 @@ async function writeWaitEarlyExit(job, earlyExit) {
 
 export async function waitForSingleJob(
   initialId,
-  { root = repoRoot(), budget, cancelOnSignal = false, stallMs } = {}
+  {
+    root = repoRoot(),
+    budget,
+    cancelOnSignal = false,
+    stallMs,
+    pollMs = 200,
+    identityRecheckMs,
+  } = {}
 ) {
   let jobRoot = root;
   const findTarget = (lookupId) => {
@@ -224,29 +240,29 @@ export async function waitForSingleJob(
   const targetId = initial.id;
   const ownsWorker = Boolean(cancelOnSignal && process.platform === 'win32');
 
-  const sig = cancelOnSignal ? attachSignalCancel(targetId, () => jobRoot) : null;
+  const sig = cancelOnSignal ? attachSignalCancel(initial, () => jobRoot) : null;
   try {
     const effectiveBudget =
       budget === Infinity || (Number.isFinite(budget) && budget >= 0)
         ? budget
         : durationToMs(DEFAULT_WAIT_TIMEOUT);
-    const { job, earlyExit } = await awaitJobSettlement({
+    const { job, view, earlyExit } = await awaitJobSettlement({
       targetId,
       findTarget,
       sig,
       deadline: Date.now() + effectiveBudget,
-      pollMs: 200,
+      pollMs,
       job: initial,
-      status: liveJobStatus(initial),
       ownsWorker,
       stallMs,
+      identityRecheckMs,
     });
-    if (earlyExit && liveJobStatus(job) === 'running') {
-      await writeWaitEarlyExit(job, earlyExit);
+    if (earlyExit && view.status === 'running') {
+      await writeWaitEarlyExit(job, earlyExit, view);
       return;
     }
     const { renderJobResponse } = await import('../job-diagnostics.mjs');
-    return renderJobResponse(job, { root: jobRoot });
+    return renderJobResponse(job, { root: jobRoot, workerCheck: view.worker_check });
   } finally {
     sig?.detach();
   }
@@ -325,7 +341,7 @@ export async function cmdResult(opts) {
   if (id) {
     const found = lookupJob(id, root);
     if (found) {
-      job = { ...found.job, status: liveJobStatus(found.job) };
+      job = { ...found.job, ...inspectJob(found.job) };
       jobRoot = found.root;
     }
   } else {
@@ -350,7 +366,7 @@ export async function cmdResult(opts) {
     process.exitCode = job.status === 'attention' ? 5 : 0;
     return;
   }
-  if (!fileExistsRetry(job.result_file)) {
+  if (!hasCurrentResult(job)) {
     die(`job ${job.id} (${job.status}) has no stored result. Log: ${job.log_file}`);
   }
   const { renderJobResponse } = await import('../job-diagnostics.mjs');
@@ -366,60 +382,12 @@ export function cmdStatus(opts) {
   process.exitCode = outcome.exitCode;
 }
 
-async function waitForCancelTreeSettlement(id, targetRoot, rootChanged) {
-  const deadline = Date.now() + 10000;
-  let lastDescError = null;
-  while (Date.now() < deadline) {
-    const descRes = cancelFlowDescendants(id, targetRoot);
-    if (descRes.failed.length > 0) {
-      lastDescError = descRes.failed.map((e) => `${e.id}: ${e.error}`).join('; ');
-    }
-    const current = findJob(id, targetRoot);
-    const status = liveJobStatus(current);
-    const rootSettled = rootChanged
-      ? status === 'canceled' && !pidAlive(current.pid)
-      : status !== 'running';
-    if (rootSettled && !hasRunningDescendants(id, targetRoot)) return { ok: true };
-    if (rootChanged && status !== 'running' && status !== 'canceled') {
-      die(
-        `Cancellation requested, but job transitioned to ${status}; ` +
-          `inspect \`braid observe ${id}\`.`
-      );
-    }
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  const { running } = listRunningDescendants(id, targetRoot);
-  const remaining = running.map(({ job }) => job.id);
-  if (lastDescError) die(`Failed to cancel descendant job(s): ${lastDescError}`);
-  if (remaining.length > 0) {
-    die(
-      `Cancellation requested, but descendant job(s) still running: ${remaining.join(', ')}; ` +
-        `inspect \`braid observe ${id}\`.`
-    );
-  }
-  die(
-    'Cancellation requested, but worker has not published a terminal report yet; ' +
-      `inspect \`braid observe ${id}\`.`
-  );
-}
-
 export async function cmdCancel(opts) {
   const id = opts._[0] || opts.id;
   if (!id) die('`cancel` requires a job id (see `braid status`)');
   const found = lookupJob(id, repoRoot());
   if (!found) die(`no job "${id}" in this repository`);
-  const targetRoot = found.root;
-  const res = cancelJobTree(id, targetRoot);
-  if (!res.ok) die(res.error);
-
-  const hasDesc = res.descendants.length > 0 || hasRunningDescendants(id, targetRoot);
-  if (!res.changed && !hasDesc) {
-    process.stdout.write(`Job ${id} is not running (status: ${res.status}).\n`);
-    return;
-  }
-  await waitForCancelTreeSettlement(id, targetRoot, res.changed);
-  const note = res.changed
-    ? `Canceled job ${id} (pid ${res.job.pid}).`
-    : `Canceled running descendants of job ${id} (job status: ${res.status}).`;
-  process.stdout.write(`${note}\n`);
+  const res = await cancelAndWait(id, found.root, { waitMs: 10000, expected: found.job });
+  if (!res.ok) die(res.message);
+  process.stdout.write(res.message + '\n');
 }

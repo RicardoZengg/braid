@@ -1,5 +1,6 @@
 import {
   executeControlAction,
+  isSteerAction,
   GLOBAL_CONTROL_ACTIONS,
   resolveControlWorkspace,
 } from '../control-actions.mjs';
@@ -209,7 +210,14 @@ async function loadAgyBoard({ wsParam, trajParam, workspaceFallback, conv, paylo
 async function serveBoardGet(req, res, url, wsParam, trajParam, workspaceFallback, sseHub) {
   const conv =
     url.searchParams.get('conversationId') || process.env.ANTIGRAVITY_CONVERSATION_ID || null;
-  const out = await loadAgyBoard({ wsParam, trajParam, workspaceFallback, conv, sseHub });
+  const out = await loadAgyBoard({
+    wsParam,
+    trajParam,
+    workspaceFallback,
+    conv,
+    sseHub,
+    payload: { etag: req.headers['if-none-match'] ?? null },
+  });
   const etag = out.body?.etag;
   const headers = etag ? { ETag: `"${etag}"` } : {};
   // Reads stay `no-store`; only the fingerprint is revalidated, so a 304 is never a cached body.
@@ -243,8 +251,11 @@ async function serveJobOrDiffGet(res, url, wsParam, trajParam, workspaceFallback
     action,
     workspace: resolved.workspace,
     trajectoryDir: resolved.trajectoryDir,
+    sessionId: process.env.ANTIGRAVITY_CONVERSATION_ID || url.searchParams.get('conversationId'),
     payload: {
       id: url.searchParams.get('id') || '',
+      trajectoryId: trajParam,
+      executionId: url.searchParams.get('executionId') || undefined,
       mode: url.searchParams.get('mode') || undefined,
       full: parseBoolParam(url.searchParams.get('full')),
       includeThread: url.searchParams.get('includeThread') !== '0',
@@ -416,6 +427,7 @@ async function serveTrajectoryDeletePost(res, url, body, workspaceFallback, sseH
 const MUTATING_CTL_ACTIONS = new Set([
   ...Object.values(POST_ROUTE_ACTIONS),
   'send',
+  'steer',
   'fork',
   'flow:approve',
   'flow:cancel',
@@ -444,13 +456,36 @@ async function executeScopedPostAction(res, url, action, body, workspaceFallback
   if (!merged.id && !merged.jobId && url.searchParams.get('id')) {
     merged.id = url.searchParams.get('id');
   }
-  if (FAMILY_BOUND_CTL_ACTIONS.has(action) && workspaceFallback) {
+  if (isSteerAction(action)) {
+    // 仅允许宿主绑定的仓库族；没有绑定目录的全局视图按已存轨迹解析。
+    // 只读回执查询允许原工作目录已删除的历史轨迹回落，仍保持宿主与会话授权校验。
+    const pinned = resolveControlWorkspace({ trajectoryId: traj, action });
+    const receiptFallback = action === 'steer:receipt' && pinned.ok && pinned.workspace;
+    if (!traj || !pinned.ok || (!receiptFallback && pinned.trajectoryDir) || !pinned.workspace) {
+      sendJson(res, 409, { ok: false, reason: 'workspace_mismatch' });
+      return true;
+    }
+    const sessionId = process.env.ANTIGRAVITY_CONVERSATION_ID || resolveConvId(body, url);
+    const out = await executeControlAction({
+      action,
+      workspace: workspaceFallback || pinned.workspace,
+      ...(receiptFallback && pinned.trajectoryDir ? { trajectoryDir: pinned.trajectoryDir } : {}),
+      sessionId,
+      currentHost: 'agy',
+      steerAccess: { canSteer: true, global: !sessionId },
+      payload: merged,
+    });
+    if (out.ok && out.body.claimed) notifySidecarMutation(sseHub, action, pinned.workspace, null);
+    sendJson(res, out.status, out.body);
+    return true;
+  }
+  if ((FAMILY_BOUND_CTL_ACTIONS.has(action) || merged.recoveryRevision) && workspaceFallback) {
     if (!merged.workspace && queryWs) merged.workspace = queryWs;
     const out = await executeControlAction({
       action,
       workspace: workspaceFallback,
       trajectoryDir: null,
-      sessionId: resolveConvId(body, url),
+      sessionId: process.env.ANTIGRAVITY_CONVERSATION_ID || resolveConvId(body, url),
       payload: merged,
       currentHost: 'agy',
     });
@@ -533,6 +568,7 @@ async function serveCtlPost(req, res, url, workspaceFallback, sseHub) {
       action,
       workspace: ws,
       payload: ctlPayload,
+      sessionId: resolveConvId(body, url),
       currentHost: 'agy',
     });
     if (out.ok) notifySidecarMutation(sseHub, action, ws, null);

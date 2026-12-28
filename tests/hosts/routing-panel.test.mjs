@@ -9,7 +9,8 @@ import { executeControlAction } from '../../src/control-actions.mjs';
 import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { recordChannelOutcome, reserveSessionAutoDelegate } from '../../src/routing-state.mjs';
 import { servePostRoute } from '../../src/sidecar/routes.mjs';
-import { flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
+import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
+import { FAKE_FILES } from '../helpers/paths.mjs';
 import { withTempWorkspace, withTempWorkspaces } from '../helpers/sidebar.mjs';
 
 function inputNumber(container, field, value) {
@@ -558,4 +559,489 @@ test('routing panel master switch, profile toggles, and scenario mode work', asy
 test('routing-panel sync preserves zero drift in dsh/client.js and MCP schema budget', () => {
   const dshClient = fs.readFileSync(path.resolve(process.cwd(), 'dsh', 'client.js'), 'utf8');
   assert.ok(dshClient.includes('mountRoutingPanel'), 'dsh/client.js must bundle mountRoutingPanel');
+});
+
+test('routing:preview merges draft before project overrides without side effects', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const globalConfig = path.join(home, 'config.json');
+    const projectConfig = path.join(repo, 'braid.config.json');
+    fs.writeFileSync(
+      globalConfig,
+      JSON.stringify({ routing: { mode: 'suggest', candidates: ['agy'] } })
+    );
+    fs.writeFileSync(
+      projectConfig,
+      JSON.stringify({ routing: { mode: 'suggest', candidates: ['codex'] } })
+    );
+    const beforeGlobal = fs.readFileSync(globalConfig, 'utf8');
+    const beforeProject = fs.readFileSync(projectConfig, 'utf8');
+    const prevAgy = process.env.AGY_BIN;
+    const prevCodex = process.env.CODEX_BIN;
+    process.env.AGY_BIN = FAKE_FILES.agy;
+    process.env.CODEX_BIN = FAKE_FILES.codex;
+    try {
+      const beforeState = (
+        await executeControlAction({
+          action: 'routing:status',
+          workspace: repo,
+        })
+      ).body;
+      delete beforeState.now;
+      const preview = await executeControlAction({
+        action: 'routing:preview',
+        workspace: repo,
+        currentHost: 'grok',
+        payload: {
+          source: 'draft',
+          scenario: 'review',
+          prompt: 'Review the changed files',
+          routing: { mode: 'off', candidates: ['agy'] },
+        },
+      });
+      assert.equal(preview.status, 200);
+      assert.equal(preview.body.source, 'draft');
+      assert.equal(preview.body.effective_mode, 'suggest');
+      assert.deepEqual(preview.body.attempt_order, ['codex']);
+      assert.equal(preview.body.decision, 'suggest');
+      assert.equal(fs.readFileSync(globalConfig, 'utf8'), beforeGlobal);
+      assert.equal(fs.readFileSync(projectConfig, 'utf8'), beforeProject);
+      const afterState = (
+        await executeControlAction({
+          action: 'routing:status',
+          workspace: repo,
+        })
+      ).body;
+      delete afterState.now;
+      assert.deepEqual(afterState, beforeState);
+    } finally {
+      if (prevAgy === undefined) delete process.env.AGY_BIN;
+      else process.env.AGY_BIN = prevAgy;
+      if (prevCodex === undefined) delete process.env.CODEX_BIN;
+      else process.env.CODEX_BIN = prevCodex;
+    }
+  });
+});
+
+test('routing panel persists display order without changing routing policy', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const patches = [];
+    const routing = {
+      mode: 'suggest',
+      activeProfile: 'daily',
+      candidates: ['agy', 'codex'],
+      profiles: {
+        daily: { label: 'Daily', mode: 'suggest', scenarios: { review: {}, deploy: {} } },
+        safe: { label: 'Safe', mode: 'suggest', scenarios: { audit: {} } },
+      },
+      scenarios: {},
+    };
+    const adapter = BraidBoard.createControlAdapter({
+      host: 'grok',
+      invoke: async (action, payload) => {
+        if (action === 'routing:status') return { ok: true, global_routing: routing, ui: {} };
+        if (action === 'settings:patch') {
+          patches.push(payload.patch);
+          return {
+            ok: true,
+            routing_revision: 'next',
+            global_routing: routing,
+            ui: payload.patch.ui,
+          };
+        }
+        return { ok: true };
+      },
+    });
+    const panel = BraidBoard.mountRoutingPanel(container, adapter);
+    await flushMicrotasks();
+    const profileHandle = container.querySelector('[data-order-id="safe"]');
+    profileHandle.emit('keydown', {
+      key: 'ArrowUp',
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    const scenarioHandle = container.querySelector('[data-order-id="deploy"]');
+    scenarioHandle.emit('keydown', {
+      key: 'ArrowUp',
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    container.querySelector('[data-action="routing-save"]').click();
+    await flushMicrotasks();
+    assert.deepEqual(patches[0], {
+      ui: {
+        profileOrder: ['safe', 'daily'],
+        scenarioOrder: { daily: ['deploy', 'review'] },
+      },
+    });
+    panel.destroy();
+  });
+});
+
+function moveUp(root, id) {
+  root.querySelector(`[data-order-id="${id}"]`).emit('keydown', {
+    key: 'ArrowUp',
+    preventDefault() {},
+    stopPropagation() {},
+  });
+}
+
+test('draft order matches disk after save and reload, including project overrides', async () => {
+  await withTempWorkspaces(2, async ({ repos: [a, b], home }) => {
+    const file = path.join(home, 'config.json');
+    const daily = { scenarios: { review: { candidates: ['codex', 'agy'] }, audit: {} } };
+    const routing = { activeProfile: 'daily', profiles: { daily, other: {} } };
+    const ui = { scenarioOrder: { other: ['deploy'] } };
+    fs.writeFileSync(file, JSON.stringify({ routing, ui }));
+    const project = {
+      routing: { mode: 'off' },
+      ui: { scenarioOrder: { daily: ['audit', 'review'] } },
+    };
+    fs.writeFileSync(path.join(a, 'braid.config.json'), JSON.stringify(project));
+    updateState((state) => state.jobs.push({ id: 'seed', status: 'done', target: 'agy' }), a);
+    const trajectoryId = path.basename(workspaceStateDir(a));
+    const requests = [];
+    await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+      const adapter = BraidBoard.createControlAdapter({
+        host: 'codex',
+        invoke: async (action, payload, options) => {
+          if (action === 'settings:patch') requests.push(payload.patch);
+          else {
+            assert.equal(payload.trajectoryId, trajectoryId);
+            assert.ok(!options.write);
+          }
+          return boardAction({ surface: 'global', action, payload });
+        },
+      });
+      const panel = BraidBoard.mountRoutingPanel(container, adapter, { trajectoryId });
+      await flushMicrotasks();
+      const review = () => container.querySelector('[data-routing-scenario="review"]');
+      const firstCandidate = () =>
+        review().querySelector('[data-routing-candidate]').dataset.routingCandidate;
+      const save = () => container.querySelector('[data-action="routing-save"]').click();
+      moveUp(container, 'audit');
+      moveUp(container, 'review');
+      moveUp(container, 'other');
+      moveUp(container, 'daily');
+      save();
+      await flushMicrotasks();
+      assert.equal(requests.length, 0);
+      moveUp(review(), 'agy');
+      container.querySelector('[data-select-profile="other"]').click();
+      container.querySelector('[data-select-profile="daily"]').click();
+      assert.equal(firstCandidate(), 'agy');
+      container.querySelector('[data-action="routing-discard"]').click();
+      await flushMicrotasks();
+      assert.equal(firstCandidate(), 'codex');
+      moveUp(review(), 'agy');
+      const source = container.querySelector('[data-routing-preview-source]');
+      source.value = 'draft';
+      source.emit('change');
+      const prompt = container.querySelector('[data-routing-preview-prompt]');
+      prompt.value = 'Review changes';
+      prompt.emit('input');
+      container.querySelector('[data-action="routing-preview"]').click();
+      await flushMicrotasks();
+      assert.match(collectText(container), /keep_local · off · draft/u);
+      assert.equal(requests.length, 0);
+      save();
+      await flushMicrotasks();
+      const reviewPatch = { candidates: ['agy', 'codex'] };
+      assert.deepEqual(requests, [
+        { routing: { profiles: { daily: { scenarios: { review: reviewPatch } } } } },
+      ]);
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.deepEqual(saved.ui, ui);
+      assert.deepEqual(saved.routing.profiles.daily.scenarios.review, reviewPatch);
+      panel.reload();
+      await flushMicrotasks();
+      assert.equal(firstCandidate(), 'agy');
+      const other = (await executeControlAction({ workspace: b, action: 'routing:status' })).body;
+      assert.equal(other.effective_routing.mode, 'suggest');
+      assert.deepEqual(other.effective_routing.scenarios.review, reviewPatch);
+      panel.destroy();
+    });
+  });
+});
+
+test('profile-free re-enable never infers automatic permission from a scenario', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    for (const mode of ['suggest', 'auto_safe']) {
+      const policy = {
+        maxAutoDelegatesPerSession: 0,
+        scenarios: { review: { autoSafe: true } },
+        denyPaths: ['private/'],
+      };
+      const config = { routing: { mode, ...policy } };
+      const panel = BraidBoard.mountRoutingPanel(container, {
+        getRoutingStatus: async () => ({ global_routing: config.routing }),
+        patchSettings: async (patch) => ({ ok: true, config: applyConfigPatch(config, patch) }),
+      });
+      await flushMicrotasks();
+      for (const expected of ['off', 'suggest']) {
+        container.querySelector('[data-routing-master-toggle]').click();
+        container.querySelector('[data-action="routing-save"]').click();
+        await flushMicrotasks();
+        assert.deepEqual(config.routing, { mode: expected, ...policy });
+      }
+      panel.destroy();
+    }
+  });
+});
+
+test('master reopens a saved profile without granting its mode to other profiles', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const config = {
+      routing: {
+        mode: 'suggest',
+        activeProfile: 'daily',
+        profiles: { daily: { mode: 'auto_safe' }, paused: { mode: 'off' } },
+      },
+    };
+    const patches = [];
+    const panel = BraidBoard.mountRoutingPanel(container, {
+      getRoutingStatus: async () => ({ global_routing: config.routing }),
+      patchSettings: async (patch) => {
+        patches.push(patch.routing);
+        applyConfigPatch(config, patch);
+        return { ok: true };
+      },
+    });
+    await flushMicrotasks();
+    const toggle = () => container.querySelector('[data-routing-master-toggle]').click();
+    const save = async () => {
+      container.querySelector('[data-action="routing-save"]').click();
+      await flushMicrotasks();
+    };
+    toggle();
+    assert.match(collectText(container), /待关闭/u);
+    await save();
+    toggle();
+    assert.match(collectText(container), /待开启/u);
+    await save();
+    assert.deepEqual(patches, [{ mode: 'off' }, { mode: 'suggest' }]);
+    assert.equal(config.routing.profiles.daily.mode, 'auto_safe');
+    container.querySelector('[data-profile-toggle="paused"]').click();
+    await save();
+    assert.equal(config.routing.profiles.paused.mode, 'suggest');
+    panel.destroy();
+  });
+});
+
+test('a display-only reorder rejects stale saves without changing the active policy', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const file = path.join(home, 'config.json');
+    const routing = { activeProfile: 'daily', profiles: { daily: {}, safe: {} } };
+    fs.writeFileSync(file, JSON.stringify({ routing }));
+    const status = async () =>
+      (await executeControlAction({ action: 'routing:status', workspace: repo })).body;
+    const initial = await status();
+    const save = (profileOrder) =>
+      executeControlAction({
+        action: 'settings:patch',
+        workspace: repo,
+        payload: {
+          scope: 'global',
+          routing_revision: initial.routing_revision,
+          patch: { ui: { profileOrder } },
+        },
+      });
+    const saved = await save(['safe', 'daily']);
+    assert.equal(saved.status, 200);
+    const fresh = await status();
+    assert.notEqual(fresh.routing_revision, initial.routing_revision);
+    assert.equal(saved.body.routing_revision, fresh.routing_revision);
+    assert.deepEqual(fresh.effective_routing, initial.effective_routing);
+    const stale = await save(['daily', 'safe']);
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.code, 'ROUTING_CONFLICT');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {
+      routing,
+      ui: { profileOrder: ['safe', 'daily'] },
+    });
+  });
+});
+
+test('sorting preserves other groups and retries readback without resending', async () => {
+  const config = {
+    routing: {
+      profiles: { daily: {}, safe: {}, __global__: { scenarios: { a: {}, b: {} } } },
+      scenarios: { one: {}, two: {} },
+    },
+    ui: { scenarioOrder: { daily: ['other'] } },
+  };
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    let reads = 0;
+    const patches = [];
+    const panel = BraidBoard.mountRoutingPanel(container, {
+      getRoutingStatus: async () => {
+        if (++reads === 2) throw new Error('connection lost');
+        return {
+          global_routing: config.routing,
+          ui: reads === 3 ? {} : config.ui,
+          routing_revision: 'r1',
+        };
+      },
+      patchSettings: async (patch) => {
+        patches.push(patch);
+        applyConfigPatch(config, patch);
+        return { ok: true };
+      },
+    });
+    await flushMicrotasks();
+    moveUp(container, 'safe');
+    moveUp(container, 'two');
+    const save = () => container.querySelector('[data-action="routing-save"]').click();
+    save();
+    await flushMicrotasks();
+    save();
+    await flushMicrotasks();
+    assert.equal(patches.length, 1);
+    assert.match(collectText(container), /已提交，待核对/u);
+    const retry = () => container.querySelector('[data-action="routing-verify"]').click();
+    retry();
+    await flushMicrotasks();
+    assert.match(collectText(container), /已提交，待核对/u);
+    retry();
+    await flushMicrotasks();
+    assert.equal(reads, 4);
+    assert.equal(patches.length, 1);
+    assert.deepEqual(config.ui.scenarioOrder.daily, ['other']);
+    container.querySelector('[data-select-profile="__global__"]').click();
+    moveUp(container, 'b');
+    save();
+    await flushMicrotasks();
+    assert.deepEqual(Object.values(config.ui.scenarioOrder), [
+      ['other'],
+      ['two', 'one'],
+      ['b', 'a'],
+    ]);
+    panel.destroy();
+  });
+});
+
+test('preview applies a first draft and retains inherited profile rules', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const file = path.join(home, 'config.json');
+    const preview = (routing) =>
+      executeControlAction({
+        action: 'routing:preview',
+        workspace: repo,
+        currentHost: 'grok',
+        payload: { source: 'draft', scenario: 'review', prompt: 'Read changes', routing },
+      });
+    assert.equal((await preview({ mode: 'off' })).body.effective_mode, 'off');
+    assert.equal(fs.existsSync(file), false);
+    assert.equal((await preview({ maxAutoDelegatesPerSession: 21 })).status, 400);
+    const routing = {
+      activeProfile: 'daily',
+      profiles: { daily: { label: 'Daily' } },
+      scenarios: { review: { mode: 'off' } },
+      maxAutoDelegatesPerSession: 0,
+    };
+    fs.writeFileSync(file, JSON.stringify({ routing }));
+    await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+      let result;
+      const panel = BraidBoard.mountRoutingPanel(container, {
+        getRoutingStatus: async () => ({ global_routing: routing }),
+        previewRouting: async (payload) => {
+          result = (await preview(payload.routing)).body;
+          return result;
+        },
+      });
+      await flushMicrotasks();
+      const source = container.querySelector('[data-routing-preview-source]');
+      source.value = 'draft';
+      source.emit('change');
+      const prompt = container.querySelector('[data-routing-preview-prompt]');
+      prompt.value = 'Read changes';
+      prompt.emit('input');
+      container.querySelector('[data-action="routing-preview"]').click();
+      await flushMicrotasks();
+      assert.equal(result.effective_mode, 'off');
+      assert.equal(result.remaining_budget, 0);
+      container.querySelector('[data-routing-preview-prompt]').emit('input');
+      assert.equal(
+        container.querySelector('[data-routing-preview-result]').getAttribute('data-preview-stale'),
+        'true'
+      );
+      panel.destroy();
+    });
+  });
+});
+
+test('preview respects attempt order and host budget without writes', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const saved = {};
+    try {
+      for (const [id, file] of Object.entries(FAKE_FILES)) {
+        const key = id.toUpperCase() + '_BIN';
+        saved[key] = process.env[key];
+        process.env[key] = file;
+      }
+      const sessionId = 'preview-host-session';
+      reserveSessionAutoDelegate({ sessionKey: sessionId, maxPerSession: 3 });
+      updateState(
+        (state) => state.jobs.push({ id: 'existing', status: 'done', target: 'agy' }),
+        repo
+      );
+      const preview = async () =>
+        (
+          await executeControlAction({
+            action: 'routing:preview',
+            workspace: repo,
+            currentHost: 'grok',
+            sessionId,
+            payload: {
+              source: 'draft',
+              scenario: 'review',
+              prompt: 'private task text',
+              routing: {
+                mode: 'auto_safe',
+                activeProfile: 'daily',
+                profiles: {
+                  daily: {
+                    scenarios: {
+                      review: {
+                        candidates: ['agy', 'codex'],
+                        autoSafe: true,
+                        requireIsolation: 'readonly',
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          })
+        ).body;
+      const snapshot = () =>
+        fs
+          .readdirSync(home, { recursive: true })
+          .filter((name) => fs.statSync(path.join(home, name)).isFile())
+          .map((name) => [name, fs.readFileSync(path.join(home, name), 'utf8')]);
+      for (const target of ['agy', 'codex', null]) {
+        const before = snapshot();
+        const result = await preview();
+        assert.deepEqual(snapshot(), before);
+        assert.ok(!JSON.stringify(result).includes('private task text'));
+        assert.equal(result.remaining_budget, 2);
+        assert.deepEqual(result.attempt_order, ['agy', 'codex']);
+        assert.equal(result.decision, target ? 'auto_safe' : 'keep_local');
+        if (target) {
+          const candidate = result.candidates[0];
+          assert.equal(candidate.target, target);
+          recordChannelOutcome({
+            target,
+            model: candidate.model,
+            cooldownConfig: { failureThreshold: 1 },
+          });
+        }
+      }
+    } finally {
+      for (const id of Object.keys(FAKE_FILES)) {
+        const key = id.toUpperCase() + '_BIN';
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+    }
+  });
 });

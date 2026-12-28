@@ -160,12 +160,16 @@ function callbackStatusTone(status) {
 
 function verificationTone(v, freshness) {
   const stale = freshness === 'stale';
-  if (!v || !v.ok) return { state: 'fail', stale: false };
+  if (v?.ok === false || v?.timed_out || (v?.exit_code != null && Number(v.exit_code) !== 0))
+    return { state: 'fail', stale: false };
+  if (v?.ok !== true || (!stale && freshness !== 'current'))
+    return { state: 'unknown', stale: false };
   return { state: stale ? 'stale' : 'pass', stale };
 }
 
 function verificationBadgeText(v, freshness, tr) {
   const { state, stale } = verificationTone(v, freshness);
+  if (state === 'unknown') return tr.recoveryUnknown;
   const exitCode = v && v.exit_code != null ? v.exit_code : null;
   if (state === 'fail') {
     return exitCode !== null && tr.verifyFailedWithExit
@@ -334,12 +338,19 @@ function createInspectorAside(ctx) {
         st.retryingCallback === kind ? tr.callbackRetryingBtn : tr.callbackRetryBtn
       );
       retryBtn.type = 'button';
-      retryBtn.disabled = isOld || Boolean(st.retryingCallback);
+      const blocked = ctx.recoveryBlocked('callback:retry');
+      retryBtn.disabled =
+        isOld ||
+        Boolean(st.retryingCallback || blocked) ||
+        !ctx.adapter?.retryCallback ||
+        !st.detail?.recovery?.retryable_channels?.includes(kind);
+      if (retryBtn.disabled) retryBtn.title = tr.recoveryReadOnly;
+      if (blocked) retryBtn.title = recoveryMessage(blocked, tr);
       if (isOld) retryBtn.title = tr.callbackPreviousRound(seq);
       retryBtn.setAttribute('data-action', 'retry-callback');
       retryBtn.setAttribute('data-callback-kind', kind);
       retryBtn.addEventListener('click', () => {
-        if (typeof ctx.handleRetryCallback === 'function') {
+        if (!retryBtn.disabled && typeof ctx.handleRetryCallback === 'function') {
           void ctx.handleRetryCallback(kind);
         }
       });

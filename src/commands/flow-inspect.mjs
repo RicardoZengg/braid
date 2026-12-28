@@ -24,7 +24,7 @@ import { renderDagText } from '../flow/trace-render.mjs';
 import { validateFlowFile } from '../flow/validate.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { lookupJob, liveJobStatus, repoRoot } from '../job-store.mjs';
-import { isProcessIdentityAlive } from '../process-tree.mjs';
+import { createWorkerProbe } from '../process-tree.mjs';
 import { isInSameRepoFamily } from '../repo-family.mjs';
 import { waitForSingleJob } from './lifecycle.mjs';
 
@@ -72,40 +72,41 @@ export function cmdFlowList(opts) {
   }
 }
 
-function verifyActiveJob(job, label) {
-  if (!job || liveJobStatus(job) !== 'running') {
+function verifyActiveJob(job, label, probe) {
+  if (!job || liveJobStatus(job, probe) !== 'running') {
     return `cannot spawn worker: ${label} is no longer running`;
   }
   if (job.cancel_requested_at || (job.spec_file && fs.existsSync(`${job.spec_file}.cancel`))) {
     return `cannot spawn worker: ${label} cancellation is in progress`;
   }
-  if (
-    Number.isInteger(job.pid) &&
-    job.pid > 1 &&
-    !isProcessIdentityAlive(job.pid, job.worker_identity || null)
-  ) {
-    return `cannot spawn worker: ${label} process (pid ${job.pid}) is no longer active`;
-  }
   return null;
 }
 
 function checkRosterOwnerActive(roster, lookupRoot) {
+  const probe = createWorkerProbe();
   if (roster.flow_id) {
     const err = verifyActiveJob(
       lookupJob(roster.flow_id, lookupRoot)?.job,
-      `owning flow "${roster.flow_id}"`
+      `owning flow "${roster.flow_id}"`,
+      probe
     );
     if (err) return err;
   }
   const leadId = process.env.BRAID_PARENT_JOB_ID || null;
   if (leadId && leadId !== roster.flow_id) {
-    const err = verifyActiveJob(lookupJob(leadId, lookupRoot)?.job, `owning lead job "${leadId}"`);
+    const err = verifyActiveJob(
+      lookupJob(leadId, lookupRoot)?.job,
+      `owning lead job "${leadId}"`,
+      probe
+    );
     if (err) return err;
   }
   if (
     Number.isInteger(roster.owner_pid) &&
     roster.owner_pid > 1 &&
-    !isProcessIdentityAlive(roster.owner_pid, roster.owner_identity || null)
+    ['exited', 'reused'].includes(
+      probe({ pid: roster.owner_pid, worker_identity: roster.owner_identity }).state
+    )
   ) {
     return `cannot spawn worker: owning flow process (pid ${roster.owner_pid}) is no longer active`;
   }
@@ -249,6 +250,7 @@ export async function cmdFlowCancel(opts) {
   const canceled = await cancelStagedFlowRun(flowId, targetRoot, {
     graceMs: DEFAULT_CANCEL_GRACE_MS,
   });
+  if (!canceled.ok) die(canceled.error);
   const finalStatus = canceled.already_terminal ? canceled.status : 'canceled';
   if (opts.json) {
     process.stdout.write(

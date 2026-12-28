@@ -66,8 +66,7 @@ function cloneRoutingDraft(raw, fallback) {
   const windowMs = Number.isInteger(cd.windowMs) && cd.windowMs > 0 ? cd.windowMs : fbWindowMs;
   const durationMs =
     Number.isInteger(cd.durationMs) && cd.durationMs > 0 ? cd.durationMs : fbDurationMs;
-  const fbMode =
-    fb.mode === 'off' || fb.mode === 'suggest' || fb.mode === 'auto_safe' ? fb.mode : 'suggest';
+  const fbMode = fb.mode === 'auto_safe' ? 'auto_safe' : 'suggest';
   const limit = src.maxAutoDelegatesPerSession ?? fb.maxAutoDelegatesPerSession ?? 3;
   const fbThreshold =
     Number.isInteger(fbCd.failureThreshold) &&
@@ -176,6 +175,37 @@ function changedRoutingFields(before, after) {
   return patch;
 }
 
+function mergeDisplayOrder(raw, ids) {
+  const available = [...ids];
+  const seen = new Set();
+  const ordered = [];
+  for (const id of Array.isArray(raw) ? raw : []) {
+    if (available.includes(id) && !seen.has(id)) {
+      seen.add(id);
+      ordered.push(id);
+    }
+  }
+  for (const id of available) {
+    if (!seen.has(id)) ordered.push(id);
+  }
+  return ordered;
+}
+
+function routingScenarioOrderKey(activeProfile) {
+  if (!activeProfile) return '__global__';
+  return activeProfile === '__global__' || activeProfile.startsWith('profile:')
+    ? 'profile:' + activeProfile
+    : activeProfile;
+}
+
+function routingPatchMatches(actual, patch) {
+  if (patch === null) return actual == null;
+  if (typeof patch !== 'object' || Array.isArray(patch)) {
+    return JSON.stringify(actual) === JSON.stringify(patch);
+  }
+  return Object.entries(patch).every(([key, value]) => routingPatchMatches(actual?.[key], value));
+}
+
 function invalidRoutingLimit(draft) {
   const limit = Number(draft.maxAutoDelegatesPerSession);
   if (!draft.limitEdited && limit === 0) return false;
@@ -188,6 +218,7 @@ function mountRoutingPanel(container, adapter, opts) {
   const embedded = Boolean(opts && opts.embedded);
   const onClose = opts && opts.onClose;
   const onSettingsChanged = opts && opts.onSettingsChanged;
+  const scope = opts?.trajectoryId ? { trajectoryId: opts.trajectoryId } : {};
 
   const st = {
     destroyed: false,
@@ -199,7 +230,6 @@ function mountRoutingPanel(container, adapter, opts) {
     dirty: false,
     saveError: '',
     masterEnabled: true,
-    lastEnabledMode: 'suggest',
     activeProfile: null,
     profiles: {},
     baseline: null,
@@ -208,6 +238,19 @@ function mountRoutingPanel(container, adapter, opts) {
     loadSeq: 0,
     overrides: [],
     effective: null,
+    uiBaseline: {},
+    order: {},
+    pendingSave: null,
+    preview: {
+      version: 0,
+      scenario: 'default',
+      prompt: '',
+      source: 'effective',
+      loading: false,
+      error: '',
+      result: null,
+      stale: false,
+    },
     draft: cloneRoutingDraft(null),
     newProfileName: '',
     enabledAgents: Object.assign(
@@ -230,6 +273,7 @@ function mountRoutingPanel(container, adapter, opts) {
   };
 
   const t = () => I18N[st.lang] || I18N.en;
+  const reorder = createListReorder();
   const root = el('div', 'braid-settings-root braid-rt-root');
   root.setAttribute('data-braid-host', host);
   root.setAttribute('data-routing-panel', 'true');
@@ -246,22 +290,103 @@ function mountRoutingPanel(container, adapter, opts) {
   function markDirty() {
     st.editSeq += 1;
     st.dirty = true;
-    st.saveError = '';
+    if (!st.pendingSave) st.saveError = '';
+    invalidatePreview();
+    const discard = root.querySelector('[data-action="routing-discard"]');
+    if (discard) discard.hidden = false;
+    updateChangeSummary();
   }
 
-  function availableAgents() {
-    const draft = currentDraft();
-    const visible = new Set(
-      visibleAgentIds(
-        st.uiPrefs,
-        SETTINGS_AGENT_META.map((a) => a.id)
-      )
-    );
-    for (const id of draft.candidates) visible.add(id);
-    for (const sc of Object.values(draft.scenarios)) {
-      for (const id of sc.candidates || []) visible.add(id);
+  function updateChangeSummary() {
+    const summary = root.querySelector('[data-routing-changes]');
+    if (!summary || !st.baseline) return;
+    const lines = [];
+    function describe(prefix, patch) {
+      for (const [key, value] of Object.entries(patch)) {
+        const path = prefix + '.' + key;
+        if (value && typeof value === 'object' && !Array.isArray(value)) describe(path, value);
+        else if (
+          Array.isArray(value) &&
+          ['candidates', 'profileOrder', 'scenarioOrder'].some((field) =>
+            path.split('.').includes(field)
+          )
+        ) {
+          lines.push(path + ' · ' + (value.join(' → ') || '∅'));
+        } else lines.push(path);
+      }
     }
-    return SETTINGS_AGENT_META.filter((a) => visible.has(a.id));
+    describe('routing', changedRoutingFields(st.baseline, routingDraftSnapshot(st)));
+    describe('ui', changedRoutingFields(st.uiBaseline, st.order));
+    summary.hidden = !lines.length;
+    summary.querySelector('pre').textContent = lines.join('\n');
+  }
+
+  function invalidatePreview() {
+    st.preview.version += 1;
+    if (!st.preview.result) return;
+    st.preview.stale = true;
+    root.querySelector('[data-routing-preview-result]')?.setAttribute('data-preview-stale', 'true');
+    const hint = root.querySelector('[data-routing-preview-stale]');
+    if (hint) hint.hidden = false;
+  }
+
+  function renderCandidateChain(card, entry, tr, scenario) {
+    const order = [...new Set(entry.candidates)];
+    const visible = visibleAgentIds(
+      st.uiPrefs,
+      SETTINGS_AGENT_META.map((agent) => agent.id)
+    );
+    const selected = el('div', 'braid-rt-chip-row');
+    selected.setAttribute('data-routing-list', scenario ? 'scenario:' + scenario : 'default');
+    const remaining = el('div', 'braid-rt-chip-row');
+    function change(next) {
+      entry.candidates = next;
+      markDirty();
+      render();
+    }
+    function move(id, anchor, after) {
+      const moved = reorder.move(order, order, id, anchor, after);
+      if (moved) change(moved.order);
+    }
+    const bind = reorder.bind(selected, tr, move, { wrapped: true });
+    for (const id of [...order, ...visible.filter((item) => !order.includes(item))]) {
+      const index = order.indexOf(id);
+      const active = index >= 0;
+      const agent = SETTINGS_AGENT_META.find((item) => item.id === id);
+      const label = agent?.label || id;
+      const reason = !agent
+        ? tr.rtUnavailable
+        : st.enabledAgents[id] === false
+          ? tr.dispatchDisabled
+          : !visible.includes(id)
+            ? tr.rtHidden
+            : '';
+      const chip = el('div', 'braid-rt-cand-item' + (active ? ' is-active' : ''));
+      chip.setAttribute('data-routing-candidate', id);
+      if (active) chip.appendChild(bind(chip, id, label));
+      const button = el('button', 'braid-rt-cand-toggle');
+      button.type = 'button';
+      button.setAttribute('aria-pressed', String(active));
+      button.textContent =
+        (active ? index + 1 + '. ' : '') + label + (reason ? ' (' + reason + ')' : '');
+      button.addEventListener('click', () =>
+        change(active ? order.filter((item) => item !== id) : [...order, id])
+      );
+      chip.appendChild(button);
+      if (active && !scenario) {
+        for (const delta of [-1, 1]) {
+          const step = el('button', 'braid-mini-btn braid-rt-order-btn', delta < 0 ? '↑' : '↓');
+          step.type = 'button';
+          step.disabled = !order[index + delta];
+          step.setAttribute('aria-label', tr.rtMoveCandidate(label, delta));
+          step.addEventListener('click', () => move(id, order[index + delta], delta > 0));
+          chip.appendChild(step);
+        }
+      }
+      (active ? selected : remaining).appendChild(chip);
+    }
+    if (order.length) card.appendChild(selected);
+    if (remaining.children.length) card.appendChild(remaining);
   }
 
   function applyLoadedPayload(res) {
@@ -298,16 +423,23 @@ function mountRoutingPanel(container, adapter, opts) {
       const reqActive =
         typeof routingCfg.activeProfile === 'string' ? routingCfg.activeProfile.trim() : '';
       st.activeProfile = reqActive && Object.hasOwn(nextProfiles, reqActive) ? reqActive : null;
-      const activeMode = currentDraft().mode;
-      st.masterEnabled = routingCfg.mode !== 'off' && activeMode !== 'off';
-      st.lastEnabledMode =
-        activeMode !== 'off'
-          ? activeMode
-          : routingCfg.mode && routingCfg.mode !== 'off'
-            ? routingCfg.mode
-            : 'suggest';
+      st.masterEnabled = st.draft.mode !== 'off';
       st.baseline = routingDraftSnapshot(st);
+      const order = res.global_routing_ui ?? uiCfg ?? {};
+      st.uiBaseline = {
+        ...(Array.isArray(order.profileOrder) && {
+          profileOrder: [...order.profileOrder],
+        }),
+        ...(order.scenarioOrder &&
+          typeof order.scenarioOrder === 'object' &&
+          !Array.isArray(order.scenarioOrder) && {
+            scenarioOrder: structuredClone(order.scenarioOrder),
+          }),
+      };
+      st.order = structuredClone(st.uiBaseline);
       st.dirty = false;
+      st.pendingSave = null;
+      invalidatePreview();
     }
     if (Array.isArray(res.cooldowns)) st.cooldowns = res.cooldowns;
     if (Array.isArray(res.sessions)) st.sessions = res.sessions;
@@ -322,7 +454,7 @@ function mountRoutingPanel(container, adapter, opts) {
   async function readRouting() {
     const res =
       typeof adapter?.getRoutingStatus === 'function'
-        ? await adapter.getRoutingStatus()
+        ? await adapter.getRoutingStatus(scope)
         : await adapter?.getSettings?.({ includeTargets: false });
     const routing = res?.global_routing ?? res?.routing ?? res?.config?.routing;
     if (res?.ok === false || !routing || typeof routing !== 'object' || Array.isArray(routing)) {
@@ -364,6 +496,7 @@ function mountRoutingPanel(container, adapter, opts) {
     if (
       st.saving ||
       st.loading ||
+      st.pendingSave ||
       st.loadError ||
       !st.baseline ||
       !st.dirty ||
@@ -378,7 +511,12 @@ function mountRoutingPanel(container, adapter, opts) {
     }
     const snapshot = routingDraftSnapshot(st);
     const routing = changedRoutingFields(st.baseline, snapshot);
-    if (!Object.keys(routing).length) {
+    const uiSnapshot = structuredClone(st.order);
+    const ui = changedRoutingFields(st.uiBaseline, uiSnapshot);
+    const patch = {};
+    if (Object.keys(routing).length) patch.routing = routing;
+    if (Object.keys(ui).length) patch.ui = ui;
+    if (!Object.keys(patch).length) {
       st.dirty = false;
       render();
       return;
@@ -388,10 +526,10 @@ function mountRoutingPanel(container, adapter, opts) {
     st.saveError = '';
     render();
     try {
-      const res = await adapter.patchSettings(
-        { routing },
-        { scope: 'global', routing_revision: st.revision }
-      );
+      const res = await adapter.patchSettings(patch, {
+        scope: 'global',
+        routing_revision: st.revision,
+      });
       if (st.destroyed) return;
       if (!res || res.ok === false) {
         st.saveError =
@@ -399,13 +537,9 @@ function mountRoutingPanel(container, adapter, opts) {
         showBraidToast(st.saveError, 'error');
         return;
       }
-      st.baseline = snapshot;
-      st.revision = res.routing_revision;
+      st.pendingSave = { patch, snapshot, uiSnapshot, seq, revision: res.routing_revision };
       if (typeof onSettingsChanged === 'function') onSettingsChanged(res);
-      const fresh = await readRouting();
-      if (st.destroyed) return;
-      if (seq === st.editSeq) applyLoadedPayload(fresh);
-      showBraidToast(t().rtSavedToast, 'ok');
+      await verifySave();
     } catch (err) {
       if (!st.destroyed) {
         st.saveError = err.status === 409 ? t().rtConflict : err.message || t().rtSaveFailed;
@@ -414,6 +548,99 @@ function mountRoutingPanel(container, adapter, opts) {
     } finally {
       if (!st.destroyed) {
         st.saving = false;
+        render();
+      }
+    }
+  }
+
+  async function verifySave() {
+    const pending = st.pendingSave;
+    if (!pending) return;
+    try {
+      const fresh = await readRouting();
+      if (st.destroyed || pending !== st.pendingSave) return;
+      const actual = {
+        routing: fresh.global_routing ?? fresh.routing ?? fresh.config?.routing,
+        ui: fresh.global_routing_ui ?? fresh.ui ?? fresh.config?.ui,
+      };
+      if (!routingPatchMatches(actual, pending.patch)) {
+        st.saveError = t().rtVerifyMismatch;
+        return;
+      }
+      st.pendingSave = null;
+      st.saveError = '';
+      if (pending.seq === st.editSeq) applyLoadedPayload(fresh);
+      else {
+        // 读回期间仍可编辑。只前移已提交的基线，保留后来编辑的字段与冲突保护。
+        st.baseline = pending.snapshot;
+        st.uiBaseline = pending.uiSnapshot;
+        st.revision = pending.revision ?? st.revision;
+        st.effective = fresh.effective_routing ?? fresh.routing;
+        st.overrides = fresh.routing_overrides || [];
+        invalidatePreview();
+      }
+      showBraidToast(t().rtSavedToast, 'ok');
+    } catch {
+      if (!st.destroyed) st.saveError = t().rtVerifyPending;
+    }
+  }
+
+  async function retryVerification() {
+    if (st.saving || st.loading || !st.pendingSave) return;
+    st.saving = true;
+    render();
+    await verifySave();
+    st.saving = false;
+    render();
+  }
+
+  async function runPreview() {
+    if (st.preview.loading || st.loading || !adapter?.previewRouting) return;
+    const prompt = String(st.preview.prompt || '').trim();
+    if (!prompt) {
+      st.preview.error = t().rtPreviewPromptRequired;
+      st.preview.result = null;
+      st.preview.stale = false;
+      render();
+      return;
+    }
+    const version = st.preview.version;
+    st.preview.loading = true;
+    st.preview.error = '';
+    render();
+    try {
+      const payload = {
+        ...scope,
+        scenario: st.preview.scenario || 'default',
+        prompt,
+        source: st.preview.source,
+      };
+      if (st.preview.source === 'draft') {
+        if (
+          invalidRoutingLimit(st.draft) ||
+          Object.values(st.profiles).some((p) => invalidRoutingLimit(p.draft))
+        ) {
+          throw new Error(t().rtInvalidLimit);
+        }
+        payload.routing = changedRoutingFields(st.baseline, routingDraftSnapshot(st));
+      }
+      const result = await adapter.previewRouting(payload);
+      if (st.destroyed) return;
+      if (!result || result.ok === false) {
+        st.preview.error = result?.error || t().rtPreviewFailed;
+        st.preview.result = null;
+      } else {
+        st.preview.result = result;
+        st.preview.stale = version !== st.preview.version;
+      }
+    } catch (err) {
+      if (!st.destroyed) {
+        st.preview.error = err.message || t().rtPreviewFailed;
+        st.preview.result = null;
+      }
+    } finally {
+      if (!st.destroyed) {
+        st.preview.loading = false;
         render();
       }
     }
@@ -432,6 +659,7 @@ function mountRoutingPanel(container, adapter, opts) {
       }
       if (Array.isArray(res.cooldowns)) st.cooldowns = res.cooldowns;
       if (Array.isArray(res.sessions)) st.sessions = res.sessions;
+      invalidatePreview();
       showBraidToast(t().rtResetToast, 'ok');
     } catch (err) {
       if (!st.destroyed) showBraidToast((err && err.message) || t().rtResetFailed, 'error');
@@ -444,14 +672,11 @@ function mountRoutingPanel(container, adapter, opts) {
   }
 
   function setMasterEnabled(next) {
-    const draft = currentDraft();
+    if (st.saving || st.loading || st.pendingSave) return;
+    st.masterEnabled = next;
     if (next) {
-      st.masterEnabled = true;
-      if (draft.mode === 'off') draft.mode = st.lastEnabledMode || 'suggest';
-    } else {
-      if (draft.mode !== 'off') st.lastEnabledMode = draft.mode;
-      st.masterEnabled = false;
-      if (!st.activeProfile) draft.mode = 'off';
+      if (st.draft.mode === 'off') st.draft.mode = 'suggest';
+      if (currentDraft().mode === 'off') currentDraft().mode = 'suggest';
     }
     markDirty();
     render();
@@ -475,7 +700,7 @@ function mountRoutingPanel(container, adapter, opts) {
       return;
     }
     const cloned = cloneRoutingDraft(buildRoutingDraftFields(currentDraft()));
-    if (cloned.mode === 'off') cloned.mode = st.lastEnabledMode || 'suggest';
+    if (cloned.mode === 'off') cloned.mode = 'suggest';
     st.profiles[id] = {
       label: label.slice(0, 64),
       draft: cloned,
@@ -515,7 +740,6 @@ function mountRoutingPanel(container, adapter, opts) {
   }
 
   function renderMasterSwitchCard(tr) {
-    const draft = currentDraft();
     const sec = el('div', 'braid-set-section');
     const card = el(
       'div',
@@ -524,27 +748,41 @@ function mountRoutingPanel(container, adapter, opts) {
     const info = el('div', 'braid-rt-master-info');
     const titleRow = el('div', 'braid-rt-master-title-row');
     titleRow.appendChild(el('strong', 'braid-rt-master-title', tr.rtMasterTitle));
-    const effectiveMode = st.masterEnabled ? draft.mode : 'off';
+    const effectiveMode = st.effective?.mode ?? st.baseline?.mode ?? 'suggest';
     const pillCls = st.masterEnabled ? 'braid-set-pill is-ok' : 'braid-set-pill is-neutral';
-    const activeProf =
-      st.activeProfile && Object.hasOwn(st.profiles, st.activeProfile)
-        ? st.profiles[st.activeProfile]
-        : null;
-    const pillText = st.masterEnabled
-      ? activeProf
-        ? tr.rtMasterStatusOnProfile(activeProf.label, effectiveMode)
-        : tr.rtMasterStatusOn(effectiveMode)
-      : tr.rtMasterStatusOff;
-    titleRow.appendChild(el('span', pillCls, pillText));
+    const activeId = st.effective ? st.effective.activeProfile : st.baseline?.activeProfile;
+    const activeLabel =
+      st.effective?.profiles?.[activeId]?.label ||
+      st.baseline?.profiles?.[activeId]?.label ||
+      activeId;
+    const baselineEnabled = st.baseline ? st.baseline.mode !== 'off' : st.masterEnabled;
+    const pendingToggle = st.dirty && baselineEnabled !== st.masterEnabled;
+    const pillText = pendingToggle
+      ? st.masterEnabled
+        ? tr.rtMasterStatusPendingOn
+        : tr.rtMasterStatusPendingOff
+      : st.masterEnabled
+        ? tr.rtMasterStatusOn
+        : tr.rtMasterStatusOff;
     info.appendChild(titleRow);
-    info.appendChild(el('div', 'braid-set-group-desc', tr.rtMasterDesc));
+    info.appendChild(
+      el('div', 'braid-set-group-desc', tr.rtMasterEffective(activeLabel, effectiveMode))
+    );
+    if (!st.masterEnabled || effectiveMode === 'off') {
+      info.appendChild(el('div', 'braid-set-group-desc', tr.rtMasterDesc));
+    }
     card.appendChild(info);
 
+    const controls = el('div', 'braid-rt-master-controls');
+    controls.appendChild(el('span', pillCls, pillText));
     const toggle = buildSettingsToggle(st.masterEnabled, tr.rtMasterTitle, (next) => {
       setMasterEnabled(next);
+      root.querySelector('[data-routing-master-toggle]')?.focus?.({ preventScroll: true });
     });
+    toggle.disabled = st.loading || st.saving || Boolean(st.pendingSave);
     toggle.setAttribute('data-routing-master-toggle', 'true');
-    card.appendChild(toggle);
+    controls.appendChild(toggle);
+    card.appendChild(controls);
     sec.appendChild(card);
     return sec;
   }
@@ -557,14 +795,32 @@ function mountRoutingPanel(container, adapter, opts) {
     sec.appendChild(hdr);
 
     const card = el('div', 'braid-set-card braid-set-form');
-    const entries = Object.entries(st.profiles);
+    const profileIds = mergeDisplayOrder(st.order.profileOrder, Object.keys(st.profiles));
+    const entries = profileIds.map((id) => [id, st.profiles[id]]).filter(([, prof]) => prof);
     if (entries.length === 0) {
       card.appendChild(el('div', 'braid-rt-hint', tr.rtProfilesEmpty));
     } else {
       const grid = el('div', 'braid-rt-profile-grid');
+      grid.setAttribute('data-routing-list', 'profiles');
+      const bindProfileHandle = reorder.bind(
+        grid,
+        tr,
+        (id, anchor, after) => {
+          const moved = reorder.move(profileIds, profileIds, id, anchor, after);
+          if (!moved) return;
+          const original = mergeDisplayOrder(st.uiBaseline.profileOrder, Object.keys(st.profiles));
+          if (JSON.stringify(moved.order) !== JSON.stringify(original))
+            st.order.profileOrder = moved.order;
+          else if (st.uiBaseline.profileOrder) st.order.profileOrder = st.uiBaseline.profileOrder;
+          else delete st.order.profileOrder;
+          markDirty();
+          render();
+        },
+        { wrapped: true }
+      );
       for (const [id, prof] of entries) {
         const isSelected = st.activeProfile === id;
-        const isLive = st.masterEnabled && isSelected;
+        const isLive = st.masterEnabled && isSelected && prof.draft.mode !== 'off';
         const box = el(
           'div',
           `braid-rt-profile-card${isLive ? ' is-active' : ''}${isSelected ? ' is-selected' : ''}`
@@ -572,6 +828,7 @@ function mountRoutingPanel(container, adapter, opts) {
         box.setAttribute('data-routing-profile', id);
 
         const top = el('div', 'braid-rt-profile-top');
+        top.appendChild(bindProfileHandle(box, id, prof.label || id));
         const nameBtn = el('button', 'braid-rt-profile-select');
         nameBtn.type = 'button';
         nameBtn.setAttribute('data-select-profile', id);
@@ -580,25 +837,16 @@ function mountRoutingPanel(container, adapter, opts) {
         nameBtn.addEventListener('click', () => {
           if (st.activeProfile === id) return;
           st.activeProfile = id;
-          if (prof.draft.mode !== 'off') st.lastEnabledMode = prof.draft.mode;
           markDirty();
           render();
         });
         top.appendChild(nameBtn);
 
         const pToggle = buildSettingsToggle(isLive, `${prof.label || id} enabled`, (next) => {
-          if (next) {
-            st.activeProfile = id;
-            st.masterEnabled = true;
-            if (prof.draft.mode === 'off') prof.draft.mode = st.lastEnabledMode || 'suggest';
-            else st.lastEnabledMode = prof.draft.mode;
-          } else if (st.activeProfile === id) {
-            if (prof.draft.mode !== 'off') st.lastEnabledMode = prof.draft.mode;
-            st.masterEnabled = false;
-          }
-          markDirty();
-          render();
+          if (next) st.activeProfile = id;
+          setMasterEnabled(next);
         });
+        pToggle.disabled = st.saving || Boolean(st.pendingSave);
         pToggle.setAttribute('data-profile-toggle', id);
         top.appendChild(pToggle);
         box.appendChild(top);
@@ -621,7 +869,6 @@ function mountRoutingPanel(container, adapter, opts) {
           const remaining = Object.keys(st.profiles);
           if (st.activeProfile === id) {
             st.activeProfile = remaining.length > 0 ? remaining[0] : null;
-            if (!st.activeProfile) st.masterEnabled = st.draft.mode !== 'off';
           }
           markDirty();
           render();
@@ -685,7 +932,7 @@ function mountRoutingPanel(container, adapter, opts) {
           return;
         }
         st.masterEnabled = true;
-        st.lastEnabledMode = m.id;
+        if (st.draft.mode === 'off') st.draft.mode = 'suggest';
         draft.mode = m.id;
         markDirty();
         render();
@@ -705,57 +952,8 @@ function mountRoutingPanel(container, adapter, opts) {
     sec.appendChild(hdr);
 
     const card = el('div', 'braid-set-card braid-rt-cand-card');
-    const agents = availableAgents();
-    const order = draft.candidates;
-    const chips = el('div', 'braid-rt-chip-row');
-    for (const agent of agents) {
-      const idx = order.indexOf(agent.id);
-      const active = idx >= 0;
-      const chip = el('div', `braid-rt-cand-item${active ? ' is-active' : ''}`);
-      chip.setAttribute('data-routing-candidate', agent.id);
-      const toggleBtn = el('button', 'braid-rt-cand-toggle');
-      toggleBtn.type = 'button';
-      toggleBtn.textContent = active ? `${idx + 1}. ${agent.label}` : agent.label;
-      if (st.enabledAgents[agent.id] === false) {
-        toggleBtn.textContent += ` (${tr.dispatchDisabled})`;
-      }
-      toggleBtn.addEventListener('click', () => {
-        if (active) draft.candidates = order.filter((id) => id !== agent.id);
-        else draft.candidates = [...order, agent.id];
-        markDirty();
-        render();
-      });
-      chip.appendChild(toggleBtn);
-      if (active) {
-        const up = el('button', 'braid-mini-btn braid-rt-order-btn', '↑');
-        up.type = 'button';
-        up.disabled = idx === 0;
-        up.setAttribute('aria-label', `Move ${agent.id} up`);
-        up.addEventListener('click', () => {
-          const next = [...order];
-          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
-          draft.candidates = next;
-          markDirty();
-          render();
-        });
-        const down = el('button', 'braid-mini-btn braid-rt-order-btn', '↓');
-        down.type = 'button';
-        down.disabled = idx === order.length - 1;
-        down.setAttribute('aria-label', `Move ${agent.id} down`);
-        down.addEventListener('click', () => {
-          const next = [...order];
-          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
-          draft.candidates = next;
-          markDirty();
-          render();
-        });
-        chip.appendChild(up);
-        chip.appendChild(down);
-      }
-      chips.appendChild(chip);
-    }
-    card.appendChild(chips);
-    if (order.length === 0) {
+    renderCandidateChain(card, draft, tr);
+    if (!draft.candidates.length) {
       card.appendChild(el('div', 'braid-rt-hint', tr.rtCandidatesAutoHint));
     }
     sec.appendChild(card);
@@ -798,8 +996,28 @@ function mountRoutingPanel(container, adapter, opts) {
     bar.appendChild(addBtn);
     card.appendChild(bar);
 
-    const entries = Object.entries(draft.scenarios);
-    const agents = availableAgents();
+    const scenarioKey = routingScenarioOrderKey(st.activeProfile);
+    const savedScenarioOrder = st.order.scenarioOrder?.[scenarioKey];
+    const scenarioIds = mergeDisplayOrder(savedScenarioOrder, Object.keys(draft.scenarios));
+    const entries = scenarioIds.map((id) => [id, draft.scenarios[id]]).filter(([, entry]) => entry);
+    const scenarioList = el('div', 'braid-rt-scenario-list');
+    scenarioList.setAttribute('data-routing-list', 'scenarios');
+    const bindScenarioHandle = reorder.bind(scenarioList, tr, (id, anchor, after) => {
+      const moved = reorder.move(scenarioIds, scenarioIds, id, anchor, after);
+      if (!moved) return;
+      const saved = st.uiBaseline.scenarioOrder?.[scenarioKey];
+      const original = mergeDisplayOrder(saved, Object.keys(draft.scenarios));
+      const orders = { ...st.order.scenarioOrder };
+      if (JSON.stringify(moved.order) !== JSON.stringify(original))
+        orders[scenarioKey] = moved.order;
+      else if (saved) orders[scenarioKey] = saved;
+      else delete orders[scenarioKey];
+      if (Object.keys(orders).length || st.uiBaseline.scenarioOrder)
+        st.order.scenarioOrder = orders;
+      else delete st.order.scenarioOrder;
+      markDirty();
+      render();
+    });
     if (entries.length === 0) {
       card.appendChild(el('div', 'braid-rt-hint', tr.rtScenariosEmpty));
     }
@@ -810,6 +1028,7 @@ function mountRoutingPanel(container, adapter, opts) {
 
       const top = el('div', 'braid-rt-scenario-hdr');
       const nameWrap = el('div', 'braid-rt-scenario-title-wrap');
+      nameWrap.appendChild(bindScenarioHandle(box, name, name));
       nameWrap.appendChild(el('span', 'braid-mono braid-rt-scenario-name', name));
       if (!enabled) {
         nameWrap.appendChild(el('span', 'braid-set-pill is-neutral', tr.rtProfileStateOff));
@@ -902,28 +1121,11 @@ function mountRoutingPanel(container, adapter, opts) {
       fields.appendChild(effWrap);
       box.appendChild(fields);
 
-      const candRow = el('div', 'braid-rt-chip-row');
-      candRow.appendChild(el('span', 'braid-rt-field-label', tr.rtScenarioCandidatesLabel));
-      for (const agent of agents) {
-        const active = (entry.candidates || []).includes(agent.id);
-        const btn = el(
-          'button',
-          `braid-mini-btn braid-rt-chip${active ? ' is-active' : ''}`,
-          agent.label
-        );
-        btn.type = 'button';
-        btn.addEventListener('click', () => {
-          entry.candidates = active
-            ? entry.candidates.filter((id) => id !== agent.id)
-            : [...entry.candidates, agent.id];
-          markDirty();
-          render();
-        });
-        candRow.appendChild(btn);
-      }
-      box.appendChild(candRow);
-      card.appendChild(box);
+      box.appendChild(el('span', 'braid-rt-field-label', tr.rtScenarioCandidatesLabel));
+      renderCandidateChain(box, entry, tr, name);
+      scenarioList.appendChild(box);
     }
+    if (entries.length > 0) card.appendChild(scenarioList);
     sec.appendChild(card);
     return sec;
   }
@@ -1060,6 +1262,137 @@ function mountRoutingPanel(container, adapter, opts) {
     return sec;
   }
 
+  function renderPreviewCard(tr) {
+    const sec = el('div', 'braid-set-section');
+    const hdr = el('div', 'braid-set-group-hdr');
+    hdr.appendChild(el('div', 'braid-set-group-title', tr.rtPreviewTitle));
+    hdr.appendChild(el('div', 'braid-set-group-desc', tr.rtPreviewDesc));
+    sec.appendChild(hdr);
+
+    const card = el('div', 'braid-set-card braid-set-form braid-rt-preview-card');
+    const controls = el('div', 'braid-rt-preview-controls');
+    const scenarioWrap = el('label', 'braid-rt-field');
+    scenarioWrap.appendChild(el('span', 'braid-rt-field-label', tr.rtPreviewScenarioLabel));
+    const scenarioInput = el('input', 'braid-rt-input');
+    scenarioInput.type = 'text';
+    scenarioInput.value = st.preview.scenario;
+    scenarioInput.setAttribute('data-routing-preview-scenario', 'true');
+    scenarioInput.addEventListener('input', () => {
+      st.preview.scenario = scenarioInput.value;
+      invalidatePreview();
+    });
+    scenarioWrap.appendChild(scenarioInput);
+    controls.appendChild(scenarioWrap);
+
+    const sourceWrap = el('label', 'braid-rt-field');
+    sourceWrap.appendChild(el('span', 'braid-rt-field-label', tr.rtPreviewSourceLabel));
+    const sourceSelect = el('select', 'braid-rt-select');
+    sourceSelect.setAttribute('data-routing-preview-source', 'true');
+    for (const [value, label] of [
+      ['effective', tr.rtPreviewSourceEffective],
+      ['draft', tr.rtPreviewSourceDraft],
+    ]) {
+      const option = el('option', '', label);
+      option.value = value;
+      option.selected = st.preview.source === value;
+      sourceSelect.appendChild(option);
+    }
+    sourceSelect.value = st.preview.source;
+    sourceSelect.addEventListener('change', () => {
+      st.preview.source = sourceSelect.value === 'draft' ? 'draft' : 'effective';
+      invalidatePreview();
+    });
+    sourceWrap.appendChild(sourceSelect);
+    controls.appendChild(sourceWrap);
+
+    const runBtn = el(
+      'button',
+      'braid-mini-btn',
+      st.preview.loading ? tr.rtPreviewRunning : tr.rtPreviewBtn
+    );
+    runBtn.type = 'button';
+    runBtn.disabled = st.preview.loading || st.loading;
+    runBtn.setAttribute('data-action', 'routing-preview');
+    runBtn.addEventListener('click', () => void runPreview());
+    controls.appendChild(runBtn);
+    card.appendChild(controls);
+
+    const prompt = el('textarea', 'braid-rt-textarea');
+    prompt.rows = 3;
+    prompt.placeholder = tr.rtPreviewPromptPlaceholder;
+    prompt.value = st.preview.prompt;
+    prompt.setAttribute('data-routing-preview-prompt', 'true');
+    prompt.addEventListener('input', () => {
+      st.preview.prompt = prompt.value;
+      invalidatePreview();
+    });
+    card.appendChild(prompt);
+
+    if (st.preview.error) {
+      const error = el('div', 'braid-set-warnbar', st.preview.error);
+      error.setAttribute('role', 'alert');
+      card.appendChild(error);
+    }
+    if (st.preview.result) {
+      const result = st.preview.result;
+      const resultBox = el('div', 'braid-rt-preview-result');
+      resultBox.setAttribute('data-routing-preview-result', 'true');
+      resultBox.setAttribute('data-preview-stale', String(Boolean(st.preview.stale)));
+      const stale = el('div', 'braid-rt-hint', tr.rtPreviewStale);
+      stale.setAttribute('data-routing-preview-stale', 'true');
+      stale.hidden = !st.preview.stale;
+      resultBox.appendChild(stale);
+      resultBox.appendChild(
+        el(
+          'div',
+          'braid-rt-preview-summary',
+          `${result.decision || '-'} · ${result.effective_mode || result.mode || '-'} · ${
+            result.source || st.preview.source
+          }`
+        )
+      );
+      resultBox.appendChild(el('div', 'braid-rt-hint', result.summary || ''));
+      const budget = result.remaining_budget;
+      resultBox.appendChild(
+        el(
+          'div',
+          'braid-rt-preview-budget',
+          `${tr.rtPreviewBudget}: ${budget === null || budget === undefined ? '-' : budget}`
+        )
+      );
+      const rules = result.matched_rules || [];
+      resultBox.appendChild(
+        el('div', 'braid-rt-hint', tr.rtPreviewRules + ' · ' + (rules.join(', ') || '-'))
+      );
+      const order =
+        result.attempts?.map(({ target, model }) =>
+          model ? target + ' (' + model + ')' : target
+        ) ??
+        result.attempt_order ??
+        [];
+      resultBox.appendChild(
+        el('div', 'braid-rt-preview-order', `${tr.rtPreviewOrder}: ${order.join(' → ') || '-'}`)
+      );
+      const exclusions = Array.isArray(result.exclusions) ? result.exclusions : [];
+      if (exclusions.length) {
+        const list = el('ul', 'braid-rt-preview-exclusions');
+        for (const item of exclusions) {
+          list.appendChild(
+            el(
+              'li',
+              '',
+              `${item.target}: ${Array.isArray(item.reasons) ? item.reasons.join(', ') : '-'}`
+            )
+          );
+        }
+        resultBox.appendChild(list);
+      }
+      card.appendChild(resultBox);
+    }
+    sec.appendChild(card);
+    return sec;
+  }
+
   function renderRuntimeCard(tr) {
     const sec = el('div', 'braid-set-section');
     const hdr = el('div', 'braid-set-group-hdr');
@@ -1160,6 +1493,10 @@ function mountRoutingPanel(container, adapter, opts) {
 
   function render() {
     if (st.destroyed) return;
+    reorder.cancel();
+    const focused = document.activeElement;
+    const focusId = focused?.dataset?.orderId;
+    const focusList = focused?.closest?.('[data-routing-list]')?.dataset.routingList;
     const tr = t();
     root.textContent = '';
 
@@ -1173,9 +1510,16 @@ function mountRoutingPanel(container, adapter, opts) {
     hdr.appendChild(brand);
 
     const hdrActions = el('div', 'braid-set-hdr-actions');
+    const discard = el('button', 'braid-mini-btn', tr.rtReload);
+    discard.type = 'button';
+    discard.setAttribute('data-action', 'routing-discard');
+    discard.hidden = !st.dirty || st.saveError === tr.rtConflict;
+    discard.disabled = st.saving || st.loading;
+    discard.addEventListener('click', () => void loadRouting());
+    hdrActions.appendChild(discard);
     const saveBtn = el('button', `braid-set-cta${st.dirty ? ' is-primary' : ''}`);
     saveBtn.type = 'button';
-    saveBtn.disabled = st.saving || st.loading || Boolean(st.loadError);
+    saveBtn.disabled = st.saving || st.loading || Boolean(st.loadError || st.pendingSave);
     saveBtn.setAttribute('data-action', 'routing-save');
     saveBtn.textContent = st.saving ? tr.rtSavingBtn : tr.rtSaveBtn;
     saveBtn.addEventListener('click', () => void saveRouting());
@@ -1196,7 +1540,14 @@ function mountRoutingPanel(container, adapter, opts) {
       const warn = el('div', 'braid-set-warnbar');
       warn.setAttribute('role', 'status');
       warn.appendChild(el('span', 'braid-set-warnbar-text', st.saveError || st.loadError));
-      if (st.loadError || st.saveError === tr.rtConflict) {
+      if (st.pendingSave && !st.loadError) {
+        const retry = el('button', 'braid-mini-btn braid-set-warnbar-retry', tr.rtVerifyRetry);
+        retry.type = 'button';
+        retry.setAttribute('data-action', 'routing-verify');
+        retry.disabled = st.saving;
+        retry.addEventListener('click', () => void retryVerification());
+        warn.appendChild(retry);
+      } else if (st.loadError || st.saveError === tr.rtConflict) {
         const retry = el(
           'button',
           'braid-mini-btn braid-set-warnbar-retry',
@@ -1215,6 +1566,11 @@ function mountRoutingPanel(container, adapter, opts) {
       body.appendChild(el('div', 'braid-rt-hint', tr.rtLoading));
     } else {
       body.appendChild(el('div', 'braid-rt-hint', tr.rtGlobalScope(st.configPath)));
+      const changes = el('details', 'braid-rt-hint');
+      changes.setAttribute('data-routing-changes', 'true');
+      changes.appendChild(el('summary', '', tr.rtPendingChanges));
+      changes.appendChild(el('pre', 'braid-mono'));
+      body.appendChild(changes);
       if (st.overrides.length) {
         const info = el('details', 'braid-rt-hint');
         info.setAttribute('data-routing-overrides', 'true');
@@ -1233,10 +1589,23 @@ function mountRoutingPanel(container, adapter, opts) {
       body.appendChild(renderCandidatesCard(tr));
       body.appendChild(renderScenariosCard(tr));
       body.appendChild(renderGuardrailsCard(tr));
+      body.appendChild(renderPreviewCard(tr));
       body.appendChild(renderRuntimeCard(tr));
       body.appendChild(renderSnippetCard(tr));
     }
     root.appendChild(body);
+    updateChangeSummary();
+    if (focusId && focusList) {
+      const list = [...root.querySelectorAll('[data-routing-list]')].find(
+        (node) => node.dataset.routingList === focusList
+      );
+      const handle =
+        list &&
+        [...list.querySelectorAll('[data-order-id]')].find(
+          (node) => node.dataset.orderId === focusId && node.closest('[data-routing-list]') === list
+        );
+      handle?.focus();
+    }
   }
 
   render();
@@ -1250,6 +1619,7 @@ function mountRoutingPanel(container, adapter, opts) {
     },
     destroy() {
       st.destroyed = true;
+      reorder.cancel();
       container.textContent = '';
     },
   };

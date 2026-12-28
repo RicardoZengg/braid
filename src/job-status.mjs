@@ -1,6 +1,13 @@
 import { JOB_EXIT_CODES } from './cli-args.mjs';
 import { redactSensitiveText } from './guardrails.mjs';
-import { liveJobStatus, loadState, lookupJob, refreshJobs, repoRoot } from './job-store.mjs';
+import {
+  inspectJob,
+  jobMonitor,
+  loadState,
+  lookupJob,
+  refreshJobs,
+  repoRoot,
+} from './job-store.mjs';
 
 const COMPACT_HEADER = 'id | target | access | status | started | finished';
 const VERBOSE_HEADER =
@@ -17,6 +24,11 @@ const SLIM_JOB_FIELDS = [
   'reason',
   'worktree_branch',
   'verification',
+  'execution_seq',
+  'worker_check',
+  'cancel_requested_at',
+  'next_step',
+  'delivery',
 ];
 
 function slimJob(job) {
@@ -39,6 +51,8 @@ function formatStatusRow(job, verbose) {
   if (verbose) {
     cells.push(job.model || '-', job.effort || '-', job.worktree_branch || '-', job.reason || '-');
   }
+  if (job.worker_check && job.worker_check.state !== 'matched')
+    cells.push(job.worker_check.state + ': ' + job.worker_check.reason);
   return cells.join(' | ');
 }
 
@@ -50,7 +64,8 @@ export function jobStatusOutcome(cwd, id, view = 'cli') {
   if (id) {
     const found = lookupJob(id, root);
     if (!found) return { error: render(`no job "${id}" in this repository`), exitCode: 1 };
-    const job = { ...found.job, status: liveJobStatus(found.job) };
+    const job = { ...found.job, ...inspectJob(found.job) };
+    Object.assign(job, jobMonitor(job));
     const data = view === 'compact' ? slimJob(job) : job;
     return {
       text: render(JSON.stringify(data, null, 2)),

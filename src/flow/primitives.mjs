@@ -11,7 +11,7 @@ import { getDriver } from '../drivers/index.mjs';
 import { cliCommandPrefix, resolveBraidBinPath } from '../installer-templates.mjs';
 import { workspaceStateDir } from '../job-store.mjs';
 import { excerpt } from '../observation.mjs';
-import { processIdentity } from '../process-tree.mjs';
+import { workerIdentityAsync } from '../process-tree.mjs';
 import { isAgentPreset } from './agent-preset.mjs';
 import { collectGitManifest } from './git-delta.mjs';
 import {
@@ -168,6 +168,35 @@ function normalizeOrchestrateWorkers(workers) {
   return map;
 }
 
+function hasOwnerIdentity(identity) {
+  return Boolean(identity && Number.isInteger(identity.pid) && identity.born);
+}
+
+async function resolveOrchestrateOwnerIdentity(ctx, ownerPid) {
+  if (hasOwnerIdentity(ctx.ownerIdentity)) return ctx.ownerIdentity;
+  if (ctx.ownerIdentityResolved) return null;
+  if (ctx.ownerIdentityPromise) return ctx.ownerIdentityPromise;
+  if (!Number.isInteger(ownerPid) || ownerPid <= 1) {
+    ctx.ownerIdentityResolved = true;
+    return null;
+  }
+  const pending = workerIdentityAsync(ownerPid)
+    .then((identity) => {
+      ctx.ownerIdentityResolved = true;
+      if (hasOwnerIdentity(identity)) ctx.ownerIdentity = identity;
+      return hasOwnerIdentity(identity) ? identity : null;
+    })
+    .catch(() => {
+      ctx.ownerIdentityResolved = true;
+      return null;
+    })
+    .finally(() => {
+      if (ctx.ownerIdentityPromise === pending) ctx.ownerIdentityPromise = null;
+    });
+  ctx.ownerIdentityPromise = pending;
+  return pending;
+}
+
 function formatTableCell(text) {
   return String(text || '-')
     .replace(/\s+/gu, ' ')
@@ -247,7 +276,7 @@ export async function orchestrate(prompt, opts = {}) {
     `${prefix}-${randomUUID().slice(0, ROSTER_ID_CHARS)}.roster.json`
   );
   const ownerPid = ctx.ownerPid ?? process.pid;
-  const ownerIdentity = ctx.ownerIdentity ?? processIdentity(ownerPid);
+  const ownerIdentity = await resolveOrchestrateOwnerIdentity(ctx, ownerPid);
   fs.writeFileSync(
     rosterFile,
     JSON.stringify(

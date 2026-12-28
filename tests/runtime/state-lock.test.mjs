@@ -14,6 +14,7 @@ import {
   updateState,
   workspaceStateDir,
 } from '../../src/job-store.mjs';
+import { createAsyncExitProbe } from '../../src/process-tree.mjs';
 import {
   fileExistsRetry,
   readTextRetry,
@@ -37,7 +38,13 @@ test('buildSpawnCommand unwraps npm .cmd shims on all platforms and quotes nativ
     );
     const npmShim = writeNpmCmdShim(root, 'tool', 'scripts\\echo-argv.mjs');
 
-    const unwrapped = buildSpawnCommand(npmShim, ['--flag', 'hello & %OS%\nline2']);
+    const unwrapped = buildSpawnCommand(
+      npmShim,
+      ['--flag', 'hello & %OS%\nline2'],
+      process.platform,
+      { PATH: path.dirname(process.execPath), PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+      root
+    );
     assert.equal(unwrapped.cmd, process.execPath);
     assert.equal(unwrapped.args[0], targetScript);
     assert.deepEqual(unwrapped.args.slice(1), ['--flag', 'hello & %OS%\nline2']);
@@ -270,7 +277,7 @@ test('requestSafeJobCancellation checks processIdentity outside state.lock', () 
         target: 'agy',
         status: 'running',
         pid: process.pid,
-        worker_identity: { pid: process.pid, born: 'born-original' },
+        worker_identity: { pid: process.pid, born: '2026-01-01T00:00:00Z' },
         spec_file: specFile,
       });
     }, workspace);
@@ -279,19 +286,23 @@ test('requestSafeJobCancellation checks processIdentity outside state.lock', () 
     const mismatch = requestSafeJobCancellation('job-lock-1', workspace, {
       getProcessIdentity: (pid) => {
         sawLockOnMismatch = fs.existsSync(lockDir);
-        return { pid, born: 'born-reused' };
+        return { pid, born: '2026-01-01T00:01:00Z' };
       },
     });
     assert.equal(sawLockOnMismatch, false, 'state.lock must NOT be held during processIdentity');
-    assert.equal(mismatch.ok, false);
-    assert.match(mismatch.error, /reused PID/i);
+    assert.equal(mismatch.ok, true);
+    assert.equal(mismatch.status, 'crashed');
+    assert.equal(mismatch.check.state, 'reused');
     assert.equal(fs.existsSync(`${specFile}.cancel`), false);
 
+    updateState((s) => {
+      s.jobs[0].status = 'running';
+    }, workspace);
     let sawLockOnMatch = null;
     const matched = requestSafeJobCancellation('job-lock-1', workspace, {
       getProcessIdentity: (pid) => {
         sawLockOnMatch = fs.existsSync(lockDir);
-        return { pid, born: 'born-original' };
+        return { pid, born: '2026-01-01T00:00:00Z' };
       },
     });
     assert.equal(sawLockOnMatch, false, 'state.lock must NOT be held during processIdentity');
@@ -446,3 +457,215 @@ test('finishJob publishes terminal status only after the result is readable', (t
     assert.equal(liveJobStatus(job), 'done');
     assert.equal(fs.readFileSync(resultFile, 'utf8'), 'complete\n');
   }));
+
+test('07-3: late registration and cleanup cannot overwrite a different launch', async () => {
+  const { updateWorkerExecution } = await import('../../src/job-worker.mjs');
+  await withTempWorkspace(({ repo }) => {
+    const born = new Date().toISOString();
+    const worker = {
+      id: 'ordinary',
+      pid: 41,
+      started_at: born,
+      status: 'running',
+      worker_started_at: born,
+    };
+    const launch = { target_pid: 42, execution_started_at: born };
+    const initial = {
+      ...launch,
+      target_identity: null,
+      hard_deadline_at: null,
+      tree_cleanup: { confirmed: false, reason: 'cleanup_pending' },
+    };
+    const identified = { ...launch, target_identity: { pid: 42, born } };
+    const cleanup = { ...launch, tree_cleanup: { confirmed: true } };
+    const save = (job) =>
+      updateState((state) => {
+        state.jobs = [job];
+      }, repo);
+    save(worker);
+    assert.equal(updateWorkerExecution(worker, initial, repo), true);
+    for (const change of [
+      { pid: 43 },
+      { worker_started_at: 'later' },
+      { started_at: 'other' },
+      { status: 'done' },
+      { target_pid: 99 },
+      { execution_started_at: 'new' },
+      { target_identity: { pid: 42, born: 'other' } },
+    ]) {
+      const current = { ...worker, ...change };
+      save(current);
+      for (const fields of [initial, identified, cleanup])
+        assert.equal(updateWorkerExecution(worker, fields, repo), false);
+      assert.deepEqual(loadState(repo).jobs[0], current);
+    }
+    save({ ...worker, cancel_requested_at: born });
+    assert.equal(updateWorkerExecution(worker, identified, repo), false);
+    save(worker);
+    assert.equal(updateWorkerExecution(worker, identified, repo), true);
+    assert.equal(updateWorkerExecution(worker, cleanup, repo), true);
+    assert.equal(updateWorkerExecution(worker, identified, repo), false);
+    assert.equal(loadState(repo).jobs[0].tree_cleanup.confirmed, true);
+  });
+});
+
+test('07-3: unconfirmed cleanup blocks cancellation success and steer', async () => {
+  const { cancelAndWait } = await import('../../src/commands/cancel-tree.mjs');
+  const { executionExited } = await import('../../src/steer.mjs');
+  await withTempWorkspace(async ({ repo }) => {
+    const job = {
+      id: 'unconfirmed',
+      status: 'canceled',
+      target: 'codex',
+      pid: 42,
+      target_pid: 43,
+      tree_cleanup: { confirmed: false, reason: 'cleanup_timeout' },
+    };
+    updateState((state) => state.jobs.push(job), repo);
+    const kill = (pid, signal) => {
+      assert.equal(signal, 0);
+      throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+    };
+    const result = await cancelAndWait(job.id, repo, { waitMs: 0, kill });
+    assert.equal(result.ok, false);
+    assert.equal(result.remaining[0].reason, 'cleanup_timeout');
+    const gone = () => ({ state: 'exited' });
+    assert.equal(executionExited(job, gone), false);
+    assert.equal(executionExited({ ...job, tree_cleanup: { confirmed: true } }, gone), true);
+  });
+});
+
+test('M01/M05: interrupted marker, target barrier and stale exit notification', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { cancelAndWait } = await import('../../src/commands/cancel-tree.mjs');
+    const { recoverWorkerExit } = await import('../../src/job-store.mjs');
+    const dir = workspaceStateDir(repo);
+    const born = '2026-01-01T00:00:00Z';
+    const job = {
+      id: 'interrupted',
+      target: 'codex',
+      status: 'running',
+      pid: 42,
+      started_at: born,
+      worker_identity: { pid: 42, born },
+      worker_started_at: born,
+      spec_file: path.join(dir, 'jobs', 'interrupted.spec.json'),
+      target_pid: 43,
+      target_identity: { pid: 43, born },
+    };
+    fs.writeFileSync(job.spec_file + '.cancel', '2026-01-01T00:00:01Z');
+    updateState((s) => s.jobs.push(job, { ...job, id: 'orphan', status: 'crashed' }), repo);
+    const signals = [];
+    let target = born;
+    const opts = {
+      waitMs: 0,
+      platform: 'linux',
+      kill(pid, sig) {
+        if (sig) signals.push(pid);
+      },
+      table: () => [
+        { pid: 42, born: '2026-01-01T00:00:03Z' },
+        { pid: 43, born: target },
+      ],
+    };
+    assert.equal(recoverWorkerExit(job.id, repo, 42, 1, { ...job, started_at: 'other' }), null);
+    const pending = await cancelAndWait(job.id, repo, opts);
+    assert.equal(pending.status, 'canceled');
+    assert.equal(pending.ok, false);
+    assert.equal(pending.remaining[0].id, 'interrupted:target');
+    assert.equal((await cancelAndWait('orphan', repo, opts)).ok, false);
+    target = '2026-01-01T00:00:04Z';
+    assert.equal((await cancelAndWait(job.id, repo, opts)).ok, true);
+    assert.deepEqual(signals, []);
+  });
+});
+
+test('cancelAndWait throttles async OS probes and detects ESRCH exit', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { cancelAndWait } = await import('../../src/commands/cancel-tree.mjs');
+    const dir = workspaceStateDir(repo);
+    const born = '2026-01-01T00:00:00Z';
+    const specFile = path.join(dir, 'jobs', 'wait-throttle.spec.json');
+    fs.mkdirSync(path.dirname(specFile), { recursive: true });
+    fs.writeFileSync(specFile, JSON.stringify({ id: 'wait-throttle', prompt: 'hi' }));
+    const job = {
+      id: 'wait-throttle',
+      target: 'codex',
+      status: 'running',
+      pid: 4242,
+      started_at: born,
+      worker_identity: { pid: 4242, born },
+      worker_started_at: born,
+      spec_file: specFile,
+    };
+    updateState((s) => s.jobs.push(job), repo);
+
+    let clock = 1000;
+    let tableCalls = 0;
+    let alive = true;
+    const res = await cancelAndWait(job.id, repo, {
+      waitMs: 1500,
+      recheckMs: 1000,
+      platform: 'win32',
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+        if (clock >= 2100) alive = false;
+      },
+      kill(pid, sig) {
+        assert.equal(sig, 0);
+        if (!alive) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      },
+      tableAsync: async () => {
+        tableCalls++;
+        return [{ pid: 4242, born }];
+      },
+    });
+    assert.equal(res.ok, true, res.message);
+    assert.equal(res.status, 'canceled');
+    // Pass 0 (t=1000) + throttled refresh at t=2000; ESRCH at t=2100 exits without a 3rd probe.
+    assert.equal(tableCalls, 2);
+  });
+});
+
+test('createAsyncExitProbe uses async table for terminal live/reused PID', async () => {
+  const born = '2020-01-01T00:00:00.000Z';
+  const doneJob = {
+    id: 'done-reused-pid',
+    status: 'done',
+    pid: process.pid,
+    worker_started_at: born,
+    worker_identity: { pid: process.pid, born },
+  };
+  let asyncCalls = 0;
+  const exitProbe = createAsyncExitProbe({
+    kill() {},
+    tableAsync: async () => {
+      asyncCalls++;
+      return [{ pid: process.pid, born: '2026-12-28T00:00:00.000Z' }];
+    },
+  });
+  const probe = await exitProbe.next({ jobs: [doneJob] });
+  assert.equal(asyncCalls, 1);
+  assert.equal(probe(doneJob).state, 'reused');
+
+  // 短路分支返回 table: () => null，即使传入未登记的活 PID 也不得静默触发同步 identityTable。
+  const deadJob = { id: 'dead-pid', status: 'done', pid: 999991, worker_started_at: born };
+  let skippedCalls = 0;
+  const shortCircuit = createAsyncExitProbe({
+    kill(pid) {
+      if (pid === deadJob.pid) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+    },
+    tableAsync: async () => {
+      skippedCalls++;
+      return [{ pid: process.pid, born: '2026-12-28T00:00:00.000Z' }];
+    },
+  });
+  const skippedProbe = await shortCircuit.next({ jobs: [deadJob] });
+  assert.equal(skippedCalls, 0);
+  assert.equal(skippedProbe(deadJob).state, 'exited');
+  assert.deepEqual(
+    { state: skippedProbe(doneJob).state, reason: skippedProbe(doneJob).reason },
+    { state: 'unknown', reason: 'identity_unavailable' }
+  );
+});

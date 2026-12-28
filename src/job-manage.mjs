@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { unresolvedJobProcesses } from './commands/cancel-tree.mjs';
 import {
   braidHomeDir,
   globalConfigFilePath,
@@ -13,12 +14,18 @@ import { loadJobMap, readJobWorkspaceDiff, resolveTargetWorkspace } from './job-
 import { isJobVisibleToHost } from './host-sessions.mjs';
 import {
   collectActiveFlowIds,
+  inspectJob,
+  sameExecution,
+  sameWorker,
+  workerGone,
+  refreshJobs,
   liveJobStatus,
   loadTrajectoryJobs,
   repoRoot,
   updateState,
   updateTrajectoryState,
 } from './job-store.mjs';
+import { createWorkerProbe } from './process-tree.mjs';
 import { deriveProjectKey } from './session-tree.mjs';
 import {
   cancelBoardJob,
@@ -73,20 +80,104 @@ function expandDeleteTargets(requestedIds, byId, allJobs, { includeThread, inclu
   return { expanded: [...expanded], notFound };
 }
 
+function batchResultEntry(id, status, reason, { requested = false, target = null } = {}) {
+  return {
+    id,
+    status,
+    reason: reason || null,
+    requested: Boolean(requested),
+    target: target || null,
+    next:
+      status === 'success'
+        ? 'none'
+        : status === 'failed'
+          ? 'retry'
+          : status === 'pending'
+            ? 'recheck'
+            : 'review',
+  };
+}
+
+function buildBatchResults({ requested, expanded, byId, notFound, success, skipped, failed }) {
+  const results = [];
+  const requestedSet = new Set(requested);
+  const successSet = new Set(success);
+  const skippedMap = new Map((skipped || []).map((item) => [item.id, item]));
+  const failedMap = new Map((failed || []).map((item) => [item.id, item]));
+  const notFoundSet = new Set(notFound);
+  for (const id of requested) {
+    if (notFoundSet.has(id)) {
+      results.push(batchResultEntry(id, 'skipped', 'not_found', { requested: true }));
+    }
+  }
+  for (const id of expanded) {
+    const hit = byId.get(id);
+    const target = hit?.job?.target || null;
+    if (successSet.has(id)) {
+      results.push(
+        batchResultEntry(id, 'success', null, { requested: requestedSet.has(id), target })
+      );
+    } else if (failedMap.has(id)) {
+      const item = failedMap.get(id);
+      results.push(
+        batchResultEntry(id, 'failed', item.error || 'batch_write_failed', {
+          requested: requestedSet.has(id),
+          target,
+        })
+      );
+    } else if (skippedMap.has(id)) {
+      const item = skippedMap.get(id);
+      const status = item.outcome_unknown || item.status === 'unknown' ? 'pending' : 'skipped';
+      results.push(
+        batchResultEntry(id, status, item.error || item.reason || 'skipped_running', {
+          requested: requestedSet.has(id),
+          target,
+        })
+      );
+    } else {
+      // The state changed between expansion and the write. Do not present this as success.
+      results.push(
+        batchResultEntry(id, 'pending', 'missing_result_detail', {
+          requested: requestedSet.has(id),
+          target,
+        })
+      );
+    }
+  }
+  return results;
+}
+
 async function resolveDeletableByRoot(expandedIds, byId, cancelRunning, trajectoryDir = null) {
   const byRoot = new Map();
   const skippedRunning = [];
+  const exited = new Map();
+  const probe = createWorkerProbe();
   for (const id of expandedIds) {
     const hit = byId.get(id);
     if (!hit) continue;
     const root = hit.entry.workspace_root;
-    const status = liveJobStatus(hit.job);
-    if (status === 'running') {
+    const { job } = hit;
+    const view = inspectJob(job, probe);
+    const { status } = view;
+    // 取消回执可能先于进程退出，终态记录仍是复查 worker 和目标进程的唯一依据。
+    if (status !== 'running') {
+      const check = view.worker_check || (job.cancel_requested_at && probe(job));
+      if (unresolvedJobProcesses({ ...job, ...view }, check, probe).length) {
+        skippedRunning.push({
+          id,
+          status,
+          target: job.target,
+          error: `Process exit unconfirmed; recheck with braid observe ${id}`,
+        });
+        continue;
+      }
+      if (workerGone(check)) exited.set(id, check);
+    } else {
       if (!cancelRunning) {
         skippedRunning.push({ id, target: hit.job.target, status });
         continue;
       }
-      const canceled = await cancelBoardJob(root, id, { trajectoryDir });
+      const canceled = await cancelBoardJob(root, id, { trajectoryDir, expected: job });
       if (!canceled.ok || canceled.status === 'running') {
         skippedRunning.push({
           id,
@@ -100,7 +191,7 @@ async function resolveDeletableByRoot(expandedIds, byId, cancelRunning, trajecto
     if (!byRoot.has(root)) byRoot.set(root, new Set());
     byRoot.get(root).add(id);
   }
-  return { byRoot, skippedRunning };
+  return { byRoot, skippedRunning, exited };
 }
 
 export async function deleteWorkspaceJobs(
@@ -129,7 +220,7 @@ export async function deleteWorkspaceJobs(
     includeThread: Boolean(includeThread),
     includeFlowChildren: Boolean(includeFlowChildren),
   });
-  const { byRoot, skippedRunning } = await resolveDeletableByRoot(
+  const { byRoot, skippedRunning, exited } = await resolveDeletableByRoot(
     expanded,
     byId,
     Boolean(cancelRunning),
@@ -137,6 +228,7 @@ export async function deleteWorkspaceJobs(
   );
 
   const deleted = [];
+  const failed = [];
   for (const [root, idSet] of byRoot.entries()) {
     const mutate = (state) => {
       const kept = [];
@@ -147,13 +239,26 @@ export async function deleteWorkspaceJobs(
           kept.push(job);
           continue;
         }
+        // 锁内不探测进程表。只对完全相同的执行和 worker 复用锁外的退出证据。
+        const prior = byId.get(job.id).job;
+        const check = exited.get(job.id);
+        const unchanged =
+          sameWorker(job, prior) &&
+          job.target_pid === prior.target_pid &&
+          job.target_identity?.pid === prior.target_identity?.pid &&
+          job.target_identity?.born === prior.target_identity?.born &&
+          job.cancel_requested_at === prior.cancel_requested_at;
+        const status = liveJobStatus(job, check && unchanged ? () => check : undefined);
         if (
-          liveJobStatus(job) === 'running' ||
+          !sameExecution(job, prior) ||
+          (prior.status !== 'running' && !unchanged) ||
+          (check && !unchanged) ||
+          status === 'running' ||
           activeFlows.has(job.id) ||
           activeFlows.has(job.workflow_task?.flow_id) ||
           activeFlows.has(job.parent_job_id)
         ) {
-          skippedRunning.push({ id: job.id, target: job.target, status: liveJobStatus(job) });
+          skippedRunning.push({ id: job.id, target: job.target, status });
           kept.push(job);
           continue;
         }
@@ -162,10 +267,16 @@ export async function deleteWorkspaceJobs(
       state.jobs = kept;
       return gone;
     };
-    const removed = trajectoryDir
-      ? updateTrajectoryState(trajectoryDir, mutate)
-      : updateState(mutate, root);
-    deleted.push(...removed);
+    try {
+      const removed = trajectoryDir
+        ? updateTrajectoryState(trajectoryDir, mutate)
+        : updateState(mutate, root);
+      deleted.push(...removed);
+    } catch (err) {
+      for (const id of idSet) {
+        failed.push({ id, error: err?.message || 'batch_write_failed' });
+      }
+    }
   }
 
   return {
@@ -174,6 +285,18 @@ export async function deleteWorkspaceJobs(
     deleted,
     skipped_running: skippedRunning,
     not_found: notFound,
+    failed,
+    requested: requested.slice(),
+    expanded: expanded.slice(),
+    results: buildBatchResults({
+      requested,
+      expanded,
+      byId,
+      notFound,
+      success: deleted,
+      skipped: skippedRunning,
+      failed,
+    }),
   };
 }
 
@@ -207,28 +330,55 @@ export function archiveWorkspaceJobs(
   }
   const stamp = archived ? new Date().toISOString() : null;
   const updated = [];
+  const skipped = [];
+  const failed = [];
   for (const [root, idSet] of byRoot.entries()) {
     const mutate = (state) => {
-      const done = [];
+      const changed = [];
+      const skippedInState = [];
       for (const job of state.jobs || []) {
         if (!idSet.has(job.id)) continue;
+        if (Boolean(job.archived_at) === Boolean(archived)) {
+          skippedInState.push({ id: job.id, reason: 'already_at_target' });
+          continue;
+        }
         if (stamp) job.archived_at = stamp;
         else delete job.archived_at;
-        done.push(job.id);
+        changed.push(job.id);
       }
-      return done;
+      return { changed, skipped: skippedInState };
     };
-    const changed = trajectoryDir
-      ? updateTrajectoryState(trajectoryDir, mutate)
-      : updateState(mutate, root);
-    updated.push(...changed);
+    try {
+      const result = trajectoryDir
+        ? updateTrajectoryState(trajectoryDir, mutate)
+        : updateState(mutate, root);
+      updated.push(...result.changed);
+      skipped.push(...result.skipped);
+    } catch (err) {
+      for (const id of idSet) {
+        failed.push({ id, error: err?.message || 'batch_write_failed' });
+      }
+    }
   }
   return {
-    ok: updated.length > 0 || notFound.length < requested.length,
+    ok: updated.length > 0 || skipped.length > 0 || notFound.length < requested.length,
     workspace,
     archived: Boolean(archived),
     updated,
+    skipped,
     not_found: notFound,
+    failed,
+    requested: requested.slice(),
+    expanded: expanded.slice(),
+    results: buildBatchResults({
+      requested,
+      expanded,
+      byId,
+      notFound,
+      success: updated,
+      skipped,
+      failed,
+    }),
   };
 }
 
@@ -268,9 +418,10 @@ function measureDirBytes(dirPath) {
   return total;
 }
 
-function summarizeTrajectoryDir(dirName, trajDir, activeWorkspace, currentHost = null) {
+function summarizeTrajectoryDir(dirName, trajDir, activeWorkspace, currentHost, probe) {
   const stateRes = readTrajectoryStateStrict(trajDir);
   const jobs = stateRes.ok ? stateRes.state.jobs : loadTrajectoryJobs(trajDir);
+  refreshJobs({ jobs }, probe);
   const scoped = Boolean(currentHost) && jobs.length > 0;
   const visibleJobs = scoped ? jobs.filter((job) => isJobVisibleToHost(job, currentHost)) : jobs;
   if (scoped && visibleJobs.length === 0) return null;
@@ -284,7 +435,7 @@ function summarizeTrajectoryDir(dirName, trajDir, activeWorkspace, currentHost =
   };
   let lastActivityAt = null;
   for (const job of visibleJobs) {
-    const st = liveJobStatus(job);
+    const st = job.status;
     if (st === 'running') counts.running += 1;
     else if (st === 'done') counts.done += 1;
     else if (st === 'canceled') counts.canceled += 1;
@@ -293,7 +444,7 @@ function summarizeTrajectoryDir(dirName, trajDir, activeWorkspace, currentHost =
     const stamp = job.finished_at || job.started_at || null;
     if (stamp && (!lastActivityAt || stamp > lastActivityAt)) lastActivityAt = stamp;
   }
-  const meta = inspectTrajectorySummaryMeta(trajDir, stateRes, activeWorkspace);
+  const meta = inspectTrajectorySummaryMeta(trajDir, stateRes, activeWorkspace, probe);
   return {
     id: dirName,
     trajectory_dir: trajDir,
@@ -325,12 +476,13 @@ export function listAllTrajectories({ activeWorkspace = null, currentHost = null
     }
   }
   const items = [];
+  const probe = createWorkerProbe();
   for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     if (entry.name.startsWith('.')) continue; // 删除隔离目录 `.trash-*`
     const trajDir = path.join(rootDir, entry.name);
     if (!fs.existsSync(path.join(trajDir, 'state.json'))) continue;
-    const summary = summarizeTrajectoryDir(entry.name, trajDir, activeResolved, currentHost);
+    const summary = summarizeTrajectoryDir(entry.name, trajDir, activeResolved, currentHost, probe);
     if (summary) items.push(summary);
   }
   items.sort((a, b) => {

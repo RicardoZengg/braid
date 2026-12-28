@@ -12,7 +12,7 @@ import {
   resolveWindowsGitBash,
 } from '../../src/win-shell.mjs';
 import { withTempWorkspace } from '../helpers/sidebar.mjs';
-import { rmTree, WIN_ONLY } from '../helpers/windows.mjs';
+import { buildChildEnv, FAKE_FILES, rmTree, runBraid, WIN_ONLY } from '../helpers/windows.mjs';
 
 const win = (env, existsSync, spawnSync = () => ({ status: 1, stdout: '' })) =>
   resolveWindowsGitBash({ platform: 'win32', env, existsSync, spawnSync });
@@ -183,6 +183,124 @@ test('the envelope only adds the Git Bash line for a real first delegation', () 
       .header,
     /Git Bash/u
   );
+});
+
+test('07-7: shell hints follow the target, independently of the DSH child env', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const bashPath = path.join(home, 'portable', 'bin', 'bash.exe');
+    fs.mkdirSync(path.dirname(bashPath), { recursive: true });
+    fs.writeFileSync(bashPath, '');
+    fs.writeFileSync(
+      path.join(home, 'config.json'),
+      JSON.stringify({ ui: { responseLanguage: 'zh' } })
+    );
+    const capture = path.join(home, 'dsh.json');
+    const env = {
+      ...Object.fromEntries(
+        Object.entries(FAKE_FILES).map(([id, file]) => [id.toUpperCase() + '_BIN', file])
+      ),
+      BRAID_HOME: home,
+      BRAID_CONFIG_DIR: home,
+      BRAID_CONFIG: '',
+      BRAID_NO_UPDATE_CHECK: '1',
+      DSH_HOME: path.join(home, 'dsh'),
+      FAKE_DSH_CAPTURE: capture,
+      BRAID_WINDOWS_SHELL: '',
+      BRAID_GIT_BASH: bashPath,
+      CLAUDE_CODE_GIT_BASH_PATH: '',
+      SHELL: 'pwsh.exe',
+      BRAID_FLOW_ID: 'shell-flow',
+      BRAID_ROUTING_DEPTH: '2',
+    };
+    const cli = (args, overrides = {}) => {
+      const result = runBraid(args, { cwd: repo, env: buildChildEnv({ ...env, ...overrides }) });
+      assert.equal(result.code, 0, result.stderr || result.stdout);
+      return result.stdout;
+    };
+    const send = (args) => {
+      const job = JSON.parse(cli([...args, '--json']));
+      const output = cli(['wait', job.job_id, '--timeout', '30s']);
+      return { ...job, output };
+    };
+    const win32 = process.platform === 'win32';
+    const readCapture = () => JSON.parse(fs.readFileSync(capture, 'utf8'));
+    const readChild = (job) => {
+      const child = readCapture();
+      assert.equal(child.depth, '3');
+      assert.equal(child.flow, 'shell-flow');
+      if (job) assert.equal(child.parent, job.job_id);
+      assert.equal(child.bash, bashPath);
+      assert.equal(child.shell, win32 ? bashPath : 'pwsh.exe');
+      assert.equal(child.claudeBash, win32 ? bashPath : '');
+      assert.equal(child.path.split(path.delimiter).includes(path.dirname(bashPath)), win32);
+      return child.stdin;
+    };
+
+    const prompt = 'Use POSIX explicitly for this task.';
+    const first = send([
+      'send',
+      '--to',
+      'dsh',
+      '--caller-host',
+      'codex',
+      '--readonly',
+      '--restricted',
+      '--prompt',
+      prompt,
+    ]);
+    assert.match(first.output, /perm=read-only approval=never resumed=false/u);
+    const stdin = readChild(first);
+    assert.match(stdin, /Workspace: .*git branch:/u);
+    assert.match(stdin, /Access mode: READ-ONLY/u);
+    assert.match(stdin, /Safety guardrails/u);
+    assert.match(stdin, /Response language: .*Simplified Chinese/u);
+    assert.doesNotMatch(stdin, /Shell \(Windows\)|Default to Git Bash|PowerShell|pwsh/iu);
+    assert.ok(stdin.endsWith('[Task]\n' + prompt));
+
+    const next = send(['continue', first.job_id, '--prompt', 'Follow up']);
+    assert.match(
+      next.output,
+      /perm=read-only approval=never resumed=true session=dsh-session-888/u
+    );
+    const followup = readChild(next);
+    assert.match(followup, /^\[braid follow-up \| mode: readonly/u);
+    assert.doesNotMatch(followup, /Git Bash/u);
+    assert.ok(followup.endsWith('Follow up'));
+
+    const raw = send(['send', '--to', 'dsh', '--raw', '--prompt', prompt]);
+    assert.equal(readChild(raw), prompt);
+    const ask = ['ask', '--to', 'dsh', '--restricted', '--prompt', 'Ask directly'];
+    // 只在临时 PATH 中切换 pwsh 的可见性，假驱动不实际调用 Shell。
+    assert.match(cli(ask, { PATH: home }), /perm=read-only approval=never/u);
+    assert.equal(readChild(), 'Ask directly');
+    fs.writeFileSync(path.join(home, 'pwsh.exe'), '');
+    cli(ask, { PATH: home });
+    assert.equal(readChild(), 'Ask directly');
+    cli(ask, {
+      PATH: home,
+      BRAID_GIT_BASH: '',
+      ProgramFiles: home,
+      'ProgramFiles(x86)': home,
+      LOCALAPPDATA: home,
+    });
+    const noBash = readCapture();
+    assert.equal(noBash.shell, 'pwsh.exe');
+    assert.equal(noBash.path, home);
+    assert.equal(noBash.claudeBash, '');
+    cli(ask, {
+      BRAID_WINDOWS_SHELL: 'default',
+      SHELL: 'custom',
+      CLAUDE_CODE_GIT_BASH_PATH: 'explicit',
+    });
+    const explicit = readCapture();
+    assert.equal(explicit.shell, 'custom');
+    assert.equal(explicit.claudeBash, 'explicit');
+    assert.equal(explicit.bash, bashPath);
+    assert.equal(explicit.path, process.env.PATH);
+
+    const other = send(['send', '--to', 'codex', '--caller-host', 'dsh', '--prompt', 'Check']);
+    assert.equal(other.output.includes('Shell (Windows): Default to Git Bash'), win32);
+  });
 });
 
 test(

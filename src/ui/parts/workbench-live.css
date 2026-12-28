@@ -278,6 +278,25 @@
   gap: 6px;
 }
 
+.braid-ins > .braid-followup-wrap {
+  width: 100%;
+  max-width: 720px;
+  max-height: 38%;
+  overflow-y: auto;
+  flex: none;
+  margin: 0 auto;
+  padding: 8px 16px 12px;
+  border-top: 1px solid var(--braid-divider);
+}
+
+.braid-ins-more > summary {
+  cursor: pointer;
+}
+
+.braid-ins-more[open] > summary {
+  margin-bottom: var(--braid-space-2);
+}
+
 .braid-followup-wrap {
   display: flex;
   flex-direction: column;

@@ -4,7 +4,11 @@ import path from 'node:path';
 import { readBoardPreferences } from './board-cache.mjs';
 import { isSameDirPath, workspaceTrajectoryDir } from './config.mjs';
 import { CONFIG_SET_TARGETS } from './config-patch.mjs';
-import { executeControlAction, resolveControlWorkspace } from './control-actions.mjs';
+import {
+  executeControlAction,
+  isSteerAction,
+  resolveControlWorkspace,
+} from './control-actions.mjs';
 import { createCodexDeletedProbe, reconcileDeletedHostSessions } from './host-session-sync.mjs';
 import {
   isJobVisibleToHost,
@@ -219,15 +223,20 @@ function contextFor(surface, sessionId) {
   };
 }
 
-function resolveThread(payload, sessionId) {
+function resolveThread(payload, sessionId, action = null) {
   if (!sessionId || sessionId !== payload.sessionId)
     throw new Error('Open Braid in the current Codex thread.');
   const cwd = payload.workspace;
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd))
     throw new Error('Enter an absolute workspace path.');
-  const checked = validateToolCwd(cwd);
-  if (!checked.ok) throw new Error(checked.error);
-  const workspace = repoRoot(checked.cwd);
+  let workspace;
+  if (action === 'steer:receipt' && !fs.existsSync(cwd)) {
+    workspace = repoRoot(path.resolve(cwd));
+  } else {
+    const checked = validateToolCwd(cwd);
+    if (!checked.ok) throw new Error(checked.error);
+    workspace = repoRoot(checked.cwd);
+  }
   const trajectoryDir = workspaceTrajectoryDir(workspace);
   if (payload.trajectoryId && payload.trajectoryId !== path.basename(trajectoryDir)) {
     throw new Error('Workspace changed. Reopen the task.');
@@ -259,6 +268,7 @@ const SETTINGS_ACTIONS = new Set([
   'settings:get',
   'settings:patch',
   'routing:status',
+  'routing:preview',
   'routing:reset',
   'config',
   'doctor',
@@ -405,11 +415,12 @@ export async function boardAction({ surface, action, payload = {} }, sessionId) 
     return { ok: true, jobs: [], ...readBoardPreferences(null) };
   }
   // 全局设置在首次派发前也可使用。会话设置读取该工作区的覆盖值。
-  const threadScope = thread ? resolveThread(payload, sessionId) : null;
+  const threadScope = thread ? resolveThread(payload, sessionId, action) : null;
   if (SETTINGS_ACTIONS.has(action)) {
     const result = await executeControlAction({
       action,
       payload,
+      sessionId,
       currentHost: 'codex',
       workspace: threadScope?.workspace ?? null,
     });
@@ -434,7 +445,7 @@ export async function boardAction({ surface, action, payload = {} }, sessionId) 
     return handleFlowAction({
       action,
       payload,
-      sessionId,
+      sessionId: thread ? sessionId : null,
       threadScope,
     });
   }
@@ -479,10 +490,36 @@ async function workspaceAction(scope, action, payload, sessionId) {
     return readBoardJobDetail(workspace, payload.id, {
       trajectoryDir,
       jobFilter,
+      trajectoryId: payload.trajectoryId,
+      executionId: payload.executionId,
+      currentHost: 'codex',
+      sessionId,
       full: payload.full,
       sinceOffset: payload.sinceOffset,
       timelineOnly: payload.timelineOnly,
     });
+  }
+  if (isSteerAction(action)) {
+    const { id, trajectoryId, executionId, operationId, prompt, confirmedWorkerId, previewId } =
+      payload;
+    checkTargets(scope, { id });
+    if (
+      !workspace ||
+      trajectoryId !== path.basename(trajectoryDir) ||
+      (action !== 'steer:receipt' &&
+        !isSameDirPath(workspaceTrajectoryDir(repoRoot(workspace)), trajectoryDir))
+    )
+      throw new Error('Workspace changed. Reopen the task.');
+    const response = await executeControlAction({
+      action,
+      workspace,
+      ...(action === 'steer:receipt' ? { trajectoryDir } : {}),
+      currentHost: 'codex',
+      sessionId,
+      steerAccess: { canSteer: true, global: !sessionId },
+      payload: { id, trajectoryId, executionId, operationId, prompt, confirmedWorkerId, previewId },
+    });
+    return response.body;
   }
   const allowed = [
     'diff',
@@ -503,6 +540,9 @@ async function workspaceAction(scope, action, payload, sessionId) {
       ? payload
       : {
           id: payload.id,
+          trajectoryId: payload.trajectoryId,
+          executionId: payload.executionId,
+          recoveryRevision: payload.recoveryRevision,
           mode: payload.mode,
           prompt: payload.prompt,
           to: payload.to,
@@ -510,6 +550,7 @@ async function workspaceAction(scope, action, payload, sessionId) {
           model: payload.model,
           effort: payload.effort,
           kind: payload.kind,
+          attemptId: payload.attemptId,
           worktree: payload.worktree,
           baseCommit: payload.baseCommit ?? payload.base_commit,
           mirrorEnv: payload.mirrorEnv ?? payload.mirror_env,

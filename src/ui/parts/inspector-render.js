@@ -37,7 +37,7 @@ function createInspectorRender(ctx) {
       st.resumeTimer = null;
       if (st.destroyed || st.renderDeferred === false || hasActiveInput()) return;
       st.renderDeferred = false;
-      renderNow();
+      render({ force: true });
     }, 0);
   }
   root.addEventListener('focusout', resumeRender);
@@ -54,6 +54,7 @@ function createInspectorRender(ctx) {
   let stageRef = null;
 
   async function handleDeleteJob(tr) {
+    if (!st.job || ctx.recoveryBlocked('delete')) return;
     try {
       if (!st.deleteConfirm) {
         st.deleteConfirm = true;
@@ -67,12 +68,26 @@ function createInspectorRender(ctx) {
       }
       clearDelTimer();
       const id = st.job.id;
+      if (ctx.deleteSessionJob) {
+        st.deletingId = id;
+        render();
+        try {
+          await ctx.deleteSessionJob(id, st.job.status === 'running');
+        } finally {
+          st.deletingId = null;
+          if (!st.destroyed) render({ force: true });
+        }
+        return;
+      }
+      const trajectoryId = activeTrajectoryId();
       const res = await adapter.deleteJobs({
         ids: [id],
-        trajectoryId: activeTrajectoryId(),
+        trajectoryId,
         cancelRunning: st.job.status === 'running',
       });
       if (res && res.ok && (!Array.isArray(res.deleted) || res.deleted.length > 0)) {
+        if (Array.isArray(res.deleted))
+          patchSharedUi({ jobsRemoved: { trajectoryId, ids: new Set(res.deleted) } });
         showBraidToast(`${tr.deleteBtn} ✓`, 'ok');
         if (typeof onDeleted === 'function') onDeleted(id);
         return;
@@ -146,11 +161,33 @@ function createInspectorRender(ctx) {
     });
   }
 
+  function detailState() {
+    if (!st.job) return 'empty';
+    if (ctx.detailBlocked()) return st.detail ? 'stale' : 'failed';
+    if (!st.detail && st.detailLoading) return 'loading';
+    return st.detail?.result_text || ctx.hasLiveStream() ? 'success' : 'empty';
+  }
+
   function render(opts) {
     if (st.destroyed) return;
+    root.setAttribute('data-detail-state', detailState());
     // Only background refreshes may defer: user-initiated renders must land immediately or the
     // diff filter / Ctrl+Enter follow-up would keep showing stale state while focused.
     if (opts && opts.deferIfTyping && hasActiveInput()) {
+      if (ctx.detailBlocked()) {
+        for (const action of [
+          'delete-job',
+          'cancel-job',
+          'restart-job',
+          'quick-followup',
+          'steer-preview',
+          'steer-confirm',
+          'continue-with-review',
+        ]) {
+          const button = root.querySelector(`[data-action="${action}"]`);
+          if (button) button.disabled = true;
+        }
+      }
       st.renderDeferred = true;
       return;
     }
@@ -327,12 +364,17 @@ function createInspectorRender(ctx) {
         st.canceling ? tr.cancelingBtn : tr.cancelBtn
       );
       cancelBtn.type = 'button';
-      cancelBtn.disabled = st.canceling;
+      cancelBtn.setAttribute('data-action', 'cancel-job');
+      const blocked = ctx.recoveryBlocked('cancel');
+      cancelBtn.disabled = st.canceling || Boolean(blocked);
+      if (blocked) cancelBtn.title = recoveryMessage(blocked, tr);
       cancelBtn.addEventListener('click', async () => {
+        if (!st.job || ctx.recoveryBlocked('cancel')) return;
         st.canceling = true;
         render();
         try {
-          await adapter.cancelJob(st.job.id, { trajectoryId: activeTrajectoryId() });
+          const res = await adapter.cancelJob(st.job.id, recoveryTarget(st.job, st.detail));
+          if (res?.ok === false) throw new Error(res.error || tr.recoveryStale);
           if (typeof onChanged === 'function') onChanged();
         } catch (err) {
           showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
@@ -347,6 +389,7 @@ function createInspectorRender(ctx) {
     if (adapter && adapter.archiveJobs && st.job.status !== 'running') {
       const archBtn = el('button', `braid-ins-icon-btn${st.job.archived_at ? ' is-active' : ''}`);
       archBtn.type = 'button';
+      archBtn.disabled = Boolean(ctx.recoveryBlocked('archive'));
       archBtn.title = st.job.archived_at ? tr.unarchiveBtn : tr.archiveBtn;
       archBtn.setAttribute('data-action', 'archive-job');
       archBtn.appendChild(svgNode(ARCHIVE_GLYPH_SVG));
@@ -358,12 +401,20 @@ function createInspectorRender(ctx) {
       const delBtn = el(
         'button',
         st.deleteConfirm ? 'braid-ins-btn is-danger' : 'braid-ins-icon-btn',
-        st.deleteConfirm ? tr.deleteConfirmInline : ''
+        st.deletingId === st.job.id
+          ? tr.deletingBtn
+          : st.deleteConfirm
+            ? st.job.status === 'running'
+              ? tr.deleteStopAndDel
+              : tr.deleteConfirmInline
+            : ''
       );
       delBtn.type = 'button';
       delBtn.title = tr.deleteTip;
       delBtn.setAttribute('data-action', 'delete-job');
-      if (!st.deleteConfirm) delBtn.appendChild(svgNode(TRASH_GLYPH_SVG));
+      delBtn.disabled = Boolean(ctx.recoveryBlocked('delete')) || st.deletingId === st.job.id;
+      if (!st.deleteConfirm && st.deletingId !== st.job.id)
+        delBtn.appendChild(svgNode(TRASH_GLYPH_SVG));
       delBtn.addEventListener('click', () => void handleDeleteJob(tr));
       tools.appendChild(delBtn);
     }
@@ -391,6 +442,19 @@ function createInspectorRender(ctx) {
     topbar.appendChild(topRight);
     root.appendChild(topbar);
 
+    if (ctx.detailBlocked()) {
+      const message = st.detail
+        ? tr.insReadStale(new Date(st.lastRefreshAt).toLocaleTimeString())
+        : st.detailError || tr.insReadFailed;
+      const notice = el('div', 'braid-ins-notice', message);
+      notice.setAttribute('role', 'status');
+      const retry = el('button', 'braid-mini-btn', tr.wbRetry);
+      retry.type = 'button';
+      retry.setAttribute('data-action', 'retry-detail');
+      retry.addEventListener('click', ctx.retryDetail);
+      notice.appendChild(retry);
+      root.appendChild(notice);
+    }
     const grid = el('div', 'braid-ins-grid');
     const main = el('div', 'braid-ins-main');
     st.mainScrollEl = main;
@@ -425,7 +489,7 @@ function createInspectorRender(ctx) {
       mounted.reply = ctx.renderAssistantReply(tr, { absorbedFailure: Boolean(failure) });
       stream.appendChild(mounted.reply);
       mounted.followup = ctx.renderQuickFollowupBar(tr);
-      if (mounted.followup) stream.appendChild(mounted.followup);
+
       mounted.liveBody = stageApi.findLiveBody(mounted.reply);
       st.timelineScrollEl = mounted.liveBody;
       mounted.sigs = stageApi.sigs();
@@ -442,6 +506,7 @@ function createInspectorRender(ctx) {
     mounted.aside = ctx.renderMetaAside(tr);
     grid.appendChild(mounted.aside);
     root.appendChild(grid);
+    if (mounted.followup) root.appendChild(mounted.followup);
     mounted.sigs.aside = stageApi.sigs().aside;
     mounted.tabStamp = st.activeTab === 'conversation' ? '' : tabStampNow();
     stageApi.mark(mounted);

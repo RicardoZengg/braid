@@ -522,7 +522,7 @@ test('discoverAllModels returns an envelope with every requested target', () =>
 
 test('discoverTargetModels supports grok settings and builtin models', () => {
   assert.ok(MODEL_TARGETS.includes('grok'));
-  assert.deepEqual(effortsForTarget('grok'), ['low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(effortsForTarget('grok'), ['low', 'medium', 'high', 'xhigh', 'max']);
   withTempDir((home, cachePath) => {
     const deps = { home, resolveBinary: () => null };
     const fallback = discoverTargetModels('grok', { cachePath, deps });
@@ -832,3 +832,180 @@ test('patchGlobalConfig and setGlobalConfigValue handle grok, agents, and limits
     );
   });
 });
+
+test('08-A: concurrent probes keep order, isolate errors, guard cache and refresh', async () =>
+  withTempDir(async (home, cachePath) => {
+    const started = [];
+    const gates = {};
+    const calls = { agy: 0, grok: 0 };
+    const deps = {
+      home,
+      resolveBinary: (t) => `/fake/${t}`,
+      runAsync: (bin) => {
+        const target = path.basename(bin);
+        started.push(target);
+        calls[target] = (calls[target] || 0) + 1;
+        return new Promise((resolve) => {
+          gates[target] = resolve;
+        });
+      },
+      readFile: (p) => {
+        if (String(p).includes('claude')) throw new Error('claude disk error');
+        return fs.readFileSync(p, 'utf8');
+      },
+    };
+    const pending = discoverAllModelsAsync({
+      targets: ['agy', 'grok', 'codex'],
+      cachePath,
+      deps,
+      now: 1000,
+    });
+    await Promise.resolve();
+    assert.deepEqual(started.sort(), ['agy', 'grok'], 'both slow probes start in parallel');
+
+    // Release in reverse order: output order must stay ['agy','grok','codex'].
+    gates.grok({
+      status: 0,
+      stdout: 'Available models:\n  - grok-4.7\n  - grok-4.7-build-fast\n',
+    });
+    gates.agy({ status: 0, stdout: AGY_OUTPUT });
+    const res = await pending;
+    assert.deepEqual(Object.keys(res.targets), ['agy', 'grok', 'codex']);
+    assert.equal(res.targets.agy.source, 'agy models');
+    assert.equal(res.targets.grok.source, 'grok models');
+    const saved = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    assert.deepEqual(Object.keys(saved.targets).sort(), ['agy', 'grok']);
+
+    // Warm cache hit does not re-probe; expired cache triggers a fresh probe.
+    const warm = await discoverTargetModelsAsync('agy', { cachePath, deps, now: 2000 });
+    assert.equal(warm.cached, true);
+    assert.equal(calls.agy, 1);
+
+    // Explicit refresh at a later timestamp starts a new generation; slow older probe loses.
+    let releaseSlow;
+    let releaseFast;
+    let agyRuns = 0;
+    const raceDeps = {
+      home,
+      resolveBinary: () => '/fake/agy',
+      runAsync: () => {
+        agyRuns += 1;
+        if (agyRuns === 1) {
+          return new Promise((resolve) => {
+            releaseSlow = () => resolve({ status: 0, stdout: '  Old Model (old-model)  \n' });
+          });
+        }
+        return new Promise((resolve) => {
+          releaseFast = () => resolve({ status: 0, stdout: AGY_OUTPUT });
+        });
+      },
+    };
+    const raceCache = path.join(home, 'race-cache.json');
+    const slow = discoverTargetModelsAsync('agy', {
+      cachePath: raceCache,
+      deps: raceDeps,
+      now: 1000,
+    });
+    const fastRefresh = discoverTargetModelsAsync('agy', {
+      cachePath: raceCache,
+      deps: raceDeps,
+      now: 2000,
+      refresh: true,
+    });
+    assert.equal(agyRuns, 2);
+    releaseFast();
+    const freshOut = await fastRefresh;
+    assert.equal(freshOut.source, 'agy models');
+    releaseSlow();
+    await slow;
+    const afterRace = JSON.parse(fs.readFileSync(raceCache, 'utf8'));
+    assert.equal(afterRace.targets.agy.fetched_at, 2000);
+    assert.ok(afterRace.targets.agy.models.some((m) => m.id === 'gemini-4-neon'));
+    assert.ok(!afterRace.targets.agy.models.some((m) => m.id === 'old-model'));
+
+    // Third target throwing an error preserves valid results from other targets & stays retryable.
+    const errRes = await discoverAllModelsAsync({
+      targets: ['agy', 'grok'],
+      cachePath: path.join(home, 'err-cache.json'),
+      now: 5000,
+      deps: {
+        home,
+        resolveBinary: (t) => `/fake/${t}`,
+        runAsync: async (bin) => {
+          if (path.basename(bin) === 'grok') throw new Error('grok crashed');
+          return { status: 0, stdout: AGY_OUTPUT };
+        },
+      },
+    });
+    assert.equal(errRes.targets.agy.source, 'agy models');
+    assert.ok(errRes.targets.grok.warning);
+
+    // Hidden/deferred target skips subprocess unless explicitly refreshed or targeted.
+    let deferredCalls = 0;
+    const defCache = path.join(home, 'defer-cache.json');
+    const deferred = await discoverAllModelsAsync({
+      targets: ['agy', 'grok'],
+      deferTargets: new Set(['grok']),
+      cachePath: defCache,
+      now: 5000,
+      deps: {
+        home,
+        resolveBinary: (t) => `/fake/${t}`,
+        runAsync: async () => {
+          deferredCalls += 1;
+          return { status: 0, stdout: AGY_OUTPUT };
+        },
+      },
+    });
+    assert.equal(deferredCalls, 1);
+    assert.equal(deferred.targets.grok.deferred, true);
+    assert.equal(deferred.targets.grok.pending_probe, undefined);
+
+    // Async probe throwing (source: 'error') must not clobber valid cache or leave tmp files.
+    const preserveCache = path.join(home, 'preserve-cache.json');
+    const valid = await discoverTargetModelsAsync('agy', {
+      cachePath: preserveCache,
+      now: 10_000,
+      deps: {
+        home,
+        resolveBinary: () => '/fake/agy',
+        runAsync: async () => ({ status: 0, stdout: AGY_OUTPUT }),
+      },
+    });
+    assert.equal(valid.source, 'agy models');
+    assert.ok(valid.models.length > 0);
+
+    const errored = await discoverTargetModelsAsync('agy', {
+      cachePath: preserveCache,
+      now: 11_000,
+      refresh: true,
+      deps: {
+        home,
+        resolveBinary: () => {
+          throw new Error('unexpected probe crash');
+        },
+      },
+    });
+    assert.equal(errored.source, 'error');
+    assert.equal(errored.retryable, true);
+    assert.deepEqual(errored.models, []);
+
+    const recovered = await discoverTargetModelsAsync('agy', {
+      cachePath: preserveCache,
+      now: 12_000,
+      deps: {
+        home,
+        resolveBinary: () => '/fake/agy',
+        runAsync: async () => {
+          throw new Error('should serve preserved valid cache');
+        },
+      },
+    });
+    assert.equal(recovered.cached, true);
+    assert.equal(recovered.source, 'agy models');
+    assert.equal(recovered.models.length, valid.models.length);
+    const tmpLeftovers = fs
+      .readdirSync(home)
+      .filter((name) => name.startsWith('preserve-cache.json.tmp-'));
+    assert.deepEqual(tmpLeftovers, []);
+  }));

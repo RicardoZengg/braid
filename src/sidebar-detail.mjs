@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildIncrementalJobDetail,
+  guardStaleBusy,
   compactReportReinject,
   normalizeWhitespacePreview,
   pickLiveStateFields,
@@ -15,22 +16,34 @@ import {
   summarizeBoardProgress,
   summarizeCallbackReceipts,
 } from './board-cache.mjs';
+import { isSameDirPath, workspaceTrajectoryDir } from './config.mjs';
 import {
   applyJobUsageTelemetry,
   describeUsageTelemetry,
   summarizeThreadUsage,
 } from './context-window.mjs';
+import { currentReport, recoveryEvidence, recoveryScope, recoverySummary } from './recovery.mjs';
+import { steerCapability, steerExecutionId } from './steer.mjs';
 import { DRIVERS } from './drivers/index.mjs';
 import { stripDeliverableFooter } from './envelope.mjs';
 import { buildWorkflowApprovalEvidence } from './flow/approval-evidence.mjs';
 import { readFlowTraceSummary } from './flow/trace.mjs';
 import { diagnosticPacket, readTail } from './job-diagnostics.mjs';
 import { readJobEventTimeline } from './job-events-stream.mjs';
-import { liveJobStatus, loadTrajectoryJobs, repoRoot } from './job-store.mjs';
+import { createWorkerProbe } from './process-tree.mjs';
+import {
+  currentExecution,
+  currentCallbacks,
+  hasCurrentResult,
+  inspectJob,
+  jobMonitor,
+  liveJobStatus,
+  loadTrajectoryJobs,
+  repoRoot,
+} from './job-store.mjs';
 import { excerpt } from './observation.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import { collectFlowChildIds, collectThreadJobIds } from './session-tree.mjs';
-import { fileExistsRetry } from './state-lock.mjs';
 import { computeVerificationFreshness } from './verify-runner.mjs';
 
 const PROMPT_PREVIEW_BYTES = 260;
@@ -39,9 +52,7 @@ const PROMPT_DETAIL_FULL_BYTES = 32768;
 const RESULT_MAX_BYTES = 16384;
 const RESULT_FULL_MAX_BYTES = 262144;
 const LOG_TAIL_MAX_BYTES = 4096;
-const MAX_SPEC_CACHE_ENTRIES = 500;
 const FLOW_SUMMARY_KEYS = ['flow_id', 'parent_job_id', 'flow_stage', 'flow_role'];
-const specMetaCache = new Map();
 
 export function resolveBoardWorkspace(workspaceInput) {
   let candidate = typeof workspaceInput === 'string' ? workspaceInput.trim() : '';
@@ -100,7 +111,7 @@ function computeElapsedMs(startedAt, finishedAt, status) {
 function enrichTerminalFields(job, status) {
   const final =
     status !== 'running' && job.result_file
-      ? readJsonCached(`${job.result_file}.status.json`)
+      ? currentExecution(job, readJsonCached(`${job.result_file}.status.json`))
       : null;
   const pick = (k) => job[k] || final?.[k] || null;
   const rawDelta = Array.isArray(job.workspace_delta)
@@ -111,29 +122,26 @@ function enrichTerminalFields(job, status) {
     reason: pick('reason'),
     branch: pick('branch'),
     usage: pick('usage'),
+    verification: currentExecution(job, job.verification) || final?.verification || null,
     workspaceDelta: Array.isArray(rawDelta) ? rawDelta : [],
   };
 }
 
-function readNativeTelemetry(job) {
+export function readNativeTelemetry(job) {
   return DRIVERS[job?.target]?.readNativeTelemetry?.(job) ?? null;
 }
 
 function readCachedSpecMeta(specFile) {
   if (!specFile) return null;
-  if (specMetaCache.has(specFile)) return specMetaCache.get(specFile);
   const spec = readJsonCached(specFile);
   if (!spec) return null;
-  const meta = {
+  return {
     caller_host: spec.caller_host || null,
     caller_session_id: spec.caller_session_id || null,
     caller_session_title: spec.caller_session_title || null,
     root_caller: spec.root_caller || null,
     prompt_preview: normalizeWhitespacePreview(spec.prompt || '', PROMPT_PREVIEW_BYTES),
   };
-  if (specMetaCache.size >= MAX_SPEC_CACHE_ENTRIES) specMetaCache.clear();
-  specMetaCache.set(specFile, meta);
-  return meta;
 }
 
 function extractCallerSummary(job, specMeta, normalizedCallerSessionId) {
@@ -172,31 +180,51 @@ function extractJobLineageFields(job) {
     handed_off_from: job.handed_off_from || null,
     forked_from: job.forked_from || null,
     worktree_base_commit: job.worktree_base_commit || null,
-    ...(job.verification ? { verification: job.verification } : {}),
+
     archived_at: job.archived_at || null,
     workflow_phase: job.workflow?.phase || null,
     ...(job.workflow ? { workflow: job.workflow } : {}),
   };
 }
 
-export function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = null) {
-  const status = liveJobStatus(job);
+export function buildBoardJobItem(
+  job,
+  normalizedCallerSessionId,
+  familyEntry = null,
+  probe,
+  thresholdMs
+) {
+  const record = job;
+  job = { ...job, ...inspectJob(job, probe), report_reinject: currentReport(job) };
+  const { status } = job;
   const specMeta = readCachedSpecMeta(job.spec_file);
-  const progress = readJsonCached(job.progress_file);
+  const progress = currentExecution(job, readJsonCached(job.progress_file));
   const progressSummary = summarizeBoardProgress(progress);
+  const hasResult = hasCurrentResult(job);
   // Settled cards show the lead of the finished result; running cards keep the live tail.
   const latestText =
     status === 'running'
       ? progressSummary.latest_text
-      : readResultSummaryCached(job.result_file) ||
+      : (hasResult && readResultSummaryCached(job.result_file)) ||
         stripMarkdownPreview(progressSummary.latest_text);
-  const { finishedAt, reason, branch, usage, workspaceDelta } = enrichTerminalFields(job, status);
+  const { finishedAt, reason, branch, usage, workspaceDelta, verification } = enrichTerminalFields(
+    job,
+    status
+  );
   const nativeTelemetry = readNativeTelemetry(job);
   const effectiveUsage = usage || progress?.usage || nativeTelemetry?.usage || null;
-  return {
+  const item = {
     id: job.id,
+    trajectory_id: familyEntry?.trajectory_dir ? path.basename(familyEntry.trajectory_dir) : null,
+    ...(verification ? { verification } : {}),
+    execution_id: steerExecutionId(job),
+    ...(status === 'running' ? { steer_capability: steerCapability(job) } : {}),
     target: job.target,
     status,
+    ...jobMonitor(job),
+    worker_state: job.worker_check?.state,
+    worker_reason: job.worker_check?.reason,
+    execution_started_at: job.execution_started_at,
     model: job.model || null,
     effort: job.effort || null,
     readonly: Boolean(job.readonly),
@@ -229,11 +257,14 @@ export function buildBoardJobItem(job, normalizedCallerSessionId, familyEntry = 
     live_state: resolveBoardLiveState(job, status, progress),
     ...extractJobLineageFields(job),
     reason,
-    has_result: fileExistsRetry(job.result_file),
+    has_result: hasResult,
     failure_certainty: job.failure_certainty || null,
     report_reinject: compactReportReinject(job.report_reinject),
-    callback_receipts: summarizeCallbackReceipts(job.callback_receipts),
+    callback_receipts: summarizeCallbackReceipts(currentCallbacks(job)),
   };
+  guardStaleBusy(item, record, { thresholdMs });
+  item.recovery = recoverySummary(record, item);
+  return item;
 }
 
 export function collectFamilyJobs(workspace) {
@@ -242,9 +273,10 @@ export function collectFamilyJobs(workspace) {
   let primaryDir = null;
   for (const entry of resolveFamilyTrajectories(workspace)) {
     if (entry.is_primary && !primaryDir) primaryDir = entry.trajectory_dir;
-    for (const job of loadTrajectoryJobs(entry.trajectory_dir)) {
-      if (!job?.id || seen.has(job.id)) continue;
-      seen.add(job.id);
+    for (const job of loadTrajectoryJobs(entry.trajectory_dir, { strict: true })) {
+      const key = JSON.stringify([entry.trajectory_dir, job?.id]);
+      if (!job?.id || seen.has(key)) continue;
+      seen.add(key);
       entries.push({ job, entry });
     }
   }
@@ -255,7 +287,7 @@ export function collectFamilyJobs(workspace) {
 }
 
 export function collectTrajectoryEntries(trajectoryDir, workspace, jobFilter) {
-  return loadTrajectoryJobs(trajectoryDir)
+  return loadTrajectoryJobs(trajectoryDir, { strict: true })
     .filter((job) => job?.id && (!jobFilter || jobFilter(job)))
     .map((job) => ({
       job,
@@ -286,13 +318,13 @@ export function extractPromptAndEnvelope(spec, full) {
   };
 }
 
-export function buildDetailThreadTurns(familyEntries, threadIds) {
+export function buildDetailThreadTurns(familyEntries, threadIds, probe = createWorkerProbe()) {
   const byId = new Map(familyEntries.map((f) => [f.job.id, f.job]));
   const turns = threadIds
     .map((id) => familyEntries.find((f) => f.job.id === id))
     .filter(Boolean)
     .map(({ job: tj, entry: te }) => {
-      const t = buildBoardJobItem(tj, null, te);
+      const t = buildBoardJobItem(tj, null, te, probe);
       if (!t.usage) {
         const prior = readJobEventTimeline(tj.events_file).telemetry;
         if (prior?.usage) applyJobUsageTelemetry(t, tj, null, prior);
@@ -300,6 +332,11 @@ export function buildDetailThreadTurns(familyEntries, threadIds) {
       const src = t.handed_off_from ? byId.get(t.handed_off_from) : null;
       return {
         id: t.id,
+        execution_id: t.execution_id,
+        trajectory_id: t.trajectory_id,
+        recovery: t.recovery,
+        caller_session_id: t.caller_session_id,
+        root_caller: t.root_caller,
         status: t.status,
         target: t.target,
         model: t.model,
@@ -314,8 +351,8 @@ export function buildDetailThreadTurns(familyEntries, threadIds) {
         handed_off_from_target: src?.target || null,
         has_result: t.has_result,
         usage_stats: t.usage_stats,
-        callback_receipts: Array.isArray(tj.callback_receipts) ? tj.callback_receipts : [],
-        report_reinject: tj.report_reinject || null,
+        callback_receipts: currentCallbacks(tj),
+        report_reinject: currentReport(tj),
         workflow_phase: tj.workflow?.phase || null,
         reason: tj.reason || null,
         execution_seq: tj.workflow?.execution_seq ?? 1,
@@ -325,7 +362,7 @@ export function buildDetailThreadTurns(familyEntries, threadIds) {
   return { turns, usage: turns.length > 1 ? summarizeThreadUsage(turns) : null };
 }
 
-function buildLineageSourceMeta(rawJob, allRawJobs, field) {
+function buildLineageSourceMeta(rawJob, allRawJobs, field, probe) {
   const sourceId = rawJob?.[field];
   if (!sourceId) return null;
   const src = allRawJobs.find((j) => j.id === sourceId) || null;
@@ -333,16 +370,16 @@ function buildLineageSourceMeta(rawJob, allRawJobs, field) {
     id: sourceId,
     target: src?.target || null,
     model: src?.model || null,
-    status: src ? liveJobStatus(src) : null,
+    status: src ? liveJobStatus(src, probe) : null,
   };
 }
 
-export function buildHandedOffFromMeta(rawJob, allRawJobs) {
-  return buildLineageSourceMeta(rawJob, allRawJobs, 'handed_off_from');
+export function buildHandedOffFromMeta(rawJob, allRawJobs, probe) {
+  return buildLineageSourceMeta(rawJob, allRawJobs, 'handed_off_from', probe);
 }
 
-export function buildForkedFromMeta(rawJob, allRawJobs) {
-  return buildLineageSourceMeta(rawJob, allRawJobs, 'forked_from');
+export function buildForkedFromMeta(rawJob, allRawJobs, probe) {
+  return buildLineageSourceMeta(rawJob, allRawJobs, 'forked_from', probe);
 }
 
 // `null` keeps the caller on the full (unchanged) response shape; only live polls go incremental.
@@ -368,8 +405,8 @@ export function readIncrementalDetail({ workspace, rawJob, item, sinceOffset, ti
 
 export function extractReinjectFields(job) {
   return {
-    report_reinject: job.report_reinject || null,
-    callback_receipts: Array.isArray(job.callback_receipts) ? job.callback_receipts : [],
+    report_reinject: currentReport(job),
+    callback_receipts: currentCallbacks(job),
     callback_receipt_history: Array.isArray(job.callback_receipt_history)
       ? job.callback_receipt_history
       : [],
@@ -382,7 +419,18 @@ export function extractReinjectFields(job) {
 export function readBoardJobDetail(
   workspaceInput,
   jobId,
-  { full = false, trajectoryDir = null, sinceOffset, timelineOnly, jobFilter } = {}
+  {
+    full = false,
+    trajectoryDir = null,
+    sinceOffset,
+    timelineOnly,
+    jobFilter,
+    trajectoryId,
+    executionId,
+    currentHost,
+    sessionId,
+    probe = createWorkerProbe(),
+  } = {}
 ) {
   const workspace = resolveBoardRoot(workspaceInput, trajectoryDir);
   const targetId = typeof jobId === 'string' ? jobId.trim() : '';
@@ -390,7 +438,13 @@ export function readBoardJobDetail(
   const { entries: familyEntries } = trajectoryDir
     ? { entries: collectTrajectoryEntries(trajectoryDir, workspace, jobFilter) }
     : collectFamilyJobs(workspace);
-  const found = familyEntries.find((item) => item.job.id === targetId);
+  const matches = familyEntries.filter(
+    ({ job, entry }) =>
+      job.id === targetId &&
+      (!trajectoryId || path.basename(entry.trajectory_dir) === trajectoryId) &&
+      (!executionId || steerExecutionId(job) === executionId)
+  );
+  const found = matches.length === 1 ? matches[0] : null;
   if (!found) {
     return {
       ok: false,
@@ -400,8 +454,13 @@ export function readBoardJobDetail(
     };
   }
   const { job: rawJob, entry } = found;
-  const allRawJobs = familyEntries.map((f) => f.job);
-  const item = buildBoardJobItem(rawJob, null, entry);
+  const threadEntries = familyEntries.filter(
+    (f) => f.entry.trajectory_dir === entry.trajectory_dir
+  );
+  const allRawJobs = threadEntries.map((f) => f.job);
+  const item = buildBoardJobItem(rawJob, null, entry, probe);
+  const scope = recoveryScope(rawJob, currentHost, sessionId);
+  item.recovery.blocked ||= scope;
   const incremental = readIncrementalDetail({
     workspace,
     rawJob,
@@ -413,10 +472,12 @@ export function readBoardJobDetail(
   const timeline = readJobEventTimeline(rawJob.events_file);
   applyJobUsageTelemetry(item, rawJob, readNativeTelemetry(rawJob), timeline.telemetry);
   const spec = readJsonCached(rawJob.spec_file);
-  const progress = sanitizeProgressDetail(readJsonCached(rawJob.progress_file));
+  const progress = sanitizeProgressDetail(
+    currentExecution(rawJob, readJsonCached(rawJob.progress_file))
+  );
   const { combinedEnv, promptEx, envelopeEx } = extractPromptAndEnvelope(spec, full);
   const resultEx = readHeadBounded(
-    rawJob.result_file,
+    item.has_result ? rawJob.result_file : null,
     full ? RESULT_FULL_MAX_BYTES : RESULT_MAX_BYTES,
     { stripFooter: true }
   );
@@ -427,30 +488,51 @@ export function readBoardJobDetail(
   }
   const enrichedRaw = { ...rawJob, finished_at: item.finished_at, reason: item.reason };
   const threadIds = collectThreadJobIds(allRawJobs, rawJob);
-  const threadTurns = buildDetailThreadTurns(familyEntries, threadIds);
-  const handedOffFromMeta = buildHandedOffFromMeta(rawJob, allRawJobs);
-  const forkedFromMeta = buildForkedFromMeta(rawJob, allRawJobs);
+  const threadTurns = buildDetailThreadTurns(threadEntries, threadIds, probe);
+  const handedOffFromMeta = buildHandedOffFromMeta(rawJob, allRawJobs, probe);
+  const forkedFromMeta = buildForkedFromMeta(rawJob, allRawJobs, probe);
   // One workspace snapshot per detail build: every freshness probe reuses it.
   const freshnessMemo = new Map();
+  let evidenceEntries = familyEntries;
+  if (trajectoryDir && rawJob.target === 'flow' && workspace) {
+    try {
+      if (isSameDirPath(workspaceTrajectoryDir(repoRoot(workspace)), trajectoryDir)) {
+        evidenceEntries = collectFamilyJobs(workspace).entries;
+      }
+    } catch {}
+  }
   const approvalEvidence = buildWorkflowApprovalEvidence(
     rawJob,
-    familyEntries,
+    evidenceEntries,
     workspace,
-    freshnessMemo
+    freshnessMemo,
+    probe
   );
-  const verifyExtra = rawJob.verification
+  const verifyExtra = item.verification
     ? {
-        verification: rawJob.verification,
+        verification: item.verification,
         verification_freshness: computeVerificationFreshness(
-          rawJob.verification,
-          rawJob.cwd || workspace,
+          item.verification,
+          rawJob.cwd,
           freshnessMemo
         ),
       }
     : {};
+  item.recovery = recoverySummary(rawJob, item, verifyExtra.verification_freshness ?? null);
+  const recovery = recoveryEvidence(
+    rawJob,
+    item,
+    spec,
+    evidenceEntries.map((f) => f.job),
+    probe,
+    approvalEvidence,
+    scope
+  );
+  item.recovery.blocked ||= scope;
   return {
     ok: true,
     workspace,
+    recovery,
     job_id: item.id,
     full: Boolean(full),
     job: item,
@@ -462,7 +544,13 @@ export function readBoardJobDetail(
     thread_job_ids: threadIds,
     thread_turns: threadTurns.turns,
     thread_usage: threadTurns.usage,
-    flow_child_ids: rawJob.target === 'flow' ? collectFlowChildIds(allRawJobs, rawJob) : [],
+    flow_child_ids:
+      rawJob.target === 'flow'
+        ? collectFlowChildIds(
+            evidenceEntries.map((f) => f.job),
+            rawJob
+          )
+        : [],
     flow_trace: readFlowTraceSummary(rawJob),
     ...(handedOffFromMeta ? { handed_off_from_meta: handedOffFromMeta } : {}),
     ...(forkedFromMeta ? { forked_from_meta: forkedFromMeta } : {}),
@@ -470,7 +558,10 @@ export function readBoardJobDetail(
     ...extractReinjectFields(rawJob),
     ...(approvalEvidence ? { workflow_approval_evidence: approvalEvidence } : {}),
     ...verifyExtra,
-    diagnostics: diagnosticPacket(enrichedRaw),
+    diagnostics: diagnosticPacket(enrichedRaw, {
+      status: item.status,
+      worker_check: item.worker_check,
+    }),
     progress,
     timeline,
     result_text: resultEx.text,

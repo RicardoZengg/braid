@@ -1,6 +1,8 @@
 /* Shared UI bridge contract: canonical control-action adapter and SSE stream lifecycle. */
 function withTraj(body, opts) {
-  if (opts && opts.trajectoryId) body.trajectoryId = opts.trajectoryId;
+  for (const key of ['trajectoryId', 'executionId', 'recoveryRevision', 'approvalRevision']) {
+    if (opts?.[key]) body[key] = opts[key];
+  }
   return body;
 }
 
@@ -21,6 +23,13 @@ function createControlAdapter(config) {
   const gw = (a, p) => inv(a, p, gW);
   const ids = (p) => p.ids || (p.id ? [p.id] : []);
   const jid = (p) => p.id || p.jobId;
+
+  const steerKey = (p) => ({
+    id: jid(p),
+    trajectoryId: p.trajectoryId,
+    executionId: p.executionId,
+    operationId: p.operationId,
+  });
 
   const adapter = {
     host: cfg.host || 'agy',
@@ -87,6 +96,15 @@ function createControlAdapter(config) {
         )
       );
     },
+    previewSteer: (p) => rd('steer:preview', { ...steerKey(p), prompt: p.prompt }),
+    readSteerReceipt: (p) => rd('steer:receipt', steerKey(p)),
+    steerJob: (p) =>
+      wr('steer', {
+        ...steerKey(p),
+        prompt: p.prompt,
+        previewId: p.previewId,
+        confirmedWorkerId: p.confirmedWorkerId,
+      }),
     continueJob(o) {
       const p = o || {};
       return wr(
@@ -109,7 +127,13 @@ function createControlAdapter(config) {
     },
     retryCallback(o) {
       const p = o || {};
-      return wr('callback:retry', withTraj({ id: jid(p), kind: p.kind }, p));
+      return wr(
+        'callback:retry',
+        withTraj(
+          { id: jid(p), kind: p.kind, ...(p.attemptId ? { attemptId: p.attemptId } : {}) },
+          p
+        )
+      );
     },
     handoffJob(o) {
       const p = o || {};
@@ -233,7 +257,8 @@ function createControlAdapter(config) {
     },
     getSettings: (o) => gr('settings:get', { includeTargets: Boolean(o && o.includeTargets) }),
     patchSettings: (patch, options) => gw('settings:patch', { ...options, patch }),
-    getRoutingStatus: () => gr('routing:status', {}),
+    getRoutingStatus: (o) => gr('routing:status', withTraj({}, o)),
+    previewRouting: (payload) => gr('routing:preview', payload || {}),
     resetRoutingState: (o) => gw('routing:reset', o || {}),
     checkUpdate: () => wr('update:check', {}),
     applyUpdate: (o) => wr('update:apply', o || {}),
@@ -282,7 +307,8 @@ function createSseSubscriber(config) {
       es = next;
       const cur = () => es === next;
       const ready = () => {
-        if (!cur()) return;
+        // 只在首次就绪或断线恢复时通知，持续的时间线事件不能推迟 worker 复查。
+        if (!cur() || (!rt && !st.errorStreak)) return;
         clr();
         st.errorStreak = 0;
         if (typeof onStatus === 'function') onStatus(true);
@@ -294,6 +320,7 @@ function createSseSubscriber(config) {
       }, ms);
       next.addEventListener('ready', ready);
       next.addEventListener('board_changed', (ev) => {
+        if (!cur()) return;
         ready();
         let data = null;
         try {

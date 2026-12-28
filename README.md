@@ -38,10 +38,12 @@ Pure ESM (`Node >= 20.6`) with **zero runtime dependencies**, native host plugin
 
 - **Symmetric 5-Harness Delegation (`Model × Harness`)** — Drive your locally authenticated official CLIs (`agy`, `codex`, `claude`, `dsh`, `grok`) natively without API proxies, preserving each harness's native tools and subscriptions.
 - **Non-Destructive Async Lifecycle & Advisory Watchdog** — Background `braid send` defaults to `timeouts.send: "none"` (no arbitrary wall-clock kill on active runs), backed by 5-driver `isTurnCompleted()` + `15s` post-completion teardown grace, decoupled `20m` combined `--wait` / `braid wait --fail-fast`, layered progress vs. transport liveness, and a zero-dependency advisory `StuckDetector` (loop alerts without auto-killing write tasks).
-- **Windows Git Bash Default & Safe Cross-Workspace Sync** — Auto-probes Git Bash on Windows (`src/win-shell.mjs`) for delegated workers, `--verify`, and local callbacks; syncs deleted Antigravity/DSH host sessions per target workspace with offline-disk protection and 5-day non-archived retention (`maxRetainedDays`).
+- **Windows Git Bash Default & Safe Cross-Workspace Sync** — Auto-probes Git Bash on Windows (`src/win-shell.mjs`) for delegated workers, `--verify`, and local callbacks. DSH targets receive the same environment without a prompt telling them which shell to use. Deleted Antigravity/DSH host sessions sync per target workspace with offline-disk protection and 5-day non-archived retention (`maxRetainedDays`).
+- **In-Flight Steering (`braid steer`) & Recovery Center** — Steer running or finished jobs via CLI (`braid steer <id> --prompt "..." [--dry-run]`) or the Workbench inspector with idempotent receipts, PID-reuse protection, and explicit cancel-and-continue verification; inspect actionable recovery evidence (worker/teardown, verification staleness, callback delivery, worktree cleanup, and staged approvals) directly in the Workbench.
 - **Cross-Harness Structured Handoff (`braid handoff`)** — Transfer an existing task's context, parent session attribution, diff summary, and thread lineage from one harness to another (e.g. `codex` review → `claude` implementation) via CLI, MCP (`braid_handoff`), or Workbench button.
 - **Claude-Style Workbench, Right Sidebar & Shared Dispatch Panel (`agy`, `dsh`, `codex`, `braid ui`)**:
   - Unified visual design tokens & button hierarchy across Antigravity, DeepSeek Harness, and Codex MCP Apps (`global` & `thread` views), with **6 selectable accent palettes** + cross-host dark/light theme sync and a single-row **Live Telemetry Strip** when tasks are busy.
+  - **Drag-and-Drop Settings & Policy Routing Controls** — Reorder Agent cards, per-Agent model lists, and routing candidate/profile/rule chains with keyboard fallback and persisted order, paired with a compact Routing master switch, draft vs. active state, and live route dry-run previews.
   - **Shared lightweight single-task dispatch panel** (`New Delegation` / `Dispatch Task`) across all three desktop hosts with per-target capability-aware model/effort overrides, worktree & advanced options, duplicate-submit protection, error retry, and isolated per-workspace/sidebar drafts.
   - Hierarchical **Workspace → Parent Session → Thread → Turns** tree (including nested sub-repo aggregation) with 4-bucket navigation (**Active / Needs You / Done / Archived**), multi-field cached search + clear button, A→B→A scoped reading/draft persistence, completion summaries, selection/scroll-safe live timelines, offline/error recovery banners, full keyboard navigation (`/` / `j` / `k` / `Enter` / `Escape` / `a`) with modal focus restoration, and zero-overflow responsive layouts (`300–600px` narrow sidebar & full workbench).
   - **Interactive line-level Diff review** with file jump nav, `>600`-line fold-and-expand, path filtering, hide-lockfiles toggle, stale-draft detection, and one-click continue/retry/handoff; plus **Workbench `callback:retry`** for selectively redelivering failed webhook/command channels without duplicating already-delivered channels.
@@ -104,7 +106,7 @@ git clone https://github.com/RicardoZengg/braid.git ~/.braid/repo
 node ~/.braid/repo/bin/braid.mjs install --host agy
 ```
 
-_(On Windows PowerShell, clone anywhere such as `D:\CodeApp\workSpace\braid` and run `node bin/braid.mjs install --host agy` + `npm link`.)_
+_(On Windows PowerShell, clone anywhere such as `"$HOME\.braid\repo"` and run `node bin/braid.mjs install --host agy` + `npm link`.)_
 
 ### OpenAI Codex (`codex`)
 
@@ -222,21 +224,24 @@ export default async ({ prompt }) => {
 
 ## CLI & MCP Reference
 
-| CLI Subcommand                       | MCP Tool (`braid_*`) | Purpose                                                                                                            |
-| :----------------------------------- | :------------------- | :----------------------------------------------------------------------------------------------------------------- |
-| `braid send`                         | `braid_send`         | Launch async delegation (`--timeout none` default, `--readonly`, `--worktree`, `--verify`, `--wait`)               |
-| `braid ask`                          | `braid_ask`          | Fast foreground zero-tool Q&A (finite `2m` default)                                                                |
-| `braid continue`                     | `braid_continue`     | Resume a native target session (`--id` or `--last`)                                                                |
-| `braid handoff`                      | `braid_handoff`      | Structured cross-harness handoff preserving thread & parent context                                                |
-| `braid wait`                         | `braid_wait`         | Event-driven wait / batch `WaitAll` (`--fail-fast`; `0` done, `2` running, `3` error, `4` canceled, `5` attention) |
-| `braid observe`                      | `braid_observe`      | Bounded `<= 8 KiB` JSON snapshot (`live_state`, `context_window`, `stuck_notice`, `touched_files`)                 |
-| `braid result`                       | `braid_result`       | Read stored output (`--redact` secret masking, `--markdown` redacted debrief export)                               |
-| `braid cancel` / `restart`           | `braid_cancel`       | Transitive process-tree cancellation or restart                                                                    |
-| `braid flow`                         | —                    | Init (`pr-review`/`bugfix-tdd`), run, list, trace, approve, or resume workflows (CLI & `braid/flow` SDK)           |
-| `braid worktree`                     | —                    | List or safely clean up managed Git worktrees                                                                      |
-| `braid usage` / `prune`              | —                    | 30-day usage/cost ledger, archive-safe retention pruning, and safe empty-workspace cleanup                         |
-| `braid doctor` / `config` / `models` | `braid_models`       | Zero-token `--help` checks, narrow `--fix [--dry-run]`, DSH config drift, layered config & models                  |
-| `braid install` / `uninstall` / `ui` | —                    | Multi-host bundle setup (`--dry-run`), safe uninstall, standalone Workbench                                        |
+| CLI Subcommand                       | MCP Tool (`braid_*`)            | Purpose                                                                                                                                   |
+| :----------------------------------- | :------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------- |
+| `braid send`                         | `braid_send`                    | Launch async delegation (`--timeout none` default, `--readonly`, `--worktree`, `--verify`, `--wait`)                                      |
+| `braid ask`                          | `braid_ask`                     | Fast foreground zero-tool Q&A (finite `2m` default)                                                                                       |
+| `braid continue`                     | `braid_continue`                | Resume a native target session (`--id` or `--last`)                                                                                       |
+| `braid steer`                        | —                               | Steer a running or finished job via native injection, verified cancel-and-continue, or resume (`--dry-run`)                               |
+| `braid handoff`                      | `braid_handoff`                 | Structured cross-harness handoff preserving thread & parent context                                                                       |
+| `braid wait`                         | `braid_wait`                    | Event-driven wait / batch `WaitAll` (`--fail-fast`; `0` done, `2` running, `3` error, `4` canceled, `5` attention)                        |
+| `braid observe`                      | `braid_observe`                 | Bounded `<= 8 KiB` JSON snapshot (`live_state`, `context_window`, `stuck_notice`, `touched_files`)                                        |
+| `braid status`                       | `braid_status`                  | List workspace jobs or inspect one job record (`verbose: true` for full detail)                                                           |
+| `braid result`                       | `braid_result`                  | Read stored output (`--redact` secret masking, `--markdown` redacted debrief export)                                                      |
+| `braid cancel` / `restart`           | `braid_cancel`, `braid_restart` | Transitive process-tree cancellation or restart as a new job                                                                              |
+| `braid route`                        | `braid_route`                   | Policy routing recommendation & dry-run (`braid_route` is read-only; CLI `--execute` dispatches `auto_safe`)                              |
+| `braid flow`                         | `braid_flow`                    | Init (`pr-review`/`bugfix-tdd`), run, list, trace, approve, cancel, rerun, or resume workflows (MCP: `status`/`approve`/`cancel`/`rerun`) |
+| `braid worktree`                     | `braid_worktree`                | List, preflight, or safely clean up managed Git worktrees                                                                                 |
+| `braid usage` / `prune`              | —                               | 30-day usage/cost ledger, archive-safe retention pruning, and safe empty-workspace cleanup                                                |
+| `braid doctor` / `config` / `models` | `braid_models`                  | Zero-token `--help` checks, narrow `--fix [--dry-run]`, DSH config drift, layered config & models                                         |
+| `braid install` / `uninstall` / `ui` | —                               | Multi-host bundle setup (`--dry-run`), safe uninstall, standalone Workbench                                                               |
 
 ---
 

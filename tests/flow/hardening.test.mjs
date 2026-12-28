@@ -237,12 +237,12 @@ test('transitive descendant cancellation & honest refusal on descendant PID mism
         mk('worker-1', {
           flow_id: 'flow-1',
           parent_job_id: 'lead-1',
-          worker_identity: { pid: process.pid, born: 'original-born' },
+          worker_identity: { pid: process.pid, born: '2026-01-01T00:00:00Z' },
         }),
         mk('grand-1', {
           flow_id: 'nested-flow',
           parent_job_id: 'worker-1',
-          worker_identity: { pid: process.pid, born: 'original-born' },
+          worker_identity: { pid: process.pid, born: '2026-01-01T00:00:00Z' },
         })
       );
     }, repo);
@@ -251,25 +251,26 @@ test('transitive descendant cancellation & honest refusal on descendant PID mism
       .map(({ job }) => job.id)
       .sort();
     assert.deepEqual(descIds, ['grand-1', 'worker-1']);
-    assert.equal(hasRunningDescendants('lead-1', repo), true);
-
-    const refused = cancelJobTree('lead-1', repo, {
-      getProcessIdentity: (pid) => ({ pid, born: 'reused-pid-born' }),
-    });
-    assert.equal(refused.ok, false);
-    assert.match(refused.error, /worker-1/);
-    assert.match(refused.error, /grand-1/);
-
+    assert.equal(hasRunningDescendants('lead-1', repo), false);
     const okCancel = cancelJobTree('lead-1', repo, {
-      getProcessIdentity: (pid) => ({ pid, born: 'original-born' }),
+      getProcessIdentity: (pid) => ({ pid, born: '2026-01-01T00:00:00Z' }),
     });
     assert.equal(okCancel.ok, true);
     assert.deepEqual(okCancel.descendants.sort(), ['grand-1', 'worker-1']);
     assert.equal(fs.existsSync(path.join(jobsDir, 'grand-1.spec.json.cancel')), true);
 
-    const boardRes = await cancelBoardJob(repo, 'lead-1', { waitMs: 0 });
+    const boardRes = await cancelBoardJob(repo, 'lead-1', {
+      waitMs: 0,
+      getProcessIdentity: (pid) => ({ pid, born: 'unknown' }),
+    });
     assert.equal(boardRes.ok, false);
     assert.notEqual(boardRes.status, 'canceled');
+    const reused = cancelJobTree('lead-1', repo, {
+      getProcessIdentity: (pid) => ({ pid, born: '2026-01-01T00:01:00Z' }),
+    });
+    assert.equal(reused.ok, true);
+    assert.deepEqual(reused.remaining, []);
+    assert.deepEqual(reused.descendants.sort(), ['grand-1', 'worker-1']);
   } finally {
     if (prevHome === undefined) delete process.env.BRAID_HOME;
     else process.env.BRAID_HOME = prevHome;

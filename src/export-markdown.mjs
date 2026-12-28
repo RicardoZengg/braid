@@ -6,6 +6,7 @@ import { formatDuration, renderTraceMarkdown, shortModelLabel } from './flow/tra
 import { loadFlowTrace, traceFilePath } from './flow/trace.mjs';
 import {
   loadTrajectoryJobs,
+  hasCurrentResult,
   liveJobStatus,
   extractWorkspaceDeltaPaths,
   repoRoot,
@@ -112,7 +113,8 @@ function renderTurn(job, index, redact) {
     redact(jobPrompt(job)) || '(Prompt unavailable.)',
     '',
     '### Reply',
-    redact(stripDeliverableFooter(readArtifact(job.result_file))) || '(Reply unavailable.)',
+    (hasCurrentResult(job) && redact(stripDeliverableFooter(readArtifact(job.result_file)))) ||
+      '(Reply unavailable.)',
   ].join('\n');
 }
 
@@ -165,7 +167,8 @@ function renderFlow(job, root, allJobs, redact, { trajectoryDir = null } = {}) {
   lines.push(
     '',
     '## Result',
-    redact(stripDeliverableFooter(readArtifact(job.result_file))) || '(Result unavailable.)'
+    (hasCurrentResult(job) && redact(stripDeliverableFooter(readArtifact(job.result_file)))) ||
+      '(Result unavailable.)'
   );
   return lines.join('\n');
 }

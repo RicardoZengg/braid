@@ -1,110 +1,204 @@
 import fs from 'node:fs';
+import { workspaceTrajectoryDir } from '../config.mjs';
 import {
-  liveJobStatus,
-  loadState,
+  applyWorkerExit,
+  inspectJob,
   loadTrajectoryJobs,
-  pidAlive,
   repoRoot,
-  updateState,
+  sameExecution,
+  sameWorker,
+  treeCleanupReason,
   updateTrajectoryState,
+  workerGone,
 } from '../job-store.mjs';
-import { processIdentity, sameBorn } from '../process-tree.mjs';
+import { createAsyncExitProbe, createWorkerProbe } from '../process-tree.mjs';
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
 import { DEFAULT_CANCEL_GRACE_MS } from '../cli-args.mjs';
 import { cancelStagedWorkflowCheckpoint } from '../flow/checkpoint.mjs';
 
-function checkMatchingWorkerIdentity(targetJob, preChecked) {
-  const identity = targetJob.worker_identity;
-  if (!identity) return { ok: true };
-  const current = preChecked && preChecked.pid === targetJob.pid ? preChecked.identity : null;
-  if (identity.pid !== targetJob.pid || (current && !sameBorn(identity.born, current.born))) {
+function readJob(dir, id) {
+  return loadTrajectoryJobs(dir, { strict: true }).find((j) => j.id === id);
+}
+
+// 等待过程中允许本轮补齐启动记录，已知的 worker 或目标不可换成另一轮。
+function sameCancellationTarget(current, prior) {
+  return (
+    sameExecution(current, prior) &&
+    (prior.pid == null || current.pid === prior.pid) &&
+    (!prior.worker_identity ||
+      (current.worker_identity?.pid === prior.worker_identity.pid &&
+        current.worker_identity?.born === prior.worker_identity.born)) &&
+    (!prior.worker_started_at || sameWorker(current, prior)) &&
+    (prior.target_pid == null || current.target_pid === prior.target_pid) &&
+    (!prior.execution_started_at || current.execution_started_at === prior.execution_started_at) &&
+    (!prior.target_identity ||
+      (current.target_identity?.pid === prior.target_identity.pid &&
+        current.target_identity?.born === prior.target_identity.born))
+  );
+}
+
+// Never authorize a signal from a cached list verdict.
+export function terminateVerifiedWorker(job, opts = {}) {
+  if (
+    !job.worker_started_at ||
+    !job.worker_identity ||
+    (opts.platform ?? process.platform) === 'win32'
+  )
+    return;
+  if (createWorkerProbe(opts)(job).state !== 'matched') return;
+  if (opts.trajectoryDir) {
+    const latest = readJob(opts.trajectoryDir, job.id);
+    if (
+      !sameCancellationTarget(latest, job) ||
+      latest.status !== 'running' ||
+      !latest.cancel_requested_at
+    )
+      return;
+  }
+  try {
+    (opts.kill ?? process.kill)(job.pid, 'SIGTERM');
+  } catch {}
+}
+
+export { unresolved as unresolvedJobProcesses };
+
+function unresolved(job, check, probe) {
+  const remaining = [];
+  if (job.status === 'running' || (job.cancel_requested_at && job.pid && !workerGone(check))) {
+    remaining.push({ id: job.id, state: check?.state, reason: check?.reason });
+  }
+  // A worker can exit before cleaning up its harness. Never adopt or signal it here.
+  if (
+    job.target_pid &&
+    (workerGone(check) || job.status === 'crashed' || job.status === 'canceled')
+  ) {
+    const target = probe({
+      pid: job.target_pid,
+      worker_identity: job.target_identity,
+      worker_started_at: job.execution_started_at,
+    });
+    if (!workerGone(target))
+      remaining.push({ id: job.id + ':target', state: target.state, reason: target.reason });
+  }
+  // 退出回执与进程树清理是两份证据。旧任务没有这项记录，沿用原有复核逻辑。
+  const reason = job.status !== 'running' && treeCleanupReason(job);
+  if (reason) remaining.push({ id: job.id + ':tree', state: 'unknown', reason });
+  return remaining;
+}
+
+export function requestSafeJobCancellation(id, root, opts = {}) {
+  const dir = opts.trajectoryDir || workspaceTrajectoryDir(root);
+  const prior = readJob(dir, id);
+  if (!prior)
     return {
       ok: false,
-      error: 'worker identity no longer matches this job; refusing to signal a reused PID',
+      notFound: true,
+      noEffect: true,
+      status: null,
+      error: `no job "${id}" in this repository`,
     };
+  const stale = {
+    ok: false,
+    noEffect: true,
+    status: prior.status,
+    error: `Worker execution changed; recheck with braid observe ${id}.`,
+  };
+  if (opts.expected && !sameCancellationTarget(prior, opts.expected)) return stale;
+  if (opts.authorize && (!sameWorker(prior, opts.expected) || !opts.authorize(prior))) return stale;
+  const probe = opts.probe || createWorkerProbe(opts);
+  const check =
+    prior.status === 'running' || (prior.cancel_requested_at && !workerGone(prior.worker_check))
+      ? probe(prior)
+      : prior.worker_check;
+  let changed = false;
+  let job = prior;
+  if (prior.status === 'running') {
+    let error;
+    updateTrajectoryState(
+      dir,
+      (state) => {
+        job = state.jobs.find((j) => j.id === id);
+        if (
+          !sameCancellationTarget(job, prior) ||
+          !sameWorker(job, prior) ||
+          job.status !== 'running'
+        )
+          return null;
+        if (opts.authorize && (!opts.authorize(job, state) || check?.state !== 'matched')) {
+          error = 'Worker no longer verified';
+          return null;
+        }
+        if (workerGone(check)) {
+          applyWorkerExit(job, check);
+          changed = job.status === 'canceled';
+          return job;
+        }
+        const view = inspectJob(job, () => check);
+        if (view.status !== 'running') {
+          job = { ...job, ...view };
+          return null;
+        }
+        if (!job.spec_file) {
+          error = 'job has no spec_file cancellation channel';
+          return null;
+        }
+        if (job.cancel_requested_at && fs.existsSync(job.spec_file + '.cancel')) return null;
+        job.cancel_requested_at ||= new Date().toISOString();
+        fs.writeFileSync(
+          job.spec_file + '.cancel',
+          job.cancel_requested_at,
+          opts.authorize ? { flag: 'wx' } : undefined
+        );
+        changed = true;
+        return job;
+      },
+      { skipNull: true }
+    );
+    if (!sameCancellationTarget(job, prior)) return { ...stale, noEffect: !changed };
+    if (error) return { ok: false, noEffect: !changed, status: job.status, error };
+    if (!sameWorker(job, prior)) {
+      // Startup can publish identity between probe and lock. Retry against fresh evidence once.
+      if (opts.authorize || opts.retried) return { ...stale, noEffect: !changed };
+      return requestSafeJobCancellation(id, root, {
+        ...opts,
+        expected: prior,
+        probe: null,
+        retried: true,
+      });
+    }
   }
-  return { ok: true };
+  return {
+    ok: true,
+    changed,
+    job,
+    status: job.status,
+    check,
+    remaining: unresolved(job, check, probe),
+  };
 }
 
-export function requestSafeJobCancellation(
-  id,
-  root,
-  { getProcessIdentity = processIdentity } = {}
-) {
-  const preJob = (loadState(root).jobs || []).find((j) => j.id === id) || null;
-  const preChecked =
-    preJob?.worker_identity && liveJobStatus(preJob) === 'running'
-      ? { pid: preJob.pid, identity: getProcessIdentity(preJob.pid) }
-      : null;
-  return updateState((state) => {
-    const targetJob = state.jobs?.find((j) => j.id === id);
-    if (!targetJob) {
-      return {
-        ok: false,
-        notFound: true,
-        status: null,
-        error: `no job "${id}" in this repository`,
-      };
-    }
-    const status = liveJobStatus(targetJob);
-    if (status !== 'running') {
-      return { ok: true, changed: false, job: targetJob, status };
-    }
-    if (!targetJob.spec_file) {
-      return { ok: false, status, error: 'job has no spec_file cancellation channel' };
-    }
-    const idCheck = checkMatchingWorkerIdentity(targetJob, preChecked);
-    if (!idCheck.ok) {
-      return { ok: false, status, error: idCheck.error };
-    }
-    targetJob.cancel_requested_at ||= new Date().toISOString();
-    fs.writeFileSync(targetJob.spec_file + '.cancel', targetJob.cancel_requested_at);
-    return { ok: true, changed: true, job: targetJob, status };
-  }, root);
-}
-
-export function terminateVerifiedWorker(job) {
-  // Worker registers SIGTERM handlers right before publishing worker_started_at;
-  // gating on it avoids killing a booting worker before it can write a canceled report.
-  if (!job.worker_started_at) return;
-  if (!job.worker_identity || process.platform === 'win32') return;
-  const current = processIdentity(job.pid);
-  if (
-    current &&
-    current.pid === job.worker_identity.pid &&
-    sameBorn(current.born, job.worker_identity.born)
-  ) {
-    try {
-      process.kill(current.pid, 'SIGTERM');
-    } catch {}
-  }
-}
-
-function collectFamilyJobEntries(root, { strict = false } = {}) {
-  const byId = new Map();
+function scanTransitiveDescendants(rootId, root, { strict = false, trajectoryDir = null } = {}) {
+  const entries = [];
   const readErrors = [];
-  for (const entry of resolveFamilyTrajectories(root)) {
-    const wsRoot = entry.workspace_root;
-    let jobs;
+  const family = trajectoryDir
+    ? [{ trajectory_dir: trajectoryDir, workspace_root: root }]
+    : resolveFamilyTrajectories(root);
+  for (const entry of family) {
     try {
-      jobs = loadTrajectoryJobs(entry.trajectory_dir, { strict });
+      for (const job of loadTrajectoryJobs(entry.trajectory_dir, { strict })) {
+        if (job?.id) entries.push({ job, wsRoot: entry.workspace_root, dir: entry.trajectory_dir });
+      }
     } catch (err) {
       readErrors.push({
-        id: wsRoot,
+        id: entry.workspace_root,
         error: `unreadable trajectory state (${err?.message || err})`,
       });
-      continue;
-    }
-    for (const job of jobs) {
-      if (job?.id && !byId.has(job.id)) byId.set(job.id, { job, wsRoot });
     }
   }
-  return { entries: [...byId.values()], readErrors };
+  return { descendants: selectDescendants(rootId, entries), readErrors };
 }
 
-function scanTransitiveDescendants(rootId, root, { strict = false } = {}) {
-  if (!rootId) return { descendants: [], readErrors: [] };
-  const { entries, readErrors } = collectFamilyJobEntries(root, { strict });
+export function selectDescendants(rootId, entries) {
   const visited = new Set([rootId]);
   for (let changed = true; changed;) {
     changed = false;
@@ -117,198 +211,252 @@ function scanTransitiveDescendants(rootId, root, { strict = false } = {}) {
     }
   }
   visited.delete(rootId);
-  return { descendants: entries.filter(({ job }) => visited.has(job.id)), readErrors };
+  return entries.filter(({ job }) => visited.has(job.id));
 }
 
 export function collectTransitiveDescendants(rootId, root = repoRoot()) {
   return scanTransitiveDescendants(rootId, root).descendants;
 }
 
-export function listRunningDescendants(rootId, root = repoRoot(), { strict = false } = {}) {
-  const { descendants, readErrors } = scanTransitiveDescendants(rootId, root, { strict });
-  const running = descendants.filter(({ job }) => liveJobStatus(job) === 'running');
+export function listRunningDescendants(rootId, root = repoRoot(), opts = {}) {
+  const { descendants, readErrors } = scanTransitiveDescendants(rootId, root, opts);
+  const probe = opts.probe || createWorkerProbe(opts);
+  const running = descendants.filter(({ job }) => {
+    const view = inspectJob(job, probe);
+    const check = view.worker_check || job.worker_check || (job.cancel_requested_at && probe(job));
+    return unresolved({ ...job, ...view }, check, probe).length > 0;
+  });
   return { running, readErrors };
 }
 
-export function hasRunningDescendants(parentOrFlowId, root = repoRoot()) {
-  return listRunningDescendants(parentOrFlowId, root).running.length > 0;
+export function hasRunningDescendants(id, root = repoRoot()) {
+  return listRunningDescendants(id, root).running.length > 0;
 }
 
-export function cancelFlowDescendants(parentOrFlowId, root = repoRoot(), opts) {
-  if (!parentOrFlowId) return { canceled: [], failed: [] };
-  const { running, readErrors } = listRunningDescendants(parentOrFlowId, root, { strict: true });
-  const canceled = [];
-  const failed = [...readErrors];
-  for (const { job, wsRoot } of running) {
-    try {
-      const res = requestSafeJobCancellation(job.id, wsRoot, opts);
-      if (!res.ok) {
-        failed.push({ id: job.id, error: res.error || 'Unable to cancel descendant job.' });
-      } else if (res.changed) {
-        terminateVerifiedWorker(res.job);
-        canceled.push(job.id);
-      }
-    } catch (err) {
-      failed.push({ id: job.id, error: err?.message || 'Failed to request cancellation.' });
+export function requestAndSignal(id, root, opts) {
+  const res = requestSafeJobCancellation(id, root, opts);
+  if (res.changed && res.status === 'running' && res.check?.state === 'matched')
+    terminateVerifiedWorker(res.job, opts);
+  return res;
+}
+
+export function cancelFlowDescendants(id, root = repoRoot(), opts = {}) {
+  const canceled = [],
+    failed = [],
+    remaining = [];
+  if (!id) return { canceled, failed, remaining };
+  // 每次重试均从原轨迹核对父轮次，旧取消不能跨过重跑。
+  const { descendants, readErrors } = scanTransitiveDescendants(id, root, {
+    ...opts,
+    strict: true,
+  });
+  failed.push(...readErrors);
+  if (opts.expected) {
+    const current = readJob(opts.trajectoryDir || workspaceTrajectoryDir(root), id);
+    if (!sameCancellationTarget(current, opts.expected)) {
+      failed.push({ id, error: 'Parent execution changed; recheck before canceling.' });
+      return { canceled, failed, remaining };
     }
   }
-  return { canceled, failed };
+  const probe = opts.probe || createWorkerProbe(opts);
+  for (const { job, wsRoot, dir } of descendants) {
+    if (
+      job.status !== 'running' &&
+      !job.cancel_requested_at &&
+      !job.worker_check &&
+      !job.target_pid &&
+      !job.tree_cleanup
+    )
+      continue;
+    try {
+      const res = requestAndSignal(job.id, wsRoot, {
+        ...opts,
+        probe,
+        expected: job,
+        trajectoryDir: dir,
+      });
+      if (!res.ok) failed.push({ id: job.id, error: res.error });
+      else {
+        if (res.changed) canceled.push(job.id);
+        remaining.push(...res.remaining);
+      }
+    } catch (err) {
+      failed.push({ id: job.id, error: err.message });
+    }
+  }
+  return { canceled, failed, remaining };
 }
 
 export async function settleFlowDescendants(
-  parentOrFlowId,
+  id,
   root = repoRoot(),
   graceMs = DEFAULT_CANCEL_GRACE_MS,
   opts
 ) {
-  const canceledIds = new Set();
-  const failedMap = new Map();
-  const scan = () => {
-    const res = cancelFlowDescendants(parentOrFlowId, root, opts);
-    for (const cid of res.canceled) canceledIds.add(cid);
-    for (const err of res.failed) failedMap.set(err.id, err.error);
-  };
-  const initial = listRunningDescendants(parentOrFlowId, root, { strict: true });
-  if (initial.running.length === 0 && initial.readErrors.length === 0) {
-    return { ok: true, canceled: [], remaining: [], failed: [] };
+  const o = opts || {};
+  const canceled = new Set();
+  const now = o.now || Date.now;
+  const sleep = o.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const deadline = now() + Math.max(0, graceMs);
+  const exitProbe = createAsyncExitProbe(o);
+  for (;;) {
+    let jobs = null;
+    try {
+      const { descendants } = scanTransitiveDescendants(id, root, { ...o, strict: true });
+      jobs = descendants.map((d) => d.job);
+    } catch {}
+    const probe = await exitProbe.next({ jobs, deadlineAt: deadline });
+    const res = cancelFlowDescendants(id, root, { ...o, probe });
+    for (const cid of res.canceled) canceled.add(cid);
+    const remaining = res.remaining.map((item) => item.id);
+    // 已写入终态的进程树清理失败无法通过轮询修复，仅在仍有未退出 worker/目标时继续等待。
+    const hasRetryable = res.remaining.some((item) => !item.id.endsWith(':tree'));
+    if (!remaining.length || !hasRetryable || res.failed.length || now() >= deadline)
+      return {
+        ok: !remaining.length && !res.failed.length,
+        canceled: [...canceled],
+        remaining,
+        failed: res.failed,
+      };
+    await sleep(Math.min(80, Math.max(0, deadline - now())));
   }
-  const deadline = Date.now() + Math.max(0, graceMs);
-  scan();
-  while (Date.now() < deadline && hasRunningDescendants(parentOrFlowId, root)) {
-    await new Promise((r) => setTimeout(r, 80));
-    scan();
-  }
-  const finalScan = listRunningDescendants(parentOrFlowId, root, { strict: true });
-  for (const err of finalScan.readErrors) failedMap.set(err.id, err.error);
-  const remaining = finalScan.running.map(({ job }) => job.id);
-  const failed = [...failedMap.entries()].map(([id, error]) => ({ id, error }));
-  return {
-    ok: remaining.length === 0 && failed.length === 0,
-    canceled: [...canceledIds],
-    remaining,
-    failed,
-  };
 }
 
-export function cancelJobTree(id, root, opts) {
-  let res = requestSafeJobCancellation(id, root, opts);
+export function cancelJobTree(id, root, opts = {}) {
+  const dir = opts.trajectoryDir || workspaceTrajectoryDir(root);
+  const probe = opts.probe || createWorkerProbe(opts);
+  let res = requestAndSignal(id, root, { ...opts, probe, trajectoryDir: dir });
   if (!res.ok) return res;
   if (
-    !res.changed &&
     res.status === 'attention' &&
-    res.job?.target === 'flow' &&
+    res.job.target === 'flow' &&
     res.job.workflow?.phase === 'waiting_approval'
   ) {
-    const canceled = cancelStagedWorkflowCheckpoint(id, root);
+    const canceled = cancelStagedWorkflowCheckpoint(id, root, {
+      trajectoryDir: dir,
+      expected: res.job,
+    });
     if (!canceled.ok) return { ...res, ok: false, error: canceled.error };
-    if (!canceled.already_terminal) {
-      res = {
-        ...res,
-        changed: true,
-        status: canceled.status,
-        job: { ...res.job, status: canceled.status, pid: null },
-      };
-    }
-  }
-  const { canceled: descendants, failed: descendantErrors } = cancelFlowDescendants(id, root, opts);
-  if (res.changed) terminateVerifiedWorker(res.job);
-  if (descendantErrors.length > 0) {
-    const detail = descendantErrors.map((e) => `${e.id}: ${e.error}`).join('; ');
-    return {
+    res = {
       ...res,
-      ok: false,
-      descendants,
-      descendantErrors,
-      error: `Failed to cancel descendant job(s): ${detail}`,
-    };
-  }
-  return { ...res, descendants, descendantErrors: [] };
-}
-
-function collectTrajectoryTreeIds(jobs, rootId) {
-  const ids = new Set([rootId]);
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const job of jobs) {
-      if (ids.has(job.id)) continue;
-      if (ids.has(job.parent_job_id) || ids.has(job.flow_id)) {
-        ids.add(job.id);
-        changed = true;
-      }
-    }
-  }
-  return ids;
-}
-
-/**
- * Cancel a job and its descendants inside one trajectory dir. Legacy dirs have no repo root, so
- * `loadState`/`updateState` cannot locate their `state.json`; mutate the dir once instead.
- */
-export async function cancelTrajectoryJobTree(
-  trajectoryDir,
-  id,
-  { waitMs = DEFAULT_CANCEL_GRACE_MS } = {}
-) {
-  const jobs = loadTrajectoryJobs(trajectoryDir);
-  const target = jobs.find((job) => job?.id === id) || null;
-  if (!target) {
-    return { ok: false, job_id: id, status: null, message: `no job "${id}" in this trajectory` };
-  }
-  const status = liveJobStatus(target);
-  if (
-    status === 'attention' &&
-    target.target === 'flow' &&
-    target.workflow?.phase === 'waiting_approval'
-  ) {
-    const canceled = cancelStagedWorkflowCheckpoint(id, null, { trajectoryDir });
-    if (!canceled.ok) {
-      return { ok: false, job_id: id, status, message: canceled.error };
-    }
-    return {
-      ok: true,
-      job_id: id,
+      changed: !canceled.already_terminal,
       status: canceled.status,
-      message: 'Job ' + id + ' is ' + canceled.status + '.',
+      job: readJob(dir, id),
+      remaining: [],
     };
   }
-  if (status !== 'running') {
-    return {
-      ok: true,
-      job_id: id,
-      status,
-      message: `Job ${id} is not running (status: ${status}).`,
-    };
-  }
-  const ids = collectTrajectoryTreeIds(jobs, id);
-  const stamp = new Date().toISOString();
-  const canceled = updateTrajectoryState(trajectoryDir, (state) => {
-    const changed = [];
-    for (const job of state.jobs || []) {
-      if (!ids.has(job.id) || liveJobStatus(job) !== 'running' || !job.spec_file) continue;
-      job.cancel_requested_at ||= stamp;
-      try {
-        fs.writeFileSync(`${job.spec_file}.cancel`, job.cancel_requested_at);
-      } catch {}
-      changed.push(job);
-    }
-    return changed;
+  const children = cancelFlowDescendants(id, root, { ...opts, probe, expected: res.job });
+  const { canceled: descendants, failed: descendantErrors } = children;
+  const error = descendantErrors.map((e) => `${e.id}: ${e.error}`).join('; ');
+  return {
+    ...res,
+    descendants,
+    descendantErrors,
+    remaining: [...res.remaining, ...children.remaining],
+    ...(error ? { ok: false, error: `Failed to cancel descendant job(s): ${error}` } : {}),
+  };
+}
+
+// CLI, sidebar and legacy trajectories share the same exit barrier and diagnostics.
+export async function cancelAndWait(id, root, opts = {}) {
+  const {
+    waitMs = DEFAULT_CANCEL_GRACE_MS,
+    now = Date.now,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  } = opts;
+  const deadline = now() + Math.max(0, waitMs);
+  const dir = opts.trajectoryDir || workspaceTrajectoryDir(root);
+  const exitProbe = createAsyncExitProbe(opts);
+  let initialJobs = null;
+  try {
+    const cur = readJob(dir, id);
+    const { descendants } = scanTransitiveDescendants(id, root, { ...opts, strict: true });
+    initialJobs = [cur, ...descendants.map((d) => d.job)].filter(Boolean);
+  } catch {}
+  const initialProbe = await exitProbe.next({
+    jobs: initialJobs,
+    fresh: true,
+    deadlineAt: deadline,
   });
-  for (const job of canceled) terminateVerifiedWorker(job);
-  const deadline = Date.now() + Math.max(0, waitMs);
-  while (Date.now() < deadline) {
-    const now = loadTrajectoryJobs(trajectoryDir);
-    const settled = now.find((job) => job?.id === id) || target;
-    const running = now.filter((job) => ids.has(job.id) && liveJobStatus(job) === 'running');
-    if (running.length === 0 && liveJobStatus(settled) !== 'running' && !pidAlive(settled.pid)) {
-      const finalStatus = liveJobStatus(settled);
-      return {
-        ok: true,
-        job_id: id,
-        status: finalStatus,
-        message: `Job ${id} is ${finalStatus}.`,
-      };
+  let res = cancelJobTree(id, root, { ...opts, probe: initialProbe });
+  const initial = res;
+  // 已写入终态的清理失败无法通过轮询 PID 修复。仍有 worker 或目标待核实时才继续等待。
+  while (res.ok && res.remaining.some((item) => !item.id.endsWith(':tree')) && now() < deadline) {
+    await sleep(Math.min(100, Math.max(0, deadline - now())));
+    if (!opts.authorize) {
+      let jobs = null;
+      try {
+        const cur = readJob(dir, id);
+        const { descendants } = scanTransitiveDescendants(id, root, { ...opts, strict: true });
+        jobs = [cur, ...descendants.map((d) => d.job)].filter(Boolean);
+      } catch {}
+      const probe = await exitProbe.next({ jobs, deadlineAt: deadline });
+      res = cancelJobTree(id, root, { ...opts, probe, expected: res.job });
+      continue;
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // 写入取消标记后原快照必然变化。只观察同一执行退出，不再提交或发送信号。
+    const current = readJob(dir, id);
+    if (!sameCancellationTarget(current, res.job)) {
+      return { ok: false, job_id: id, status: null, message: 'Worker execution changed.' };
+    }
+    const { descendants, readErrors } = scanTransitiveDescendants(id, root, {
+      ...opts,
+      strict: true,
+    });
+    const probe = await exitProbe.next({
+      jobs: [current, ...descendants.map((d) => d.job)],
+      deadlineAt: deadline,
+    });
+    const view = inspectJob(current, probe);
+    if (readErrors.length)
+      return { ok: false, job_id: id, status: view.status, message: 'Cannot verify descendants.' };
+    const check = view.worker_check || probe(current);
+    const running = descendants.filter(({ job }) => {
+      const childView = inspectJob(job, probe);
+      const childCheck =
+        childView.worker_check || job.worker_check || (job.cancel_requested_at && probe(job));
+      return unresolved({ ...job, ...childView }, childCheck, probe).length > 0;
+    });
+    res = {
+      ...res,
+      job: current,
+      status: view.status,
+      check,
+      remaining: [
+        ...unresolved({ ...current, ...view }, check, probe),
+        ...running.map(({ job }) => ({
+          id: job.id,
+          state: 'running',
+          reason: 'descendant_pending',
+        })),
+      ],
+    };
   }
-  return { ok: false, job_id: id, status: 'running', message: 'Worker has not exited yet.' };
+  const { status, remaining = [] } = res;
+  const base = { job_id: id, status };
+  if (!res.ok) return { ...base, ok: false, message: res.error };
+  if (remaining.length) {
+    const pending = remaining.map((x) => `${x.id} (${x.state}: ${x.reason})`).join(', ');
+    return {
+      ...base,
+      ok: false,
+      cancel_requested: Boolean(res.job.cancel_requested_at || initial.descendants.length),
+      remaining,
+      message:
+        'Cancellation requested; worker or descendants still running or unverified: ' +
+        `${pending}. Recheck with braid observe ${id}.`,
+    };
+  }
+  const changed = initial.changed || initial.status === 'running';
+  const reused = res.check?.state === 'reused' ? ' Original worker exited; PID reused.' : '';
+  let message = `Job ${id} is not running (status: ${status}).`;
+  if (changed && status === 'canceled') message = `Canceled job ${id} (pid ${initial.job.pid}).`;
+  else if (changed) message = `Cancellation raced with ${status}; inspect braid observe ${id}.`;
+  else if (initial.descendants.length)
+    message = `Canceled running descendants of job ${id} (job status: ${status}).`;
+  return { ...base, ok: !changed || status === 'canceled', message: message + reused };
+}
+
+export function cancelTrajectoryJobTree(trajectoryDir, id, opts = {}) {
+  return cancelAndWait(id, null, { ...opts, trajectoryDir });
 }

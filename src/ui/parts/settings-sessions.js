@@ -15,6 +15,7 @@ function renderSettingsWorktreesCard(ctx, tr) {
   refreshBtn.type = 'button';
   refreshBtn.setAttribute('data-action', 'settings-refresh-worktrees');
   refreshBtn.title = tr.wtRefresh;
+  if (st.worktreesFailed) refreshBtn.textContent = tr.setSessionsRefreshFailed;
   refreshBtn.disabled = Boolean(st.worktreesLoading);
   refreshBtn.addEventListener('click', () => void ctx.loadWorktrees());
   hdr.appendChild(refreshBtn);
@@ -344,13 +345,57 @@ function renderSettingsWorktreesCard(ctx, tr) {
   return card;
 }
 
+// 设置面板整体重绘。按轨迹和控件身份恢复焦点，删掉当前行时优先选择相邻行。
+function rememberSessionPosition(root, active) {
+  const scroll = root.scrollTop;
+  const bodyScroll = root.querySelector('.braid-set-body')?.scrollTop || 0;
+  const card = root.contains(active) && active?.closest?.('[data-project-id]');
+  const group = card && active.closest('[data-session-group]');
+  const row = group && active.closest('[data-job-id]');
+  return (body) => {
+    if (card) {
+      const find = (parent, selector, key, value) =>
+        parent &&
+        Array.from(parent.querySelectorAll(selector)).find((item) => item.dataset[key] === value);
+      const project = find(body, '[data-project-id]', 'projectId', card.dataset.projectId);
+      const session =
+        group && find(project, '[data-session-group]', 'sessionGroup', group.dataset.sessionGroup);
+      const same = row && find(session, '[data-job-id]', 'jobId', row.dataset.jobId);
+      const rows = session?.querySelectorAll('[data-job-id]');
+      const next =
+        row &&
+        rows?.[
+          Math.min(
+            rows.length - 1,
+            Array.from(group.querySelectorAll('[data-job-id]')).indexOf(row)
+          )
+        ];
+      const control = active.dataset.sessionControl;
+      const target =
+        control &&
+        (session || !group) &&
+        (same || !row) &&
+        find(same || session || project, '[data-session-control]', 'sessionControl', control);
+      const focus =
+        (target && !target.disabled && target) ||
+        (same || next)?.querySelector('.braid-set-chk') ||
+        session?.querySelector('.braid-set-sess-btn') ||
+        project?.querySelector('.braid-set-traj-toggle') ||
+        body.querySelector('.braid-set-search');
+      focus?.focus?.({ preventScroll: true });
+    }
+    body.scrollTop = bodyScroll;
+    root.scrollTop = scroll;
+  };
+}
+
 function renderSettingsSessionsTab(ctx, tr) {
   const { st, adapter } = ctx;
   const render = () => ctx.render();
 
   const frag = el('div', 'braid-set-section');
   frag.appendChild(renderSettingsWorktreesCard(ctx, tr));
-  if (st.trajectoriesLoading && !st.trajectories) {
+  if (st.trajLoading.has(null) && !st.trajectories) {
     frag.appendChild(el('div', 'braid-ins-muted', tr.setSessionsLoading));
     return frag;
   }
@@ -388,12 +433,27 @@ function renderSettingsSessionsTab(ctx, tr) {
   refSessBtn.type = 'button';
   refSessBtn.setAttribute('data-action', 'settings-refresh-sessions');
   refSessBtn.title = tr.setSessionsRefreshBtn;
-  refSessBtn.disabled = Boolean(st.trajectoriesLoading);
+  refSessBtn.disabled = Boolean(st.trajLoading.has(null));
   refSessBtn.addEventListener('click', () => {
     void ctx.loadTrajectories({ refreshExpanded: true });
   });
   sumBar.appendChild(refSessBtn);
   frag.appendChild(sumBar);
+  for (const [id, reason] of st.readErrors) {
+    const retry = el(
+      'button',
+      'braid-mini-btn is-danger',
+      (id ? id + ' · ' : '') + tr.setSessionsRefreshFailed
+    );
+    retry.type = 'button';
+    retry.title = reason || tr.setSessionsRefreshFailed;
+    retry.setAttribute('data-retry-sessions', id || 'summary');
+    retry.disabled = st.trajLoading.has(id);
+    retry.addEventListener('click', () =>
+      id ? void ctx.loadTrajectoryJobs(id) : void ctx.loadTrajectories()
+    );
+    frag.appendChild(retry);
+  }
 
   if (trajs.length === 0) {
     frag.appendChild(el('div', 'braid-set-card braid-set-empty', tr.setSessionsEmpty));
@@ -453,6 +513,7 @@ function renderSettingsSessionsTab(ctx, tr) {
       projectMatches,
       trajJobs,
       visibleGroups,
+      sessionGroups,
     });
   }
   const matchedCount = q
@@ -483,17 +544,24 @@ function renderSettingsSessionsTab(ctx, tr) {
     );
   }
   for (const entry of trajEntries) {
-    const { traj, projName, wsPath, projectMatches, trajJobs, visibleGroups } = entry;
+    const { traj, projName, wsPath, projectMatches, trajJobs, visibleGroups, sessionGroups } =
+      entry;
     const card = el('div', 'braid-set-card braid-set-proj-card');
     card.setAttribute('data-project-id', traj.id);
     const expanded =
       st.expandedProjs.has(traj.id) || Boolean(q && (projectMatches || visibleGroups.length > 0));
-    if (expanded && !st.trajJobs.has(traj.id) && !st.trajLoading.has(traj.id)) {
+    if (
+      expanded &&
+      !st.trajJobs.has(traj.id) &&
+      !st.trajLoading.has(traj.id) &&
+      !st.readErrors.has(traj.id)
+    ) {
       void ctx.loadTrajectoryJobs(traj.id);
     }
     const hdr = el('div', 'braid-set-proj-hdr');
     const toggleBtn = el('button', 'braid-set-traj-toggle');
     toggleBtn.type = 'button';
+    toggleBtn.setAttribute('data-session-control', 'project-toggle');
     toggleBtn.appendChild(el('span', 'braid-diff-chev', expanded ? '▾' : '▸'));
     toggleBtn.appendChild(svgNode(FOLDER_GLYPH_SVG));
     toggleBtn.appendChild(el('span', 'braid-set-proj-name', projName));
@@ -528,7 +596,78 @@ function renderSettingsSessionsTab(ctx, tr) {
     const selSet = st.selectedJobs.get(traj.id) || new Set();
     const canSupportWsDel = Boolean(adapter && typeof adapter.deleteTrajectory === 'function');
     const bulkWrap = el('div', 'braid-set-traj-actions');
+    function bindDelete(button, action, ids, cancelRunning) {
+      // 确认范围发生变化（搜索、选中或刷新）时必须重新确认。
+      const key = JSON.stringify([traj.id, action, ids, cancelRunning]);
+      const armed = st.deleteConfirmKey === key;
+      const busy = ids.some((id) => ctx.deleteBusy(traj.id, id));
+      button.setAttribute('data-session-control', action);
+      button.disabled = busy;
+      if (busy || armed) {
+        button.className = 'braid-mini-btn is-danger';
+        button.textContent = busy
+          ? tr.deletingBtn
+          : cancelRunning
+            ? tr.deleteStopAndDel
+            : tr.deleteConfirmInline;
+      }
+      if (
+        armed &&
+        !busy &&
+        (ids.length > 1 || action === 'batch' || action === 'clean' || cancelRunning)
+      ) {
+        const selected = new Set(ids);
+        const scope = sessionGroups
+          .map((group) => {
+            const names = group.jobs.filter((job) => selected.has(job.id)).map((job) => job.id);
+            return names.length ? group.title + ': ' + names.join(', ') : '';
+          })
+          .filter(Boolean);
+        const notice = el(
+          'div',
+          'braid-set-warnbar',
+          (cancelRunning ? tr.deleteRunningMsg + ' ' : '') + scope.join(' · ')
+        );
+        notice.classList.add('braid-set-warnbar-text');
+        notice.setAttribute('role', 'alert');
+        card.appendChild(notice);
+      }
+      button.addEventListener('click', () => {
+        if (busy || st.destroyed || !ctx.root.contains(button)) return;
+        const submit = armed && st.deleteConfirmKey === key;
+        ctx.clearDelConfirm();
+        if (submit) {
+          void ctx.deleteTrajJobs(traj.id, ids, cancelRunning);
+          return;
+        }
+        st.deleteConfirmKey = key;
+        st.deleteConfirmTimer = setTimeout(() => {
+          ctx.clearDelConfirm();
+          if (!st.destroyed && st.activeTab === 'sessions') render();
+        }, DELETE_CONFIRM_MS);
+        render();
+      });
+    }
     if (expanded && trajJobs.length > 0) {
+      const visible = visibleGroups.flatMap((group) => group.jobs.map((job) => job.id));
+      if (visible.length) {
+        const all = el('input', 'braid-set-chk');
+        all.type = 'checkbox';
+        all.setAttribute('data-session-control', 'select-all');
+        all.setAttribute('aria-label', tr.setSessionsSelectAll);
+        all.title = tr.setSessionsSelectAll;
+        all.checked = visible.every((id) => selSet.has(id));
+        all.indeterminate = !all.checked && visible.some((id) => selSet.has(id));
+        all.addEventListener('change', () => {
+          for (const id of visible) {
+            if (all.checked) selSet.add(id);
+            else selSet.delete(id);
+          }
+          st.selectedJobs.set(traj.id, selSet);
+          render();
+        });
+        bulkWrap.appendChild(all);
+      }
       const canArchive = Boolean(adapter && typeof adapter.archiveJobs === 'function');
       const unarchivedDoneIds = trajJobs
         .filter((j) => !j.archived_at && (j.status === 'done' || j.status === 'canceled'))
@@ -549,10 +688,7 @@ function renderSettingsSessionsTab(ctx, tr) {
       if (finishedIds.length > 0) {
         const cleanBtn = el('button', 'braid-mini-btn', tr.setSessionsCleanDone);
         cleanBtn.type = 'button';
-        cleanBtn.addEventListener(
-          'click',
-          () => void ctx.deleteTrajJobs(traj.id, finishedIds, false)
-        );
+        bindDelete(cleanBtn, 'clean', finishedIds, false);
         bulkWrap.appendChild(cleanBtn);
       }
       if (selSet.size > 0) {
@@ -576,10 +712,8 @@ function renderSettingsSessionsTab(ctx, tr) {
           tr.setSessionsBatchDel(selSet.size)
         );
         delSelBtn.type = 'button';
-        delSelBtn.addEventListener(
-          'click',
-          () => void ctx.deleteTrajJobs(traj.id, [...selSet], false)
-        );
+        delSelBtn.setAttribute('data-action', 'settings-batch-delete');
+        bindDelete(delSelBtn, 'batch', [...selSet], false);
         bulkWrap.appendChild(delSelBtn);
       }
     }
@@ -657,6 +791,7 @@ function renderSettingsSessionsTab(ctx, tr) {
             const sHdr = el('div', 'braid-set-sess-hdr');
             const sToggle = el('button', 'braid-set-sess-btn');
             sToggle.type = 'button';
+            sToggle.setAttribute('data-session-control', 'session-toggle');
             sToggle.appendChild(el('span', 'braid-diff-chev', sOpen ? '▾' : '▸'));
             const sTitle = el('span', 'braid-set-sess-title', grp.title);
             sTitle.title = grp.fullTitle || grp.title;
@@ -688,32 +823,19 @@ function renderSettingsSessionsTab(ctx, tr) {
             });
             sHdr.appendChild(sToggle);
 
-            const scKey = `sess:${sKey}`;
-            const scConfirm = st.deleteConfirmKey === scKey;
             const delSessBtn = el(
               'button',
-              `braid-mini-btn braid-set-sess-del${scConfirm ? ' is-danger' : ''}`,
-              scConfirm ? tr.deleteConfirmInline : tr.setSessionDelBtn
+              'braid-mini-btn braid-set-sess-del',
+              tr.setSessionDelBtn
             );
             delSessBtn.type = 'button';
             delSessBtn.setAttribute('data-delete-session', grp.key);
-            delSessBtn.addEventListener('click', () => {
-              if (st.deleteConfirmKey === scKey) {
-                ctx.clearDelConfirm();
-                const ids = grp.jobs.map((j) => j.id);
-                const hasRun = grp.jobs.some((j) => j.status === 'running');
-                void ctx.deleteTrajJobs(traj.id, ids, hasRun);
-                return;
-              }
-              ctx.clearDelConfirm();
-              st.deleteConfirmKey = scKey;
-              st.deleteConfirmTimer = setTimeout(() => {
-                st.deleteConfirmKey = null;
-                st.deleteConfirmTimer = null;
-                if (!st.destroyed) render();
-              }, DELETE_CONFIRM_MS);
-              render();
-            });
+            bindDelete(
+              delSessBtn,
+              'session',
+              grp.jobs.map((job) => job.id),
+              grp.jobs.some((job) => job.status === 'running')
+            );
             sHdr.appendChild(delSessBtn);
             sBox.appendChild(sHdr);
 
@@ -724,6 +846,8 @@ function renderSettingsSessionsTab(ctx, tr) {
                 row.setAttribute('data-job-id', job.id);
                 const chk = el('input', 'braid-set-chk');
                 chk.type = 'checkbox';
+                chk.setAttribute('data-session-control', 'select');
+                chk.setAttribute('aria-label', job.id);
                 chk.checked = selSet.has(job.id);
                 chk.addEventListener('change', () => {
                   let s = st.selectedJobs.get(traj.id);
@@ -756,54 +880,57 @@ function renderSettingsSessionsTab(ctx, tr) {
                   timeNode.title = String(job.finished_at || job.started_at);
                 }
                 row.appendChild(timeNode);
+                const live = formatLiveStateBadge(job, null, tr);
+                if (live) row.appendChild(live);
                 row.appendChild(statusIcon(job.status));
+                const reason = st.checkingJobs.get(traj.id)?.has(job.id)
+                  ? tr.setSessionsChecking
+                  : st.deleteReasons.get(`${traj.id}:${job.id}`);
+                if (reason) {
+                  const note = el(
+                    'div',
+                    'braid-set-warnbar braid-set-warnbar-text',
+                    job.id + ': ' + reason
+                  );
+                  note.setAttribute('role', 'status');
+                  jList.appendChild(note);
+                }
 
                 const openBtn = el('button', 'braid-ins-icon-btn');
                 openBtn.type = 'button';
                 openBtn.title = tr.inspectTip;
+                openBtn.setAttribute('data-session-control', 'inspect');
                 openBtn.appendChild(svgNode(EXPAND_GLYPH_SVG));
                 openBtn.addEventListener('click', () => {
-                  openInspector({
+                  ctx.sessionInspector = openInspector({
+                    restoreFocus: () => {
+                      const rows = ctx.root.querySelectorAll('[data-job-id]');
+                      const current = Array.from(rows).find(
+                        (node) =>
+                          node.dataset.jobId === job.id &&
+                          node.closest?.('[data-project-id]')?.dataset.projectId === traj.id
+                      );
+                      current
+                        ?.querySelector('[data-session-control="inspect"]')
+                        ?.focus?.({ preventScroll: true });
+                    },
                     job,
                     trajectoryId: traj.id,
-                    resolveJob: (id) => trajJobs.find((j) => j.id === id) || null,
+                    resolveJob: (id) => st.trajJobs.get(traj.id)?.find((j) => j.id === id) || null,
                     adapter,
                     getLang: () => st.lang,
                     getEnabledAgents: () => st.enabledAgents,
                     getUiPrefs: () => st.uiPrefs,
-                    onDeleted: () => {
-                      void ctx.loadTrajectoryJobs(traj.id);
-                      void ctx.loadTrajectories();
-                    },
+                    deleteSessionJob: (id, running) => ctx.deleteTrajJobs(traj.id, [id], running),
                   });
                 });
                 row.appendChild(openBtn);
 
-                const cKey = `${traj.id}:${job.id}`;
-                const isConfirm = st.deleteConfirmKey === cKey;
-                const delBtn = el(
-                  'button',
-                  isConfirm ? 'braid-mini-btn is-danger' : 'braid-ins-icon-btn braid-set-row-del',
-                  isConfirm ? tr.deleteConfirmInline : ''
-                );
+                const delBtn = el('button', 'braid-ins-icon-btn braid-set-row-del');
                 delBtn.type = 'button';
                 delBtn.title = tr.deleteTip;
-                if (!isConfirm) delBtn.appendChild(svgNode(TRASH_GLYPH_SVG));
-                delBtn.addEventListener('click', () => {
-                  if (st.deleteConfirmKey === cKey) {
-                    ctx.clearDelConfirm();
-                    void ctx.deleteTrajJobs(traj.id, [job.id], job.status === 'running');
-                    return;
-                  }
-                  ctx.clearDelConfirm();
-                  st.deleteConfirmKey = cKey;
-                  st.deleteConfirmTimer = setTimeout(() => {
-                    st.deleteConfirmKey = null;
-                    st.deleteConfirmTimer = null;
-                    if (!st.destroyed) render();
-                  }, DELETE_CONFIRM_MS);
-                  render();
-                });
+                delBtn.appendChild(svgNode(TRASH_GLYPH_SVG));
+                bindDelete(delBtn, 'row', [job.id], job.status === 'running');
                 row.appendChild(delBtn);
                 jList.appendChild(row);
               }

@@ -10,6 +10,7 @@ function isLiveRunning(status) {
 
 /** One resolution order for every surface: live progress, then the event timeline, then the row. */
 function liveStateSource(job, detail) {
+  if (job?.status && !isLiveRunning(job.status)) return job.live_state || job.status;
   const progress = detail && detail.progress;
   const timeline = detail && detail.timeline;
   return (
@@ -65,6 +66,13 @@ function toolRawTitle(tool) {
 
 function liveStateLabel(job, detail, tr) {
   const state = liveStateSource(job, detail);
+  if (job?.worker_check?.state === 'reused') return tr.workerReused;
+  if (isLiveRunning(job?.status) && job.cancel_requested_at) return tr.workerCancelPending;
+  if (isLiveRunning(job?.status) && job.worker_check?.state === 'unknown') {
+    return job.worker_check.reason === 'startup_pending' && !job.stale_busy && !job.last_event_at
+      ? tr.workerStarting
+      : tr.workerUnknown;
+  }
   if (stuckNotice(job, detail)) return tr.liveStateStuck;
   if (state === 'initializing') return tr.liveStateInit;
   if (state === 'thinking') return tr.liveStateThinking;
@@ -104,7 +112,12 @@ function liveClockState(job, detail, tr, nowMs) {
     ? heartbeat
     : (job?.heartbeat_age_seconds ?? null);
   const elapsedMs = resolveElapsedMs(job, running, now);
-  const idle = age(job?.last_progress_at || progress?.last_progress_at);
+  const idle = age(
+    job?.last_progress_at ||
+      progress?.last_progress_at ||
+      job?.execution_started_at ||
+      job?.worker_started_at
+  );
   return {
     running,
     state: liveStateSource(job, detail),
@@ -119,17 +132,33 @@ function liveClockState(job, detail, tr, nowMs) {
 function formatLiveStateBadge(job, detail, tr, nowMs) {
   const view = liveClockState(job, detail, tr, nowMs);
   if (!view.label) return null;
-  if (!view.running && view.state !== 'waiting_approval') return null;
+  if (!view.running && view.state !== 'waiting_approval' && job.worker_check?.state !== 'reused')
+    return null;
   const badge = el('span', `braid-live-state-badge ${liveStateTone(view.state)}`, view.label);
   badge.setAttribute('data-live-state', view.state);
   // The raw call stays in the tooltip so the pill itself never leaks a tool name or JSON.
   const tool = view.state === 'tool_running' ? activeToolOf(job, detail) : null;
-  badge.title = tool ? toolRawTitle(tool) : view.label;
+  const check = job.worker_check;
+  badge.title = [
+    tool ? toolRawTitle(tool) : view.label,
+    check?.reason,
+    check?.checked_at,
+    job.worker_started_at,
+    job.execution_seq && tr.workerRun(job.execution_seq),
+    view.running && tr.liveStalledNotice(view.idleSec),
+  ]
+    .filter(Boolean)
+    .join(' · ');
   return badge;
 }
 
 function paintHeartbeatChip(node, sec, tr) {
   if (!node) return;
+  if (sec == null) {
+    node.textContent = tr.workerNoEvent;
+    node.classList.remove('is-warn');
+    return;
+  }
   const age = Number(sec);
   const safe = Number.isFinite(age) ? Math.max(0, Math.round(age)) : 0;
   node.textContent = tr.liveHeartbeatAgo(safe);
@@ -226,7 +255,6 @@ function isStalledJob(job, detail) {
   return liveStateSource(job, detail) === 'stalled' || job.stale_busy === true;
 }
 
-/** Silence or a detected loop + three direct interventions: raw log, cancel & retry, hand off. */
 function renderStalledStrip(job, d, tr, hs) {
   // A settled job can keep a stale notice in progress; it must never show the loop strip or its
   // cancel/retry buttons.
@@ -259,12 +287,10 @@ function renderStalledStrip(job, d, tr, hs) {
   addAction('stalled-view-log', tr.liveStalledViewLog, '', () => {
     if (typeof h.onViewLog === 'function') h.onViewLog();
   });
-  addAction('stalled-cancel-retry', tr.liveStalledCancelRetry, 'is-primary', () => {
-    if (typeof h.onCancelRetry === 'function') h.onCancelRetry();
-  });
-  addAction('stalled-handoff', tr.liveStalledHandoff, '', () => {
-    if (typeof h.onHandoff === 'function') h.onHandoff();
-  });
+  if (h.onCancelRetry)
+    addAction('stalled-cancel-retry', tr.liveStalledCancelRetry, 'is-primary', h.onCancelRetry);
+  if (h.onHandoff) addAction('stalled-handoff', tr.liveStalledHandoff, '', h.onHandoff);
+  if (h.onSteer) addAction('stalled-steer', tr.steerPreview, '', h.onSteer);
   box.appendChild(acts);
   return box;
 }
@@ -294,6 +320,7 @@ function attachCertaintyNote(box, certainty, tr, handlers) {
 
 function isNeedsYouJob(job) {
   if (!job || job.archived_at) return false;
+  if (job.recovery?.reasons.length) return true;
   if (NEEDS_YOU_STATUSES.has(String(job.status || ''))) return true;
   const phase = job.workflow_phase || (job.workflow && job.workflow.phase);
   return phase === 'waiting_approval';

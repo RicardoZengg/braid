@@ -9,6 +9,9 @@ import {
   gitPorcelain,
   resolveEnvelopeResponseLanguage,
 } from './envelope.mjs';
+import { reserveFollowup, settleFollowup } from './steer.mjs';
+import { isSameDirPath } from './config.mjs';
+import { resolveDshSessionIsolation } from './drivers/dsh-protocol.mjs';
 import { getDriver } from './drivers/index.mjs';
 import { captureGitBaseline, collectGitManifest, gitHeadSha } from './flow/git-delta.mjs';
 import { isTimeoutReason } from './job-diagnostics.mjs';
@@ -31,8 +34,10 @@ import {
   makeJobId,
   normalizeWorkspaceDeltaPath,
   repoRoot,
+  sameTargetExecution,
   updateJob,
   updateState,
+  updateTrajectoryState,
   workspaceStateDir,
 } from './job-store.mjs';
 import {
@@ -51,7 +56,7 @@ function buildInitialJobRecord(p) {
     ...p.baseMeta,
     status: 'running',
     pid: p.pid,
-    worker_identity: null,
+    worker_identity: p.workerIdentity,
     started_at: new Date().toISOString(),
     conversation_id: p.conversationId,
     ...(p.continuedFrom ? { continued_from: p.continuedFrom } : {}),
@@ -130,6 +135,17 @@ function buildLaunchBaseMeta(
 }
 
 function buildCallerAttribution(opts, prior, flowMeta) {
+  // 纠偏可能由另一宿主发起，不能从派发者环境补入无关的父会话或 Flow。
+  if (opts.steer) {
+    return {
+      caller_host: prior.caller_host,
+      caller_session_id: prior.caller_session_id,
+      caller_session_title: prior.caller_session_title,
+      root_caller: prior.root_caller,
+      parent_job_id: prior.parent_job_id,
+      thread_id: prior.thread_id || prior.id,
+    };
+  }
   return resolveJobAttribution(
     opts.callerHost ?? null,
     opts.callerSessionId ?? null,
@@ -182,6 +198,36 @@ export function launchDetachedJob(opts) {
     id,
     stallTimeout: resolvedStallTimeout,
   });
+  if (driver.id === 'dsh') {
+    const pinnedIsolation =
+      typeof opts.dshSessionIsolated === 'boolean'
+        ? opts.dshSessionIsolated
+        : typeof prior?.dsh_session_isolated === 'boolean'
+          ? prior.dsh_session_isolated
+          : undefined;
+    baseMeta.dsh_session_isolated = resolveDshSessionIsolation({
+      workspace: root,
+      conversationId,
+      isolateSessions: pinnedIsolation,
+    });
+  }
+  const { followupSource, steer } = opts;
+  if (steer) {
+    if (
+      !isSameDirPath(root, steer.ctx.root) ||
+      effectivePermissions !== followupSource.permissions ||
+      baseMeta.readonly !== followupSource.readonly ||
+      conversationId !== steer.ctx.job.conversation_id ||
+      (driver.id === 'dsh' &&
+        typeof followupSource.dsh_session_isolated === 'boolean' &&
+        baseMeta.dsh_session_isolated !== followupSource.dsh_session_isolated) ||
+      (effectivePermissions === 'unrestricted' &&
+        resolveEffectivePermissions(config, driver.id) === 'restricted')
+    )
+      throw new Error('Steer launch context changed');
+    baseMeta.steer_operation_id = steer.ctx.request.operationId;
+    baseMeta.steer_execution_id = steer.ctx.origin.execution_id;
+  }
   const spec = {
     id,
     target: driver.id,
@@ -198,27 +244,45 @@ export function launchDetachedJob(opts) {
     explicit_config_path: explicitConfigPath || null,
     created_at: new Date().toISOString(),
   };
-  fs.writeFileSync(paths.spec_file, JSON.stringify(spec, null, 2) + '\n');
+  const dir = path.dirname(path.dirname(paths.spec_file));
+  if (followupSource) reserveFollowup(dir, followupSource, id, steer);
+  let spawned = false;
+  try {
+    fs.writeFileSync(
+      paths.spec_file,
+      JSON.stringify(spec, null, 2) + '\n',
+      followupSource ? { flag: 'wx' } : undefined
+    );
 
-  const child = spawnDetachedWorkerProcess(id, cwd, paths.log_file);
-  const record = buildInitialJobRecord({
-    id,
-    driverId: driver.id,
-    baseMeta,
-    pid: child.pid,
-    conversationId,
-    continuedFrom,
-    restartedFrom,
-    handedOffFrom,
-    forkedFrom,
-    paths,
-  });
+    const child = spawnDetachedWorkerProcess(id, cwd, paths.log_file);
+    if (!child.pid) throw new Error('Worker did not start');
+    spawned = true;
+    const record = buildInitialJobRecord({
+      id,
+      driverId: driver.id,
+      baseMeta,
+      pid: child.pid,
+      workerIdentity: child.workerIdentity,
+      conversationId,
+      continuedFrom,
+      restartedFrom,
+      handedOffFrom,
+      forkedFrom,
+      paths,
+    });
 
-  updateState((state) => {
-    state.jobs.push(record);
-  }, root);
-
-  return record;
+    const commit = (state) => {
+      if (followupSource) settleFollowup(state, id, steer);
+      state.jobs.push(record);
+    };
+    if (steer) updateTrajectoryState(dir, commit);
+    else updateState(commit, root);
+    return record;
+  } catch (error) {
+    if (followupSource && !steer && !spawned)
+      updateTrajectoryState(dir, (state) => settleFollowup(state, id));
+    throw error;
+  }
 }
 
 function appendWorkspaceDeltaReport(baseDeliverable, spec, delta, initialWarnings) {
@@ -294,7 +358,7 @@ function buildCompletionPatch({
 }
 
 async function finalizeCompletedWorkerJob({
-  jobId,
+  expectedWorker,
   spec,
   driver,
   started,
@@ -305,7 +369,8 @@ async function finalizeCompletedWorkerJob({
   root,
   cooldownConfig,
 }) {
-  const porcelainDelta = computePorcelainDelta(beforePorcelain, gitPorcelain(spec.cwd));
+  const afterPorcelain = gitPorcelain(spec.cwd);
+  const porcelainDelta = computePorcelainDelta(beforePorcelain, afterPorcelain);
   const manifest = gitBaseline ? collectGitManifest(spec.cwd, gitBaseline) : null;
   const delta = mergeDeltaEntries(porcelainDelta, manifest?.files);
   const verification = spec.verify_cmd
@@ -333,10 +398,12 @@ async function finalizeCompletedWorkerJob({
     verification,
     delta,
   });
+  if (spec.worktree_path && afterPorcelain !== null) patch.worktree_dirty = Boolean(afterPorcelain);
   // Workspace delta and --verify are done and every remaining path is absolute: release the
   // cwd directory handle before the terminal write so `braid wait` teardown is not EBUSY.
   releaseWorkerCwd();
-  const job = finishJob(jobId, deliverable + '\n', patch, root);
+  const job = finishJob(expectedWorker.id, deliverable + '\n', patch, root, { expectedWorker });
+  if (!job) return;
   noteChannelOutcome(
     spec,
     job.status === 'done' ? 'done' : job.status,
@@ -355,10 +422,55 @@ async function finalizeCompletedWorkerJob({
   });
 }
 
-function rememberWorkerSession(jobId, driverId, convId, root) {
+// 探测在锁外完成。普通任务没有独立的 execution_seq，锁内还要比较本轮启动记录。
+export function updateWorkerExecution(worker, fields, root) {
+  const accepted = updateTrajectoryState(
+    workspaceStateDir(root),
+    (state) => {
+      const current = state.jobs.find((job) => job.id === worker.id);
+      if (!sameTargetExecution(current, worker) || current.status !== 'running') return null;
+      if (Object.hasOwn(fields, 'hard_deadline_at')) {
+        if (
+          current.target_pid != null ||
+          current.execution_started_at ||
+          current.target_identity ||
+          current.tree_cleanup
+        )
+          return null;
+      } else {
+        if (
+          current.target_pid !== fields.target_pid ||
+          current.execution_started_at !== fields.execution_started_at ||
+          current.tree_cleanup?.confirmed !== false ||
+          current.tree_cleanup?.reason !== 'cleanup_pending'
+        )
+          return null;
+        if (Object.hasOwn(fields, 'target_identity')) {
+          if (
+            current.cancel_requested_at ||
+            current.target_identity ||
+            fields.target_identity?.pid !== current.target_pid ||
+            !fields.target_identity?.born ||
+            fields.tree_cleanup
+          )
+            return null;
+        } else if (typeof fields.tree_cleanup?.confirmed !== 'boolean') return null;
+      }
+      Object.assign(current, fields);
+      return true;
+    },
+    { skipNull: true }
+  );
+  if (accepted) Object.assign(worker, fields);
+  return Boolean(accepted);
+}
+
+function rememberWorkerSession(worker, driverId, convId, root) {
+  const jobId = worker.id;
   updateState((state) => {
     const j = state.jobs.find((x) => x.id === jobId);
-    if (j) j.conversation_id = convId;
+    if (!sameTargetExecution(j, worker) || j.status !== 'running') return;
+    j.conversation_id = convId;
     state.sessions[jobId] = {
       target: driverId,
       conversation_id: convId,
@@ -408,7 +520,14 @@ export async function cmdWorker(jobId) {
       const gitBaseline = captureGitBaseline(spec.cwd);
       const currentBranch = gitBranch(spec.cwd);
       if (gitBaseline?.head) {
-        updateJob(jobId, { base_head: gitBaseline.head }, root);
+        updateJob(
+          jobId,
+          (current) => {
+            if (current.status === 'running' && sameTargetExecution(current, job))
+              return { base_head: gitBaseline.head, branch: currentBranch };
+          },
+          root
+        );
       }
       const effectiveConfig = loadEffectiveConfig({
         workspaceRoot: spec.root,
@@ -422,7 +541,9 @@ export async function cmdWorker(jobId) {
         isContinuation: Boolean(spec.conversation_id),
         raw: spec.raw,
         responseLanguage: resolveEnvelopeResponseLanguage(effectiveConfig),
-        windowsGitBash: resolveWindowsGitBash(),
+        // Windows 版 DSH 自行选择命令工具，默认提示可能让模型再套一层 Bash。
+        windowsGitBash:
+          process.platform === 'win32' && driver.id === 'dsh' ? null : resolveWindowsGitBash(),
       });
       if (envelopeHeader && job.spec_file) {
         try {
@@ -442,9 +563,14 @@ export async function cmdWorker(jobId) {
         readonly: spec.readonly,
         permissions: spec.permissions || 'unrestricted',
         conversationId: spec.conversation_id,
+        ...(typeof spec.dsh_session_isolated === 'boolean'
+          ? { isolateSessions: spec.dsh_session_isolated }
+          : {}),
       });
-      const spawnCmd = buildSpawnCommand(spec.binary, inv.args);
-      const rememberSession = (convId) => rememberWorkerSession(jobId, driver.id, convId, root);
+      const cwd = inv.cwd || spec.cwd;
+      const env = buildWorkerTargetEnv(spec);
+      const spawnCmd = buildSpawnCommand(spec.binary, inv.args, process.platform, env, cwd);
+      const rememberSession = (convId) => rememberWorkerSession(job, driver.id, convId, root);
 
       const runResult = await runStreaming({
         driver,
@@ -452,14 +578,20 @@ export async function cmdWorker(jobId) {
         args: spawnCmd.args,
         windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
         stdinText: inv.stdinText,
-        cwd: inv.cwd || spec.cwd,
-        env: buildWorkerTargetEnv(spec),
+        cwd,
+        env,
         job,
         budget: resolveSendBudgetMs(spec.timeout),
         stallTimeout: job.stall_timeout,
         effort: spec.effort || job.effort,
         signal,
-        update: (fields) => updateJob(jobId, fields, root),
+        update(fields) {
+          if (!updateWorkerExecution(job, fields, root) && !fields.target_identity) {
+            throw new Error(
+              'Worker execution changed while registering the target or its cleanup.'
+            );
+          }
+        },
         conversation: rememberSession,
       });
       if (runResult.payload?.conversation_id) rememberSession(runResult.payload.conversation_id);
@@ -470,7 +602,7 @@ export async function cmdWorker(jobId) {
         });
       }
       await finalizeCompletedWorkerJob({
-        jobId,
+        expectedWorker: job,
         spec,
         driver,
         started,

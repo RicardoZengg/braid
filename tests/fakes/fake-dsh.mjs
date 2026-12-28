@@ -138,6 +138,22 @@ if (process.env.FAKE_DSH_UNAUTH === '1') {
 }
 
 const prompt = st.taskArg === '-' ? fs.readFileSync(0, 'utf8') : st.taskArg || '';
+if (process.env.FAKE_DSH_CAPTURE) {
+  const env = process.env;
+  fs.writeFileSync(
+    env.FAKE_DSH_CAPTURE,
+    JSON.stringify({
+      stdin: st.taskArg === '-' ? prompt : null,
+      shell: env.SHELL,
+      bash: env.BRAID_GIT_BASH,
+      claudeBash: env.CLAUDE_CODE_GIT_BASH_PATH,
+      path: env.PATH,
+      depth: env.BRAID_ROUTING_DEPTH,
+      flow: env.BRAID_FLOW_ID,
+      parent: env.BRAID_PARENT_JOB_ID,
+    })
+  );
+}
 const sessionId = st.sessionId || 'dsh-session-888';
 const delayMs = Number(process.env.FAKE_DSH_DELAY_MS || 0);
 const hangAfterFinal = process.env.FAKE_DSH_HANG_AFTER_FINAL === '1';

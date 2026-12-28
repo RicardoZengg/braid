@@ -29,7 +29,8 @@ function createBoardCards(ctx) {
         busy ? tr.deletingBtn : tr.deleteStopAndDel
       );
       stopDel.type = 'button';
-      stopDel.disabled = busy;
+      stopDel.disabled =
+        busy || Boolean(recoveryBlock(job, state.details.get(job.id), 'cancel', state.boardStale));
       stopDel.addEventListener('click', (ev) => {
         ev.stopPropagation();
         void ctx.executeDelete(job.id, { cancelRunning: true });
@@ -113,6 +114,26 @@ function createBoardCards(ctx) {
     return '.braid-continue-btn';
   }
 
+  function inspectCard(rec, reason) {
+    const source = rec.jobRef;
+    openInspector({
+      job: { ...source, _ambiguous: false, _board_stale: state.boardStale },
+      trajectoryId: source.trajectory_id,
+      recoveryReason: reason,
+      initialTab: reason === 'approval' ? 'trace' : reason ? 'conversation' : undefined,
+      detail: state.details.get(source.id) || null,
+      adapter,
+      resolveJob: (id) =>
+        state.jobs.find((j) => j.id === id && j.trajectory_id === source.trajectory_id) || null,
+      getLang: () => state.lang,
+      getEnabledAgents: () => state.enabledAgents,
+      getUiPrefs: () => state.uiPrefs,
+      getParentTitle: (j) => findParentSessionTitleForJob(state.sessionTree, j, t()),
+      onDeleted: () => void ctx.refresh({ force: true }),
+      onChanged: () => void ctx.refresh({ force: true }),
+    });
+  }
+
   function paintQuickActions(rec, job, tr) {
     const statusKey = String(job.status || 'done').toLowerCase();
     const isRunning = isLiveRunning(job.status);
@@ -120,7 +141,7 @@ function createBoardCards(ctx) {
     const isError = statusKey === 'error' || statusKey === 'crashed';
     const isDone = statusKey === 'done';
     const isCanceled = statusKey === 'canceled' || statusKey === 'cancelled';
-    const canCancel = Boolean(adapter && typeof adapter.cancelJob === 'function');
+    const canCancel = !state.boardStale && typeof adapter?.cancelJob === 'function';
     const canRetry = Boolean(
       adapter &&
       (typeof adapter.restartJob === 'function' || typeof adapter.prefillInput === 'function')
@@ -138,6 +159,11 @@ function createBoardCards(ctx) {
       job.id,
       job.status,
       job.conversation_id || '',
+      job.recovery,
+      job.trajectory_id,
+      job.execution_id,
+      state.boardStale,
+      state.details.get(job.id)?.recovery,
       state.expanded.has(job.id) ? 1 : 0,
       state.canceling.has(job.id) ? 1 : 0,
       canCancel,
@@ -153,6 +179,15 @@ function createBoardCards(ctx) {
     if (rec.quickSig === sig) return;
     rec.quickSig = sig;
     rec.quickRow.textContent = '';
+    const links = recoveryLinks(job, tr, (reason) => {
+      if (
+        job.execution_id !== rec.jobRef?.execution_id ||
+        job.trajectory_id !== rec.jobRef?.trajectory_id
+      )
+        return showBraidToast(tr.recoveryStale, 'info');
+      inspectCard(rec, reason);
+    });
+    if (links) rec.quickRow.appendChild(links);
 
     if (isRunning) {
       const steps =
@@ -173,6 +208,13 @@ function createBoardCards(ctx) {
       rec.quickRow.appendChild(progress);
     }
 
+    if (job._ambiguous) {
+      rec.quickRow.appendChild(
+        quickActionButton(tr.cardViewDetail, 'card-view-detail', '', () => inspectCard(rec))
+      );
+      rec.quickRow.hidden = false;
+      return;
+    }
     const actions = [];
     if (isRunning) {
       actions.push(
@@ -238,7 +280,27 @@ function createBoardCards(ctx) {
 
     if (actions.length > 0) {
       const group = el('div', 'braid-task-quick-btns');
-      for (const btn of actions) group.appendChild(btn);
+      for (const btn of actions) {
+        const dataAction = btn.getAttribute('data-action');
+        const action = {
+          'card-cancel': 'cancel',
+          'card-retry': 'restart',
+          'card-handoff': 'handoff',
+        }[dataAction];
+        const isExpandFollowup = dataAction === 'card-followup' || dataAction === 'card-continue';
+        const blocked = action
+          ? recoveryBlock(job, state.details.get(job.id), action, state.boardStale)
+          : isExpandFollowup
+            ? state.boardStale
+              ? 'stale_snapshot'
+              : job.recovery?.blocked || null
+            : null;
+        if (blocked) {
+          btn.disabled = true;
+          btn.title = recoveryMessage(blocked, tr);
+        }
+        group.appendChild(btn);
+      }
       rec.quickRow.appendChild(group);
     }
     rec.quickRow.hidden = rec.quickRow.children.length === 0;
@@ -266,15 +328,15 @@ function createBoardCards(ctx) {
     const chips = el('div', 'braid-task-result-chips');
     const verification = job.verification;
     if (verification) {
-      const stale = job.verification_freshness === 'stale';
-      const tone = !verification.ok ? 'is-error' : stale ? 'is-attention' : 'is-done';
-      const label = !verification.ok
-        ? tr.verifyFailedBadge
-        : stale
-          ? tr.verifyStaleBadge
-          : tr.verifyPassedBadge;
-      const chip = el('span', `braid-status-chip ${tone}`, label);
-      chip.setAttribute('data-verify-state', !verification.ok ? 'fail' : stale ? 'stale' : 'pass');
+      const { state: verifyState } = verificationTone(verification, job.verification_freshness);
+      const tone =
+        verifyState === 'fail' ? 'is-error' : verifyState === 'pass' ? 'is-done' : 'is-attention';
+      const chip = el(
+        'span',
+        `braid-status-chip ${tone}`,
+        verificationBadgeText(verification, job.verification_freshness, tr)
+      );
+      chip.setAttribute('data-verify-state', verifyState);
       chips.appendChild(chip);
     }
     const callbacks = summarizeCallbackStatus(job.callback_receipts);
@@ -444,6 +506,7 @@ function createBoardCards(ctx) {
     };
 
     summary.addEventListener('click', () => {
+      if (rec.jobRef?._ambiguous) return inspectCard(rec);
       const prevScroll = ctx.scrollEl ? ctx.scrollEl.scrollTop : 0;
       if (state.expanded.has(jobId)) {
         state.expanded.delete(jobId);
@@ -462,18 +525,7 @@ function createBoardCards(ctx) {
     rowInspectBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       if (!rec.jobRef) return;
-      openInspector({
-        job: rec.jobRef,
-        detail: state.details.get(rec.jobRef.id) || null,
-        adapter,
-        resolveJob: (id) => state.jobs.find((j) => j.id === id) || null,
-        getLang: () => state.lang,
-        getEnabledAgents: () => state.enabledAgents,
-        getUiPrefs: () => state.uiPrefs,
-        getParentTitle: (j) => findParentSessionTitleForJob(state.sessionTree, j, t()),
-        onDeleted: () => void ctx.refresh({ force: true }),
-        onChanged: () => void ctx.refresh({ force: true }),
-      });
+      inspectCard(rec);
     });
 
     rowDelBtn.addEventListener('click', (ev) => {
@@ -601,7 +653,7 @@ function createBoardCards(ctx) {
         rec.timeEl.className = 'braid-time-tag';
       }
       delete rec.timeEl.dataset.runningStart;
-      const tag = formatTimeTag(job.finished_at || job.started_at, tr);
+      const tag = formatTimeTag(job.recovery?.latest_at || job.finished_at || job.started_at, tr);
       const dur = formatClockDuration(job.elapsed_ms);
       const nextTime = tag || dur;
       if (rec.timeEl.textContent !== nextTime) rec.timeEl.textContent = nextTime;
@@ -613,6 +665,7 @@ function createBoardCards(ctx) {
       rec.statusSig = job.status;
     }
 
+    rec.rowInspectBtn.disabled = state.boardStale;
     rec.rowInspectBtn.title = tr.inspectTip;
     rec.rowInspectBtn.setAttribute('aria-label', tr.inspectTip);
     const canArchive = Boolean(adapter && typeof adapter.archiveJobs === 'function') && !isRunning;
@@ -620,10 +673,10 @@ function createBoardCards(ctx) {
     if (canArchive) {
       const isArchived = Boolean(job.archived_at);
       const isArchiving = state.archivingIds.has(job.id);
+      rec.rowArchiveBtn.disabled = Boolean(isArchiving || state.boardStale || job._ambiguous);
       const nextArchiveSig = `${isArchived}:${isArchiving}:${state.lang}`;
       if (rec.rowArchiveSig !== nextArchiveSig) {
         rec.rowArchiveSig = nextArchiveSig;
-        rec.rowArchiveBtn.disabled = isArchiving;
         rec.rowArchiveBtn.dataset.archived = String(isArchived);
         rec.rowArchiveBtn.title = isArchived ? tr.unarchiveBtn : tr.archiveBtn;
         rec.rowArchiveBtn.setAttribute('aria-label', rec.rowArchiveBtn.title);
@@ -637,10 +690,10 @@ function createBoardCards(ctx) {
     if (adapter && typeof adapter.deleteJobs === 'function') {
       const isConfirm = state.deleteConfirmId === job.id;
       const isDeleting = state.deletingIds.has(job.id);
+      rec.rowDelBtn.disabled = isDeleting || state.boardStale || job._ambiguous;
       const nextDelSig = `${isConfirm}:${isDeleting}:${state.lang}`;
       if (rec.rowDelSig !== nextDelSig) {
         rec.rowDelSig = nextDelSig;
-        rec.rowDelBtn.disabled = isDeleting;
         rec.rowDelBtn.dataset.confirm = String(isConfirm);
         rec.rowDelBtn.title = tr.deleteTip;
         rec.rowDelBtn.setAttribute('aria-label', tr.deleteTip);

@@ -59,11 +59,11 @@ function createModelPickerMenu(ctx) {
 
   function scheduleHoverClose() {
     cancelHoverClose();
-    if (state.destroyed || !state.openMenuKey || ctx.effortDragging) return;
+    if (state.destroyed || !state.openMenuKey || ctx.effortDragging || ctx.order?.active) return;
     if (ctx.openMenuSource !== 'hover') return;
     ctx.hoverCloseTimer = setTimeout(() => {
       ctx.hoverCloseTimer = null;
-      if (state.destroyed || !state.openMenuKey || ctx.effortDragging) return;
+      if (state.destroyed || !state.openMenuKey || ctx.effortDragging || ctx.order?.active) return;
       if (ctx.openMenuSource === 'hover') closeModelMenu(false);
     }, HOVER_CLOSE_MS);
   }
@@ -193,7 +193,7 @@ function createModelPickerMenu(ctx) {
   }
 
   function onModelMenuPointerDown(ev) {
-    if (state.destroyed || !state.openMenuKey) return;
+    if (state.destroyed || !state.openMenuKey || ctx.order?.active) return;
     const target = ev && ev.target;
     const insideTrigger =
       ctx.openTriggerEl &&
@@ -210,7 +210,7 @@ function createModelPickerMenu(ctx) {
   }
 
   function onModelMenuPointerMove(ev) {
-    if (state.destroyed || !state.openMenuKey || ctx.effortDragging) return;
+    if (state.destroyed || !state.openMenuKey || ctx.effortDragging || ctx.order?.active) return;
     if (ctx.openMenuSource !== 'hover') return;
     const target = ev && ev.target;
     const insideTrigger =
@@ -231,11 +231,12 @@ function createModelPickerMenu(ctx) {
   }
 
   function onModelMenuWindowBlur() {
-    if (state.destroyed || !state.openMenuKey || ctx.effortDragging) return;
+    if (state.destroyed || !state.openMenuKey || ctx.effortDragging || ctx.order?.active) return;
     closeModelMenu(false);
   }
 
   function onModelMenuReposition(ev) {
+    if (ctx.order?.active) return;
     if (state.destroyed || !state.openMenuKey || !ctx.openPopoverEl || !ctx.openTriggerEl) return;
     // Scrolling inside the portaled popover itself must never close or move it.
     const evTarget = ev && ev.target;

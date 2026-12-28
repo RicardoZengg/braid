@@ -6,13 +6,13 @@ function createInspectorActions(ctx) {
     return st.job ? draftKeyForJob(st.job, activeTrajectoryId()) : '';
   }
 
-  function clearDiffReviewDraft(jobId) {
+  function clearDiffReviewDraft() {
     st.diffComments = [];
     st.activeCommentKey = null;
     st.activeCommentDraft = '';
     st.diffDraftSignature = '';
     st.diffDraftBaseHead = '';
-    const key = draftKeyForJob(jobId || (st.job && st.job.id), activeTrajectoryId());
+    const key = currentDraftKey();
     if (key) {
       saveJobDraft(key, {
         diffComments: [],
@@ -47,7 +47,8 @@ function createInspectorActions(ctx) {
 
   async function continueWithReview() {
     const tr = t();
-    if (!st.job || st.sendingReview) return;
+    if (!st.job || Boolean(ctx.recoveryBlocked('continue')) || st.sendingReview) return;
+    const key = currentDraftKey();
     const prompt = composeDiffReviewPrompt(st.diffComments);
     if (!prompt) {
       openDiffView();
@@ -70,10 +71,11 @@ function createInspectorActions(ctx) {
       const res = await adapter.continueJob({
         id: targetJobId,
         prompt,
-        trajectoryId: activeTrajectoryId(),
+        ...recoveryTarget(st.job, st.detail),
       });
       if (res && res.ok) {
-        clearDiffReviewDraft(targetJobId);
+        if (key !== currentDraftKey()) return;
+        clearDiffReviewDraft();
         showBraidToast(tr.diffReviewSentToast, 'ok');
         if (typeof onChanged === 'function') onChanged(res.job_id);
       } else {
@@ -95,20 +97,21 @@ function createInspectorActions(ctx) {
   }
 
   async function handleQuickRetry() {
-    if (!st.job || st.dispatchingAction) return;
+    if (!st.job || Boolean(ctx.recoveryBlocked('restart')) || st.dispatchingAction) return;
     const tr = t();
     const targetJobId = st.job.id;
     if (!adapter || typeof adapter.restartJob !== 'function') {
       emitCmd(`braid restart ${targetJobId}`);
       return;
     }
-    st.dispatchingAction = true;
+    const current = ctx.beginAction();
     render();
     try {
       const res = await adapter.restartJob({
         id: targetJobId,
-        trajectoryId: activeTrajectoryId(),
+        ...recoveryTarget(st.job, st.detail),
       });
+      if (!current()) return;
       if (res && res.ok) {
         showBraidToast(tr.directRestartSentToast, 'ok');
         if (typeof onChanged === 'function') onChanged(res.job_id);
@@ -116,48 +119,41 @@ function createInspectorActions(ctx) {
         showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
       }
     } catch (err) {
+      if (!current()) return;
       showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
     } finally {
-      st.dispatchingAction = false;
-      if (!st.destroyed && st.job && st.job.id === targetJobId) render();
+      if (current()) {
+        st.dispatchingAction = null;
+        render();
+      }
     }
   }
 
   async function handleRetryCallback(kind) {
-    if (!st.job || !kind || st.retryingCallback) return;
+    if (!st.job || !kind || st.retryingCallback || ctx.recoveryBlocked('callback:retry')) return;
+    const key = currentDraftKey();
+    const receipt = st.detail?.callback_receipts?.find((r) => r.kind === kind);
+    if (
+      !receipt ||
+      callbackChannelStatus(receipt) !== 'failed' ||
+      !st.detail?.recovery?.retryable_channels?.includes(kind)
+    )
+      return;
     const tr = t();
     const targetJobId = st.job.id;
-    const trajectoryId = activeTrajectoryId();
-    if (!adapter || typeof adapter.retryCallback !== 'function') {
-      emitCmd(`braid callback retry ${targetJobId} ${kind}`);
-      return;
-    }
+    if (!adapter?.retryCallback) return;
     st.retryingCallback = kind;
     render();
     try {
       const res = await adapter.retryCallback({
         id: targetJobId,
         kind,
-        trajectoryId,
+        ...(receipt.attempt_id ? { attemptId: receipt.attempt_id } : {}),
+        ...recoveryTarget(st.job, st.detail),
       });
-      if (res && res.ok) {
-        const latestReceipts = Array.isArray(res.job?.callback_receipts)
-          ? res.job.callback_receipts
-          : Array.isArray(st.detail?.callback_receipts)
-            ? st.detail.callback_receipts.map((item) =>
-                item && item.kind === kind ? res.receipt || item : item
-              )
-            : null;
-        if (!st.destroyed && st.job && st.job.id === targetJobId) {
-          if (st.detail && st.detailJobId === targetJobId) {
-            st.detail = {
-              ...st.detail,
-              callback_receipts: latestReceipts || st.detail.callback_receipts,
-              ...(res.job ? { job: { ...(st.detail.job || {}), ...res.job } } : {}),
-            };
-            st.detailRev += 1;
-          }
-        }
+      if (st.destroyed || currentDraftKey() !== key) return;
+      if (res?.ok) {
+        ctx.retryDetail();
         showBraidToast(tr.callbackRetryToast(kind), 'ok');
         if (typeof onChanged === 'function') onChanged();
       } else {
@@ -166,8 +162,10 @@ function createInspectorActions(ctx) {
     } catch (err) {
       showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
     } finally {
-      st.retryingCallback = null;
-      if (!st.destroyed && st.job && st.job.id === targetJobId) render();
+      if (!st.destroyed && currentDraftKey() === key) {
+        st.retryingCallback = null;
+        render();
+      }
     }
   }
 
@@ -176,7 +174,7 @@ function createInspectorActions(ctx) {
     const info = callbackVerificationText(st.job, receipt || { kind }, tr);
     const ok = await copyTextSafe(info);
     if (ok) showBraidToast(tr.callbackVerifyCopied, 'ok');
-    else emitCmd(`braid callback retry ${st.job && st.job.id} ${kind}`);
+    else showBraidToast(tr.callbackUnknownVerifyNotice, 'info');
   }
 
   async function handleArchiveToggle() {
@@ -221,19 +219,20 @@ function createInspectorActions(ctx) {
 
   async function triggerHandoffTo(targetId) {
     const tr = t();
-    if (!st.job || st.dispatchingAction) return;
+    if (Boolean(ctx.recoveryBlocked('handoff')) || st.dispatchingAction) return;
     if (!adapter || typeof adapter.handoffJob !== 'function') {
       emitCmd(`braid handoff ${st.job.id} --to ${targetId}`);
       return;
     }
-    st.dispatchingAction = true;
+    const current = ctx.beginAction();
     render();
     try {
       const res = await adapter.handoffJob({
         id: st.job.id,
         to: targetId,
-        trajectoryId: activeTrajectoryId(),
+        ...recoveryTarget(st.job, st.detail),
       });
+      if (!current()) return;
       if (res && res.ok) {
         st.showRetryMenu = false;
         st.showHandoffMenu = false;
@@ -243,30 +242,39 @@ function createInspectorActions(ctx) {
         showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
       }
     } catch (err) {
+      if (!current()) return;
       showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
     } finally {
-      st.dispatchingAction = false;
-      if (!st.destroyed) render();
+      if (current()) {
+        st.dispatchingAction = null;
+        render();
+      }
     }
   }
 
   async function handleForkJob() {
     const tr = t();
-    if (!st.job || st.dispatchingAction || isLiveRunning(st.job.status)) return;
+    if (
+      Boolean(ctx.recoveryBlocked('fork')) ||
+      st.dispatchingAction ||
+      isLiveRunning(st.job.status)
+    )
+      return;
     const targetJobId = st.job.id;
     const targetId = st.job.target || DEFAULT_TARGET_ID;
     if (!adapter || typeof adapter.forkJob !== 'function') {
       emitCmd(`braid fork ${targetJobId}`);
       return;
     }
-    st.dispatchingAction = true;
+    const current = ctx.beginAction();
     render();
     try {
       const res = await adapter.forkJob({
         id: targetJobId,
         to: targetId,
-        trajectoryId: activeTrajectoryId(),
+        ...recoveryTarget(st.job, st.detail),
       });
+      if (!current()) return;
       if (res && res.ok) {
         showBraidToast(tr.forkSentToast, 'ok');
         if (typeof onChanged === 'function') onChanged(res.job_id);
@@ -274,10 +282,13 @@ function createInspectorActions(ctx) {
         showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
       }
     } catch (err) {
+      if (!current()) return;
       showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
     } finally {
-      st.dispatchingAction = false;
-      if (!st.destroyed && st.job && st.job.id === targetJobId) render();
+      if (current()) {
+        st.dispatchingAction = null;
+        render();
+      }
     }
   }
 
@@ -285,8 +296,8 @@ function createInspectorActions(ctx) {
     if (!st.job) return null;
     const job = st.job;
     const hasContinue = Boolean(adapter && typeof adapter.continueJob === 'function');
-    const jobRunning = isLiveRunning(st.job.status);
-    // A running job still takes a draft: only the send button waits for it to settle.
+    const jobRunning = isLiveRunning(st.job.status) || ctx.steer.waitingApproval();
+    const keyAtRender = currentDraftKey();
     const canSend = hasContinue && !jobRunning && Boolean(st.job.conversation_id);
     const wrap = el('div', 'braid-followup-wrap');
     wrap.setAttribute('data-followup-wrap', 'true');
@@ -318,7 +329,7 @@ function createInspectorActions(ctx) {
     meta.appendChild(pills);
     wrap.appendChild(meta);
 
-    if (!jobRunning && !canSend) {
+    if (!jobRunning && !canSend && !ctx.steer.hasOperation() && !st.followupDraft) {
       if (hasContinue) {
         wrap.appendChild(
           el('div', 'braid-followup-unavailable braid-ins-muted', tr.followupUnavailable)
@@ -326,7 +337,6 @@ function createInspectorActions(ctx) {
       }
       return wrap;
     }
-    if (!hasContinue) return wrap;
 
     const curStamp = jobContentStamp(st.job);
     const followupStale = Boolean(
@@ -361,18 +371,30 @@ function createInspectorActions(ctx) {
     ta.value = st.followupDraft || '';
     const sendFollowup = async () => {
       const prompt = String(st.followupDraft || '').trim();
-      if (!canSend || !prompt || st.dispatchingAction) return;
+      if (
+        !canSend ||
+        !prompt ||
+        st.dispatchingAction ||
+        Boolean(ctx.recoveryBlocked('continue')) ||
+        ctx.steer.followupBlocked() ||
+        keyAtRender !== currentDraftKey() ||
+        isLiveRunning(st.job.status) ||
+        ctx.steer.waitingApproval()
+      )
+        return;
+      const targetKey = currentDraftKey();
       const targetJobId = st.job.id;
-      st.dispatchingAction = true;
+      const current = ctx.beginAction();
       render();
       try {
         const res = await adapter.continueJob({
           id: targetJobId,
           prompt,
-          trajectoryId: activeTrajectoryId(),
+          ...recoveryTarget(st.job, st.detail),
         });
+        if (!current()) return;
         if (res && res.ok) {
-          const targetKey = draftKeyForJob(targetJobId, activeTrajectoryId());
+          if (targetKey !== currentDraftKey()) return;
           if (targetKey) saveJobDraft(targetKey, { followupDraft: '', followupDraftStamp: '' });
           if (!st.destroyed && st.job && st.job.id === targetJobId) {
             st.followupDraft = '';
@@ -384,14 +406,19 @@ function createInspectorActions(ctx) {
           showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
         }
       } catch (err) {
+        if (!current()) return;
         showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
       } finally {
-        st.dispatchingAction = false;
-        if (!st.destroyed && st.job && st.job.id === targetJobId) render();
+        if (current()) {
+          st.dispatchingAction = null;
+          render();
+        }
       }
     };
     ta.addEventListener('input', (ev) => {
+      if (keyAtRender !== currentDraftKey()) return;
       st.followupDraft = (ev && ev.target && ev.target.value) || '';
+      ctx.steer.edit();
       const typed = Boolean(st.followupDraft.trim());
       // A draft written mid-run belongs to no settled snapshot, so it never reads as stale.
       if (jobRunning || !typed) st.followupDraftStamp = '';
@@ -405,16 +432,27 @@ function createInspectorActions(ctx) {
           });
       }
     });
+    let composing = false;
+    ta.addEventListener('compositionstart', () => {
+      composing = true;
+    });
+    ta.addEventListener('compositionend', () => {
+      composing = false;
+    });
     ta.addEventListener('keydown', (ev) => {
-      if (!canSend) return;
+      if (composing || ev.isComposing || ev.keyCode === 229 || keyAtRender !== currentDraftKey())
+        return;
       if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
         ev.preventDefault?.();
-        void sendFollowup();
+        if (jobRunning) void ctx.steer.preview();
+        else void sendFollowup();
       }
     });
     const btn = el('button', 'braid-ins-btn is-primary', tr.quickFollowupSendBtn);
     btn.type = 'button';
-    btn.disabled = !canSend || Boolean(st.dispatchingAction);
+    const blocked = ctx.recoveryBlocked('continue');
+    btn.disabled = !canSend || Boolean(blocked || st.dispatchingAction);
+    if (blocked) btn.title = recoveryMessage(blocked, tr);
     btn.setAttribute('data-action', 'quick-followup');
     btn.addEventListener('click', () => void sendFollowup());
     bar.appendChild(ta);
@@ -426,8 +464,10 @@ function createInspectorActions(ctx) {
       attachBtn.addEventListener('click', () => attachReviewCommentsToFollowup());
       bar.appendChild(attachBtn);
     }
-    bar.appendChild(btn);
+    if (!jobRunning) bar.appendChild(btn);
     wrap.appendChild(bar);
+    if (jobRunning || ctx.steer.hasOperation())
+      ctx.steer.mount(wrap, bar, ta, tr, jobRunning ? null : btn);
     return wrap;
   }
 

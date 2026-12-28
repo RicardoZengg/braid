@@ -395,6 +395,329 @@ test('a card from another workspace reads and archives through its own trajector
   });
 });
 
+test('H06: recovery pins the original trajectory and execution for namesakes', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, state, cloudJob, backendJob } = createFixture();
+    const checked = '2026-12-06T03:00:00Z';
+    const reads = [];
+    for (const [job, trajectory] of [
+      [cloudJob, 'traj-cloud'],
+      [backendJob, 'traj-backend'],
+    ]) {
+      Object.assign(job, {
+        id: 'same-name',
+        trajectory_id: trajectory,
+        execution_id: 'first',
+        worktree_path: job.workspace_root,
+        recovery: {
+          reasons: ['routing', 'worktree'],
+          revision: 'v1',
+          verification: 'none',
+          delivery: 'none',
+        },
+      });
+    }
+    adapter.fetchDetail = async (id, opts) => {
+      reads.push([opts.trajectoryId, id, opts.executionId]);
+      const job = opts.trajectoryId === 'traj-cloud' ? cloudJob : backendJob;
+      return {
+        ok: true,
+        job: { ...job },
+        prompt: 'preview',
+        recovery: { checked_at: checked, actions: {} },
+      };
+    };
+    const previews = [];
+    adapter.previewRouting = async (payload) => {
+      previews.push(payload);
+      return { ok: true, summary: 'preview only' };
+    };
+    adapter.preflightWorktree = async (payload) => {
+      previews.push(payload);
+      return { ok: true, dirty_files: ['local-edit.txt'] };
+    };
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      const group = container.querySelector('[data-workspace-group="traj-backend"]');
+      assert.equal(group.querySelectorAll('.braid-wb-card').length, 1);
+      const link = group.querySelector('[data-recovery-reason="routing"]');
+      link.click();
+      await flushMicrotasks();
+      assert.deepEqual(reads.at(-1), ['traj-backend', 'same-name', 'first']);
+      const center = () => container.querySelector('.braid-recovery-center');
+      assert.equal(previews.length, 0);
+      const previewButton = () =>
+        center().querySelector('.braid-rec-actions').querySelectorAll('button')[1];
+      previewButton().click();
+      await flushMicrotasks();
+      assert.equal(previews[0].trajectoryId, 'traj-backend');
+      assert.equal(previews[0].source, 'effective');
+      assert.match(collectText(center()), /preview only/u);
+      center().querySelector('[data-recovery-reason="worktree"]').click();
+      await flushMicrotasks();
+      const oldPreview = previewButton();
+      oldPreview.click();
+      await flushMicrotasks();
+      assert.equal(previews[1].path, BACKEND);
+      assert.match(collectText(center()), /local-edit.txt/u);
+      const before = reads.length;
+      backendJob.execution_id = 'second';
+      wb.refresh();
+      await flushMicrotasks();
+      link.click();
+      oldPreview.click();
+      await flushMicrotasks();
+      assert.equal(reads.length, before, 'do not open the replacement or the namesake');
+      assert.equal(previews.length, 2, 'detached controls cannot issue stale previews');
+      assert.ok(collectText(center()).includes(checked));
+      assert.equal(
+        center().querySelector('.braid-rec-actions').querySelectorAll('button').length,
+        1
+      );
+      assert.equal(state.archiveCalls.length + state.deleteCalls.length, 0);
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
+test('W01: archived-only workspaces wait for the history view', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, backendJob } = createFixture();
+    backendJob.archived_at = backendJob.finished_at;
+    adapter.listTrajectories = async () => ({
+      ok: true,
+      trajectories: [{ id: 'traj-backend', workspace_root: BACKEND, total: 1, archived: 1 }],
+    });
+    const get = adapter.fetchTrajectoryJobs;
+    let reads = 0;
+    adapter.fetchTrajectoryJobs = (id) => {
+      reads++;
+      return get(id);
+    };
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      assert.equal(reads, 0);
+      wb.setNav('ledger');
+      await flushMicrotasks();
+      assert.equal(reads, 1);
+      assert.ok(container.querySelector('[data-job-id="backend-done-1"]'));
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
+test('W05: a late fork cannot steal selection after switching workspaces', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, cloudJob } = createFixture();
+    let finish;
+    adapter.forkJob = () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      const more = container.querySelector('.braid-ins-more');
+      assert.ok(more.querySelector('[data-action="export-markdown"]'));
+      more.querySelector('[data-action="fork-job"]').click();
+      container.querySelector('[data-job-id="backend-done-1"]').click();
+      await flushMicrotasks();
+      finish({ ok: true, job_id: cloudJob.id });
+      await flushMicrotasks();
+      assert.equal(
+        container.querySelector('.braid-wb-card.is-selected').getAttribute('data-job-id'),
+        'backend-done-1'
+      );
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
+test('W01: sidebar changes scope without waiting for a late board', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, cloudJob, backendJob } = createFixture();
+    let change, finish;
+    adapter.subscribe = (fn) => {
+      change = fn;
+    };
+    adapter.fetchBoard = () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      });
+    const inst = BraidBoard.mount(container, adapter);
+    try {
+      await flushMicrotasks();
+      adapter.fetchBoard = async () => ({
+        workspace: BACKEND,
+        jobs: [{ ...backendJob, caller_match: true }],
+      });
+      change({ workspaceLabel: BACKEND, sessionId: 'sess-backend' });
+      await flushMicrotasks();
+      assert.match(collectText(container), /Build the backend/u);
+      finish({ workspace: CLOUD, jobs: [{ ...cloudJob, caller_match: true }] });
+      await flushMicrotasks();
+      assert.doesNotMatch(collectText(container), /Ship the cloud/u);
+      adapter.fetchBoard = async () => ({ ok: false });
+      await inst.refresh();
+      assert.match(collectText(container), /Build the backend/u);
+      assert.ok(container.querySelector('[data-action="card-delete"]').disabled);
+    } finally {
+      inst.destroy();
+    }
+  });
+});
+
+test('W05: reading state and follow-up drafts stay with the parent and execution', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, cloudJob } = createFixture();
+    delete adapter.listTrajectories;
+    adapter.continueJob = async () => ({});
+    const original = { ...cloudJob, conversation_id: 'a', execution_seq: 1 };
+    let job = original;
+    adapter.fetchBoard = async () => ({ trajectory_id: 'A', jobs: [job] });
+    adapter.fetchDetail = async () => ({ ok: true, job, result_text: 'ok' });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      const input = () => container.querySelector('.braid-followup-input');
+      input().value = 'round one';
+      input().emit('input', { target: input() });
+      container.querySelector('[data-ins-tab="trace"]').click();
+      for (const patch of [
+        { execution_seq: 2 },
+        { caller_session_id: 'other' },
+        { caller_host: 'dsh' },
+      ]) {
+        job = { ...original, ...patch };
+        wb.refresh();
+        await flushMicrotasks();
+        assert.equal(input()?.value, '');
+      }
+      job = original;
+      wb.refresh();
+      await flushMicrotasks();
+      assert.equal(
+        container.querySelector('.braid-ins-tab.is-active').getAttribute('data-ins-tab'),
+        'trace'
+      );
+      container.querySelector('[data-ins-tab="conversation"]').click();
+      assert.equal(input().value, 'round one');
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
+test('W03: stale delete guard and immediate last-row removal before reconciliation', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, cloudJob } = createFixture();
+    delete adapter.listTrajectories;
+    cloudJob.conversation_id = 'conv-a';
+    adapter.continueJob = async () => ({});
+    const board = await adapter.fetchBoard();
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    const button = () => container.querySelector('[data-action="delete-job"]');
+    try {
+      await flushMicrotasks();
+      assert.ok(container.querySelector('.braid-followup-input'));
+      adapter.fetchBoard = async () => ({ ok: false });
+      wb.refresh();
+      await flushMicrotasks();
+      assert.equal(button().disabled, true);
+      adapter.fetchBoard = async () => board;
+      wb.refresh();
+      await flushMicrotasks();
+      assert.equal(button().disabled, false);
+      const pending = [];
+      adapter.fetchBoard = () => new Promise((resolve) => pending.push(resolve));
+      wb.refresh();
+      button().click();
+      button().click();
+      await flushMicrotasks();
+      const empty = () => {
+        assert.equal(container.querySelectorAll('.braid-wb-card').length, 0);
+        assert.ok(container.querySelector('[data-detail-state="empty"]'));
+        assert.ok(!button() && !container.querySelector('.braid-followup-input'));
+      };
+      empty();
+      pending.shift()(board);
+      await flushMicrotasks();
+      empty();
+      pending.shift()({ ...board, jobs: [] });
+      await flushMicrotasks();
+      empty();
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
+test('W01: primary paint, partial page and late reply preserve the active view', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, cloudJob, backendJob } = createFixture();
+    backendJob.conversation_id = 'conv-b';
+    adapter.continueJob = async () => ({});
+    const primary = await adapter.fetchBoard();
+    const jobs = Array.from({ length: 12 }, (_, i) => ({ ...cloudJob, id: 'cloud-' + i }));
+    adapter.fetchBoard = async () => ({ ...primary, jobs });
+    let changeScope;
+    adapter.subscribe = (fn) => {
+      changeScope = fn;
+    };
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      const rows = () => container.querySelectorAll('.braid-wb-card').length;
+      assert.equal(rows(), 13);
+      const card = container.querySelector('[data-job-id="backend-done-1"]');
+      card.click();
+      await flushMicrotasks();
+      const input = container.querySelector('.braid-followup-input');
+      input.value = 'draft B';
+      input.emit('input', { target: input });
+      const scroll = container.querySelector('.braid-ins-main');
+      scroll.scrollTop = 123;
+      let finish;
+      adapter.fetchTrajectoryJobs = () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        });
+      wb.refresh();
+      await flushMicrotasks();
+      assert.equal(rows(), 13, 'B must not disappear during A paint');
+      assert.ok(card === container.querySelector('.braid-wb-card.is-selected'));
+      assert.ok(input === container.querySelector('.braid-followup-input'));
+      assert.equal(input.value, 'draft B');
+      assert.equal(scroll.scrollTop, 123);
+      finish({ ok: true, jobs: [], partial: true });
+      await flushMicrotasks();
+      assert.equal(rows(), 13, 'an empty partial page is not a deletion');
+      wb.refresh();
+      await flushMicrotasks();
+      adapter.listTrajectories = async () => ({ ok: true, trajectories: [] });
+      adapter.fetchBoard = async () => ({
+        workspace: '/new',
+        trajectory_id: 'new',
+        jobs: [makeJob('new')],
+      });
+      changeScope({ workspaceLabel: '/new', sessionId: 'new' });
+      await flushMicrotasks();
+      assert.ok(container.querySelector('[data-job-id="new"]'), 'new scope need not wait for B');
+      finish({ ok: true, jobs: [backendJob] });
+      await flushMicrotasks();
+      assert.equal(rows(), 1);
+      assert.ok(container.querySelector('[data-job-id="new"]'));
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
 test('a transient trajectory board failure keeps its workspace alive', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const { adapter } = createFixture();
@@ -526,6 +849,84 @@ test('the batch bar paints labels up front and deletes per trajectory', async ()
   });
 });
 
+test('batch results preserve successes and single-flight retry only failed items', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, state } = createFixture();
+    let backendAttempts = 0;
+    adapter.deleteJobs = async (opts) => {
+      state.deleteCalls.push(opts);
+      if (opts.trajectoryId === 'traj-cloud') {
+        return { ok: true, deleted: opts.ids };
+      }
+      backendAttempts += 1;
+      return backendAttempts === 1
+        ? { ok: false, failed: [{ id: opts.ids[0], error: 'disk_busy' }] }
+        : { ok: true, deleted: opts.ids };
+    };
+    const originalFetch = adapter.fetchTrajectoryJobs;
+    let retryFetches = 0;
+    let releaseRetry;
+    const retryGate = new Promise((resolve) => {
+      releaseRetry = resolve;
+    });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+
+    container.querySelector('[data-action="toggle-batch-select"]').click();
+    await flushMicrotasks();
+    container.querySelector('[data-action="wb-batch-select-all"]').click();
+    await flushMicrotasks();
+    const deleteBtn = container.querySelector('[data-action="wb-batch-delete"]');
+    deleteBtn.click();
+    await flushMicrotasks();
+    container.querySelector('[data-action="wb-batch-delete"]').click();
+    await flushMicrotasks();
+
+    const panel = container.querySelector('[data-batch-result="delete"]');
+    assert.ok(panel);
+    assert.match(collectText(panel.querySelector('.braid-wb-batch-result-summary')), /成功 1/u);
+    assert.match(collectText(panel.querySelector('.braid-wb-batch-result-summary')), /失败 1/u);
+    assert.equal(panel.querySelectorAll('.is-success').length, 1);
+    assert.equal(panel.querySelectorAll('.is-failed').length, 1);
+
+    panel.querySelector('[data-action="locate-failed-job"]').click();
+    await flushMicrotasks();
+    assert.equal(state.detailCalls.at(-1).opts.trajectoryId, 'traj-backend');
+    assert.equal(state.deleteCalls.length, 2, 'locating a failure never retries it');
+
+    adapter.fetchTrajectoryJobs = async (trajectoryId) => {
+      retryFetches += 1;
+      await retryGate;
+      return originalFetch(trajectoryId);
+    };
+    const retry = container.querySelector('[data-action="retry-batch-result"]');
+    assert.ok(retry);
+    retry.click();
+    await flushMicrotasks();
+    assert.equal(retryFetches, 1, 'retry rechecks the failed trajectory once');
+    assert.equal(
+      container.querySelector('[data-action="retry-batch-result"]')?.disabled,
+      true,
+      'retry becomes single-flight before the recheck completes'
+    );
+    retry.click();
+    releaseRetry();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const retriedPanel = container.querySelector('[data-batch-result="delete"]');
+    assert.ok(retriedPanel);
+    assert.equal(retriedPanel.querySelectorAll('.is-success').length, 2);
+    assert.equal(retriedPanel.querySelectorAll('.is-failed').length, 0);
+    assert.deepEqual(
+      state.deleteCalls.map((call) => call.trajectoryId),
+      ['traj-cloud', 'traj-backend', 'traj-backend'],
+      'the retry only sends the previously failed trajectory'
+    );
+    assert.equal(backendAttempts, 2);
+    wb.destroy();
+  });
+});
 test('workspace refresh keeps at most three trajectory fetches in flight', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const ids = ['traj-cloud', 'traj-one', 'traj-two', 'traj-backend', 'traj-three', 'traj-four'];
@@ -1294,5 +1695,521 @@ test('cross-workspace needs-you rises by latest attention time and badges projec
       );
     }
     wb.destroy();
+  });
+});
+
+test('settings invalidates one trajectory with stale board and checks pending', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    const { adapter, cloudJob, backendJob } = createFixture();
+    backendJob.caller_match = true;
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    const side = doc.createElement('div');
+    const sidebar = BraidBoard.mount(side, {
+      ...adapter,
+      fetchBoard: async () => ({ jobs: [backendJob], trajectory_id: 'traj-backend' }),
+    });
+    const panel = doc.createElement('div');
+    const settings = BraidBoard.mountSettings(panel, adapter, { initialTab: 'sessions' });
+    await flushMicrotasks();
+    const card = () => container.querySelector('.braid-wb-card[data-job-id="backend-done-1"]');
+    const project = () => panel.querySelector('[data-project-id="traj-backend"]');
+    card().click();
+    project().querySelector('.braid-set-traj-toggle').click();
+    await flushMicrotasks();
+    assert.ok(side.querySelector('.braid-task-card'));
+    const pending = [];
+    const fetch = adapter.fetchTrajectoryJobs;
+    adapter.fetchTrajectoryJobs = (id) =>
+      new Promise((resolve) => pending.push(() => resolve(fetch(id))));
+    wb.refresh();
+    await flushMicrotasks();
+    assert.equal(pending.length, 1);
+    adapter.listTrajectories = () => new Promise(() => {});
+    for (let i = 0; i < 2; i++) project().querySelector('[data-session-control="row"]').click();
+    await flushMicrotasks();
+    assert.equal(pending.length, 2);
+    assert.equal(side.querySelector('.braid-task-card'), null);
+    assert.equal(project().querySelector('.braid-set-sess-group'), null);
+    pending.shift()();
+    await flushMicrotasks();
+    assert.equal(card(), null);
+    assert.equal(container.querySelector('.braid-wb-card.is-selected')?.dataset.jobId, cloudJob.id);
+    assert.doesNotMatch(collectText(container), /Build the backend/);
+    sidebar.destroy();
+    settings.destroy();
+    wb.destroy();
+  });
+});
+
+function paletteResults(container, query) {
+  if (!container.querySelector('.braid-command-input'))
+    container.querySelector('[data-action="open-command-palette"]').click();
+  const input = container.querySelector('.braid-command-input');
+  input.value = query;
+  input.emit('input', { target: input });
+  return container.querySelectorAll('.braid-command-result');
+}
+
+test('H06: namesake task, exact turn and execution, A→B→A reading and scoped pins', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, cloudJob, backendJob, state } = createFixture();
+    const recent = new Map();
+    const store = globalThis.localStorage.setItem;
+    globalThis.localStorage.setItem = (key, value) => {
+      if (key.startsWith('braid.wb.navigation.')) recent.set(key, value);
+      store(key, value);
+    };
+    for (const [job, trajectory, seq] of [
+      [cloudJob, 'traj-cloud', 1],
+      [backendJob, 'traj-backend', 2],
+    ]) {
+      Object.assign(job, {
+        id: 'shared-id',
+        caller_session_id: 'shared-parent',
+        caller_session_title: 'Same title',
+        conversation_id: 'downstream',
+        prompt_preview: 'identical preview',
+        trajectory_id: trajectory,
+        execution_id: `run-${seq}`,
+        execution_seq: seq,
+      });
+    }
+    const head = {
+      ...backendJob,
+      id: 'latest',
+      continued_from: backendJob.id,
+      prompt_preview: 'followup',
+      started_at: '2026-12-06T03:00:00Z',
+    };
+    const board = adapter.fetchBoard;
+    adapter.fetchBoard = async () => ({ ...(await board()), project: { name: 'same-project' } });
+    adapter.fetchTrajectoryJobs = async () => ({
+      ok: true,
+      project: { name: 'same-project' },
+      jobs: [head, backendJob],
+    });
+    const reads = [];
+    let writes = 0;
+    adapter.continueJob = () => {
+      writes++;
+    };
+    adapter.fetchDetail = async (id, opts) => {
+      reads.push([opts.trajectoryId, id, opts.executionId]);
+      const job =
+        opts.trajectoryId === 'traj-cloud' ? cloudJob : id === head.id ? head : backendJob;
+      return { ok: true, job: { ...job }, result_text: 'reply' };
+    };
+    const mount = () => BraidBoard.mountWorkbench(container, adapter);
+    let wb = mount();
+    const groups = () => container.querySelectorAll('.braid-tree-ws');
+    const input = () => container.querySelector('.braid-followup-input');
+    try {
+      await flushMicrotasks();
+      input().value = 'unsent message';
+      input().emit('input', { target: input() });
+      container.querySelector('[data-ins-tab="trace"]').click();
+      container.querySelector('.braid-ins-main').scrollTop = 137;
+      groups()[1].querySelector('.braid-tree-ws-hdr').click();
+      const results = paletteResults(container, 'identical preview');
+      assert.equal(results.length, 2);
+      const target = results.find((r) => collectText(r).includes('traj-backend'));
+      assert.ok(target);
+      assert.match(collectText(target), /1\/2/u);
+      assert.match(collectText(target), /执行.*2/u);
+      target.click();
+      await flushMicrotasks();
+      assert.deepEqual(reads.at(-1), ['traj-backend', 'shared-id', 'run-2']);
+      assert.equal(input().value, '');
+      assert.equal(
+        container.querySelector('.braid-wb-turn.is-selected').dataset.wbTurn,
+        'traj-backend::shared-id'
+      );
+      const matches = paletteResults(container, 'downstream');
+      assert.equal(matches.length, 3);
+      matches.find((r) => collectText(r).includes('traj-cloud')).click();
+      await flushMicrotasks();
+      assert.deepEqual(reads.at(-1), ['traj-cloud', 'shared-id', 'run-1']);
+      assert.equal(container.querySelector('.braid-ins-tab.is-active').dataset.insTab, 'trace');
+      assert.equal(container.querySelector('.braid-ins-main').scrollTop, 137);
+      container.querySelector('[data-ins-tab="conversation"]').click();
+      assert.equal(input().value, 'unsent message');
+      groups()[1].querySelector('.braid-tree-pin').click();
+      assert.equal(groups()[0].dataset.workspaceGroup, 'traj-backend');
+      assert.equal(recent.size, 1);
+      assert.doesNotMatch(JSON.stringify([...recent]), /repo|preview|title|unsent|downstream/iu);
+      wb.destroy();
+      wb = mount();
+      await flushMicrotasks();
+      assert.equal(groups()[0].dataset.workspaceGroup, 'traj-backend');
+      assert.equal(
+        groups()[0].querySelector('.braid-tree-pin').getAttribute('aria-pressed'),
+        'true'
+      );
+      groups()[0].querySelector('.braid-tree-pin').click();
+      assert.equal(groups()[0].dataset.workspaceGroup, 'traj-cloud');
+      assert.equal(groups().length, 2);
+      assert.equal(writes + state.archiveCalls.length + state.deleteCalls.length, 0);
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
+test('H06: deferred history, replaced execution and revoked access', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, backendJob, state } = createFixture();
+    Object.assign(backendJob, { archived_at: backendJob.finished_at, execution_id: 'old' });
+    let allowed = true;
+    adapter.listTrajectories = async () => ({
+      ok: true,
+      trajectories: allowed
+        ? [{ id: 'traj-backend', workspace_root: BACKEND, total: 1, archived: 1 }]
+        : [],
+    });
+    const get = adapter.fetchTrajectoryJobs;
+    let reads = 0;
+    adapter.fetchTrajectoryJobs = (id) => {
+      reads++;
+      return get(id);
+    };
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      assert.equal(paletteResults(container, 'Build the backend').length, 0);
+      assert.equal(reads, 0);
+      container.querySelector('[data-action="command-refresh"]').click();
+      await flushMicrotasks();
+      assert.equal(reads, 1);
+      const old = container.querySelector('.braid-command-result');
+      assert.ok(old);
+      const count = state.detailCalls.length;
+      backendJob.execution_id = 'replaced';
+      wb.refresh();
+      await flushMicrotasks();
+      old.click();
+      container.querySelector('.braid-command-input').emit('keydown', { key: 'Enter' });
+      await flushMicrotasks();
+      assert.equal(state.detailCalls.length, count);
+      allowed = false;
+      wb.refresh();
+      await flushMicrotasks();
+      assert.doesNotMatch(collectText(container), /Build the backend/u);
+      assert.equal(reads, 2);
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
+test('H06: legacy notification asks; late reads cannot override navigation', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, cloudJob, backendJob, state } = createFixture();
+    const original = globalThis.Notification;
+    let notice;
+    globalThis.Notification = class {
+      static permission = 'granted';
+      constructor() {
+        notice = this;
+      }
+    };
+    const job = makeJob('legacy', { status: 'running' });
+    let jobs = [job, cloudJob];
+    let list = [];
+    let release;
+    adapter.fetchBoard = async () => ({ workspace: CLOUD, ui: { notifyOnFinish: true }, jobs });
+    adapter.listTrajectories = async () => ({ ok: true, trajectories: list });
+    adapter.fetchTrajectoryJobs = async () => ({
+      ok: true,
+      jobs: [{ ...backendJob, id: job.id, trajectory_id: 'other' }],
+    });
+    adapter.fetchDetail = async (id, opts) => {
+      state.detailCalls.push({ id, opts });
+      return { ok: true, job: { id, status: 'done' } };
+    };
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      job.status = 'done';
+      wb.refresh();
+      await flushMicrotasks();
+      assert.ok(notice);
+      list = [{ id: 'other', total: 1, workspace_root: BACKEND }];
+      wb.refresh();
+      await flushMicrotasks();
+      container.querySelector('[data-job-id="cloud-done-1"]').click();
+      const before = state.detailCalls.length;
+      notice.onclick();
+      await flushMicrotasks();
+      assert.equal(state.detailCalls.length, before);
+      const choices = container.querySelectorAll('.braid-command-result');
+      assert.equal(choices.length, 2);
+      choices.find((node) => !collectText(node).includes('other')).click();
+      await flushMicrotasks();
+      assert.equal(container.querySelector('.braid-command-panel'), null);
+      assert.equal(state.detailCalls.at(-1).id, 'legacy');
+      notice.onclick();
+      container
+        .querySelectorAll('.braid-command-result')
+        .find((node) => collectText(node).includes('other'))
+        .click();
+      await flushMicrotasks();
+      assert.equal(state.detailCalls.at(-1).opts.trajectoryId, 'other');
+      container.querySelector('[data-job-id="cloud-done-1"]').click();
+      list = [];
+      jobs = [cloudJob];
+      wb.refresh();
+      await flushMicrotasks();
+      let reads = 0;
+      adapter.fetchBoard = () => {
+        reads++;
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      };
+      notice.onclick();
+      wb.setNav('tasks');
+      release({ workspace: CLOUD, jobs: [job, cloudJob] });
+      await flushMicrotasks();
+      assert.equal(reads, 1);
+      assert.equal(
+        container.querySelector('[data-wb-nav="tasks"]').getAttribute('aria-selected'),
+        'true'
+      );
+      assert.equal(container.querySelector('.braid-wb-card.is-selected'), null);
+    } finally {
+      wb.destroy();
+      if (original === undefined) delete globalThis.Notification;
+      else globalThis.Notification = original;
+    }
+  });
+});
+
+test('H06: a denied trajectory disappears; retry is manual and pins stay scoped', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter } = createFixture();
+    let scope;
+    adapter.subscribe = (fn) => {
+      scope = fn;
+    };
+    const get = adapter.fetchTrajectoryJobs;
+    let reads = 0;
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      const pin = () =>
+        container
+          .querySelector('[data-workspace-group="traj-backend"]')
+          .querySelector('.braid-tree-pin');
+      pin().click();
+      assert.equal(pin().getAttribute('aria-pressed'), 'true');
+      scope({ sessionId: 'other' });
+      await flushMicrotasks();
+      assert.equal(pin().getAttribute('aria-pressed'), 'false');
+      adapter.fetchTrajectoryJobs = async () => {
+        reads++;
+        throw new Error('offline');
+      };
+      wb.refresh();
+      await flushMicrotasks();
+      assert.equal(paletteResults(container, 'Build the backend').length, 0);
+      assert.equal(reads, 1);
+      adapter.fetchTrajectoryJobs = get;
+      container.querySelector('[data-action="command-refresh"]').click();
+      await flushMicrotasks();
+      container.querySelector('.braid-command-result').click();
+      await flushMicrotasks();
+      assert.equal(
+        container.querySelector('.braid-wb-card.is-selected').dataset.jobId,
+        'backend-done-1'
+      );
+      adapter.fetchTrajectoryJobs = async () => ({ ok: false, status: 403 });
+      wb.refresh();
+      await flushMicrotasks();
+      assert.equal(container.querySelector('[data-workspace-group="traj-backend"]'), null);
+      assert.equal(paletteResults(container, 'Build the backend').length, 0);
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
+test('S1/S2: retry blocks widened thread scope and drops late switched responses', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, backendJob, state } = createFixture();
+    let scope;
+    adapter.subscribe = (fn) => {
+      scope = fn;
+    };
+    const backendJobs = [backendJob];
+    adapter.fetchTrajectoryJobs = async (trajectoryId) => ({
+      ok: true,
+      workspace: trajectoryId === 'traj-backend' ? BACKEND : CLOUD,
+      trajectory_id: trajectoryId,
+      jobs: trajectoryId === 'traj-backend' ? backendJobs.slice() : [],
+    });
+    let releaseDelete;
+    let calls = 0;
+    adapter.deleteJobs = async (opts) => {
+      state.deleteCalls.push(opts);
+      calls += 1;
+      if (calls === 1 && opts.trajectoryId === 'traj-cloud') {
+        return { ok: true, deleted: opts.ids };
+      }
+      if (calls === 2 && opts.trajectoryId === 'traj-backend') {
+        return { ok: false, failed: [{ id: opts.ids[0], error: 'disk_busy' }] };
+      }
+      return new Promise((resolve) => {
+        releaseDelete = () => resolve({ ok: true, deleted: opts.ids });
+      });
+    };
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      container.querySelector('[data-action="toggle-batch-select"]').click();
+      await flushMicrotasks();
+      container.querySelector('[data-action="wb-batch-select-all"]').click();
+      await flushMicrotasks();
+      container.querySelector('[data-action="wb-batch-delete"]').click();
+      await flushMicrotasks();
+      container.querySelector('[data-action="wb-batch-delete"]').click();
+      await flushMicrotasks();
+      assert.equal(state.deleteCalls.length, 2);
+
+      // S1: A new turn joins the failed thread before retry -> must block with scope_changed.
+      backendJobs.push(
+        makeJob('backend-turn-2', {
+          continued_from: backendJob.id,
+          caller_host: 'agy',
+          caller_session_id: 'sess-backend',
+          workspace_root: BACKEND,
+          started_at: '2026-12-06T02:00:00Z',
+        })
+      );
+      container.querySelector('[data-action="retry-batch-result"]').click();
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(state.deleteCalls.length, 2, 'retry must not delete widened thread scope');
+      assert.match(
+        collectText(container.querySelector('[data-batch-result="delete"]')),
+        /scope_changed/u
+      );
+
+      // S2: Switching workspace while a batch delete is in-flight drops the late response.
+      backendJobs.length = 1;
+      if (!container.querySelector('[data-action="wb-batch-select-all"]')) {
+        container.querySelector('[data-action="toggle-batch-select"]').click();
+        await flushMicrotasks();
+      }
+      container.querySelector('[data-action="wb-batch-select-all"]').click();
+      await flushMicrotasks();
+      container.querySelector('[data-action="wb-batch-delete"]').click();
+      await flushMicrotasks();
+      container.querySelector('[data-action="wb-batch-delete"]').click();
+      await flushMicrotasks();
+      scope({ workspaceLabel: BACKEND, sessionId: 'sess-other' });
+      await flushMicrotasks();
+      releaseDelete?.();
+      await flushMicrotasks();
+      assert.equal(container.querySelector('[data-batch-result]'), null);
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
+test('S3/P12: unverified batch wires Recheck and failed read never confirms', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter } = createFixture();
+    adapter.deleteJobs = async () => ({ ok: false, error: 'gateway_timeout' });
+    let fetchMode = 'error';
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      adapter.fetchTrajectoryJobs = async (trajectoryId) => {
+        if (fetchMode === 'error') return { ok: false, error: 'read_failed' };
+        return { ok: true, trajectory_id: trajectoryId, jobs: [] };
+      };
+      container.querySelector('[data-action="toggle-batch-select"]').click();
+      await flushMicrotasks();
+      container.querySelector('[data-action="wb-batch-select-all"]').click();
+      await flushMicrotasks();
+      container.querySelector('[data-action="wb-batch-delete"]').click();
+      await flushMicrotasks();
+      container.querySelector('[data-action="wb-batch-delete"]').click();
+      await flushMicrotasks();
+
+      const panel = container.querySelector('[data-batch-result="delete"]');
+      assert.ok(panel);
+      assert.equal(panel.querySelector('[data-action="retry-batch-result"]'), null);
+      const recheckBtn = panel.querySelector('[data-action="recheck-batch-result"]');
+      assert.ok(recheckBtn, 'S3: Recheck button must be wired and rendered');
+
+      recheckBtn.click();
+      await flushMicrotasks();
+      await flushMicrotasks();
+      const afterErr = container.querySelector('[data-batch-result="delete"]');
+      assert.equal(afterErr.querySelectorAll('.is-success').length, 0);
+      assert.equal(afterErr.querySelectorAll('.is-pending').length, 2);
+
+      fetchMode = 'empty';
+      afterErr.querySelector('[data-action="recheck-batch-result"]').click();
+      await flushMicrotasks();
+      await flushMicrotasks();
+      const afterOk = container.querySelector('[data-batch-result="delete"]');
+      assert.equal(afterOk.querySelectorAll('.is-success').length, 2);
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
+test('S4/S5: historical turn updates highlight and keeps keyboard nav working', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    const { adapter, cloudJob, backendJob } = createFixture();
+    const olderTurn = makeJob('cloud-turn-1', {
+      caller_host: 'agy',
+      caller_session_id: 'sess-cloud',
+      workspace_root: CLOUD,
+      started_at: '2026-12-06T00:10:00Z',
+    });
+    cloudJob.continued_from = olderTurn.id;
+    const origFetchBoard = adapter.fetchBoard;
+    adapter.fetchBoard = async () => ({
+      ...(await origFetchBoard()),
+      jobs: [olderTurn, cloudJob],
+    });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      container.querySelector('[data-action="toggle-turns"]').click();
+      await flushMicrotasks();
+      const t1 = container.querySelector('[data-wb-turn="cloud-turn-1"]');
+      const t2 = container.querySelector(`[data-wb-turn="${cloudJob.id}"]`);
+      assert.ok(t1 && t2);
+      assert.equal(t2.getAttribute('aria-selected'), 'true');
+      assert.equal(t1.getAttribute('aria-selected'), 'false');
+
+      // S4: clicking historical turn must update highlight inside the same thread card.
+      t1.click();
+      await flushMicrotasks();
+      assert.equal(
+        container.querySelector('[data-wb-turn="cloud-turn-1"]').getAttribute('aria-selected'),
+        'true'
+      );
+      assert.equal(
+        container.querySelector(`[data-wb-turn="${cloudJob.id}"]`).getAttribute('aria-selected'),
+        'false'
+      );
+
+      // S5: ArrowDown while on historical turn jumps from current thread head to next thread.
+      doc.emit('keydown', { key: 'ArrowDown', target: doc.body, preventDefault() {} });
+      await flushMicrotasks();
+      assert.equal(
+        container.querySelector('.braid-wb-card.is-selected').dataset.jobId,
+        backendJob.id
+      );
+    } finally {
+      wb.destroy();
+    }
   });
 });

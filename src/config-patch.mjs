@@ -26,6 +26,10 @@ export const UI_PREF_KEYS = new Set([
   'hideCostWarnings',
   'responseLanguage',
   'showSecondaryAgents',
+  'agentOrder',
+  'modelOrder',
+  'profileOrder',
+  'scenarioOrder',
 ]);
 export const CALLBACK_EVENT_NAMES = [
   'done',
@@ -270,9 +274,9 @@ export function applyFlatGroupPatch(next, group, incoming, allowedKeys, validato
   const groupObj = { ...(next[group] || {}) };
   for (const [k, v] of Object.entries(src)) {
     if (!allowedKeys.has(k)) throw new Error(`invalid ${group} key "${k}"`);
-    if (v === null) delete groupObj[k];
+    if (v === null && k !== 'agentOrder' && k !== 'modelOrder') delete groupObj[k];
     else {
-      const normalized = validator(k, v);
+      const normalized = validator(k, v, groupObj[k]);
       groupObj[k] = normalized === undefined ? v : normalized;
     }
   }
@@ -424,13 +428,13 @@ function validateRoutingScenarioEntry(name, incoming) {
   return out;
 }
 
-const FORBIDDEN_ROUTING_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function validateRoutingMapKey(rawKey, label) {
   const key = String(rawKey ?? '')
     .trim()
     .slice(0, 64);
-  if (!key || FORBIDDEN_ROUTING_KEYS.has(key)) {
+  if (!key || FORBIDDEN_MAP_KEYS.has(key)) {
     throw new Error(`invalid ${label} key "${rawKey}"`);
   }
   return key;
@@ -666,7 +670,70 @@ function validateTimeout(k, v) {
   }
 }
 
-function validateUiPref(k, v) {
+export function normalizeDisplayOrder(ids, agents = false) {
+  if (!Array.isArray(ids) || !ids.length) return null;
+  const order = new Set();
+  for (const id of ids) {
+    if (typeof id !== 'string' || !id.trim() || FORBIDDEN_MAP_KEYS.has(id.trim())) return null;
+    if (agents && !CONFIG_AGENT_TARGETS.has(id)) return null;
+    if (id !== 'inherit') order.add(id);
+  }
+  return order.size ? [...order] : null;
+}
+
+function validateUiPref(k, v, previous) {
+  if (k === 'agentOrder') {
+    const order = normalizeDisplayOrder(v, true);
+    if (!order) throw new Error('invalid ui.agentOrder (expected registered Agent IDs)');
+    return order;
+  }
+  if (k === 'modelOrder') {
+    if (
+      !v ||
+      typeof v !== 'object' ||
+      Array.isArray(v) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(v)) ||
+      !Object.keys(v).length
+    ) {
+      throw new Error('invalid ui.modelOrder (expected orders by Agent)');
+    }
+    const orders =
+      previous && typeof previous === 'object' && !Array.isArray(previous) ? { ...previous } : {};
+    for (const [id, ids] of Object.entries(v)) {
+      const order = normalizeDisplayOrder(ids);
+      if (!CONFIG_AGENT_TARGETS.has(id) || !order) throw new Error(`invalid ui.modelOrder.${id}`);
+      orders[id] = order;
+    }
+    return orders;
+  }
+  if (k === 'profileOrder') {
+    if (!Array.isArray(v) || v.some((id) => typeof id !== 'string' || !id.trim())) {
+      throw new Error('invalid ui.profileOrder (expected profile IDs)');
+    }
+    return [...new Set(v.map((id) => id.trim()))];
+  }
+  if (k === 'scenarioOrder') {
+    if (
+      !v ||
+      typeof v !== 'object' ||
+      Array.isArray(v) ||
+      Object.getPrototypeOf(v) !== Object.prototype
+    ) {
+      throw new Error('invalid ui.scenarioOrder (expected grouped scenario IDs)');
+    }
+    const orders =
+      previous && typeof previous === 'object' && !Array.isArray(previous) ? { ...previous } : {};
+    for (const [group, ids] of Object.entries(v)) {
+      if (!group.trim() || FORBIDDEN_MAP_KEYS.has(group) || !Array.isArray(ids)) {
+        throw new Error(`invalid ui.scenarioOrder.${group}`);
+      }
+      if (ids.some((id) => typeof id !== 'string' || !id.trim())) {
+        throw new Error(`invalid ui.scenarioOrder.${group}`);
+      }
+      orders[group] = [...new Set(ids.map((id) => id.trim()))];
+    }
+    return orders;
+  }
   if (k === 'showSecondaryAgents' && typeof v !== 'boolean') {
     throw new Error('invalid ui.showSecondaryAgents (expected boolean)');
   }

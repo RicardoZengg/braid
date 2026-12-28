@@ -262,7 +262,7 @@ function renderLiveHead(timeline, tr, isRunning, state) {
     el('span', 'braid-live-head-stats-label', liveHeadStatsText(tr, timeline, view.touchedFiles))
   );
   head.appendChild(stats);
-  if (isRunning && view.heartbeatAgeSec !== null && view.heartbeatAgeSec !== undefined) {
+  if (isRunning) {
     head.appendChild(buildHeartbeatChip(view.heartbeatAgeSec, tr));
   }
   head.appendChild(el('span', 'braid-live-chev', '›'));

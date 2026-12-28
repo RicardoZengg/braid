@@ -19,7 +19,7 @@ function createModelPickerLine(ctx) {
         fullTitle: `${tr.effortDefaultChip} · ${tr.inheritSub}`,
         efforts: [],
       },
-      ...models.map((model) => {
+      ...(ctx.order ? ctx.order.models(targetId, models) : models).map((model) => {
         const shortLabel = formatPickerModelLabel(model);
         const secondaryLabel =
           model.label && model.label !== model.id && model.label !== shortLabel
@@ -29,6 +29,7 @@ function createModelPickerLine(ctx) {
           model.label && model.label !== model.id ? `${model.id} · ${model.label}` : model.id;
         return {
           value: model.id,
+          movable: Boolean(ctx.order),
           isInherit: false,
           shortLabel,
           primaryLabel: shortLabel,
@@ -139,7 +140,7 @@ function createModelPickerLine(ctx) {
     // Cold hover never opens (it races the click that follows); hovering only switches menus
     // while another one is already open.
     trigger.addEventListener('mouseenter', () => {
-      if (state.destroyed) return;
+      if (state.destroyed || ctx.order?.active) return;
       if (state.openMenuKey === menuKey) {
         ctx.cancelHoverClose();
         return;
@@ -237,6 +238,7 @@ function createModelPickerLine(ctx) {
         }
       );
       popover.appendChild(listbox);
+      ctx.order?.feedback(popover, targetId);
       const custom = el('input', 'braid-model-select');
       custom.placeholder = tr.customModel;
       custom.setAttribute('aria-label', tr.customModel);

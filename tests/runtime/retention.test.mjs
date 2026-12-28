@@ -84,17 +84,22 @@ for (const mode of ['manual', 'trajectory', 'age', 'count', 'prune']) {
           }
           return native(from, to, ...args);
         });
-        await assert.rejects(
-          async () => {
-            if (mode === 'prune') return pruneExpiredJobs(repo, { olderThan: '1d' });
-            if (mode === 'manual' || mode === 'trajectory') {
-              const trajectoryDir = mode === 'trajectory' ? workspaceStateDir(repo) : null;
-              return deleteWorkspaceJobs(repo, { ids: ['old'], trajectoryDir });
-            }
-            updateState(() => {}, repo);
-          },
-          { code: failure }
-        );
+        if (mode === 'manual' || mode === 'trajectory') {
+          const trajectoryDir = mode === 'trajectory' ? workspaceStateDir(repo) : null;
+          const receipt = await deleteWorkspaceJobs(repo, { ids: ['old'], trajectoryDir });
+          assert.deepEqual(receipt.deleted, []);
+          assert.deepEqual(receipt.failed, [{ id: 'old', error: failure }]);
+          assert.equal(receipt.results[0].status, 'failed');
+          assert.equal(receipt.results[0].reason, failure);
+        } else {
+          await assert.rejects(
+            async () => {
+              if (mode === 'prune') return pruneExpiredJobs(repo, { olderThan: '1d' });
+              updateState(() => {}, repo);
+            },
+            { code: failure }
+          );
+        }
         assert.deepEqual(readState(repo), original);
         for (const file of files) assert.equal(fs.readFileSync(file, 'utf8'), 'original');
       });
@@ -173,6 +178,7 @@ test('updateState prunes stale jobs with artifacts and sessions', async () => {
       );
       state.sessions['old-job'] = { session_id: 'old' };
       state.sessions['fresh-job'] = { session_id: 'fresh' };
+      state.steer_receipts = [{ job_id: 'old-job' }, { job_id: 'fresh-job' }];
     }, repo);
 
     const after = readState(repo);
@@ -182,6 +188,7 @@ test('updateState prunes stale jobs with artifacts and sessions', async () => {
     );
     assert.equal(after.sessions['old-job'], undefined);
     assert.equal(after.sessions['fresh-job'].session_id, 'fresh');
+    assert.deepEqual(after.steer_receipts, [{ job_id: 'fresh-job' }]);
     assert.equal(fs.existsSync(resultFile), false);
     assert.equal(fs.existsSync(`${resultFile}.status.json`), false);
   });
@@ -226,7 +233,7 @@ test('maybePruneExpiredJobs sweeps once, then reports no work', async () => {
   });
 });
 
-test('listWorkspaceBoard sweeps expired jobs when the board is opened', async () => {
+test('listWorkspaceBoard monitors jobs without pruning the trajectory', async () => {
   await withTempWorkspace(async ({ repo }) => {
     writeRawState(repo, {
       jobs: [
@@ -239,13 +246,10 @@ test('listWorkspaceBoard sweeps expired jobs when the board is opened', async ()
     const board = listWorkspaceBoard(repo);
     assert.deepEqual(
       board.jobs.map((job) => job.id),
-      ['fresh-1']
+      ['fresh-1', 'stale-1']
     );
     const persisted = readState(repo);
-    assert.deepEqual(
-      persisted.jobs.map((job) => job.id),
-      ['fresh-1']
-    );
-    assert.equal(persisted.sessions['stale-1'], undefined);
+    assert.deepEqual(persisted.jobs.map((job) => job.id).sort(), ['fresh-1', 'stale-1']);
+    assert.equal(persisted.sessions['stale-1'].session_id, 'stale');
   });
 });

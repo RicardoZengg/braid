@@ -25,7 +25,7 @@ function createModelPickerData(ctx) {
     if (state.destroyed) return;
     setProbe(targetId, status, reason);
     ctx.bumpModelsRev();
-    if (!state.openMenuKey) ctx.renderModels();
+    if (!state.openMenuKey || ctx.order?.active) ctx.renderModels();
   }
 
   let saveSequence = 0;
@@ -145,7 +145,7 @@ function createModelPickerData(ctx) {
         state.modelsRefreshing = false;
         if (typeof onRefreshStateChange === 'function') onRefreshStateChange(false);
         ctx.bumpModelsRev();
-        if (coldLoad || !state.openMenuKey) ctx.renderModels();
+        if (coldLoad || !state.openMenuKey || ctx.order?.active) ctx.renderModels();
       }
     }
   }

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { MAX_INLINE_BYTES, parseValidSendTimeout } from './cli-args.mjs';
+import { dshSessionStoreStatus } from './drivers/dsh-protocol.mjs';
 import { getDriver } from './drivers/index.mjs';
 import {
   jobLaunchContinuity,
@@ -7,6 +8,7 @@ import {
   loadState,
   repoRoot,
   resolveJob,
+  treeCleanupReason,
 } from './job-store.mjs';
 import { launchDetachedJob } from './job-worker.mjs';
 import { loadEffectiveConfig, resolveEffectivePermissions } from './targets.mjs';
@@ -227,10 +229,15 @@ function buildContinueLaunchOpts(prev, options, { prompt, targetCwd, timeout }) 
     model: options.model,
     effort: options.effort,
     prior: prev,
+    ...(typeof prev.dsh_session_isolated === 'boolean'
+      ? { dshSessionIsolated: prev.dsh_session_isolated }
+      : {}),
     timeout,
     stallTimeout: options.stallTimeout ?? prev.stall_timeout ?? null,
     conversationId: prev.conversation_id,
     continuedFrom: prev.id,
+    followupSource: prev,
+    steer: options.steer,
     cwd: targetCwd,
     ...jobLaunchContinuity(prev, { readonly }),
     callerHost: options.callerHost || null,
@@ -248,10 +255,27 @@ export function dispatchContinue(options = {}) {
   if (liveJobStatus(prev) === 'running') {
     throw new Error(`job ${prev.id} is still running — wait for it or cancel it before continuing`);
   }
+  const cleanup = treeCleanupReason(prev);
+  if (cleanup) {
+    throw new Error(
+      `job ${prev.id} cleanup unconfirmed (${cleanup}); cannot continue this session`
+    );
+  }
   if (!prev.conversation_id) {
     throw new Error(
       `job ${prev.id} has no recorded session/conversation ID to continue ` +
         `(use \`restart ${prev.id}\` instead)`
+    );
+  }
+  // 未持久化 dsh_session_isolated 的旧版 DSH 任务若在隔离库与旧库同时命中，拒绝猜测续接目标。
+  if (
+    prev.target === 'dsh' &&
+    typeof prev.dsh_session_isolated !== 'boolean' &&
+    dshSessionStoreStatus(prev.conversation_id) === 'ambiguous'
+  ) {
+    throw new Error(
+      `job ${prev.id} has an ambiguous legacy DSH session "${prev.conversation_id}" in both ` +
+        'isolated and legacy DSH session stores; refusing to guess which store to continue'
     );
   }
   const targetCwd = resolveExistingJobCwd(prev, jobRoot);
@@ -314,6 +338,7 @@ export function dispatchRestart(options = {}) {
     timeout: resolvedTimeout,
     stallTimeout: options.stallTimeout ?? spec.stall_timeout,
     restartedFrom: prev.id,
+    followupSource: prev,
     cwd: targetCwd,
     ...jobLaunchContinuity(spec, { readonly }),
   });

@@ -23,7 +23,10 @@ function mount(container, adapter) {
     notice: '',
     error: '',
     manualRefreshing: false,
+    scopeRev: 0,
+    boardStale: false,
     inFlight: false,
+    boardRemovals: [],
     queuedRefresh: false,
     expanded: new Set(),
     handoffMenuJobId: null,
@@ -325,6 +328,15 @@ function mount(container, adapter) {
       state.lang = next.lang;
       ctx.renderAll();
     }
+    if (next.jobsRemoved && next.jobsRemoved !== prev.jobsRemoved) {
+      const change = next.jobsRemoved;
+      if (state.inFlight) state.boardRemovals.push(change);
+      const gone = state.jobs.filter((job) => isRemovedJob(job, change, state.trajectoryId));
+      if (gone.length) {
+        ctx.removeJobs(new Set(gone.map((job) => job.id)));
+        ctx.renderAll();
+      }
+    }
     if (next.lastArchiveAt && next.lastArchiveAt !== prev.lastArchiveAt) {
       const archivedIds = Array.isArray(next.archivedIds) ? next.archivedIds : [];
       const restoredIds = Array.isArray(next.restoredIds) ? next.restoredIds : [];
@@ -369,15 +381,27 @@ function mount(container, adapter) {
     adapter && adapter.subscribe
       ? adapter.subscribe((update) => {
           if (state.destroyed) return;
-          if (update && update.workspaceLabel !== undefined) {
-            state.workspace = update.workspaceLabel || '';
-          }
-          if (
-            update &&
-            update.sessionId !== undefined &&
-            update.sessionId !== state.callerSessionId
-          ) {
-            state.callerSessionId = update.sessionId || null;
+          const workspace =
+            update?.workspaceLabel === undefined ? state.workspace : update.workspaceLabel || '';
+          const session =
+            update?.sessionId === undefined ? state.callerSessionId : update.sessionId || null;
+          if (workspace !== state.workspace || session !== state.callerSessionId) {
+            state.workspace = workspace;
+            state.callerSessionId = session;
+            state.scopeRev++;
+            state.boardStale = false;
+            state.error = state.notice = '';
+            state.queuedRefresh = state.inFlight = false;
+            state.boardRemovals.length = 0;
+            ctx.removeJobs(new Set(state.jobs.map((job) => job.id)));
+            state.detailLoading.clear();
+            state.fullLoading.clear();
+            state.detailQueued.clear();
+            state.details.clear();
+            state.followupDrafts.clear();
+            ctx.clearInlineDeleteConfirm();
+            state.cascadeDeleteId = null;
+            ctx.renderAll();
           }
           if (ctx.isVisible()) void ctx.refresh();
         })

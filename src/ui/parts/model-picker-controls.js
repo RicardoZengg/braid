@@ -16,6 +16,7 @@ function buildModelListbox(
 
   let selectedEffortEl = null;
   const optionEls = [];
+  const handle = ctx.order?.bind(listbox, targetId);
   choices.forEach((choice, idx) => {
     const isSelected = choice.value === effectiveModel;
     const family = choice.isInherit
@@ -74,13 +75,20 @@ function buildModelListbox(
         if (typeof ev.preventDefault === 'function') ev.preventDefault();
         if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
         ctx.closeModelMenu(true);
-      } else if (ev.key === 'Tab') {
+      } else if (ev.key === 'Tab' && !handle) {
         ctx.closeModelMenu(false);
       }
     });
 
     optionEls.push(opt);
-    listbox.appendChild(opt);
+    if (handle && choice.movable) {
+      const row = el('div', 'braid-model-order-row');
+      row.setAttribute('role', 'presentation');
+      const grip = handle(row, choice.value, choice.fullTitle);
+      grip.addEventListener('pointerdown', ctx.cancelHoverClose);
+      row.append(grip, opt);
+      listbox.appendChild(row);
+    } else listbox.appendChild(opt);
   });
 
   if (

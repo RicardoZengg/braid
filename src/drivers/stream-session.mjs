@@ -44,6 +44,7 @@ export function createBaseStreamSession({
   return {
     warn: tracker.warn,
     snapshot: tracker.snapshot,
+    toolStartRevision: tracker.toolStartRevision,
     setStalled: tracker.setStalled,
     clearStalled: tracker.clearStalled,
     isTurnCompleted() {

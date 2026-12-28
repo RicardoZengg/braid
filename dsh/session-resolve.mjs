@@ -10,6 +10,7 @@ const WORKSPACE_SCOPED_GLOBAL_ACTIONS = new Set([
   'settings:get',
   'settings:patch',
   'routing:status',
+  'routing:preview',
   'doctor',
   'usage',
   'worktree:preflight',

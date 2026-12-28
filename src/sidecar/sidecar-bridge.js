@@ -19,6 +19,9 @@
   let currentWorkspace = params.get('workspace') || '';
   let currentConversationId = initialConversationId;
   const listeners = new Set();
+  // 仅限当前页面/访问范围；URL 包含工作区或轨迹与宿主会话。
+  const boards = new Map();
+  window.addEventListener('pagehide', () => boards.clear());
 
   function parseCssColorLuminance(rawColor) {
     const c = String(rawColor || '').trim();
@@ -93,8 +96,11 @@
       const uris = data.payload && data.payload.workspaceUris;
       const nextWorkspace = Array.isArray(uris) && uris.length > 0 ? String(uris[0] || '') : '';
       const nextConv =
-        (data.payload && data.payload.conversationId) || currentConversationId || null;
+        data.payload?.conversationId === undefined
+          ? currentConversationId
+          : data.payload.conversationId || null;
       if (nextWorkspace !== currentWorkspace || nextConv !== currentConversationId) {
+        boards.clear();
         currentWorkspace = nextWorkspace;
         currentConversationId = nextConv;
         notifySubscribers();
@@ -112,7 +118,16 @@
   const SSE_READY_TIMEOUT_MS = 4_000;
   const sseClientId = `agy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
-  async function fetchJson(url, options) {
+  async function fetchJson(url, options, retry = false, steer = false) {
+    const board = url.startsWith('/api/board?');
+    let slot;
+    if (board) {
+      slot = retry ? {} : { ...boards.get(url) };
+      boards.delete(url);
+      boards.set(url, slot);
+      if (boards.size > 32) boards.delete(boards.keys().next().value);
+      if (slot.etag && slot.data) options.headers['If-None-Match'] = slot.etag;
+    }
     const reqOpts = Object.assign({}, options || {});
     if (
       !reqOpts.signal &&
@@ -122,6 +137,13 @@
       reqOpts.signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
     }
     const res = await fetch(url, reqOpts);
+    if (board && res.status === 304) {
+      const current = boards.get(url);
+      if (current?.data) return current.data;
+      if (current && current !== slot) throw new Error('Board request superseded');
+      if (!retry) return fetchJson(url, { headers: buildHeaders() }, true);
+      throw new Error('HTTP 304 without board snapshot');
+    }
     let data;
     try {
       data = await res.json();
@@ -130,6 +152,8 @@
     }
     if (!res.ok) {
       const msg = (data && (data.error || data.message)) || `HTTP ${res.status}`;
+      if (steer && [403, 409].includes(res.status) && data?.reason) return data;
+      if (res.status === 404 && Array.isArray(data?.not_found)) return data;
       const err = new Error(msg);
       err.status = res.status;
       // 409 dirty worktree: keep the counts so the caller can offer a forced retry.
@@ -141,6 +165,11 @@
         err.active_jobs = data.active_jobs;
       }
       throw err;
+    }
+    if (board && boards.get(url) === slot) {
+      const etag = res.headers?.get('etag');
+      if (etag && data?.ok && Array.isArray(data.jobs)) Object.assign(slot, { etag, data });
+      else boards.delete(url);
     }
     return data || {};
   }
@@ -173,13 +202,15 @@
     const p = payload || {};
     if (action === 'list' || action === 'trajectory:jobs') {
       const q = buildScopeQuery(p, false);
-      if (action === 'list' && currentConversationId)
-        q.set('conversationId', currentConversationId);
+      if (p.scope) q.set('scope', p.scope);
+      if (currentConversationId) q.set('conversationId', currentConversationId);
       return `/api/board?${q.toString()}`;
     }
     if (action === 'detail' || action === 'diff' || action === 'export-markdown') {
       const q = buildScopeQuery(p, false);
       if (p.id) q.set('id', p.id);
+      if (p.executionId) q.set('executionId', p.executionId);
+      if (currentConversationId) q.set('conversationId', currentConversationId);
       if (action === 'detail') {
         if (p.full) q.set('full', '1');
         if (Number(p.sinceOffset) > 0) q.set('sinceOffset', String(p.sinceOffset));
@@ -224,6 +255,7 @@
     // never trip POST CSRF/token checks or 404 against a sidecar process predating /api/ctl.
     const readUrl = buildReadUrl(action, payload);
     if (readUrl) return fetchJson(readUrl, { headers: buildHeaders() });
+    const steer = action === 'steer' || action.startsWith('steer:');
     const legacyPost = POST_ENDPOINTS[action] || null;
     const body = Object.assign(legacyPost ? {} : { action }, payload || {});
     const isGlobal = Boolean(opts && opts.global);
@@ -232,13 +264,35 @@
         body.workspace = currentWorkspace;
       }
     }
-    if (currentConversationId && action === 'send' && !body.conversationId && !body.sessionId) {
+    if (
+      currentConversationId &&
+      (action === 'send' || action === 'routing:preview' || steer || body.recoveryRevision) &&
+      !body.conversationId &&
+      !body.sessionId
+    ) {
       body.conversationId = currentConversationId;
     }
-    return fetchJson(legacyPost || '/api/ctl', {
-      method: 'POST',
-      headers: buildHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(body),
+    return fetchJson(
+      legacyPost || '/api/ctl',
+      {
+        method: 'POST',
+        headers: buildHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(body),
+      },
+      false,
+      steer
+    ).finally(() => {
+      if (!opts?.write) return;
+      if (action !== 'steer') return boards.clear();
+      for (const [url, slot] of boards) {
+        const data = slot.data;
+        if (
+          new URLSearchParams(url.split('?')[1]).get('trajectoryId') === body.trajectoryId ||
+          data?.trajectory_id === body.trajectoryId ||
+          data?.jobs?.some((job) => job.trajectory_id === body.trajectoryId)
+        )
+          boards.delete(url);
+      }
     });
   }
 
@@ -272,7 +326,10 @@
         subscribeEvents(onChange, onStatus) {
           return window.BraidBoard.createSseSubscriber({
             onChange,
-            onStatus,
+            onStatus(connected) {
+              if (!connected) boards.clear();
+              onStatus?.(connected);
+            },
             readyTimeoutMs: SSE_READY_TIMEOUT_MS,
             buildUrl() {
               const q = new URLSearchParams();

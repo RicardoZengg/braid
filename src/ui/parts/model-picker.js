@@ -31,6 +31,7 @@ function createModelPicker({
   isTargetEnabled,
   onMenuClosed,
   onRefreshStateChange,
+  order,
   draft,
 }) {
   // One shared ctx carries this instance's mutable state; the factories below close over it, so
@@ -46,6 +47,7 @@ function createModelPicker({
     isTargetEnabled,
     onMenuClosed,
     onRefreshStateChange,
+    order,
     draft,
     activeSlots: slotMap || null,
     activeSavedSlots: savedSlotMap || null,
@@ -91,6 +93,7 @@ function createModelPicker({
 
   return {
     render: ctx.renderModels,
+    flushDeferredDragRender: ctx.flushDeferredDragRender,
     ensureLoaded: ctx.ensureLoaded,
     retryProbe: ctx.retryProbe,
     setSlots: ctx.setSlots,

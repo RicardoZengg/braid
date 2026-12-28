@@ -107,6 +107,13 @@ function createInspectorStage(ctx) {
       st.job.stale_busy ? 1 : 0,
       st.job.stuck_notice?.count || '',
       ctxWin ? ctxWin.percent : '',
+      st.job.recovery?.revision,
+      st.job.recovery?.blocked,
+      st.recoveryReason,
+      st.recoveryPreview?.loading,
+      st.recoveryPreview?.text,
+      d.recovery?.checked_at,
+      d.verification_freshness,
       d.verification ? JSON.stringify(d.verification) : '',
       d.handed_off_from_meta ? 1 : 0,
       d.result_text ? 1 : 0,
@@ -123,6 +130,7 @@ function createInspectorStage(ctx) {
     const d = st.detail || {};
     const hasLive = ctx.hasLiveStream() ? 1 : 0;
     return [
+      st.detailLoading && !st.detail,
       d.result_text || '',
       deliveryStamp(d),
       d.verification?.ok,
@@ -195,6 +203,13 @@ function createInspectorStage(ctx) {
       job.model || '',
       job.effort || '',
       job.readonly ? 1 : 0,
+      job.recovery?.revision,
+      job.recovery?.blocked,
+      job.worker_state,
+      st.detail?.recovery?.blocked,
+      JSON.stringify(st.detail?.recovery?.actions),
+      st.detail?.recovery?.retryable_channels?.join(),
+      ctx.recoveryBlocked(),
       job.archived_at ? 1 : 0,
       job.handed_off_from || '',
       st.detail && st.detail.handed_off_from_meta ? 1 : 0,
@@ -203,6 +218,8 @@ function createInspectorStage(ctx) {
       job.worktree_base_commit || '',
       st.activeTab,
       st.asideOpen ? 1 : 0,
+      st.detailError,
+      st.job._board_stale,
       st.canceling ? 1 : 0,
       st.deleteConfirm ? 1 : 0,
     ].join('\u0006');
@@ -245,6 +262,8 @@ function createInspectorStage(ctx) {
 
   function buildBannerNodes(tr, failure) {
     const out = [];
+    const center = renderRecoveryCenter(ctx, tr);
+    if (center) out.push(center);
     const verBox = ctx.renderVerificationBanner(tr);
     if (verBox) out.push(verBox);
     for (const notice of ctx.renderLiveNotices(tr)) out.push(notice);
@@ -283,9 +302,8 @@ function createInspectorStage(ctx) {
       stage.followup = null;
       return;
     }
-    const host = next && stage.reply ? stage.reply.parentNode : null;
-    if (!host) return;
-    host.insertBefore(next, stage.reply.nextElementSibling);
+    if (!next) return;
+    ctx.root.appendChild(next);
     stage.followup = next;
   }
 
@@ -371,6 +389,7 @@ function createInspectorStage(ctx) {
 
   function patchStage() {
     if (!stage || stage.tab !== 'conversation' || !st.job) return;
+    const follow = isRunningJob() && st.stickScroll && !isReadingProtected();
     const tr = t();
     const psig = promptSig();
     if (psig !== stage.sigs.prompt) {
@@ -412,14 +431,7 @@ function createInspectorStage(ctx) {
       stage.aside = swapNode(stage.aside, ctx.renderMetaAside(tr));
       stage.sigs.aside = asig;
     }
-    if (
-      isRunningJob() &&
-      st.stickScroll &&
-      !isReadingProtected() &&
-      isScrollNearBottom(st.mainScrollEl)
-    ) {
-      scrollNodeToBottom(st.mainScrollEl, false);
-    }
+    if (follow) scrollNodeToBottom(st.mainScrollEl, false);
   }
 
   return {

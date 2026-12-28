@@ -90,7 +90,7 @@ function createBoardList(ctx) {
 
   function revealNeedsYou() {
     const job = lastVisible.find(isNeedsYouJob);
-    const card = job ? cardRecords.get(job.id)?.card : null;
+    const card = job ? cardRecords.get(boardJobKey(job))?.card : null;
     if (!card) return;
     if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'nearest' });
     card.classList.add('is-needs-you-flash');
@@ -111,7 +111,7 @@ function createBoardList(ctx) {
     filterRow.hidden = scopedJobs.length < 4 && !state.searchQuery;
     const q = normalizeSearchQuery(state.searchQuery);
     const searched = q
-      ? scopedJobs.filter((j) => searchIndex.lookup(j.id, jobSearchParts(j)).includes(q))
+      ? scopedJobs.filter((j) => searchIndex.lookup(boardJobKey(j), jobSearchParts(j)).includes(q))
       : scopedJobs;
     const visibleJobs = collapseThreadedJobs(
       searched,
@@ -127,7 +127,7 @@ function createBoardList(ctx) {
     const emptyNode = listEl.querySelector('.braid-empty-state');
     if (emptyNode) emptyNode.remove();
 
-    const visibleIds = new Set(visibleJobs.map((j) => j.id));
+    const visibleIds = new Set(visibleJobs.map(boardJobKey));
     for (const [id, rec] of cardRecords.entries()) {
       if (!visibleIds.has(id)) {
         rec.card.remove();
@@ -137,10 +137,10 @@ function createBoardList(ctx) {
 
     let cursor = listEl.firstElementChild;
     for (const job of visibleJobs) {
-      let rec = cardRecords.get(job.id);
+      let rec = cardRecords.get(boardJobKey(job));
       if (!rec) {
         rec = ctx.createCardRecord(job.id);
-        cardRecords.set(job.id, rec);
+        cardRecords.set(boardJobKey(job), rec);
       }
       ctx.updateCardRecord(rec, job);
       if (rec.card !== cursor) {

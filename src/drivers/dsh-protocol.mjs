@@ -234,17 +234,30 @@ export function braidDshSessionsDir() {
   return path.join(braidHomeDir(), 'dsh-sessions');
 }
 
-function shouldIsolateDshSessions({ workspace, conversationId, isolateSessions }) {
-  if (isolateSessions === false || process.env.BRAID_DSH_ISOLATE_SESSIONS === '0') return false;
+export function dshSessionStoreStatus(conversationId) {
+  if (!conversationId) return 'missing';
+  const isolatedFile = path.join(braidDshSessionsDir(), 'sessions', `${conversationId}.jsonl`);
+  const legacyFile = path.join(dshHomeDir(), 'sessions', `${conversationId}.jsonl`);
+  const hasIsolated = fs.existsSync(isolatedFile);
+  const hasLegacy = fs.existsSync(legacyFile);
+  if (hasIsolated && hasLegacy) return 'ambiguous';
+  if (hasIsolated) return 'isolated';
+  if (hasLegacy) return 'legacy';
+  return 'missing';
+}
+
+export function resolveDshSessionIsolation({ workspace, conversationId, isolateSessions } = {}) {
+  if (typeof isolateSessions === 'boolean') return isolateSessions;
+  if (conversationId) {
+    const store = dshSessionStoreStatus(conversationId);
+    if (store === 'isolated') return true;
+    if (store === 'legacy') return false;
+  }
+  if (process.env.BRAID_DSH_ISOLATE_SESSIONS === '0') return false;
   try {
     const cfg = loadEffectiveConfig({ workspaceRoot: workspace }).config;
     if (cfg?.defaults?.dsh?.isolateSessions === false) return false;
   } catch {}
-  if (conversationId) {
-    const isolatedFile = path.join(braidDshSessionsDir(), 'sessions', `${conversationId}.jsonl`);
-    const legacyFile = path.join(dshHomeDir(), 'sessions', `${conversationId}.jsonl`);
-    if (!fs.existsSync(isolatedFile) && fs.existsSync(legacyFile)) return false;
-  }
   return true;
 }
 
@@ -256,7 +269,7 @@ export function writeDshModelPatchFile({
   isolateSessions,
 }) {
   const patchPayload = [];
-  if (shouldIsolateDshSessions({ workspace, conversationId, isolateSessions })) {
+  if (resolveDshSessionIsolation({ workspace, conversationId, isolateSessions })) {
     const base = braidDshSessionsDir();
     const sessionsRoot = path.join(base, 'sessions');
     const storagesRoot = path.join(base, 'storages');

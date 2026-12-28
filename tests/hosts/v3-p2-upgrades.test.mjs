@@ -16,7 +16,7 @@ import {
   runWorkspaceVerification,
 } from '../../src/verify-runner.mjs';
 import { BRAID_BIN, FAKE_FILES } from '../helpers/paths.mjs';
-import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { recoveryTarget, runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 function initCommit(repo) {
   spawnSync('git', ['config', 'user.email', 'test@braid.local'], { cwd: repo });
@@ -71,11 +71,12 @@ test('P2.1: cross-harness handoff keeps thread_id, parent caller, API & MCP', as
         body: JSON.stringify({
           workspace: repo,
           id: id1,
+          ...recoveryTarget(readBoardJobDetail(repo, id1).job),
           to: 'codex',
           prompt: 'Continue implementation on codex',
         }),
       });
-      assert.equal(hoRes.status, 200);
+      assert.equal(hoRes.status, 200, await hoRes.clone().text());
       const hoJson = await hoRes.json();
       assert.equal(hoJson.ok, true);
       assert.equal(hoJson.handed_off_from, id1);

@@ -20,7 +20,8 @@ import {
   listManagedWorktrees,
 } from '../../src/worktree.mjs';
 import { FAKE_FILES } from '../helpers/paths.mjs';
-import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { readBoardJobDetail } from '../../src/sidebar-state.mjs';
+import { recoveryTarget, runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 function initGitCommit(repo, filename = 'README.md', content = 'init\n') {
   spawnSync('git', ['config', 'user.email', 'test@braid.local'], { cwd: repo });
@@ -247,10 +248,11 @@ test('P1.1 & P1.3: SSE stream emits ready/board_changed and direct continue/rest
         body: JSON.stringify({
           workspace: repo,
           id: jobId,
+          ...recoveryTarget(readBoardJobDetail(repo, jobId).job),
           prompt: 'Please address inline review on line 10.',
         }),
       });
-      assert.equal(contRes.status, 200);
+      assert.equal(contRes.status, 200, await contRes.clone().text());
       const contJson = await contRes.json();
       assert.equal(contJson.ok, true);
       assert.equal(contJson.continued_from, jobId);
@@ -260,15 +262,24 @@ test('P1.1 & P1.3: SSE stream emits ready/board_changed and direct continue/rest
       );
 
       // Direct POST /api/restart
-      const restRes = await fetch(`${sidecar.url}/api/restart`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'act-tok' },
-        body: JSON.stringify({ workspace: repo, id: jobId }),
-      });
-      assert.equal(restRes.status, 200);
+      const restart = (id) =>
+        fetch(`${sidecar.url}/api/restart`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'act-tok' },
+          body: JSON.stringify({
+            workspace: repo,
+            id,
+            ...recoveryTarget(readBoardJobDetail(repo, id).job),
+          }),
+        });
+      const prior = await restart(jobId);
+      assert.equal(prior.status, 409);
+      assert.equal((await prior.json()).reason, 'successor_exists');
+      const restRes = await restart(contJson.job_id);
+      assert.equal(restRes.status, 200, await restRes.clone().text());
       const restJson = await restRes.json();
       assert.equal(restJson.ok, true);
-      assert.equal(restJson.restarted_from, jobId);
+      assert.equal(restJson.restarted_from, contJson.job_id);
       assert.equal(
         runBraidInHome(['wait', restJson.job_id, '--timeout', '10s'], { cwd: repo, home }).code,
         0

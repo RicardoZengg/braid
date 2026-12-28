@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { AGENT_IDS } from './agent-registry.mjs';
 import { BUILTIN_CONFIG, braidHomeDir } from './config.mjs';
+import { replaceFile, withStateLock } from './state-lock.mjs';
 import {
   CLAUDE_EFFORTS,
   CODEX_EFFORTS,
@@ -55,6 +56,8 @@ const MODEL_SOURCES = {
   grok: 'probe',
 };
 const inFlightProbes = new Map();
+const latestProbeGen = new Map();
+let probeGenCounter = 0;
 
 export function modelsCachePath() {
   return path.join(braidHomeDir(), 'models-cache.json');
@@ -490,18 +493,36 @@ function isCacheHitFresh(hit, now) {
 }
 
 function writeProbeCache(cachePath, cached, target, result, now) {
-  // Drop entries a previous version may have cached for file-based targets.
-  const kept = Object.fromEntries(
-    Object.entries(cached?.targets || {}).filter(([id]) => MODEL_SOURCES[id] === 'probe')
-  );
-  const next = {
-    version: MODELS_CACHE_VERSION,
-    updated_at: new Date(now).toISOString(),
-    targets: { ...kept, [target]: result },
-  };
   try {
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    fs.writeFileSync(cachePath, JSON.stringify(next, null, 2) + '\n');
+    const dir = path.dirname(cachePath);
+    fs.mkdirSync(dir, { recursive: true });
+    withStateLock(`${cachePath}.lock`, () => {
+      const latest = readCacheFile(cachePath, (p) => fs.readFileSync(p, 'utf8')) || cached;
+      const prior = latest?.targets?.[target];
+      // Never let a slower, older probe overwrite a fresher result already committed on disk.
+      if (prior && Number(prior.fetched_at || 0) > Number(result.fetched_at || 0)) {
+        return;
+      }
+      // Drop entries a previous version may have cached for file-based targets.
+      const kept = Object.fromEntries(
+        Object.entries(latest?.targets || {}).filter(([id]) => MODEL_SOURCES[id] === 'probe')
+      );
+      const next = {
+        version: MODELS_CACHE_VERSION,
+        updated_at: new Date(now).toISOString(),
+        targets: { ...kept, [target]: result },
+      };
+      const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      const tmp = `${cachePath}.tmp-${suffix}`;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n');
+        replaceFile(tmp, cachePath);
+      } finally {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {}
+      }
+    });
   } catch {}
 }
 
@@ -571,20 +592,35 @@ export function discoverAllModels(options = {}) {
 function startProbeFlight(target, ctx) {
   const flightKey = `${ctx.cachePath}::${target}`;
   const existing = inFlightProbes.get(flightKey);
-  if (existing) return existing;
+  if (existing && (!ctx.refresh || ctx.now <= existing.startedAt)) {
+    return existing.promise;
+  }
+  const gen = ++probeGenCounter;
+  latestProbeGen.set(flightKey, gen);
+  const entry = { startedAt: ctx.now, gen, promise: null };
   const promise = (async () => {
-    const probed = await probeTargetAsync(target, ctx.resolved);
+    let probed;
+    try {
+      probed = await probeTargetAsync(target, ctx.resolved);
+    } catch (err) {
+      probed = {
+        source: 'error',
+        models: [],
+        warning: (err && err.message) || 'probe failed',
+        retryable: true,
+      };
+    }
     const fetchedAt = ctx.hasExplicitNow ? ctx.now : Date.now();
     const result = { target, ...probed, fetched_at: fetchedAt, cached: false };
-    if (ctx.writeCache) {
-      const latestCached = readCacheFile(ctx.cachePath, ctx.resolved.readFile);
-      writeProbeCache(ctx.cachePath, latestCached, target, result, fetchedAt);
+    if (ctx.writeCache && probed.source !== 'error' && latestProbeGen.get(flightKey) === gen) {
+      writeProbeCache(ctx.cachePath, ctx.cached, target, result, fetchedAt);
     }
     return result;
   })().finally(() => {
-    if (inFlightProbes.get(flightKey) === promise) inFlightProbes.delete(flightKey);
+    if (inFlightProbes.get(flightKey) === entry) inFlightProbes.delete(flightKey);
   });
-  inFlightProbes.set(flightKey, promise);
+  entry.promise = promise;
+  inFlightProbes.set(flightKey, entry);
   return promise;
 }
 
@@ -596,6 +632,24 @@ export async function discoverTargetModelsAsync(target, options = {}) {
     if (hit) return { target, ...hit, cached: true };
   }
   if (ctx.useCache) {
+    if (options.deferProbe && !ctx.refresh) {
+      const hydrated = ctx.hit
+        ? probe?.hydrateCached
+          ? probe.hydrateCached(ctx.hit, ctx.resolved)
+          : ctx.hit
+        : null;
+      const fallback =
+        hydrated ||
+        (probe?.fastFallback
+          ? probe.fastFallback(ctx.resolved)
+          : { source: 'unknown', models: [] });
+      return {
+        target,
+        ...fallback,
+        cached: Boolean(hydrated),
+        deferred: true,
+      };
+    }
     const flight = startProbeFlight(target, ctx);
     if (ctx.fast && !ctx.refresh) {
       flight.catch(() => {});
@@ -618,14 +672,39 @@ export async function discoverTargetModelsAsync(target, options = {}) {
     }
     return flight;
   }
-  const probed = await probeTargetAsync(target, ctx.resolved);
-  return { target, ...probed, fetched_at: ctx.now, cached: false };
+  try {
+    const probed = await probeTargetAsync(target, ctx.resolved);
+    return { target, ...probed, fetched_at: ctx.now, cached: false };
+  } catch (err) {
+    return {
+      target,
+      source: 'error',
+      models: [],
+      warning: (err && err.message) || 'probe failed',
+      retryable: true,
+      fetched_at: ctx.now,
+      cached: false,
+    };
+  }
 }
 
 export async function discoverAllModelsAsync(options = {}) {
   const targets = options.targets || MODEL_TARGETS;
+  const deferTargets = options.deferTargets;
   const entries = await Promise.all(
-    targets.map(async (target) => [target, await discoverTargetModelsAsync(target, options)])
+    targets.map(async (target) => [
+      target,
+      await discoverTargetModelsAsync(target, {
+        ...options,
+        deferProbe: Boolean(
+          options.deferProbe ||
+          (deferTargets &&
+            (typeof deferTargets.has === 'function'
+              ? deferTargets.has(target)
+              : Array.isArray(deferTargets) && deferTargets.includes(target)))
+        ),
+      }),
+    ])
   );
   return { ok: true, generatedAt: new Date().toISOString(), targets: Object.fromEntries(entries) };
 }

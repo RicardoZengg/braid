@@ -8,10 +8,11 @@ import {
   lookupJob,
   repoRoot,
 } from '../job-store.mjs';
+import { matchingLaunchSpec, recoveryRevision } from '../recovery.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { resolveBoardWorkspace } from '../sidebar-state.mjs';
 
-const MAX_CONTROL_PROMPT_BYTES = 32 * 1024;
+export const MAX_CONTROL_PROMPT_BYTES = 32 * 1024;
 
 function resolveTimeoutWithDefault(rawTimeout, fallbackTimeout, workspaceRoot) {
   let defaultSend = DEFAULT_SEND_TIMEOUT;
@@ -53,6 +54,12 @@ function resolveStoppedTargetJob(workspace, payload, verb, trajectoryDir = null)
   }
   if (!found?.job) return { err: failAction(404, `Job "${jobId}" not found.`) };
   const prev = found.job;
+  if (
+    payload.recoveryRevision &&
+    (recoveryRevision(prev) !== payload.recoveryRevision ||
+      (prev.readonly && payload.readonly === false))
+  )
+    return { err: failAction(409, 'Source execution or permissions changed.') };
   if (trajectoryDir && !prev.cwd && !workspace) {
     return { err: failAction(400, `Job "${prev.id}" has no recorded workspace.`) };
   }
@@ -106,6 +113,7 @@ export function continueJobFromControl({ workspace, trajectoryDir = null, payloa
       timeout,
       conversationId: prev.conversation_id,
       continuedFrom: prev.id,
+      followupSource: prev,
       cwd: cwdRes.cwd,
       ...jobLaunchContinuity(prev, { readonly }),
     });
@@ -135,6 +143,8 @@ export function restartJobFromControl({ workspace, trajectoryDir = null, payload
   }
   try {
     const spec = JSON.parse(fs.readFileSync(prev.spec_file, 'utf8'));
+    if (payload.recoveryRevision && !matchingLaunchSpec(prev, spec))
+      return failAction(409, 'Stored launch specification changed.');
     const cwdRes = resolveRunnableCwd(prev, found.root, spec.cwd);
     if (!cwdRes.ok) return failAction(400, cwdRes.error);
     const timeout = resolveTimeoutWithDefault(payload.timeout, spec.timeout, found.root);
@@ -150,6 +160,7 @@ export function restartJobFromControl({ workspace, trajectoryDir = null, payload
       prior: buildRestartControlPrior(prev, spec),
       timeout,
       restartedFrom: prev.id,
+      followupSource: prev,
       cwd: cwdRes.cwd,
       ...jobLaunchContinuity(spec, { readonly }),
     });

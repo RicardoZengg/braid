@@ -140,6 +140,8 @@ const VALUE_FLAGS = new Set([
   '--wait-timeout',
   '--prompt',
   '--prompt-file',
+  '--operation-id',
+  '--execution-id',
   '--base-commit',
   '--target',
   '--host',
@@ -180,6 +182,7 @@ const BOOL_FLAGS = new Set([
   '--no-codex-cli',
   '--no-open',
   '--dry-run',
+  '--receipt',
   '--redact',
   '--all',
   '--check',
@@ -212,6 +215,8 @@ const BOOL_FLAG_ALIASES = {
 
 const VALUE_FLAG_ALIASES = {
   '--prompt-file': 'promptFile',
+  '--operation-id': 'operationId',
+  '--execution-id': 'executionId',
   '--job': 'id',
   '--older-than': 'olderThan',
   '--stall-timeout': 'stallTimeout',
@@ -274,8 +279,17 @@ export function parseCliArgs(argv) {
       continue;
     }
     if (VALUE_FLAGS.has(token)) {
-      if (i + 1 >= argv.length) die(`${token} requires a value`);
-      assignValueFlag(opts, token, argv[i + 1]);
+      const next = argv[i + 1];
+      if (
+        next === undefined ||
+        next === '--' ||
+        BOOL_FLAGS.has(next) ||
+        VALUE_FLAGS.has(next) ||
+        OPTIONAL_VALUE_FLAGS.has(next)
+      ) {
+        die(`${token} requires a value`);
+      }
+      assignValueFlag(opts, token, next);
       i += 2;
       continue;
     }
@@ -402,6 +416,11 @@ export function printHelp() {
     '    [--restricted|--unrestricted] [--timeout <dur>] [--model <id>] [--effort <lvl>]',
     '    [--caller-host <host>] [--caller-session <id>] [--caller-title <title>]',
     '    (--prompt <t> | --prompt-file <p> | --stdin)',
+    '  braid steer <job-id> [--operation-id <id>] [--dry-run] [--json]',
+    '    (--prompt <t> | --prompt-file <p> | --stdin)',
+    '    Interrupts a running job if needed; resumes only after verified exit.',
+    '  braid steer <job-id> --receipt --operation-id <id> [--json]',
+    '    Optional selection: --trajectory <id> --execution-id <id>',
     '  braid wait [<job-id>...] [--timeout <dur>] [--stall-timeout <dur|none>] [--fail-fast]',
     '  braid observe [<job-id>]',
     '  braid result [<job-id>] [--markdown] [--redact]',

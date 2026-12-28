@@ -70,14 +70,9 @@ function observeOutcome(core, args, cwd) {
         : 'no braid jobs recorded in this repository'
     );
   }
-  let job = found.job;
-  let status = jobStore.liveJobStatus(job);
-  if (status === 'running') {
-    const snapshot = diagnostics.readObservation(job);
-    job = jobStore.findJob(job.id, found.root);
-    status = jobStore.liveJobStatus(job);
-    if (status === 'running') return { text: JSON.stringify(snapshot), exitCode: 2 };
-  }
+  const { job, snapshot } = diagnostics.readJobResponse(found.job, found.root);
+  if (snapshot) return { text: JSON.stringify(snapshot), exitCode: 2 };
+  const status = job.status;
   const observation = diagnostics.readTerminalObservation(job, status);
   return { text: JSON.stringify(observation), exitCode: cliArgs.JOB_EXIT_CODES[status] ?? 1 };
 }
@@ -129,7 +124,8 @@ async function resultOutcome(core, args, cwd) {
       id ? `no job "${id}" in this repository` : 'no finished braid jobs in this repository'
     );
   }
-  const status = jobStore.liveJobStatus(job);
+  job = { ...job, ...jobStore.inspectJob(job) };
+  const status = job.status;
   if (status === 'running') {
     return cliFailure(
       `job ${job.id} is still running — collect with \`braid wait ${job.id}\` ` +
@@ -144,8 +140,7 @@ async function resultOutcome(core, args, cwd) {
     }
     return { text: exported.markdown, exitCode: status === 'attention' ? 5 : 0 };
   }
-  const { fileExistsRetry } = await importModule(core.srcDir, 'state-lock.mjs');
-  if (!fileExistsRetry(job.result_file)) {
+  if (!jobStore.hasCurrentResult(job)) {
     return cliFailure(`job ${job.id} (${status}) has no stored result. Log: ${job.log_file}`);
   }
   const formatted = core.diagnostics.formatSettledJobResponse(job, status, {

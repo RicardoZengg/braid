@@ -1,13 +1,25 @@
+// A drawer can be closed and reopened on the same adapter while a write is still in flight.
+const settingsOrderWrites = new WeakMap();
+
 /* Settings data/action factory: config reads, patches, doctor scan and trajectory flows. */
 function createSettingsData(ctx) {
   const { st, mpState, adapter, host, root, t, onSettingsChanged } = ctx;
   const render = () => ctx.render();
   let mpInstance = null;
+  const order = createSettingsOrder(
+    ctx,
+    (key) => {
+      if (key) mpInstance?.render(true);
+      else render();
+    },
+    () => mpInstance?.flushDeferredDragRender()
+  );
 
   function ensureModelPicker(slotMap, savedSlotMap) {
     if (!mpInstance) {
       mpInstance = createModelPicker({
         state: mpState,
+        order,
         adapter,
         host,
         root,
@@ -51,9 +63,15 @@ function createSettingsData(ctx) {
       render();
       return null;
     }
+    const orderRevision = order.beginRead();
     let res = null;
     st.loadError = '';
     try {
+      const pending = settingsOrderWrites.get(adapter);
+      if (st.loading && pending?.size) {
+        await Promise.all(pending.values());
+        if (st.destroyed) return null;
+      }
       res = await adapter.getSettings({ includeTargets: Boolean(includeTargets) });
       if (st.destroyed) return null;
       if (res && res.ok) {
@@ -62,6 +80,7 @@ function createSettingsData(ctx) {
         if (res.enabled_agents && typeof res.enabled_agents === 'object') {
           st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);
         }
+        order.read(res, orderRevision);
         if (res.config && res.config.ui) {
           st.uiPrefs = Object.assign({}, st.uiPrefs, res.config.ui);
           if (res.config.ui.palette) st.palette = res.config.ui.palette;
@@ -234,126 +253,240 @@ function createSettingsData(ctx) {
     render();
   }
 
-  async function loadTrajectories(opts) {
-    if (st.destroyed) return;
-    if (!adapter || !adapter.listTrajectories || st.trajectoriesLoading) return;
-    const silent = Boolean(opts && opts.silent && st.trajectories);
-    const refreshExpanded = Boolean(opts && opts.refreshExpanded);
-    st.trajectoriesLoading = true;
-    if (!silent) render();
+  function renderSessions() {
+    if (!st.destroyed && st.activeTab === 'sessions') render();
+  }
+
+  // null 是全局摘要；每个明细有独立的在途请求。写入使旧请求失效，多次写入只补读一次。
+  async function readSessions(id, opts = {}) {
+    if (st.destroyed || !adapter) return;
+    const summary = id === null;
+    if (summary ? !adapter.listTrajectories : !adapter.fetchTrajectoryJobs) return;
+    const active = st.trajLoading.get(id);
+    if (active) {
+      if (opts.changed) active.stale = true;
+      return;
+    }
+    const request = { stale: false };
+    st.trajLoading.set(id, request);
+    if (!opts.silent) renderSessions();
     try {
-      const res = await adapter.listTrajectories();
-      if (!st.destroyed && res && res.ok) {
-        st.trajectories = Array.isArray(res.trajectories) ? res.trajectories : [];
-        if (res.session_titles && typeof res.session_titles === 'object') {
-          Object.assign(st.sessionTitles, res.session_titles);
+      const res = summary
+        ? await adapter.listTrajectories()
+        : await adapter.fetchTrajectoryJobs(id);
+      if (st.destroyed || request.stale) return;
+      if (!res?.ok || !Array.isArray(summary ? res.trajectories : res.jobs)) {
+        throw new Error(res?.error || t().setSessionsRefreshFailed);
+      }
+      if (res.session_titles) Object.assign(st.sessionTitles, res.session_titles);
+      if (summary) {
+        const first = !st.trajectories;
+        st.trajectories = res.trajectories;
+        if (first && res.trajectories.length) {
+          const active = res.trajectories.find((x) => x.is_active) || res.trajectories[0];
+          st.expandedProjs.add(active.id);
+          void loadTrajectoryJobs(active.id, { silent: true });
+        } else if (opts.refreshExpanded) {
+          for (const traj of res.trajectories) {
+            if (st.expandedProjs.has(traj.id) || st.sessionSearch.trim()) {
+              void loadTrajectoryJobs(traj.id, { silent: true });
+            }
+          }
         }
-        if (st.expandedProjs.size === 0 && st.trajectories.length > 0) {
-          const active = st.trajectories.find((x) => x.is_active) || st.trajectories[0];
-          if (active && active.id) {
-            st.expandedProjs.add(active.id);
-            void loadTrajectoryJobs(active.id);
-          }
-        } else if (refreshExpanded) {
-          const validIds = new Set(st.trajectories.map((x) => x.id));
-          for (const id of st.expandedProjs) {
-            if (validIds.has(id)) void loadTrajectoryJobs(id, { silent });
-          }
+      } else {
+        const previous = st.trajJobs.get(id);
+        const live = new Set(res.jobs.map((job) => job.id));
+        if (res.jobs.some((job) => st.removedJobs.get(id)?.has(job.id))) {
+          throw new Error(t().setSessionsRefreshFailed);
+        }
+        st.removedJobs.delete(id);
+        st.checkingJobs.delete(id);
+        for (const selected of st.selectedJobs.get(id) || []) {
+          if (!live.has(selected)) st.selectedJobs.get(id).delete(selected);
+        }
+        st.trajJobs.set(id, res.jobs);
+        const tree = resolveSessionTree(res, res.jobs);
+        st.trajTrees.set(id, tree);
+        if (res.caller_session_id) st.currentSessionId = res.caller_session_id;
+        if (!previous) {
+          const groups = groupJobsBySession(
+            res.jobs,
+            st.sessionTitles,
+            st.currentSessionId,
+            t(),
+            tree
+          );
+          if (groups.length) st.expandedSessions.add(`${id}::${groups[0].key}`);
+        } else {
+          const gone = previous.filter((job) => !live.has(job.id)).map((job) => job.id);
+          if (gone.length) notifyRemoved(id, gone);
         }
       }
+      st.readErrors.delete(id);
+    } catch (err) {
+      if (!st.destroyed && !request.stale) st.readErrors.set(id, err?.message);
     } finally {
-      st.trajectoriesLoading = false;
-      if (!st.destroyed) render();
+      st.trajLoading.delete(id);
+      if (!st.destroyed && request.stale) {
+        if (summary || st.trajectories?.some((traj) => traj.id === id)) {
+          void readSessions(id, { silent: true });
+        }
+      } else renderSessions();
     }
   }
 
-  async function loadTrajectoryJobs(trajId, opts) {
-    if (st.destroyed) return;
-    if (!adapter || !adapter.fetchTrajectoryJobs || st.trajLoading.has(trajId)) return;
-    const silent = Boolean(opts && opts.silent && st.trajJobs.has(trajId));
-    st.trajLoading.add(trajId);
-    if (!silent) render();
-    try {
-      const res = await adapter.fetchTrajectoryJobs(trajId);
-      if (!st.destroyed && res && res.ok) {
-        const list = Array.isArray(res.jobs) ? res.jobs : [];
-        st.trajJobs.set(trajId, list);
-        if (res.session_titles && typeof res.session_titles === 'object') {
-          Object.assign(st.sessionTitles, res.session_titles);
-        }
-        const resolvedTree = resolveSessionTree(res, list);
-        st.trajTrees.set(trajId, resolvedTree);
-        if (res.caller_session_id) st.currentSessionId = res.caller_session_id;
-        // Auto-expand the top session group of this project
-        const groups = groupJobsBySession(
-          list,
-          st.sessionTitles,
-          st.currentSessionId,
-          t(),
-          resolvedTree
-        );
-        if (groups.length > 0) st.expandedSessions.add(`${trajId}::${groups[0].key}`);
-      }
-    } finally {
-      st.trajLoading.delete(trajId);
-      if (!st.destroyed) render();
-    }
+  function loadTrajectories(opts) {
+    return readSessions(null, opts);
+  }
+
+  function loadTrajectoryJobs(id, opts) {
+    return readSessions(id, opts);
+  }
+
+  function reconcileJobs(id) {
+    const opts = { silent: true, changed: true };
+    void loadTrajectoryJobs(id, opts);
+    void loadTrajectories(opts);
   }
 
   async function loadWorktrees(opts) {
     if (st.destroyed) return;
-    if (!adapter || typeof adapter.listWorktrees !== 'function' || st.worktreesLoading) return;
-    const silent = Boolean(opts && opts.silent && st.worktrees);
-    st.worktreesLoading = true;
-    if (!silent) render();
+    if (typeof adapter?.listWorktrees !== 'function') return;
+    if (st.worktreesLoading) {
+      if (opts?.changed) st.worktreesLoading.stale = true;
+      return;
+    }
+    const request = { stale: false };
+    st.worktreesLoading = request;
+    if (!opts?.silent) renderSessions();
     try {
       const res = await adapter.listWorktrees({ allWorkspaces: true });
-      if (!st.destroyed && res && res.ok) {
-        st.worktrees = Array.isArray(res.worktrees) ? res.worktrees : [];
-      }
+      if (st.destroyed || request.stale) return;
+      if (!res?.ok || !Array.isArray(res.worktrees)) throw new Error(res?.error);
+      st.worktrees = res.worktrees;
+      st.worktreesFailed = false;
     } catch {
-      if (!st.destroyed) st.worktrees = st.worktrees || [];
+      if (!st.destroyed && !request.stale) st.worktreesFailed = true;
     } finally {
-      st.worktreesLoading = false;
-      if (!st.destroyed) render();
+      st.worktreesLoading = null;
+      if (request.stale) void loadWorktrees({ silent: true });
+      else renderSessions();
     }
   }
 
-  async function deleteTrajJobs(trajId, ids, cancelRunning) {
-    if (st.destroyed) return;
-    if (!adapter || !adapter.deleteJobs || !ids.length) return;
-    try {
-      const res = await adapter.deleteJobs({
-        ids,
-        trajectoryId: trajId,
-        cancelRunning: Boolean(cancelRunning),
-      });
-      if (st.destroyed) return;
-      if (res && res.ok) {
-        const deletedIds = Array.isArray(res.deleted) ? res.deleted : [];
-        const skippedCount = Array.isArray(res.skipped_running) ? res.skipped_running.length : 0;
-        const missingCount = Array.isArray(res.not_found) ? res.not_found.length : 0;
-        const sel = st.selectedJobs.get(trajId);
-        if (sel) for (const id of deletedIds) sel.delete(id);
-        if (deletedIds.length > 0 && skippedCount === 0 && missingCount === 0) {
-          showBraidToast(`${t().deleteBtn} (${deletedIds.length}) ✓`, 'ok');
-        } else if (deletedIds.length > 0) {
-          showBraidToast(
-            t().setSessionsDelPartial(deletedIds.length, skippedCount, missingCount),
-            'ok'
-          );
-        } else if (skippedCount > 0) {
-          showBraidToast(t().setSessionsDelSkippedRunning(skippedCount), 'error');
-        } else {
-          showBraidToast((res && res.error) || 'Delete failed', 'error');
-        }
-        await Promise.all([loadTrajectoryJobs(trajId), loadTrajectories()]);
-      } else {
-        showBraidToast((res && res.error) || 'Delete failed', 'error');
-      }
-    } catch (err) {
-      showBraidToast((err && err.message) || 'Delete failed', 'error');
+  function notifyRemoved(trajectoryId, ids) {
+    for (const id of ids) st.deleteReasons.delete(`${trajectoryId}:${id}`);
+    patchSharedUi({ jobsRemoved: { trajectoryId, ids: new Set(ids) } });
+    if (st.worktreesLoading || st.worktrees?.some((wt) => wt.trajectory_id === trajectoryId)) {
+      void loadWorktrees({ changed: true, silent: true });
     }
+  }
+
+  function removeConfirmed(id, deleted) {
+    const jobs = st.trajJobs.get(id) || [];
+    const removed = jobs.filter((job) => deleted.has(job.id));
+    const remaining = jobs.filter((job) => !deleted.has(job.id));
+    const pending = st.removedJobs.get(id) || new Set();
+    for (const jobId of deleted) {
+      pending.add(jobId);
+      st.selectedJobs.get(id)?.delete(jobId);
+    }
+    st.removedJobs.set(id, pending);
+    st.trajJobs.set(id, remaining);
+    st.trajTrees.set(id, pruneSessionTree(st.trajTrees.get(id), remaining));
+    const traj = st.trajectories.find((item) => item.id === id);
+    if (traj) {
+      const updated = { ...traj, total: Math.max(0, (traj.total ?? jobs.length) - deleted.size) };
+      for (const job of removed) {
+        if (updated[job.status] > 0) updated[job.status]--;
+        if (job.archived_at && updated.archived > 0) updated.archived--;
+      }
+      st.trajectories = st.trajectories.map((item) => (item === traj ? updated : item));
+    }
+    if (st.worktrees) {
+      st.worktrees = st.worktrees.map((item) => {
+        if (item.trajectory_id !== id) return item;
+        const gone = removed.filter(
+          (job) =>
+            job.worktree_name === item.name ||
+            (item.path && job.workspace_root === item.path) ||
+            job.id === item.latest_job_id ||
+            item.running_job_ids?.includes(job.id)
+        );
+        if (!gone.length) return item;
+        return {
+          ...item,
+          job_count: Math.max(0, item.job_count - gone.length),
+          running_count: Math.max(
+            0,
+            (item.running_count || 0) - gone.filter((j) => j.status === 'running').length
+          ),
+        };
+      });
+    }
+    notifyRemoved(id, deleted);
+  }
+
+  function deleteBusy(id, jobId) {
+    return st.deletingJobs.has(`${id}:${jobId}`) || st.checkingJobs.get(id)?.has(jobId);
+  }
+
+  async function deleteTrajJobs(trajId, ids, cancelRunning) {
+    if (st.destroyed || !adapter?.deleteJobs || !ids.length) return;
+    const live = new Set((st.trajJobs.get(trajId) || []).map((job) => job.id));
+    if (ids.some((id) => !live.has(id) || deleteBusy(trajId, id))) return;
+    for (const id of ids) {
+      st.deletingJobs.add(`${trajId}:${id}`);
+      st.deleteReasons.delete(`${trajId}:${id}`);
+    }
+    renderSessions();
+    let res;
+    try {
+      res = await adapter.deleteJobs({ ids, trajectoryId: trajId, cancelRunning });
+    } catch (err) {
+      // 连接断开或超时不能证明写入失败；等待本轨迹回读后才允许再次取消。
+      const rejected = err?.status >= 400 && err.status < 500 && err.status !== 408;
+      res = { ok: rejected ? false : undefined, error: err?.message };
+    } finally {
+      for (const id of ids) st.deletingJobs.delete(`${trajId}:${id}`);
+    }
+    if (st.destroyed) return;
+    const tr = t();
+    const deleted = new Set(
+      Array.isArray(res?.deleted) ? res.deleted.filter((id) => typeof id === 'string' && id) : []
+    );
+    const skipped = Array.isArray(res?.skipped_running)
+      ? res.skipped_running.filter((job) => job?.id)
+      : [];
+    const missing = new Set(Array.isArray(res?.not_found) ? res.not_found : []);
+    if (res?.ok === false && !deleted.size && !skipped.length && !missing.size) {
+      showBraidToast(res.error || res.message || tr.diffReviewErrToast, 'error');
+      renderSessions();
+      return;
+    }
+    if (deleted.size) removeConfirmed(trajId, deleted);
+    const checking = st.checkingJobs.get(trajId) || new Set();
+    const known = new Set(deleted);
+    for (const job of skipped) {
+      known.add(job.id);
+      if (cancelRunning && job.error) checking.add(job.id);
+      st.deleteReasons.set(
+        `${trajId}:${job.id}`,
+        job.error || job.reason || tr.setSessionsProtected
+      );
+    }
+    const unknown = ids.filter((id) => !known.has(id) && !missing.has(id));
+    for (const id of [...missing, ...unknown]) checking.add(id);
+    if (checking.size) st.checkingJobs.set(trajId, checking);
+    const message = tr.setSessionsDelPartial(deleted.size, skipped.length, missing.size);
+    showBraidToast(
+      unknown.length
+        ? [message, res?.error, tr.setSessionsChecking].filter(Boolean).join(' · ')
+        : message,
+      deleted.size ? 'ok' : 'error'
+    );
+    renderSessions();
+    reconcileJobs(trajId);
   }
 
   async function archiveTrajJobs(trajId, ids, archived) {
@@ -377,7 +510,7 @@ function createSettingsData(ctx) {
             : t().batchUnarchivedToast(updated.length),
           'ok'
         );
-        await Promise.all([loadTrajectoryJobs(trajId), loadTrajectories()]);
+        reconcileJobs(trajId);
       } else {
         showBraidToast((res && res.error) || t().diffReviewErrToast, 'error');
       }
@@ -409,7 +542,10 @@ function createSettingsData(ctx) {
         }
         showBraidToast(t().setWsDeletedToast, 'ok');
         render();
-        void loadTrajectories();
+        const active = st.trajLoading.get(traj.id);
+        if (active) active.stale = true;
+        st.readErrors.delete(traj.id);
+        void loadTrajectories({ changed: true });
       } else {
         showBraidToast((res && res.error) || t().setWsDeleteErr, 'error');
       }
@@ -438,6 +574,7 @@ function createSettingsData(ctx) {
   }
 
   return {
+    order,
     ensureModelPicker,
     clearDelConfirm,
     loadSettings,
@@ -450,11 +587,200 @@ function createSettingsData(ctx) {
     loadTrajectoryJobs,
     loadWorktrees,
     deleteTrajJobs,
+    deleteBusy,
     archiveTrajJobs,
     deleteWorkspaceRecord,
     isModelMenuOpen,
     closeModelMenu,
     refreshModels,
     destroyModelPicker,
+  };
+}
+
+// A blank key is the card list. Model lists are shared by send and ask for one Agent.
+function createSettingsOrder(ctx, redraw, flushPicker) {
+  const { st, mpState, adapter, root, t } = ctx;
+  const edits = new Map();
+  const status = el('div', 'braid-order-status');
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  root.parentNode.appendChild(status);
+  let revision = 0;
+  let lastRead = 0;
+  let overrides = {};
+  let preferences = st.uiPrefs;
+  let pendingFocus = null;
+  let deferred = false;
+  const reorder = createListReorder(() => {
+    if (st.destroyed) return;
+    if (deferred) ctx.render();
+    flushPicker();
+  });
+
+  function read(res, started) {
+    if (started < lastRead) return;
+    lastRead = started;
+    overrides = res.overrides || {};
+    preferences = res.config?.ui || {};
+    for (const [key, edit] of edits) {
+      if (!overrideScope(key)) {
+        if (edit.pending || edit.revision > started) continue;
+        // 其他窗口已保存新顺序时，旧的重试不能再覆盖它。仅切换主题等操作保留重试。
+        if (edit.failed) {
+          const saved = savedOrder(key);
+          const { confirmed } = edit;
+          if (saved.length === confirmed.length && saved.every((id, i) => id === confirmed[i])) {
+            continue;
+          }
+        }
+      }
+      edits.delete(key);
+    }
+  }
+
+  function overrideScope(key) {
+    const scope = overrides[key ? `ui.modelOrder.${key}` : 'ui.agentOrder']?.scope;
+    return scope && !['global', 'legacy_global', 'builtin'].includes(scope) ? scope : null;
+  }
+
+  function savedOrder(key) {
+    const value = key ? preferences.modelOrder?.[key] : preferences.agentOrder;
+    return Array.isArray(value) ? value : [];
+  }
+
+  function preference(key) {
+    return edits.get(key)?.current ?? savedOrder(key);
+  }
+
+  function ids(key, available) {
+    return [...new Set([...preference(key), ...available])];
+  }
+
+  function models(key, catalog) {
+    const byId = new Map();
+    for (const model of catalog) {
+      if (model?.id && model.id !== 'inherit' && !byId.has(model.id)) byId.set(model.id, model);
+    }
+    return ids(key, byId.keys())
+      .map((id) => byId.get(id))
+      .filter(Boolean);
+  }
+
+  function save(key, change, id, label) {
+    if (st.destroyed || st.loading || st.loadError || !adapter?.patchSettings || overrideScope(key))
+      return;
+    const { order, position, count } = change;
+    const edit = edits.get(key) || { confirmed: preference(key) };
+    edits.set(key, edit);
+    edit.current = order;
+    edit.failed = null;
+    edit.revision = ++revision;
+    const ui = key ? { modelOrder: { [key]: order } } : { agentOrder: order };
+    // Serialize actual writes, even when the user has already moved the next item.
+    const write = async () => {
+      let ok = false;
+      try {
+        ok = (await adapter.patchSettings({ ui }))?.ok;
+      } catch {
+        // A transport failure follows the same rollback path as a rejected patch.
+      }
+      if (ok) edit.confirmed = order;
+      if (edit.current !== order || st.destroyed || edits.get(key) !== edit) return;
+      edit.pending = null;
+      edit.revision = ++revision;
+      if (!ok) {
+        edit.current = edit.confirmed;
+        edit.failed = { change, id, label };
+        redraw(key);
+        status.textContent = t().orderRetry(label);
+      }
+    };
+    const queue = settingsOrderWrites.get(adapter) || new Map();
+    settingsOrderWrites.set(adapter, queue);
+    const pending = (queue.get(key) || Promise.resolve()).then(write).finally(() => {
+      if (queue.get(key) === pending) queue.delete(key);
+    });
+    edit.pending = pending;
+    queue.set(key, pending);
+    pendingFocus = { key, id };
+    redraw(key);
+    status.textContent = t().orderMoved(label, position, count);
+  }
+
+  function feedback(parent, key) {
+    const edit = edits.get(key);
+    const failed = edit?.failed;
+    if (!failed) return;
+    const retry = el('button', 'braid-mini-btn braid-order-retry', t().orderRetry(failed.label));
+    retry.type = 'button';
+    retry.addEventListener('click', () => {
+      if (edits.get(key)?.failed === failed) save(key, failed.change, failed.id, failed.label);
+    });
+    parent.appendChild(retry);
+  }
+
+  function bind(list, key, enabled) {
+    const scope = overrideScope(key);
+    const handle = reorder.bind(list, t(), (id, anchor, after, label) => {
+      if (st.destroyed || scope || st.activeTab !== 'agents') return;
+      const catalog = mpState.models?.targets?.[key]?.models;
+      const available = key
+        ? models(key, Array.isArray(catalog) ? catalog : []).map((model) => model.id)
+        : SETTINGS_AGENT_META.map((meta) => meta.id);
+      const all = ids(key, available);
+      const visible = key
+        ? available
+        : visibleAgentIds(st.uiPrefs, all).filter(
+            (item) => (st.enabledAgents[item] !== false) === enabled
+          );
+      if (key && (st.enabledAgents[key] === false || !visibleAgentIds(st.uiPrefs).includes(key)))
+        return;
+      const next = reorder.move(all, visible, id, anchor, after);
+      if (next) save(key, next, id, label);
+    });
+    return (row, id, label) => {
+      const button = handle(row, id, label);
+      button.dataset.orderList = key;
+      button.disabled = Boolean(st.loading || st.loadError || !adapter?.patchSettings || scope);
+      if (scope) {
+        button.title = t().orderOverride(t().modelScope(scope));
+        button.setAttribute('aria-label', label + ' · ' + button.title);
+      }
+      if (pendingFocus?.key === key && pendingFocus.id === id) pendingFocus.node = button;
+      return button;
+    };
+  }
+
+  function rememberFocus() {
+    const data = document.activeElement?.dataset;
+    if (data?.orderList && !mpState.openMenuKey?.startsWith(data.orderList + ':')) return;
+    if (!pendingFocus && data?.orderId) pendingFocus = { key: data.orderList, id: data.orderId };
+  }
+
+  function restoreFocus(pickerOnly = false) {
+    if (pickerOnly && !pendingFocus?.key) return;
+    if (pendingFocus?.node?.isConnected) focusSafe(pendingFocus.node);
+    pendingFocus = null;
+  }
+
+  return {
+    read,
+    ids,
+    models,
+    bind,
+    feedback,
+    rememberFocus,
+    restoreFocus,
+    beginRead() {
+      return ++revision;
+    },
+    get active() {
+      return reorder.active;
+    },
+    deferRender() {
+      deferred = reorder.active;
+      return deferred;
+    },
+    cancel: reorder.cancel,
   };
 }

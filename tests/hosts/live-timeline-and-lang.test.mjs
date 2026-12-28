@@ -28,7 +28,7 @@ function loadTimelineParts() {
   const read = (name) => fs.readFileSync(path.join(PARTS_DIR, name), 'utf8');
   vm.runInContext(
     `${read('i18n.js')}\n${read('dom-patch.js')}\n${read('timeline-format.js')}\n` +
-      `${read('inspector-timeline.js')}\n` +
+      `${read('i18n-v13.js')};${read('telemetry-strip.js')};${read('inspector-timeline.js')}\n` +
       ';globalThis.__TL = { I18N, buildLiveEntries, renderLiveStream, renderLiveTimelineEntry, ' +
       'renderLiveToolRow, adoptLiveEntryContent, patchKeyedChildren, syncLiveStreamHead, ' +
       'resolveTimelineStats };',
@@ -226,7 +226,8 @@ test('the process fold keeps one quiet header line and remembers a manual toggle
   assert.equal(running.tagName, 'details');
   assert.equal(running.open, true, 'a running process list reads open');
   const head = running.querySelector('.braid-live-head');
-  assert.equal(head.children.length, 4, 'status dot, status line, counts and one chevron');
+  assert.equal(head.children.length, 5, 'status dot, status line, counts, heartbeat and chevron');
+  assert.equal(collectText(head.children[3]), 'No events yet');
   assert.match(collectText(head.children[1]), /Running · 1m 31s elapsed/);
   assert.match(collectText(head.children[2]), /8 thoughts, 10 tool calls/);
   assert.equal(running.querySelectorAll('.braid-live-chev').length, 1);

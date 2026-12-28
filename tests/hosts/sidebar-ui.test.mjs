@@ -13,8 +13,14 @@ import {
 } from '../../src/sidebar-state.mjs';
 import { startSidecarServer } from '../../src/sidecar/server.mjs';
 import { buildDshClientBundle, syncDshClient } from '../../src/ui/sync-dsh-client.mjs';
+import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 import { FAKE_FILES, ROOT_DIR } from '../helpers/paths.mjs';
-import { loadDshClientModule, runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import {
+  cancelTarget,
+  loadDshClientModule,
+  runBraidInHome,
+  withTempWorkspace,
+} from '../helpers/sidebar.mjs';
 
 const { codex: FAKE_CODEX } = FAKE_FILES;
 
@@ -231,7 +237,13 @@ test('dsh client bundle has zero drift, exposes ./client, and runs /braid-ctl', 
 
     const cancelRes = await ctl.handler({
       agent: fakeAgent,
-      rawInput: JSON.stringify({ action: 'cancel', id: hangId }),
+      rawInput: JSON.stringify({
+        action: 'cancel',
+        id: hangId,
+        ...(await cancelTarget(() =>
+          listWorkspaceBoard(repo).jobs.find((job) => job.id === hangId)
+        )),
+      }),
     });
     assert.equal(cancelRes.kind, 'success');
     assert.equal(JSON.parse(cancelRes.text).status, 'canceled');
@@ -240,6 +252,8 @@ test('dsh client bundle has zero drift, exposes ./client, and runs /braid-ctl', 
 
 test('Antigravity sidecar enforces token auth and emits sidecar.json', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
+    const savedAgyConv = process.env.ANTIGRAVITY_CONVERSATION_ID;
+    delete process.env.ANTIGRAVITY_CONVERSATION_ID;
     const sidecar = await startSidecarServer({
       port: 0,
       token: 'test-tok',
@@ -296,9 +310,13 @@ test('Antigravity sidecar enforces token auth and emits sidecar.json', async () 
           'Content-Type': 'application/json',
           'X-Sidecar-Token': 'test-tok',
         },
-        body: JSON.stringify({ workspace: repo, id: hangId }),
+        body: JSON.stringify({
+          workspace: repo,
+          id: hangId,
+          ...(await cancelTarget(() => listWorkspaceBoard(repo).jobs[0])),
+        }),
       });
-      assert.equal(authCancel.status, 200);
+      assert.equal(authCancel.status, 200, await authCancel.clone().text());
       const cancelBody = await authCancel.json();
       assert.equal(cancelBody.ok, true);
       assert.equal(cancelBody.status, 'canceled');
@@ -349,6 +367,8 @@ test('Antigravity sidecar enforces token auth and emits sidecar.json', async () 
         assert.ok(allowedKeys.has(key), `unexpected plugin.json key: ${key}`);
       }
     } finally {
+      if (savedAgyConv === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+      else process.env.ANTIGRAVITY_CONVERSATION_ID = savedAgyConv;
       await sidecar.close();
     }
   });
@@ -397,6 +417,335 @@ test('Antigravity sidecar exposes /api/models and authenticates /api/config', as
       if (savedCfgDir === undefined) delete process.env.BRAID_CONFIG_DIR;
       else process.env.BRAID_CONFIG_DIR = savedCfgDir;
       await sidecar.close();
+    }
+  });
+});
+
+test('collapsed worktree/error cards keep card-followup and card-continue clickable', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const wtDone = {
+      id: 'codex-wt-done',
+      target: 'codex',
+      status: 'done',
+      model: 'gpt-6.2-sol',
+      conversation_id: 'conv-wt-1',
+      caller_match: true,
+      worktree_name: 'fix-auth',
+      worktree_path: '/repo/.wt/fix-auth',
+      trajectory_id: 'traj-1',
+      execution_id: 'exec-wt-1',
+      execution_seq: 1,
+      started_at: '2026-12-06T01:00:00Z',
+      finished_at: '2026-12-06T01:02:00Z',
+      prompt_preview: 'Worktree task',
+      recovery: {
+        reasons: ['worktree'],
+        revision: 'rev-1',
+        verification: 'none',
+        delivery: 'none',
+      },
+    };
+    const errJob = {
+      id: 'codex-err-rec',
+      target: 'codex',
+      status: 'error',
+      model: 'gpt-6.2-sol',
+      conversation_id: 'conv-err-1',
+      caller_match: true,
+      trajectory_id: 'traj-1',
+      execution_id: 'exec-err-1',
+      execution_seq: 1,
+      started_at: '2026-12-06T01:03:00Z',
+      finished_at: '2026-12-06T01:04:00Z',
+      prompt_preview: 'Error task with recovery reason',
+      recovery: {
+        reasons: ['execution'],
+        revision: 'rev-2',
+        verification: 'none',
+        delivery: 'none',
+      },
+    };
+    let currentJobs = [wtDone, errJob];
+    let failBoard = false;
+    const detailCalls = [];
+    const continueCalls = [];
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/repo', sessionId: 's1' }),
+      fetchBoard: async () => {
+        if (failBoard) throw new Error('offline');
+        return { workspace: '/repo', trajectory_id: 'traj-1', jobs: currentJobs };
+      },
+      fetchDetail: async (id) => {
+        detailCalls.push(id);
+        const job = currentJobs.find((j) => j.id === id);
+        return {
+          ok: true,
+          job_id: id,
+          job,
+          prompt: job.prompt_preview,
+          result_text: 'finished output',
+          recovery: {
+            checked_at: '2026-12-06T01:05:00Z',
+            actions: id === wtDone.id ? { continue: 'session_busy' } : {},
+          },
+        };
+      },
+      continueJob: async (opts) => {
+        continueCalls.push(opts);
+        return { ok: true, job_id: 'next-1' };
+      },
+      restartJob: async () => ({ ok: true, job_id: 'restart-1' }),
+    };
+
+    const board = BraidBoard.mount(container, adapter);
+    try {
+      await flushMicrotasks();
+      assert.deepEqual(detailCalls, []);
+      const followupBtn = container.querySelector('[data-action="card-followup"]');
+      const continueBtn = container.querySelector('[data-action="card-continue"]');
+      const retryBtn = container.querySelector('[data-action="card-retry"]');
+      assert.ok(followupBtn && continueBtn && retryBtn);
+      assert.equal(followupBtn.disabled, false, 'collapsed --worktree card keeps followup enabled');
+      assert.equal(followupBtn.title || '', '', 'followup button has no stale_snapshot tooltip');
+      assert.equal(continueBtn.disabled, false, 'collapsed error card keeps continue enabled');
+      assert.equal(continueBtn.title || '', '', 'continue button has no stale_snapshot tooltip');
+      assert.equal(retryBtn.disabled, true, 'write action card-retry still requires loaded detail');
+
+      // Clicking card-followup expands the card and fetches detail, then board-detail gates Send.
+      followupBtn.click();
+      await flushMicrotasks();
+      assert.deepEqual(detailCalls, ['codex-wt-done']);
+      const wtCard = container.querySelectorAll('.braid-task-card')[0];
+      const input = wtCard.querySelector('.braid-board-followup-input');
+      const sendBtn = wtCard.querySelector('[data-action="card-followup-send"]');
+      assert.ok(input && sendBtn);
+      input.value = 'follow up text';
+      input.emit('input', { target: input });
+      assert.equal(sendBtn.disabled, true, 'detail recovery action still gates actual Send');
+      sendBtn.click();
+      await flushMicrotasks();
+      assert.equal(continueCalls.length, 0);
+
+      // Clicking card-continue expands the error card and fetches detail too.
+      continueBtn.click();
+      await flushMicrotasks();
+      assert.deepEqual(detailCalls, ['codex-wt-done', 'codex-err-rec']);
+
+      // Explicit job.recovery.blocked disables card-followup/card-continue.
+      currentJobs = [
+        { ...wtDone, recovery: { ...wtDone.recovery, blocked: 'pid_reused' } },
+        { ...errJob, recovery: { ...errJob.recovery, blocked: 'pid_reused' } },
+      ];
+      await board.refresh({ force: true });
+      await flushMicrotasks();
+      assert.equal(container.querySelector('[data-action="card-followup"]').disabled, true);
+      assert.equal(container.querySelector('[data-action="card-continue"]').disabled, true);
+      assert.match(container.querySelector('[data-action="card-followup"]').title, /PID/);
+
+      // Unblocked again, then boardStale disables both with stale_snapshot.
+      currentJobs = [wtDone, errJob];
+      await board.refresh({ force: true });
+      await flushMicrotasks();
+      assert.equal(container.querySelector('[data-action="card-followup"]').disabled, false);
+      assert.equal(container.querySelector('[data-action="card-continue"]').disabled, false);
+      failBoard = true;
+      await board.refresh({ force: true });
+      await flushMicrotasks();
+      assert.equal(container.querySelector('[data-action="card-followup"]').disabled, true);
+      assert.equal(container.querySelector('[data-action="card-continue"]').disabled, true);
+    } finally {
+      board.destroy();
+    }
+  });
+});
+
+test('rowArchiveBtn disables on boardStale and refuses stale/ambiguous archive', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const baseJob = {
+      id: 'done-arch-1',
+      target: 'codex',
+      status: 'done',
+      caller_match: true,
+      trajectory_id: 'traj-1',
+      execution_id: 'exec-1',
+      started_at: '2026-12-06T01:00:00Z',
+      finished_at: '2026-12-06T01:02:00Z',
+      prompt_preview: 'Archive guard task',
+    };
+    let jobs = [baseJob];
+    let failBoard = false;
+    const archiveCalls = [];
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/repo', sessionId: 's1' }),
+      fetchBoard: async () => {
+        if (failBoard) throw new Error('sidecar down');
+        return { workspace: '/repo', trajectory_id: 'traj-1', jobs };
+      },
+      archiveJobs: async (opts) => {
+        archiveCalls.push(opts);
+        return { ok: true, updated: opts.ids };
+      },
+    };
+
+    const board = BraidBoard.mount(container, adapter);
+    try {
+      await flushMicrotasks();
+      const archiveBtn = () => container.querySelector('.braid-row-archive-btn');
+      assert.ok(archiveBtn());
+      assert.equal(archiveBtn().hidden, false);
+      assert.equal(archiveBtn().disabled, false);
+
+      // Toggling boardStale must disable immediately even though rowArchiveSig is unchanged.
+      failBoard = true;
+      await board.refresh({ force: true });
+      await flushMicrotasks();
+      assert.equal(archiveBtn().disabled, true);
+      archiveBtn().click();
+      await flushMicrotasks();
+      assert.equal(archiveCalls.length, 0, 'toggleArchiveJob returns early while boardStale');
+
+      // Duplicate IDs across trajectories mark jobs _ambiguous and refuse archive.
+      failBoard = false;
+      jobs = [baseJob, { ...baseJob, trajectory_id: 'traj-2', execution_id: 'exec-2' }];
+      await board.refresh({ force: true });
+      await flushMicrotasks();
+      const btns = container.querySelectorAll('.braid-row-archive-btn');
+      assert.equal(btns.length, 2);
+      for (const btn of btns) {
+        assert.equal(btn.disabled, true);
+        btn.click();
+      }
+      await flushMicrotasks();
+      assert.equal(archiveCalls.length, 0, 'toggleArchiveJob returns early for ambiguous jobs');
+
+      // Healthy non-ambiguous snapshot re-enables archiving.
+      jobs = [baseJob];
+      await board.refresh({ force: true });
+      await flushMicrotasks();
+      assert.equal(archiveBtn().disabled, false);
+      archiveBtn().click();
+      await flushMicrotasks();
+      assert.equal(archiveCalls.length, 1);
+      assert.deepEqual(archiveCalls[0], {
+        ids: ['done-arch-1'],
+        includeThread: true,
+        archived: true,
+      });
+    } finally {
+      board.destroy();
+    }
+  });
+});
+
+test('pid_reused copy renders in Recovery Center and Inspector Steer', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc }) => {
+    const job = {
+      id: 'codex-reused-1',
+      target: 'codex',
+      status: 'running',
+      model: 'gpt-6.2-sol',
+      conversation_id: 'conv-reused-1',
+      trajectory_id: 'traj-1',
+      execution_id: 'exec-reused-1',
+      execution_seq: 1,
+      workspace_root: '/repo/braid',
+      started_at: '2026-12-06T01:00:00Z',
+      prompt_preview: 'Running task whose PID was reused',
+      worker_state: 'reused',
+      worker_check: {
+        state: 'reused',
+        reason: 'process start time mismatch',
+        checked_at: '2026-12-06T01:05:00Z',
+      },
+      recovery: {
+        reasons: ['worker'],
+        blocked: 'pid_reused',
+        revision: 'rev-reused',
+        verification: 'none',
+        delivery: 'none',
+        latest_at: '2026-12-06T01:05:00Z',
+      },
+    };
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/repo/braid', sessionId: 's1' }),
+      fetchDetail: async (id) => ({
+        ok: true,
+        job_id: id,
+        job,
+        prompt: job.prompt_preview,
+        result_text: '',
+        timeline: { items: [], byte_offset: 0 },
+        progress: { activities: [], touched_files: [] },
+        recovery: {
+          checked_at: '2026-12-06T01:05:00Z',
+          blocked: 'pid_reused',
+          worker_pid: 4242,
+          worker_born: '2026-12-06T01:00:00Z',
+          spec_available: true,
+          descendants: [],
+          actions: { cancel: 'pid_reused', steer: 'pid_reused' },
+        },
+      }),
+      previewSteer: async () => ({ ok: false, reason: 'pid_reused' }),
+      steerJob: async () => ({ ok: false, reason: 'pid_reused' }),
+      readSteerReceipt: async () => ({ ok: false, reason: 'receipt_not_found' }),
+    };
+
+    const zhModal = BraidBoard.openInspector({
+      job,
+      trajectoryId: 'traj-1',
+      adapter,
+      getLang: () => 'zh',
+    });
+    try {
+      await flushMicrotasks();
+      const overlay = doc.body.querySelector('.braid-modal-overlay');
+      const center = overlay.querySelector('[data-recovery-center="worker"]');
+      const steerMeta = overlay
+        .querySelectorAll('.braid-followup-meta')
+        .find((node) => node.getAttribute('role') === 'status');
+      const steerPreview = overlay.querySelector('[data-action="steer-preview"]');
+      assert.ok(center, 'Recovery Center mounts for worker reason');
+      assert.ok(steerMeta && steerPreview, 'Inspector Steer mounts for running job');
+      assert.equal(steerPreview.disabled, true, 'steer preview is disabled on pid_reused');
+      assert.match(
+        collectText(center),
+        /PID 已复用表示原进程已退出.*原进程已退出（PID 已被复用）/su
+      );
+      assert.match(collectText(steerMeta), /原进程已退出（PID 已被复用），请刷新后再判定。/u);
+    } finally {
+      zhModal.close();
+    }
+
+    const enModal = BraidBoard.openInspector({
+      job,
+      trajectoryId: 'traj-1',
+      adapter,
+      getLang: () => 'en',
+    });
+    try {
+      await flushMicrotasks();
+      const overlay = doc.body.querySelector('.braid-modal-overlay');
+      const center = overlay.querySelector('[data-recovery-center="worker"]');
+      const steerMeta = overlay
+        .querySelectorAll('.braid-followup-meta')
+        .find((node) => node.getAttribute('role') === 'status');
+      const steerPreview = overlay.querySelector('[data-action="steer-preview"]');
+      assert.ok(center && steerMeta && steerPreview);
+      assert.equal(steerPreview.disabled, true);
+      assert.match(
+        collectText(center),
+        /A reused PID means the original process exited.*Original worker exited \(PID reused\)/su
+      );
+      assert.match(
+        collectText(steerMeta),
+        /Original worker exited \(PID reused\)\. Refresh to re-evaluate\./u
+      );
+    } finally {
+      enModal.close();
     }
   });
 });

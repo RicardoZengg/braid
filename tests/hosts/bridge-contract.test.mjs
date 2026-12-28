@@ -5,9 +5,17 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { readAppResource } from '../../src/mcp/codex-app.mjs';
 import { startSidecarServer } from '../../src/sidecar/server.mjs';
-import { createFakeDom, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
-import { ROOT_DIR } from '../helpers/paths.mjs';
-import { loadDshClientModule, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { boardAction } from '../../src/codex-board.mjs';
+import { workspaceTrajectoryDir } from '../../src/config.mjs';
+import {
+  collectText,
+  createFakeDom,
+  flushMicrotasks,
+  withFakeBoardEnv,
+} from '../helpers/fake-dom.mjs';
+import { FAKE_FILES, ROOT_DIR } from '../helpers/paths.mjs';
+import { loadDshClientModule, runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 const CANONICAL_ADAPTER_METHODS = [
   'fetchBoard',
@@ -26,6 +34,9 @@ const CANONICAL_ADAPTER_METHODS = [
   'deleteJobs',
   'archiveJobs',
   'continueJob',
+  'previewSteer',
+  'steerJob',
+  'readSteerReceipt',
   'restartJob',
   'handoffJob',
   'sendJob',
@@ -250,6 +261,11 @@ test('BraidBoard.createSseSubscriber handles ready, events, eviction & revive', 
       sources[0].emit('board_changed', { data: JSON.stringify({ jobId: 'j1' }) });
       assert.deepEqual(changes, [{ jobId: 'j1' }]);
 
+      assert.deepEqual(statuses, [true], 'timeline traffic must not reset the board poll');
+      sources[0].emit('error');
+      sources[0].emit('ready');
+      assert.deepEqual(statuses, [true, false, true]);
+
       // Unchanged URL keeps current EventSource alive; new URL reconnects.
       for (const fn of urlWatchers) fn();
       assert.equal(sources.length, 1);
@@ -257,6 +273,9 @@ test('BraidBoard.createSseSubscriber handles ready, events, eviction & revive', 
       for (const fn of urlWatchers) fn();
       assert.equal(sources.length, 2);
       assert.equal(sources[0].closed, true);
+
+      sources[0].emit('board_changed', { data: '{"jobId":"old"}' });
+      assert.deepEqual(changes, [{ jobId: 'j1' }]);
 
       // Visibility hide closes stream, reveal reopens.
       doc.hidden = true;
@@ -338,6 +357,7 @@ test('AGY sidecar-bridge routes GET reads, legacy POST writes, and /api/ctl send
         mount: () => ({ destroy() {} }),
       },
     };
+    const responses = [];
     const fakeFetch = async (url, opts) => {
       requests.push({
         url,
@@ -345,7 +365,7 @@ test('AGY sidecar-bridge routes GET reads, legacy POST writes, and /api/ctl send
         opts: opts || {},
         body: opts && opts.body ? JSON.parse(opts.body) : null,
       });
-      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      return responses.shift() || { ok: true, status: 200, json: async () => ({ ok: true }) };
     };
     vm.runInContext(
       bridgeCode,
@@ -383,7 +403,7 @@ test('AGY sidecar-bridge routes GET reads, legacy POST writes, and /api/ctl send
       assert.equal(req.opts.headers['X-Sidecar-Token'], 'tok123');
     }
     assert.equal(requests[0].method, 'GET');
-    assert.equal(requests[0].url, '/api/board?workspace=%2Frepo%2Fagy');
+    assert.equal(requests[0].url, '/api/board?workspace=%2Frepo%2Fagy&scope=workspace');
     assert.equal(requests[1].method, 'POST');
     assert.equal(requests[1].url, '/api/ctl');
     assert.equal(requests[1].body.action, 'send');
@@ -408,6 +428,73 @@ test('AGY sidecar-bridge routes GET reads, legacy POST writes, and /api/ctl send
     assert.equal(requests[8].body.action, 'worktree:list');
     assert.equal(requests[8].body.allWorkspaces, true);
     assert.equal(requests[9].body.trajectoryId, 'traj-1');
+
+    const snapshot = { ok: true, jobs: [{ id: 'A' }] };
+    const full = {
+      ok: true,
+      status: 200,
+      headers: { get: () => '"v1"' },
+      json: async () => snapshot,
+    };
+    const unchanged = { ok: false, status: 304 };
+    responses.push(full, unchanged, full, unchanged, full);
+    await captured.fetchBoard();
+    assert.deepEqual(await captured.fetchBoard(), snapshot);
+    assert.equal(requests.at(-1).opts.headers['If-None-Match'], '"v1"');
+    await captured.fetchTrajectoryJobs('other');
+    assert.equal(requests.at(-1).opts.headers['If-None-Match'], undefined);
+    assert.deepEqual(await captured.fetchTrajectoryJobs('missing'), snapshot);
+    assert.equal(requests.length, 15, 'one unconditional retry for an orphan 304');
+    assert.equal(requests.at(-1).opts.headers['If-None-Match'], undefined);
+    responses.push(unchanged, unchanged);
+    await assert.rejects(captured.fetchTrajectoryJobs('absent'), /304/u);
+    assert.equal(requests.length, 17);
+    let resolveOld;
+    const fresh = { ok: true, jobs: [{ id: 'B' }] };
+    responses.push(
+      new Promise((resolve) => {
+        resolveOld = resolve;
+      }),
+      { ...full, headers: { get: () => '"v2"' }, json: async () => fresh },
+      unchanged
+    );
+    const old = captured.fetchBoard();
+    await captured.fetchBoard();
+    resolveOld(unchanged);
+    await old;
+    assert.deepEqual(await captured.fetchBoard(), fresh);
+    assert.equal(requests.at(-1).opts.headers['If-None-Match'], '"v2"');
+    const empty = { ok: true, jobs: [] };
+    responses.push({ ...full, json: async () => ({ ok: true, deleted: ['B'] }) }, unchanged, {
+      ...full,
+      json: async () => empty,
+    });
+    await captured.deleteJobs({ ids: ['B'] });
+    assert.deepEqual(await captured.fetchBoard(), empty);
+    assert.equal(requests.at(-2).opts.headers['If-None-Match'], undefined);
+    responses.push(full, full, {
+      ok: false,
+      status: 409,
+      json: async () => ({ ok: false, reason: 'missing_session' }),
+    });
+    await captured.fetchTrajectoryJobs('keep');
+    await captured.fetchTrajectoryJobs('affected');
+    const p = {
+      id: 'job',
+      trajectoryId: 'affected',
+      operationId: 'op',
+      executionId: 'exec',
+      prompt: 'private',
+    };
+    assert.equal((await captured.previewSteer(p)).reason, 'missing_session');
+    assert.equal(requests.at(-1).url, '/api/ctl');
+    await captured.steerJob(p);
+    assert.equal(requests.at(-1).opts.headers['X-Sidecar-Token'], 'tok123');
+    responses.push(unchanged, full);
+    await captured.fetchTrajectoryJobs('keep');
+    assert.equal(requests.at(-1).opts.headers['If-None-Match'], '"v1"');
+    await captured.fetchTrajectoryJobs('affected');
+    assert.equal(requests.at(-1).opts.headers['If-None-Match'], undefined);
   });
 });
 
@@ -485,6 +572,24 @@ test('DSH client-bridge exposes canonical adapter methods including sendJob', as
     assert.equal(bodies[4].action, 'worktree:cleanup');
     assert.equal(bodies[4].trajectoryId, 'traj-dsh');
     assert.equal(bodies[4].path, '/repo/worktrees/wt-a');
+    const p = {
+      id: 'job-1',
+      trajectoryId: 'traj-dsh',
+      operationId: 'op',
+      executionId: 'exec',
+      prompt: 'text',
+      sessionId: 'ignored',
+    };
+    queue.push({ status: 409, body: { ok: false, reason: 'missing_session' } });
+    assert.equal((await captured.previewSteer(p)).reason, 'missing_session');
+    await captured.steerJob(p);
+    await captured.readSteerReceipt(p);
+    assert.deepEqual(
+      bodies.slice(-3).map((b) => b.action),
+      ['steer:preview', 'steer', 'steer:receipt']
+    );
+    assert.equal(bodies.at(-1).prompt, undefined);
+    assert.equal(bodies.at(-2).sessionId, 'sess-dsh');
   } finally {
     delete globalThis.__braidCap;
     Object.assign(globalThis, saved);
@@ -646,3 +751,613 @@ test('Sidecar POST /api/ctl enforces auth, dispatches actions, keeps legacy rout
     }
   });
 });
+
+function steerReply(p, progress) {
+  const origin = {
+    job_id: p.id,
+    execution_id: p.executionId,
+    trajectory_id: p.trajectoryId,
+    method: 'cancel_continue',
+  };
+  if (!progress)
+    return {
+      ok: true,
+      ...origin,
+      workspace: 'repo',
+      interrupts: true,
+      worker_id: 'worker',
+      preview_id: 'proof',
+    };
+  return {
+    ok: true,
+    receipt: {
+      ...origin,
+      operation_id: p.operationId,
+      progress,
+      updated_at: '2026-12-01T00:00:00Z',
+      continued_job_id: 'child',
+    },
+  };
+}
+
+async function steerBoard({ BraidBoard, container }, overrides = {}) {
+  const jobs = ['a', 'b'].map((id) => ({
+    id,
+    target: 'codex',
+    status: 'running',
+    trajectory_id: 'traj',
+    execution_id: 'exec-' + id,
+    caller_session_id: 'parent',
+    conversation_id: 'conv-' + id,
+    started_at: '2026-12-01T00:00:00Z',
+  }));
+  const calls = [];
+  const adapter = BraidBoard.createControlAdapter({
+    invoke: async (action, p, opts) => {
+      calls.push({ action, p, opts });
+      return steerReply(p, action === 'steer:preview' ? null : 'continued');
+    },
+    overrides: {
+      fetchBoard: async () => ({ ok: true, workspace: '/repo', trajectory_id: 'traj', jobs }),
+      fetchDetail: async (id) => ({ ok: true, job: jobs.find((j) => j.id === id), job_id: id }),
+      listTrajectories: undefined,
+      getSettings: undefined,
+      listModels: undefined,
+      ...overrides,
+    },
+  });
+  const ctrl = BraidBoard.mountWorkbench(container, adapter);
+  await flushMicrotasks();
+  const select = async (i) => {
+    container.querySelectorAll('.braid-wb-card')[i].click();
+    await flushMicrotasks();
+  };
+  await select(0);
+  const input = () => container.querySelector('.braid-followup-input');
+  const type = (s) => {
+    const ta = input();
+    ta.value = s;
+    ta.emit('input', { target: ta });
+  };
+  const action = (name) => container.querySelector('[data-action="steer-' + name + '"]');
+  return { ctrl, calls, select, input, type, action, jobs };
+}
+
+test('steer: IME, dismiss, edit and double confirm send only one bound business request', () =>
+  withFakeBoardEnv(async (env) => {
+    const { ctrl, calls, input, type, action } = await steerBoard(env);
+    try {
+      type('keep edits');
+      const enter = { ctrlKey: true, key: 'Enter' };
+      input().emit('keydown', { ...enter, isComposing: true });
+      assert.equal(calls.length, 0);
+      input().emit('keydown', enter);
+      await flushMicrotasks();
+      assert.ok(action('confirm'));
+      action('dismiss').click();
+      assert.equal(input().value, 'keep edits');
+      assert.deepEqual(
+        calls.map((c) => c.action),
+        ['steer:preview']
+      );
+      action('preview').click();
+      await flushMicrotasks();
+      const stale = action('confirm');
+      type('new instruction');
+      stale.click();
+      assert.equal(calls.length, 2);
+      action('preview').click();
+      await flushMicrotasks();
+      const confirm = action('confirm');
+      confirm.click();
+      confirm.click();
+      await flushMicrotasks();
+      assert.deepEqual(
+        calls.filter((c) => c.opts.write).map((c) => c.action),
+        ['steer']
+      );
+      assert.equal(calls.length, 4);
+      const write = calls.at(-1).p;
+      assert.deepEqual(write, {
+        ...calls.at(-2).p,
+        confirmedWorkerId: 'worker',
+        previewId: 'proof',
+      });
+      assert.equal(write.prompt, 'new instruction');
+      assert.equal(write.executionId, 'exec-' + write.id);
+      assert.equal(write.trajectoryId, 'traj');
+      assert.ok(action('successor'));
+    } finally {
+      ctrl.destroy();
+    }
+  }));
+
+test('steer: bilingual interruption preview and receipt link open the confirmed successor', () =>
+  withFakeBoardEnv(async (env) => {
+    const { ctrl, jobs, calls, type, action } = await steerBoard(env);
+    const text = () => collectText(env.container.querySelector('.braid-followup-wrap'));
+    try {
+      type('change course');
+      action('preview').click();
+      await flushMicrotasks();
+      assert.match(text(), /工作区 repo · 父会话 parent · 第 1 轮/);
+      assert.match(text(), /中断当前执行.*后代退出.*原会话续问.*保留已有文件.*未落盘/);
+      assert.equal(action('successor'), null);
+      env.container.querySelector('.braid-wb-lang-btn').click();
+      await flushMicrotasks();
+      assert.match(text(), /Workspace repo · Parent session parent · Run 1/);
+      assert.match(text(), /interrupts.*descendants to exit.*same session.*files stay.*unsaved/);
+      assert.equal(action('confirm').textContent, 'Interrupt and resume');
+      action('confirm').click();
+      await flushMicrotasks();
+      assert.match(text(), /Resumed.*Interrupt and resume.*2026-12-01/);
+      assert.equal(action('successor').textContent, 'Open successor child');
+      jobs.push({
+        ...jobs[0],
+        id: 'child',
+        execution_id: 'exec-child',
+        conversation_id: 'conv-child',
+      });
+      action('successor').click();
+      await flushMicrotasks();
+      assert.match(text(), /Task child ·/);
+      assert.deepEqual(
+        calls.map((c) => c.action),
+        ['steer:preview', 'steer']
+      );
+    } finally {
+      ctrl.destroy();
+    }
+  }));
+
+test('steer: lost response queries the original key, never replays, and keeps later edits', () =>
+  withFakeBoardEnv(async (env) => {
+    let reject, sent;
+    const { ctrl, calls, input, type, action } = await steerBoard(env, {
+      steerJob(p) {
+        sent = p;
+        return new Promise((_, r) => {
+          reject = r;
+        });
+      },
+    });
+    try {
+      type('draft');
+      action('preview').click();
+      await flushMicrotasks();
+      action('confirm').click();
+      type('new draft');
+      reject(new Error('timeout'));
+      await flushMicrotasks();
+      assert.equal(input().value, 'new draft');
+      assert.deepEqual(
+        calls.map((c) => c.action),
+        ['steer:preview', 'steer:receipt']
+      );
+      const { id, operationId, executionId, trajectoryId } = sent;
+      assert.deepEqual(calls.at(-1).p, { id, operationId, executionId, trajectoryId });
+      assert.ok(action('successor'));
+    } finally {
+      ctrl.destroy();
+    }
+  }));
+
+test('steer: late response after task switch cannot steal selection or erase either draft', () =>
+  withFakeBoardEnv(async (env) => {
+    let finish;
+    const { ctrl, select, input, type, action, calls } = await steerBoard(env, {
+      steerJob(p) {
+        return new Promise((r) => {
+          finish = () => r(steerReply(p, 'continued'));
+        });
+      },
+    });
+    try {
+      type('first');
+      action('preview').click();
+      await flushMicrotasks();
+      action('confirm').click();
+      await select(1);
+      type('second');
+      finish();
+      await flushMicrotasks();
+      assert.equal(input().value, 'second');
+      assert.equal(action('successor'), null);
+      await select(0);
+      assert.equal(input().value, 'first');
+      assert.equal(calls.at(-1).action, 'steer:receipt');
+      assert.ok(action('successor'));
+    } finally {
+      ctrl.destroy();
+    }
+  }));
+
+test('steer: one Codex/CLI successor, no cross-host receipt access', () =>
+  withTempWorkspace(async ({ repo, home }) => {
+    const env = process.env;
+    process.env = {
+      ...env,
+      BRAID_CONFIG_DIR: home,
+      BRAID_CONFIG: '',
+      CODEX_BIN: FAKE_FILES.codex,
+      ANTIGRAVITY_CONVERSATION_ID: '',
+    };
+    const run = (args, extra) =>
+      runBraidInHome(args, { cwd: repo, home, env: { BRAID_NO_UPDATE_CHECK: '1', ...extra } });
+    const sessionId = 'thread-owner';
+    const start = run(
+      ['send', '--to', 'codex', '--readonly', '--restricted', '--json', '--prompt', 'original'],
+      { FAKE_CODEX_HANG: '1', BRAID_CALLER_HOST: 'codex', BRAID_CALLER_SESSION_ID: sessionId }
+    );
+    let id, sidecar;
+    try {
+      assert.equal(start.code, 0, start.stderr);
+      id = JSON.parse(start.stdout).job_id;
+      const dir = workspaceTrajectoryDir(repo);
+      const state = () => JSON.parse(fs.readFileSync(path.join(dir, 'state.json')));
+      const end = Date.now() + 20000;
+      while (
+        (!state().jobs[0].conversation_id || !state().jobs[0].target_identity) &&
+        Date.now() < end
+      )
+        await delay(50);
+      const payload = {
+        workspace: repo,
+        sessionId,
+        trajectoryId: path.basename(dir),
+        id,
+        operationId: 'bridge-op',
+        prompt: 'correct',
+      };
+      const call = (action, extra = {}, sid = sessionId) =>
+        boardAction({ surface: 'thread', action, payload: { ...payload, ...extra } }, sid);
+      const detail = await call('detail');
+      payload.executionId = detail.job.execution_id;
+      assert.equal(detail.job.steer_capability, 'cancel_continue');
+      const preview = await call('steer:preview');
+      assert.equal(preview.method, 'cancel_continue', JSON.stringify(preview));
+      assert.equal(state().steer_receipts, undefined);
+      await assert.rejects(
+        call('steer', { sessionId: 'other', ids: [id] }, 'other'),
+        /unavailable/u
+      );
+      await assert.rejects(call('steer', { id: 'wrong', ids: [id], jobId: id }), /unavailable/u);
+      assert.equal(
+        (await call('steer', { previewId: preview.preview_id })).reason,
+        'interrupt_confirmation_required'
+      );
+      payload.confirmedWorkerId = preview.worker_id;
+      payload.previewId = preview.preview_id;
+      assert.equal((await call('steer', { prompt: 'changed' })).reason, 'stale_snapshot');
+      assert.equal(state().steer_receipts, undefined);
+      const result = await call('steer');
+      assert.equal(result.receipt?.progress, 'continued', JSON.stringify(result));
+      const replay = await boardAction({ surface: 'global', action: 'steer', payload });
+      assert.equal(replay.claimed, false);
+      assert.deepEqual(replay.receipt, result.receipt);
+      assert.deepEqual(
+        (await call('steer:receipt', { prompt: undefined })).receipt,
+        result.receipt
+      );
+      const cli = run([
+        'steer',
+        id,
+        '--operation-id',
+        payload.operationId,
+        '--prompt',
+        payload.prompt,
+        '--json',
+      ]);
+      assert.equal(JSON.parse(cli.stdout).claimed, false);
+      sidecar = await startSidecarServer({
+        port: 0,
+        token: 'token',
+        workspaceFallback: repo,
+        quiet: true,
+      });
+      const post = async (body) =>
+        fetch(sidecar.url + '/api/ctl', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'token' },
+          body: JSON.stringify(body),
+        });
+      const denied = await post({
+        ...payload,
+        action: 'steer:receipt',
+        currentHost: 'codex',
+        steerAccess: { canSteer: true },
+      });
+      assert.equal(denied.status, 403);
+      assert.equal((await denied.json()).reason, 'forbidden');
+      assert.equal(state().jobs.length, 2);
+      assert.equal(state().steer_receipts.length, 1);
+      const done = run(['wait', result.receipt.continued_job_id, '--timeout', '30s']);
+      assert.equal(done.code, 0, done.stderr);
+    } finally {
+      if (sidecar) await sidecar.close();
+      if (id) run(['cancel', id]);
+      process.env = env;
+    }
+  }));
+
+test('steer: host change, missing session and native rejection keep the draft', () =>
+  withFakeBoardEnv(async (env) => {
+    let sid = 'first',
+      attempt = 0,
+      writes = 0;
+    const { ctrl, type, input, action } = await steerBoard(env, {
+      getInitialState: () => ({ sessionId: sid }),
+      previewSteer(p) {
+        if (++attempt === 1)
+          return { ok: false, reason: 'missing_session', error: 'private details' };
+        return { ...steerReply(p), method: 'native', interrupts: false, worker_id: null };
+      },
+      steerJob(p) {
+        writes++;
+        assert.equal(p.confirmedWorkerId, undefined);
+        const result = steerReply(p, 'stopped');
+        return {
+          ok: true,
+          receipt: { ...result.receipt, method: 'native', reason: 'native_rejected' },
+        };
+      },
+    });
+    try {
+      type('still editable');
+      action('preview').click();
+      await flushMicrotasks();
+      const text = () => collectText(env.container.querySelector('.braid-followup-wrap'));
+      assert.match(text(), /没有可续问/);
+      assert.doesNotMatch(text(), /private details/);
+      action('preview').click();
+      await flushMicrotasks();
+      assert.match(text(), /不中断执行/);
+      sid = 'other';
+      action('confirm').click();
+      await flushMicrotasks();
+      assert.equal(writes, 0);
+      action('preview').click();
+      await flushMicrotasks();
+      action('confirm').click();
+      await flushMicrotasks();
+      assert.equal(writes, 1);
+      assert.match(text(), /已停止/);
+      assert.equal(input().value, 'still editable');
+      assert.equal(action('successor'), null);
+    } finally {
+      ctrl.destroy();
+    }
+  }));
+
+test('steer: hide pauses checks; reload reads the persisted operation', () =>
+  withFakeBoardEnv(async (env) => {
+    let sent;
+    const first = await steerBoard(env, {
+      steerJob(p) {
+        sent = p;
+        return steerReply(p, 'waiting_exit');
+      },
+    });
+    try {
+      first.type('draft');
+      first.action('preview').click();
+      await flushMicrotasks();
+      first.action('confirm').click();
+      await flushMicrotasks();
+      assert.equal(first.action('successor'), null);
+      env.doc.hidden = true;
+      env.doc.emit('visibilitychange');
+      first.action('check').click();
+      await flushMicrotasks();
+      assert.equal(first.calls.length, 1);
+    } finally {
+      first.ctrl.destroy();
+    }
+    env.doc.hidden = false;
+    const next = await steerBoard(env);
+    try {
+      assert.equal(next.input().value, 'draft');
+      assert.deepEqual(
+        next.calls.map((c) => c.action),
+        ['steer:receipt']
+      );
+      assert.equal(next.calls[0].p.operationId, sent.operationId);
+      assert.ok(next.action('successor'));
+    } finally {
+      next.ctrl.destroy();
+    }
+  }));
+
+test('steer: missing receipt across reload keeps edits and only retries the original read', () =>
+  withFakeBoardEnv(async (env) => {
+    const requests = [];
+    const disconnected = {
+      steerJob(p) {
+        requests.push(p);
+        throw new Error('timeout');
+      },
+      readSteerReceipt(p) {
+        requests.push(p);
+        return { ok: false, reason: 'receipt_not_found' };
+      },
+    };
+    const first = await steerBoard(env, disconnected);
+    try {
+      first.type('original');
+      first.action('preview').click();
+      await flushMicrotasks();
+      first.action('confirm').click();
+      await flushMicrotasks();
+      assert.equal(first.input().value, 'original');
+      assert.equal(first.action('successor'), null);
+      first.type('revised');
+    } finally {
+      first.ctrl.destroy();
+    }
+    const next = await steerBoard(env, disconnected);
+    try {
+      assert.equal(next.input().value, 'revised');
+      assert.equal(next.action('preview').disabled, true);
+      next.input().emit('keydown', { key: 'Enter', ctrlKey: true });
+      next.action('check').click();
+      await flushMicrotasks();
+      const [write, ...reads] = requests;
+      const { id, trajectoryId, executionId, operationId } = write;
+      const key = { id, trajectoryId, executionId, operationId };
+      assert.equal(write.prompt, 'original');
+      assert.deepEqual(reads, [key, key, key]);
+      assert.deepEqual(next.calls, []);
+      assert.equal(next.input().value, 'revised');
+      assert.equal(next.action('successor'), null);
+    } finally {
+      next.ctrl.destroy();
+    }
+  }));
+
+test('steer: SSE gap checks original ID; ignore wrong receipts and late writes', () =>
+  withFakeBoardEnv(async (env) => {
+    let status, finish, sent;
+    const reads = [];
+    const { ctrl, action, input, type } = await steerBoard(env, {
+      subscribeEvents(_, onStatus) {
+        status = onStatus;
+        return () => {};
+      },
+      steerJob(p) {
+        sent = p;
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      },
+      readSteerReceipt(p) {
+        reads.push(p.operationId);
+        return steerReply(reads.length === 1 ? { ...p, operationId: 'wrong' } : p, 'continued');
+      },
+    });
+    try {
+      status(true);
+      type('draft');
+      action('preview').click();
+      await flushMicrotasks();
+      action('confirm').click();
+      status(false);
+      status(true);
+      await flushMicrotasks();
+      assert.deepEqual(reads, [sent.operationId]);
+      assert.equal(action('successor'), null);
+      assert.equal(action('preview').disabled, true);
+      action('check').click();
+      await flushMicrotasks();
+      assert.ok(action('successor'));
+      finish(steerReply(sent, 'registered'));
+      await flushMicrotasks();
+      assert.ok(action('successor'));
+      assert.deepEqual(reads, [sent.operationId, sent.operationId]);
+      assert.equal(input().value, 'draft');
+    } finally {
+      ctrl.destroy();
+    }
+  }));
+
+test('steer: changed execution invalidates confirmation and isolates the old draft', () =>
+  withFakeBoardEnv(async (env) => {
+    const { ctrl, jobs, calls, type, input, action } = await steerBoard(env);
+    try {
+      type('first execution');
+      action('preview').click();
+      await flushMicrotasks();
+      const confirm = action('confirm');
+      const job = jobs.find((j) => j.id === calls[0].p.id);
+      const original = job.execution_id;
+      job.execution_id = 'replacement';
+      ctrl.refresh();
+      await flushMicrotasks();
+      confirm.click();
+      assert.equal(action('confirm'), null);
+      assert.equal(input().value, '');
+      type('second execution');
+      job.execution_id = original;
+      ctrl.refresh();
+      await flushMicrotasks();
+      assert.equal(input().value, 'first execution');
+      assert.deepEqual(
+        calls.filter((c) => c.opts.write),
+        []
+      );
+    } finally {
+      ctrl.destroy();
+    }
+  }));
+
+test('steer: cancellation failure and exit timeout keep editable drafts without a retry', () =>
+  withFakeBoardEnv(async (env) => {
+    const { ctrl, type, input, action, select } = await steerBoard(env, {
+      steerJob(p) {
+        const result = steerReply(p, 'stopped');
+        result.receipt.reason = p.id === 'a' ? 'cancel_failed' : 'exit_unverified';
+        return result;
+      },
+    });
+    try {
+      for (const i of [0, 1]) {
+        await select(i);
+        type('keep');
+        action('preview').click();
+        await flushMicrotasks();
+        action('confirm').click();
+        await flushMicrotasks();
+        assert.equal(input().value, 'keep');
+        assert.equal(action('retry'), null);
+        assert.equal(action('successor'), null);
+        assert.match(collectText(env.container.querySelector('.braid-followup-wrap')), /未续问/);
+        type('edited');
+        assert.equal(input().value, 'edited');
+      }
+    } finally {
+      ctrl.destroy();
+    }
+  }));
+
+test('steer: approval, missing session, unknown worker and old host allow drafts only', () =>
+  withFakeBoardEnv(async (env) => {
+    const { ctrl, type, input, action, jobs, calls } = await steerBoard(env);
+    try {
+      type('safe');
+      for (const [patch, copy] of [
+        [{ worker_state: 'unknown' }, /身份待核验/],
+        [{ steer_capability: 'missing_session' }, /没有可续问/],
+        [{ steer_capability: 'resume_unsupported' }, /不支持恢复/],
+        [{ status: 'attention', workflow_phase: 'waiting_approval' }, /等待审批/],
+      ]) {
+        for (const job of jobs)
+          Object.assign(
+            job,
+            { worker_state: 'matched', steer_capability: 'cancel_continue' },
+            patch
+          );
+        ctrl.refresh();
+        await flushMicrotasks();
+        assert.equal(action('preview')?.disabled, true);
+        assert.equal(input().value, 'safe');
+        assert.match(collectText(env.container.querySelector('.braid-followup-wrap')), copy);
+        input().emit('keydown', { key: 'Enter', metaKey: true });
+      }
+      assert.deepEqual(
+        calls.filter((c) => c.opts.write || c.action.startsWith('steer')),
+        []
+      );
+    } finally {
+      ctrl.destroy();
+    }
+    const old = await steerBoard(env, { steerJob: undefined });
+    try {
+      old.type('manual');
+      assert.equal(old.action('preview').disabled, true);
+      assert.match(
+        collectText(env.container.querySelector('.braid-followup-wrap')),
+        /宿主暂不支持/
+      );
+    } finally {
+      old.ctrl.destroy();
+    }
+  }));

@@ -1,10 +1,23 @@
 import { die, JOB_EXIT_CODES } from './cli-args.mjs';
 import { writeSettledJobResponse } from './job-diagnostics.mjs';
-import { liveJobStatus, loadState, lookupJob } from './job-store.mjs';
+import {
+  currentExecution,
+  inspectJob,
+  jobMonitor,
+  readFinalStatusMeta,
+  loadState,
+  lookupJob,
+  sameWorker,
+} from './job-store.mjs';
 import { bytes, excerpt } from './observation.mjs';
 import { boundPendingDecision, findWaitEarlyExit } from './pending-decision.mjs';
 import { readTextRetry } from './state-lock.mjs';
-import { jobWatchPaths, watchWait } from './watch-wait.mjs';
+import {
+  createWaitProbe,
+  DEFAULT_WAIT_IDENTITY_RECHECK_MS,
+  jobWatchPaths,
+  watchWait,
+} from './watch-wait.mjs';
 
 const BATCH_SUMMARY_MAX_BYTES = 8192;
 
@@ -61,6 +74,7 @@ function computeElapsedSeconds(startedAt, endMs) {
 
 function summarizeBatchJob(job, status) {
   const base = {
+    ...jobMonitor(job),
     job_id: job.id,
     target: job.target,
     readonly: Boolean(job.readonly),
@@ -68,15 +82,16 @@ function summarizeBatchJob(job, status) {
     started_at: job.started_at || null,
   };
   if (status === 'running') {
-    const progress = readJsonSafe(job.progress_file);
+    const progress = currentExecution(job, readJsonSafe(job.progress_file));
     return {
       ...base,
       elapsed_seconds: computeElapsedSeconds(job.started_at, Date.now()),
       phase: progress?.phase || null,
       last_event_at: progress?.last_event_at || null,
+      last_progress_at: progress?.last_progress_at || null,
     };
   }
-  const final = readJsonSafe(job.result_file ? `${job.result_file}.status.json` : null);
+  const final = readFinalStatusMeta(job);
   const finishedAt = job.finished_at || final?.finished_at || null;
   const endMs = Date.parse(finishedAt || '') || Date.now();
   return {
@@ -239,13 +254,13 @@ function buildEarlyExitHint(earlyExit, pendingIds) {
     : `${running} Handle the trigger job(s) first.`;
 }
 
-function readBatchEntries(ids, rootsById, defaultRoot, missingMessage) {
+function readBatchEntries(ids, rootsById, defaultRoot, probe, missingMessage, previous) {
   const stateByRoot = new Map();
   const jobsForRoot = (targetRoot) => {
     if (!stateByRoot.has(targetRoot)) stateByRoot.set(targetRoot, loadState(targetRoot).jobs || []);
     return stateByRoot.get(targetRoot);
   };
-  return ids.map((id) => {
+  return ids.map((id, index) => {
     const knownRoot = rootsById.get(id);
     let job = knownRoot ? jobsForRoot(knownRoot).find((j) => j.id === id) || null : null;
     if (!job && !knownRoot) {
@@ -256,7 +271,12 @@ function readBatchEntries(ids, rootsById, defaultRoot, missingMessage) {
       }
     }
     if (!job) die(missingMessage(id));
-    return { id, job, status: liveJobStatus(job) };
+    // 输出前重读状态，只沿用本次唤醒中同一执行的身份核验。
+    const prior = previous?.[index];
+    const cached = prior?.workerCheck && sameWorker(job, prior.job);
+    const view = inspectJob(job, cached ? () => prior.workerCheck : probe);
+    Object.assign(job, view);
+    return { id, job, status: job.status, workerCheck: view.worker_check };
   });
 }
 
@@ -274,35 +294,52 @@ function writeSettledBatchDeliverables(entries) {
 
 export async function waitForBatchJobs(
   ids,
-  { root, budget, pollMs = 200, failFast = false, stallMs }
+  {
+    root,
+    budget,
+    pollMs = 200,
+    failFast = false,
+    stallMs,
+    identityRecheckMs = DEFAULT_WAIT_IDENTITY_RECHECK_MS,
+  }
 ) {
   const rootsById = new Map();
+  const workerProbe = createWaitProbe({ identityRecheckMs });
   const readInitial = () =>
-    readBatchEntries(ids, rootsById, root, (id) => `no job "${id}" in this repository`);
-  const readActive = () =>
     readBatchEntries(
       ids,
       rootsById,
       root,
-      (id) => `job record "${id}" disappeared from state.json`
+      workerProbe,
+      (id) => `no job "${id}" in this repository`
+    );
+  const readActive = (previous) =>
+    readBatchEntries(
+      ids,
+      rootsById,
+      root,
+      workerProbe,
+      (id) => `job record "${id}" disappeared from state.json`,
+      previous
     );
 
   let entries = readInitial();
   const paths = entries.flatMap((entry) => jobWatchPaths(entry.job));
   const deadline = Date.now() + budget;
-  let earlyExit;
   // Only a running job can raise a decision/notice, and its progress file is what carries it.
   const probe = (list) =>
     list.map((entry) =>
       entry.status === 'running'
-        ? { ...entry, snapshot: readJsonSafe(entry.job.progress_file) }
+        ? { ...entry, snapshot: currentExecution(entry.job, readJsonSafe(entry.job.progress_file)) }
         : entry
     );
-  while (entries.some((e) => e.status === 'running') && Date.now() < deadline) {
+  if (entries.some((e) => e.status === 'running') && Date.now() < deadline) {
     await watchWait({
       paths,
+      watchFile: 'state.json',
       deadline,
       fallbackMs: pollMs,
+      repeat: true,
       check: () => {
         entries = readActive();
         return (
@@ -311,29 +348,16 @@ export async function waitForBatchJobs(
         );
       },
     });
-    earlyExit = findEarlyExitTrigger(probe(entries), failFast, stallMs);
-    if (earlyExit) break;
   }
 
+  entries = readActive(entries);
   if (entries.some((e) => e.status === 'running')) {
-    entries = readActive();
-    earlyExit = findEarlyExitTrigger(probe(entries), failFast, stallMs);
+    const earlyExit = findEarlyExitTrigger(probe(entries), failFast, stallMs);
     if (earlyExit) {
       process.stdout.write(JSON.stringify(buildBatchEarlyExitSummary(entries, earlyExit)) + '\n');
       process.exitCode = earlyExit.exitCode;
       return;
     }
-    if (entries.some((e) => e.status === 'running')) {
-      process.stdout.write(JSON.stringify(buildBatchRunningSummary(entries)) + '\n');
-      process.exitCode = 2;
-      return;
-    }
-  }
-
-  // Ensure every settled entry reflects fresh state before writing deliverables
-  entries = readActive();
-  const hasRunning = entries.some((e) => e.status === 'running');
-  if (hasRunning) {
     process.stdout.write(JSON.stringify(buildBatchRunningSummary(entries)) + '\n');
     process.exitCode = 2;
     return;

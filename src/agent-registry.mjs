@@ -16,6 +16,7 @@ export const AGENT_SPECS = Object.freeze({
     capabilities: Object.freeze({
       efforts: Object.freeze(['low', 'medium', 'high', 'xhigh']),
       supportsResume: true,
+      nativeSteer: false,
       supportsSandbox: true,
       readonly: true,
       defaultContextLimit: 1_000_000,
@@ -98,6 +99,7 @@ export const AGENT_SPECS = Object.freeze({
     capabilities: Object.freeze({
       efforts: Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']),
       supportsResume: true,
+      nativeSteer: false,
       supportsSandbox: true,
       readonly: true,
       defaultContextLimit: 400_000,
@@ -203,6 +205,7 @@ export const AGENT_SPECS = Object.freeze({
     capabilities: Object.freeze({
       efforts: Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']),
       supportsResume: true,
+      nativeSteer: false,
       supportsSandbox: true,
       readonly: true,
       defaultContextLimit: 200_000,
@@ -286,6 +289,7 @@ export const AGENT_SPECS = Object.freeze({
     capabilities: Object.freeze({
       efforts: Object.freeze(['off', 'low', 'high', 'max']),
       supportsResume: true,
+      nativeSteer: false,
       supportsSandbox: true,
       readonly: true,
       defaultContextLimit: 1_048_576,
@@ -368,8 +372,9 @@ export const AGENT_SPECS = Object.freeze({
       'Grok Build CLI (`grok`) was not found. Install from https://x.ai/cli and verify with ' +
       '`grok --version`.',
     capabilities: Object.freeze({
-      efforts: Object.freeze(['low', 'medium', 'high', 'xhigh']),
+      efforts: Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']),
       supportsResume: true,
+      nativeSteer: false,
       supportsSandbox: true,
       readonly: true,
       defaultContextLimit: 256_000,

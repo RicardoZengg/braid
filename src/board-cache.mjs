@@ -4,8 +4,13 @@ import { StringDecoder } from 'node:string_decoder';
 import { enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
 import { stripDeliverableFooter } from './envelope.mjs';
 import { readJobEventTimeline } from './job-events-stream.mjs';
-import { liveJobStatus, pidAlive } from './job-store.mjs';
-import { excerpt, heartbeatAgeSeconds } from './observation.mjs';
+import {
+  excerpt,
+  heartbeatAgeSeconds,
+  progressHealth,
+  redactActivity,
+  redactActivities,
+} from './observation.mjs';
 import { readTextRetry } from './state-lock.mjs';
 
 const JSON_CACHE_LIMIT = 500;
@@ -39,7 +44,7 @@ export function readBoardPreferences(workspace) {
 }
 
 /**
- * `(filePath, mtimeMs, size)` memo for the JSON files a board poll re-reads every refresh:
+ * File identity and timestamps memo for the JSON files a board poll re-reads every refresh:
  * an unchanged `progress.json` / `.status.json` must never be parsed twice.
  */
 export function readJsonCached(filePath) {
@@ -52,7 +57,7 @@ export function readJsonCached(filePath) {
     return null;
   }
   const cached = jsonCache.get(filePath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+  if (cached?.stamp === fileStamp(stat)) {
     return cached.value;
   }
   let value = null;
@@ -60,7 +65,7 @@ export function readJsonCached(filePath) {
     value = JSON.parse(readTextRetry(filePath));
   } catch {}
   jsonCache.delete(filePath);
-  jsonCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+  jsonCache.set(filePath, { stamp: fileStamp(stat), value });
   if (jsonCache.size > JSON_CACHE_LIMIT) jsonCache.delete(jsonCache.keys().next().value);
   return value;
 }
@@ -148,7 +153,7 @@ function pickResultLead(raw) {
 }
 
 /**
- * Lead summary of a settled job's result file: stat-cached by `(path, mtimeMs, size)`, reading at
+ * Lead summary of a settled job's result file: cached by file stamp, reading at
  * most the first 4 KiB and only until the machine footer, so a board poll never re-reads it.
  */
 export function readResultSummaryCached(resultFile, byteLimit = RESULT_SUMMARY_DEFAULT_BYTES) {
@@ -161,7 +166,7 @@ export function readResultSummaryCached(resultFile, byteLimit = RESULT_SUMMARY_D
     return '';
   }
   const cached = resultSummaryCache.get(resultFile);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+  if (cached?.stamp === fileStamp(stat)) {
     return truncateResultPreview(cached.lead, byteLimit);
   }
   let lead = '';
@@ -179,7 +184,7 @@ export function readResultSummaryCached(resultFile, byteLimit = RESULT_SUMMARY_D
     }
   } catch {}
   resultSummaryCache.delete(resultFile);
-  resultSummaryCache.set(resultFile, { mtimeMs: stat.mtimeMs, size: stat.size, lead });
+  resultSummaryCache.set(resultFile, { stamp: fileStamp(stat), lead });
   if (resultSummaryCache.size > JSON_CACHE_LIMIT) {
     resultSummaryCache.delete(resultSummaryCache.keys().next().value);
   }
@@ -267,13 +272,16 @@ export function pickLiveStateFields(source) {
     live_state: source.live_state ?? 'initializing',
     last_progress_at: source.last_progress_at || null,
     turn_seq: Number.isFinite(source.turn_seq) ? source.turn_seq : 0,
-    active_tool: source.active_tool ?? null,
+    active_tool: source.active_tool
+      ? { ...source.active_tool, summary: redactActivity(source.active_tool.summary) }
+      : null,
     reconnect_attempt: Number.isFinite(source.reconnect_attempt) ? source.reconnect_attempt : 0,
     usage: source.usage ?? null,
     context_window: source.context_window ?? null,
     failure_certainty: source.failure_certainty ?? null,
     // Advisory loop notice: board rows, the incremental detail and the UI all read the same shape.
     stuck_notice: source.stuck_notice ?? null,
+    stall_signal: source.stall_signal ?? null,
     heartbeat_age_seconds:
       source.heartbeat_age_seconds ?? heartbeatAgeSeconds(source.last_event_at),
   };
@@ -284,11 +292,12 @@ export function pickLiveStateFields(source) {
  * word: the job status (and a staged pause) always wins once the worker stopped running.
  */
 export function resolveBoardLiveState(job, status, progress) {
-  if (job?.workflow?.phase === 'waiting_approval') return 'waiting_approval';
+  if (['running', 'attention'].includes(status) && job?.workflow?.phase === 'waiting_approval')
+    return 'waiting_approval';
   if (status === 'done') return 'done';
   if (status === 'error' || status === 'crashed') return 'error';
   if (status === 'running') return progress?.live_state || 'initializing';
-  return progress?.live_state || status;
+  return status;
 }
 
 export function summarizeBoardProgress(progress) {
@@ -301,7 +310,7 @@ export function summarizeBoardProgress(progress) {
     phase: progress?.phase || null,
     touched_files: touchedFiles,
     recent_activities: Array.isArray(progress?.recent_activities)
-      ? progress.recent_activities.slice(-5)
+      ? redactActivities(progress.recent_activities.slice(-5))
       : [],
     latest_text: rawLatest ? excerpt(rawLatest, LATEST_TEXT_PREVIEW_BYTES).text : '',
     last_event_at: progress?.last_event_at || null,
@@ -328,7 +337,8 @@ export function summarizeCallbackReceipts(receipts) {
   const delivered = receipts.filter((item) => item?.status === 'delivered').length;
   const failed = receipts.filter((item) => item?.status === 'failed').length;
   let status = failed === 0 ? 'delivered' : delivered === 0 ? 'failed' : 'partial';
-  if (receipts.some((item) => item?.status === 'unknown')) status = 'unknown';
+  if (receipts.some((item) => item?.status === 'unknown' || item?.outcome_unknown))
+    status = 'unknown';
   else if (delivered + failed < receipts.length) status = 'pending';
   const revision = createHash('sha256').update(JSON.stringify(receipts)).digest('hex').slice(0, 16);
   return { count: receipts.length, delivered, failed, status, revision };
@@ -337,7 +347,7 @@ export function summarizeCallbackReceipts(receipts) {
 export function sanitizeProgressDetail(progress) {
   if (!progress || typeof progress !== 'object') return null;
   const latest = extractProgressText(progress);
-  const allActs = Array.isArray(progress.recent_activities) ? progress.recent_activities : [];
+  const allActs = redactActivities(progress.recent_activities);
   return {
     ...pickLiveStateFields(progress),
     phase: progress.phase || null,
@@ -352,47 +362,32 @@ export function sanitizeProgressDetail(progress) {
   };
 }
 
-// Everything a board poll can actually change: `updated_at` stays out or no etag would ever match.
-// `elapsed_ms` stays out too — it grows every millisecond of a run and the client already ticks it
-// locally, so including it would make a running board never answer 304.
-const ETAG_JOB_KEYS = [
-  'id',
-  'status',
-  'started_at',
-  'finished_at',
-  'phase',
-  'live_state',
-  'turn_seq',
-  'failure_certainty',
-  // A silent run crossing the stale threshold flips this flag, so a 304 must not hide the hint.
-  'stale_busy',
-  'last_event_at',
-  'last_progress_at',
-  'verification',
-  // An advisory loop notice appearing or clearing is board-visible, so it must move the etag.
-  'stuck_notice',
-  'thread_size',
-  'flow_child_count',
-  'waiting_approval_count',
-  'archived_at',
-  'workspace_delta_count',
-  // Callback/reinjection receipts settle after the job does, so their status is board-visible.
-  'report_reinject',
-  'callback_receipts',
-];
+export function boardDigest(value) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
+}
 
+// 只忽略客户端自行计时的字段，正文、进展、审批和回执变化都必须使版本失效。
 export function computeBoardEtag(board) {
-  const jobs = (board?.jobs || []).map((job) => ETAG_JOB_KEYS.map((key) => job?.[key] ?? null));
-  const payload = JSON.stringify([
-    board?.project || null,
-    board?.trajectory_id || null,
-    board?.enabled_agents || null,
-    board?.ui || null,
-    board?.session_titles || null,
-    board?.session_notes || null,
-    jobs,
-  ]);
-  return createHash('sha256').update(payload).digest('hex').slice(0, 16);
+  const jobs = (board?.jobs || []).map((job) => ({
+    ...job,
+    elapsed_ms: undefined,
+    heartbeat_age_seconds: undefined,
+    progress_age_seconds: undefined,
+    stale_silence_ms: undefined,
+    worker_check: job.worker_check && { ...job.worker_check, checked_at: undefined },
+  }));
+  return boardDigest({ ...board, updated_at: undefined, etag: undefined, jobs });
+}
+
+// 未发布的进度/终态文件也参与版本判定；权限或 I/O 异常不能当成文件不存在。
+export function boardFileStamp(file) {
+  if (!file) return null;
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  return stat && fileStamp(stat);
+}
+
+function fileStamp(stat) {
+  return `${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`;
 }
 
 /** Accept `W/"<etag>"`, `"<etag>"` and a bare etag: clients echo whichever form they were given. */
@@ -408,30 +403,9 @@ export function etagMatches(candidate, etag) {
  * A worker can die without ever writing a terminal status. Annotate the silent/stale busy item and
  * downgrade a provably dead worker in the query layer only — `state.json` is never mutated here.
  */
-export function guardStaleBusy(
-  item,
-  job,
-  { thresholdMs = STALE_BUSY_THRESHOLD_MS, now = Date.now() } = {}
-) {
+export function guardStaleBusy(item, job, { thresholdMs, now = Date.now() } = {}) {
   if (!item || !job || item.status !== 'running') return item;
-  const eventMs = Date.parse(item.last_event_at || job.started_at || '');
-  if (Number.isFinite(eventMs))
-    item.heartbeat_age_seconds = Math.max(0, Math.round((now - eventMs) / 1000));
-  const progressMs = Date.parse(item.last_progress_at || '');
-  const anchor =
-    item.live_state !== 'tool_running' && Number.isFinite(progressMs) ? progressMs : eventMs;
-  const silenceMs = Number.isFinite(anchor) ? Math.max(0, now - anchor) : null;
-  // A worker that already flagged itself stalled is the most reliable staleness signal there is.
-  if (item.live_state === 'stalled') {
-    item.stale_busy = true;
-  } else if (!pidAlive(job.pid)) {
-    item.status = liveJobStatus(job);
-    item.stale_busy = true;
-  } else if (silenceMs !== null && silenceMs > thresholdMs) {
-    item.stale_busy = true;
-  }
-  if (item.stale_busy && silenceMs !== null) item.stale_silence_ms = silenceMs;
-  return item;
+  return Object.assign(item, progressHealth(job, item, now, thresholdMs));
 }
 
 /** Incremental job detail: compact status + only the events appended since `requestedOffset`. */

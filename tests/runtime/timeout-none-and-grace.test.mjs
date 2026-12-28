@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,6 +25,7 @@ import { dshDriver } from '../../src/drivers/dsh.mjs';
 import { timeoutRecovery } from '../../src/job-diagnostics.mjs';
 import { loadState } from '../../src/job-store.mjs';
 import { runStreaming } from '../../src/stream-worker.mjs';
+import { runProbeCommand } from '../../src/process-tree.mjs';
 import { FAKE_FILES } from '../helpers/paths.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 import { rmTree } from '../helpers/windows.mjs';
@@ -365,6 +368,285 @@ test(
   }
 );
 
+test(
+  '07-2 P01: a slow probe never blocks streaming, timers or cancellation',
+  {
+    timeout: 30_000,
+  },
+  async (t) => {
+    const tmp = makeTempDir('braid-probe-lag-');
+    const controller = new AbortController();
+    const started = performance.now();
+    const times = {};
+    const stamp = (key) => {
+      times[key] = Math.round(performance.now() - started);
+    };
+    const updates = [];
+    const samples = [];
+    let stopped;
+    let timer;
+    let cancel;
+    try {
+      const options = streamOptions(tmp, 'slow-probe', {
+        args: [
+          '-e',
+          'console.log(JSON.stringify({type:"text",sessionId:"s-slow",text:"working"}));' +
+            'setInterval(()=>{}, 10000);',
+        ],
+        budget: 15_000,
+        signal: controller.signal,
+        conversation: () => stamp('event'),
+        update: (fields) => updates.push(fields),
+        async processProbe(options) {
+          samples.push(options.priority);
+          if (options.priority === 'cleanup') {
+            stamp('cleanup');
+            return [];
+          }
+          stamp('start');
+          timer = setTimeout(() => stamp('timer'), 100);
+          cancel = setTimeout(() => {
+            stamp('cancel');
+            controller.abort();
+          }, 5_200);
+          stopped = await runProbeCommand(
+            process.execPath,
+            ['-e', 'setTimeout(()=>console.log("late"), 12000)'],
+            options
+          );
+          stamp('exit');
+          // Simulate a late successful read from a provider that ignored the abort.
+          return [
+            {
+              pid: updates[0].target_pid,
+              parent: process.pid,
+              born: updates[0].execution_started_at,
+            },
+          ];
+        },
+      });
+      await assert.rejects(runStreaming(options), (error) => error.reason === 'canceled');
+      stamp('done');
+      t.diagnostic(JSON.stringify(times));
+      assert.ok(times.cancel - times.start >= 5000);
+      assert.ok(times.event < times.cancel && times.timer < times.cancel);
+      assert.ok(times.cancel <= times.exit && times.exit <= times.cleanup);
+      assert.deepEqual(samples, ['normal', 'cleanup']);
+      assert.equal(stopped.status, 'canceled');
+      assert.equal(stopped.exit_confirmed, true);
+      assert.ok(updates.every((fields) => !fields.target_identity));
+      assert.equal(updates[0].target_identity, null);
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(cancel);
+      rmTree(tmp);
+    }
+  }
+);
+
+test('07-2 P06: cleanup must recheck even when a normal snapshot is available', async () => {
+  const tmp = makeTempDir('braid-probe-fresh-');
+  const controller = new AbortController();
+  const priorities = [];
+  let pid;
+  let born;
+  let cleanupDeadline;
+  try {
+    const options = streamOptions(tmp, 'fresh-probe', {
+      args: ['-e', 'setInterval(()=>{}, 10000);'],
+      budget: 10_000,
+      signal: controller.signal,
+      update(fields) {
+        pid = fields.target_pid;
+        born = fields.execution_started_at;
+        if (fields.target_identity) controller.abort();
+      },
+      processProbe({ priority, deadlineAt }) {
+        priorities.push(priority);
+        if (priority === 'cleanup') {
+          cleanupDeadline = deadlineAt;
+          return { status: 'failure', reason: 'access_denied', source: 'cim', rows: [] };
+        }
+        return [{ pid, parent: process.pid, born }];
+      },
+    });
+    await assert.rejects(runStreaming(options), (error) => error.reason === 'canceled');
+    assert.deepEqual(priorities, ['normal', 'cleanup']);
+    assert.ok(Number.isFinite(cleanupDeadline));
+    const progress = JSON.parse(fs.readFileSync(options.job.progress_file, 'utf8'));
+    assert.equal(progress.warnings.filter((w) => w.includes('access_denied')).length, 1);
+  } finally {
+    rmTree(tmp);
+  }
+});
+
+function lifecycleFixture(t) {
+  const tmp = makeTempDir('braid-lifecycle-');
+  t.after(() => rmTree(tmp));
+  const updates = [];
+  const signals = [];
+  const controller = new AbortController();
+  const child = Object.assign(new EventEmitter(), {
+    pid: 90127,
+    exitCode: null,
+    signalCode: null,
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    unref() {},
+    kill(signal) {
+      signals.push(signal);
+      return true;
+    },
+    exit(close = true) {
+      child.exitCode = 0;
+      child.emit('exit', 0, null);
+      if (close) child.emit('close', 0, null);
+    },
+  });
+  const row = () => ({
+    pid: child.pid,
+    parent: process.pid,
+    born: updates[0].execution_started_at,
+  });
+  const options = streamOptions(tmp, 'controlled', {
+    budget: 2000,
+    cleanupTimeoutMs: 150,
+    signal: controller.signal,
+    spawnChild: () => child,
+    update: (fields) => updates.push(fields),
+    processProbe: () => [row()],
+  });
+  const final = () => child.stdout.write('{"type":"final","text":"delivered","sessionId":"s"}\n');
+  return { options, child, controller, updates, signals, row, final };
+}
+
+test('07-3: retry identity after a failed sample, exit and abort share cleanup', async (t) => {
+  const { options, child, controller, updates, signals, row, final } = lifecycleFixture(t);
+  options.platform = 'win32';
+  const samples = [];
+  options.processProbe = ({ priority }) => {
+    samples.push(priority);
+    if (samples.length === 1) throw new Error('transient');
+    return [row()];
+  };
+  const run = runStreaming(options);
+  setImmediate(() => {
+    final();
+    setImmediate(() => {
+      child.exit();
+      controller.abort();
+    });
+  });
+  await assert.rejects(run, { reason: 'canceled' });
+  assert.deepEqual(samples, ['normal', 'normal', 'cleanup']);
+  assert.deepEqual(signals, []);
+  assert.deepEqual(
+    updates.filter((u) => u.target_identity).map((u) => u.target_identity),
+    [row()]
+  );
+  assert.equal(updates.at(-1).tree_cleanup.confirmed, true);
+  const { execution_started_at, hard_deadline_at } = updates[0];
+  assert.equal(Date.parse(hard_deadline_at) - Date.parse(execution_started_at), options.budget);
+});
+
+test('07-3: an already canceled signal uses the handle without a normal probe', async (t) => {
+  const { options, controller, updates, signals, row, child } = lifecycleFixture(t);
+  controller.abort();
+  const probes = [];
+  options.processProbe = ({ priority }) => {
+    probes.push(priority);
+    return [row()];
+  };
+  child.kill = (signal) => {
+    signals.push(signal);
+    child.exit();
+  };
+  await assert.rejects(runStreaming(options), { reason: 'canceled' });
+  assert.deepEqual(probes, ['cleanup']);
+  assert.deepEqual(signals, ['SIGTERM']);
+  assert.ok(updates.every((u) => !u.target_identity));
+  assert.equal(updates.at(-1).tree_cleanup.confirmed, true);
+});
+
+test('07-3: pipe errors survive a failed cleanup write and stop only once', async (t) => {
+  const { options, child, signals, updates } = lifecycleFixture(t);
+  const original = new Error('original pipe error');
+  options.update = (fields) => {
+    if (fields.tree_cleanup?.confirmed) throw new Error('cleanup write failed');
+    updates.push(fields);
+  };
+  child.kill = (signal) => {
+    signals.push(signal);
+    child.exit();
+  };
+  const run = runStreaming(options);
+  child.stdout.emit('error', original);
+  await assert.rejects(run, (error) => error === original && error.reason === 'stream_error');
+  assert.deepEqual(signals, ['SIGTERM']);
+});
+
+test('07-3: a stuck probe and non-exiting handle share one finite budget', async (t) => {
+  const { options, controller, updates, signals, row, child } = lifecycleFixture(t);
+  let release;
+  let probes = 0;
+  options.processProbe = () => {
+    probes++;
+    return new Promise((resolve) => {
+      release = resolve;
+    });
+  };
+  const started = performance.now();
+  const run = runStreaming(options);
+  controller.abort();
+  await assert.rejects(run, { reason: 'canceled' });
+  assert.ok(performance.now() - started < 1500);
+  assert.deepEqual(signals, ['SIGKILL']);
+  assert.equal(probes, 1);
+  assert.equal(child.stdout.destroyed, true);
+  assert.equal(updates.at(-1).tree_cleanup.reason, 'cleanup_timeout');
+  release([row()]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(updates.every((fields) => !fields.target_identity));
+});
+
+test('07-3: early exit cannot adopt a replacement or its inherited pipes', async (t) => {
+  const { options, child, signals, updates, final, row } = lifecycleFixture(t);
+  options.processProbe = ({ priority }) => {
+    if (priority === 'normal') {
+      final();
+      child.exit(false);
+    }
+    return [row()];
+  };
+  const result = await runStreaming(options);
+  assert.equal(result.payload.response, 'delivered');
+  assert.ok(updates.every((fields) => !fields.target_identity));
+  assert.equal(updates.at(-1).tree_cleanup.reason, 'inherited_pipes');
+  assert.equal(child.stderr.destroyed, true);
+  assert.deepEqual(signals, []);
+});
+
+test('07-3: failed cleanup preserves a completed answer without claiming success', async (t) => {
+  const { options, child, signals, updates, final, row } = lifecycleFixture(t);
+  options.postCompletionGraceMs = 0;
+  options.processProbe = ({ priority }) => {
+    if (priority === 'cleanup') throw new Error('denied');
+    return [row()];
+  };
+  child.kill = (signal) => {
+    signals.push(signal);
+    child.exit();
+  };
+  const run = runStreaming(options);
+  final();
+  const result = await run;
+  assert.deepEqual(signals, ['SIGKILL']);
+  assert.equal(result.payload.response, 'delivered');
+  assert.match(result.stderr, /cleanup unconfirmed/u);
+  assert.doesNotMatch(result.stderr, /cleaned up process tree/u);
+  assert.equal(updates.at(-1).tree_cleanup.reason, 'probe_failed');
+});
+
 test('mid-turn narration never arms the post-completion grace', { timeout: 30_000 }, async () => {
   const tmp = makeTempDir('braid-none-narration-');
   try {
@@ -544,3 +826,306 @@ test(
     });
   }
 );
+
+const flushStream = () => new Promise((resolve) => setImmediate(resolve));
+
+function trackingFixture(t, overrides = {}) {
+  const fixture = lifecycleFixture(t);
+  const { child, options, row, signals } = fixture;
+  const { timers } = t.mock;
+  // Node 20.6 的 MockTimers 只接受 API 数组，尚不能替换 Date。
+  const apis = ['setTimeout', 'setInterval'];
+  let now = Date.now();
+  if (timers.setTime) timers.enable({ apis: [...apis, 'Date'], now });
+  else {
+    timers.enable(apis);
+    t.mock.method(Date, 'now', () => now);
+  }
+  const tick = async (ms) => {
+    now += ms;
+    timers.tick(ms);
+    await flushStream();
+  };
+  const samples = [];
+  let watcher;
+  child.kill = (signal) => {
+    signals.push(signal);
+    child.exit();
+  };
+  Object.assign(options, {
+    platform: 'win32',
+    budget: null,
+    processProbe({ priority }) {
+      samples.push(priority);
+      return [row()];
+    },
+    watchProcessStarts(callbacks) {
+      watcher = callbacks;
+      callbacks.onReady();
+    },
+    ...overrides,
+  });
+  return {
+    ...fixture,
+    samples,
+    tick,
+    watcher: () => watcher,
+    send: (event) => child.stdout.write(JSON.stringify(event) + '\n'),
+    progress: () => JSON.parse(fs.readFileSync(options.job.progress_file, 'utf8')),
+  };
+}
+
+for (const kind of ['silent', 'thinking', 'text', 'reconnect']) {
+  test(`07-4 P01: 30s ${kind} keeps progress checks without steady tree probes`, async (t) => {
+    const { options, samples, tick, watcher, send, progress, updates, controller } =
+      trackingFixture(t, { stallTimeout: 10_000 });
+    const run = runStreaming(options);
+    await tick(0);
+    assert.equal(updates[0].hard_deadline_at, null);
+    for (let n = 0; n < 6; n++) {
+      if (kind !== 'silent') send({ type: kind, text: 'working' });
+      await tick(5000);
+    }
+    assert.deepEqual(samples, ['normal']);
+    const snapshot = progress();
+    if (kind === 'text') assert.equal(snapshot.latest_text.text.includes('working'), true);
+    else {
+      assert.equal(snapshot.live_state, 'stalled');
+      assert.equal(snapshot.last_progress_at, null);
+      assert.equal(snapshot.warnings.filter((w) => w.includes('advisory stall')).length, 1);
+    }
+    controller.abort();
+    await assert.rejects(run, { reason: 'canceled' });
+    assert.deepEqual(samples, ['normal', 'cleanup']);
+    assert.equal(watcher().signal.aborted, true);
+  });
+}
+
+for (const textCount of [1, 500]) {
+  test(`07-4 P02: one delayed tool batch with ${textCount} text events`, async (t) => {
+    const { options, send, samples, tick, watcher, controller } = trackingFixture(t);
+    const run = runStreaming(options);
+    send({ type: 'tool_result', id: 'result-only', output: 'ok' });
+    await tick(500);
+    assert.deepEqual(samples, ['normal']);
+    const call = (id) => send({ type: 'tool_call', id, name: 'shell' });
+    call('one');
+    await tick(150);
+    for (let i = 0; i < textCount; i++) send({ type: 'text', text: '.' });
+    call('two');
+    watcher().onStart();
+    assert.deepEqual(samples, ['normal']);
+    await tick(100);
+    assert.deepEqual(samples, ['normal', 'normal']);
+    call('two');
+    await tick(500);
+    assert.equal(samples.length, 2);
+    call('three');
+    controller.abort();
+    await assert.rejects(run, { reason: 'canceled' });
+    watcher().onStart();
+    await tick(5000);
+    assert.deepEqual(samples, ['normal', 'normal', 'cleanup']);
+  });
+}
+
+test('07-4 P01: long tool retains its own stall threshold and finite hard deadline', async (t) => {
+  const { options, tick, send, samples, progress } = trackingFixture(t, {
+    stallTimeout: 1000,
+    budget: 31_000,
+  });
+  const run = runStreaming(options);
+  send({ type: 'tool_call', id: 'build', name: 'shell' });
+  await tick(250);
+  await tick(29_750);
+  assert.equal(progress().live_state, 'tool_running');
+  assert.deepEqual(samples, ['normal', 'normal']);
+  const done = assert.rejects(run, { reason: 'hard_timeout' });
+  await tick(1000);
+  await done;
+  assert.deepEqual(samples, ['normal', 'normal', 'cleanup']);
+});
+
+test('07-4 P01: terminal state alone arms grace and one sample', async (t) => {
+  const { options, tick, send, final, samples, signals } = trackingFixture(t, {
+    postCompletionGraceMs: 400,
+  });
+  const session = dshDriver.createStreamSession({});
+  options.driver = {
+    ...dshDriver,
+    createStreamSession: () => ({
+      ...session,
+      acceptEvent: (event) => !session.acceptEvent(event),
+    }),
+  };
+  const run = runStreaming(options);
+  send({ type: 'thinking' });
+  await tick(500);
+  assert.deepEqual(samples, ['normal']);
+  send({ type: 'tool_call', id: 'pending', name: 'shell' });
+  final();
+  await tick(200);
+  final();
+  await tick(199);
+  assert.deepEqual(samples, ['normal', 'normal']);
+  assert.deepEqual(signals, []);
+  await tick(1);
+  assert.equal((await run).payload.response, 'delivered');
+  assert.deepEqual(samples, ['normal', 'normal', 'cleanup']);
+});
+
+test('07-4 P06: cancellation preempts queued terminal work and discards late data', async (t) => {
+  const { options, tick, send, final, row, samples, controller, updates } = trackingFixture(t);
+  const probe = options.processProbe;
+  let release;
+  options.processProbe = (request) => {
+    const rows = probe(request);
+    if (request.priority === 'cleanup') return rows;
+    if (samples.length === 1) return [];
+    return new Promise((resolve) => {
+      release = () => {
+        assert.equal(request.signal.aborted, true);
+        resolve([row()]);
+      };
+    });
+  };
+  const run = runStreaming(options);
+  send({ type: 'tool_call', id: 'tool', name: 'shell' });
+  await tick(0);
+  await tick(250);
+  final();
+  controller.abort();
+  release();
+  await assert.rejects(run, { reason: 'canceled' });
+  assert.deepEqual(samples, ['normal', 'normal', 'cleanup']);
+  assert.ok(updates.every((update) => !update.target_identity));
+});
+
+test('07-4 P01: native errors remain failures after the terminal grace', async (t) => {
+  const { options, samples, send, tick } = trackingFixture(t, { postCompletionGraceMs: 200 });
+  const done = assert.rejects(runStreaming(options), { reason: 'target_error', message: 'boom' });
+  send({ type: 'error', message: 'boom' });
+  await tick(0);
+  await tick(200);
+  await done;
+  assert.deepEqual(samples, ['normal', 'normal', 'cleanup']);
+});
+
+test('07-4 P03: subscribe late, recover on loss, and ignore stale hints', async (t) => {
+  let watcher;
+  const { options, tick, samples, controller } = trackingFixture(t, {
+    watchProcessStarts(callbacks) {
+      watcher = callbacks;
+    },
+  });
+  const run = runStreaming(options);
+  await tick(0);
+  await tick(5000);
+  assert.equal(samples.length, 2);
+  watcher.onReady();
+  await tick(0);
+  await tick(5000);
+  assert.equal(samples.length, 3);
+  watcher.onStart();
+  watcher.onLoss();
+  watcher.onReady();
+  watcher.onStart();
+  await tick(0);
+  await tick(5000);
+  assert.equal(samples.length, 5);
+  controller.abort();
+  await assert.rejects(run, { reason: 'canceled' });
+  assert.equal(watcher.signal.aborted, true);
+});
+
+test('07-4 P03: an early watcher exit restores the fallback only once', async (t) => {
+  let end;
+  const { options, tick, samples, controller } = trackingFixture(t, {
+    watchProcessStarts({ onReady }) {
+      onReady();
+      return new Promise((resolve) => {
+        end = resolve;
+      });
+    },
+  });
+  const run = runStreaming(options);
+  await tick(0);
+  end();
+  await tick(0);
+  await tick(5000);
+  controller.abort();
+  await assert.rejects(run, { reason: 'canceled' });
+  assert.deepEqual(samples, ['normal', 'normal', 'normal', 'cleanup']);
+});
+
+test('07-4 P01: POSIX retains its one-second tracking without Windows triggers', async (t) => {
+  const { options, samples, send, tick, watcher, final, child } = trackingFixture(t, {
+    platform: 'linux',
+  });
+  const run = runStreaming(options);
+  send({ type: 'tool_call', id: 'tool', name: 'shell' });
+  await tick(0);
+  await tick(1000);
+  await tick(1000);
+  final();
+  await tick(0);
+  child.exit();
+  await run;
+  assert.equal(watcher(), undefined);
+  assert.deepEqual(samples, ['normal', 'normal', 'normal', 'cleanup']);
+});
+
+for (const mode of ['unavailable', 'denied', 'notification', 'tool']) {
+  test(`07-4 P03: reclaim the silent leaf after a root crash (${mode})`, async (t) => {
+    const { options, row, child, watcher, tick, send, updates } = trackingFixture(t);
+    if (mode === 'unavailable') delete options.watchProcessStarts;
+    if (mode === 'denied') {
+      options.watchProcessStarts = async () => {
+        throw new Error('AccessDenied');
+      };
+    }
+    const start = Date.now();
+    const middle = child.pid + 1;
+    const leaf = child.pid + 2;
+    const born = (ms) => new Date(start + ms).toISOString();
+    const samples = [];
+    const sent = [];
+    let alive = true;
+    t.mock.method(process, 'kill', (pid, signal) => {
+      if (signal !== 0) {
+        sent.push([pid, signal]);
+        if (pid === leaf) alive = false;
+      }
+      if (pid === leaf && alive) return true;
+      throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+    });
+    // 进程生存窗口独立于取表。通知不提供 PID 或身份，清理时只有 L 仍在。
+    options.processProbe = ({ priority }) => {
+      const ms = Date.now() - start;
+      samples.push([priority, ms]);
+      const rows = ms < 13_600 ? [row()] : [];
+      if (ms >= 3900 && ms < 12_500)
+        rows.push({ pid: middle, parent: child.pid, born: born(3900) });
+      if (ms >= 4100 && alive) rows.push({ pid: leaf, parent: middle, born: born(4100) });
+      return rows;
+    };
+    const run = runStreaming(options);
+    await tick(0);
+    await tick(3900);
+    if (mode === 'notification') watcher().onStart();
+    if (mode === 'tool') send({ type: 'tool_call', id: 'one', name: 'shell' });
+    await tick(250);
+    await tick(850);
+    await tick(5000);
+    await tick(2500);
+    await tick(1100);
+    child.exitCode = 1;
+    child.emit('exit', 1, null);
+    child.emit('close', 1, null);
+    await assert.rejects(run, { reason: 'target_error' });
+    assert.deepEqual(sent, [[leaf, 'SIGTERM']]);
+    assert.equal(updates.at(-1).tree_cleanup.confirmed, true);
+    const times = mode === 'tool' || mode === 'notification' ? [0, 4150] : [0, 5000, 10_000];
+    assert.deepEqual(samples, [...times.map((ms) => ['normal', ms]), ['cleanup', 13_600]]);
+  });
+}

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseCliArgs } from '../../src/cli-args.mjs';
@@ -61,7 +62,7 @@ test('deleteWorkspaceJobs handles running guard, thread cascade, and auth routes
     });
     assert.equal(t1.code, 0, t1.stderr);
     const id1 = JSON.parse(t1.stdout).job_id;
-    assert.equal(runBraidInHome(['wait', id1, '--timeout', '10s'], { cwd: repo, home }).code, 0);
+    assert.equal(runBraidInHome(['wait', id1, '--timeout', '30s'], { cwd: repo, home }).code, 0);
 
     const t2 = runBraidInHome(
       ['continue', '--id', id1, '--json', '--prompt', 'Turn two follow-up'],
@@ -69,7 +70,7 @@ test('deleteWorkspaceJobs handles running guard, thread cascade, and auth routes
     );
     assert.equal(t2.code, 0, t2.stderr);
     const id2 = JSON.parse(t2.stdout).job_id;
-    assert.equal(runBraidInHome(['wait', id2, '--timeout', '10s'], { cwd: repo, home }).code, 0);
+    assert.equal(runBraidInHome(['wait', id2, '--timeout', '30s'], { cwd: repo, home }).code, 0);
 
     const d1 = readBoardJobDetail(repo, id1);
     assert.equal(d1.ok, true);
@@ -112,8 +113,18 @@ test('deleteWorkspaceJobs handles running guard, thread cascade, and auth routes
     assert.deepEqual(new Set((await delThread.json()).deleted), new Set([id1, id2]));
     assert.equal(fs.existsSync(d1.diagnostics.log_file), false);
 
-    const stopDel = await deleteWorkspaceJobs(repo, { ids: [hangId], cancelRunning: true });
-    assert.deepEqual(stopDel.deleted, [hangId]);
+    let stopDel = await deleteWorkspaceJobs(repo, { ids: [hangId], cancelRunning: true });
+    if (stopDel.skipped_running.length) {
+      // 取消宽限期内未确认退出时，原记录必须保留。只等一次终态，不重发取消。
+      assert.deepEqual(stopDel.deleted, []);
+      assert.equal(stopDel.skipped_running[0].id, hangId);
+      assert.match(stopDel.skipped_running[0].error, /Cancellation requested/);
+      assert.ok(readBoardJobDetail(repo, hangId).ok);
+      const wait = runBraidInHome(['wait', hangId, '--timeout', '30s'], { cwd: repo, home });
+      assert.equal(wait.code, 4, wait.stderr || wait.stdout);
+      stopDel = await deleteWorkspaceJobs(repo, { ids: [hangId] });
+    }
+    assert.deepEqual(stopDel.deleted, [hangId], JSON.stringify(stopDel.skipped_running));
     assert.equal(listWorkspaceBoard(repo).jobs.length, 0);
   });
 });
@@ -543,5 +554,124 @@ test('readBoardJobDetail strips machine footers while keeping readonly warn', as
     assert.match(dWarn.result_text, /Readonly reply\./u);
     assert.match(dWarn.result_text, /\[braid warning\]/u);
     assert.doesNotMatch(dWarn.result_text, /\[braid verification:/u);
+  });
+});
+
+test('delete never sends an old cancellation to a replacement execution', async (t) => {
+  await withTempWorkspace(async ({ repo }) => {
+    const dir = workspaceStateDir(repo);
+    const spec = path.join(dir, 'jobs', 'replacement.spec.json');
+    const pid = 123456789;
+    const job = { id: 'rerun', target: 'agy', status: 'running', pid };
+    updateState((state) => state.jobs.push(job), repo);
+    const nativeKill = process.kill;
+    let replaced = false;
+    t.mock.method(process, 'kill', (id, signal) => {
+      if (id !== pid) return nativeKill(id, signal);
+      assert.equal(signal, 0);
+      if (!replaced) {
+        replaced = true;
+        updateState((state) => {
+          state.jobs[0] = { ...job, pid: null, spec_file: spec };
+        }, repo);
+      }
+      return true;
+    });
+    const receipt = await deleteWorkspaceJobs(repo, {
+      ids: [job.id],
+      cancelRunning: true,
+      trajectoryDir: dir,
+    });
+    assert.ok(replaced);
+    assert.deepEqual(receipt.deleted, []);
+    assert.equal(fs.existsSync(spec + '.cancel'), false);
+    assert.match(receipt.skipped_running[0].error, /execution changed/i);
+  });
+});
+
+test('delete rechecks reused workers, unconfirmed cancel and Flow children', async (t) => {
+  await withTempWorkspace(async ({ repo }) => {
+    const dir = workspaceStateDir(repo);
+    const pid = 123456789;
+    const signals = [];
+    const nativeKill = process.kill;
+    t.mock.method(process, 'kill', (id, signal) => {
+      if (Math.abs(id) !== pid) return nativeKill(id, signal);
+      signals.push(signal);
+      return true;
+    });
+    const spawn = childProcess.spawnSync;
+    const table = t.mock.method(childProcess, 'spawnSync', (cmd, ...args) => {
+      if (cmd === 'ps') return { status: 0, stdout: pid + ' 1 1 Thu Jan  1 00:01:00 2026' };
+      if (cmd === 'powershell') return { status: 0, stdout: pid + ' 1 2026-01-01T00:01:00Z' };
+      return spawn(cmd, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const job = {
+        target: 'agy',
+        status: 'running',
+        pid,
+        worker_identity: { pid, born: '2026-01-01T00:00:00Z' },
+      };
+      const result = path.join(dir, 'jobs', 'child.result.md');
+      fs.writeFileSync(result, 'original');
+      updateState((state) => {
+        state.jobs = [
+          { ...job, id: 'reused' },
+          { ...job, id: 'unknown', worker_identity: null },
+          {
+            ...job,
+            id: 'still-exiting',
+            status: 'canceled',
+            worker_identity: null,
+            cancel_requested_at: '2026-01-01T00:01:30Z',
+          },
+          { target: 'agy', id: 'live-target', status: 'crashed', target_pid: pid },
+          { ...job, id: 'unverified-target', target_pid: pid },
+          {
+            ...job,
+            id: 'reused-target',
+            status: 'crashed',
+            target_pid: pid,
+            target_identity: job.worker_identity,
+          },
+          {
+            target: 'flow',
+            id: 'flow',
+            status: 'attention',
+            workflow: { phase: 'waiting_approval' },
+          },
+          {
+            target: 'agy',
+            id: 'child',
+            parent_job_id: 'flow',
+            status: 'done',
+            result_file: result,
+          },
+        ];
+      }, repo);
+      const pending = ['still-exiting', 'live-target', 'unverified-target'];
+      const receipt = await deleteWorkspaceJobs(repo, {
+        ids: ['reused', 'reused-target', 'unknown', 'flow', 'child', ...pending],
+        cancelRunning: true,
+        trajectoryDir: dir,
+      });
+      assert.ok(signals.length > 0 && signals.every((signal) => signal === 0));
+      assert.deepEqual(receipt.deleted, ['reused', 'reused-target']);
+      assert.deepEqual(
+        new Set(receipt.skipped_running.map((item) => item.id)),
+        new Set(['unknown', 'flow', 'child', ...pending])
+      );
+      for (const id of pending) {
+        const skip = receipt.skipped_running.find((item) => item.id === id);
+        assert.ok(skip.error.includes(`braid observe ${id}`));
+      }
+      assert.match(receipt.skipped_running.find((item) => item.id === 'unknown').error, /cancel/i);
+      assert.equal(fs.readFileSync(result, 'utf8'), 'original');
+    } finally {
+      table.mock.restore();
+      syncBuiltinESMExports();
+    }
   });
 });

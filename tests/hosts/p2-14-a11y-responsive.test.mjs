@@ -151,6 +151,50 @@ test('P2-14 workbench recovers from fetch errors and clears unmatched search', a
   });
 });
 
+test('W05: retry, stale delete guard and accessible sidebar resize', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    let fail = true;
+    const adapter = makeAdapter({ deleteJobs: async () => assert.fail('stale delete') });
+    const detail = adapter.fetchDetail;
+    adapter.fetchDetail = async (id) => {
+      if (fail) throw new Error('Authorization: Bearer abcdefghijklmnop');
+      return detail(id);
+    };
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      const retry = container.querySelector('[data-action="retry-detail"]');
+      assert.ok(retry);
+      assert.doesNotMatch(collectText(container), /abcdefghijklmnop/u);
+      fail = false;
+      retry.click();
+      await flushMicrotasks();
+      assert.match(collectText(container), /Done/u);
+      fail = true;
+      const fetch = adapter.fetchBoard;
+      adapter.fetchBoard = async () => ({
+        jobs: (await fetch()).jobs.map((j) => ({ ...j, last_event_at: 'later' })),
+      });
+      wb.refresh();
+      await flushMicrotasks();
+      assert.ok(container.querySelector('[data-detail-state="stale"]'));
+      assert.ok(container.querySelector('[data-action="delete-job"]').disabled);
+      const sep = container.querySelector('.braid-wb-resizer');
+      assert.equal(sep.getAttribute('role'), 'separator');
+      sep.emit('keydown', keyEvent('Home'));
+      assert.equal(sep.getAttribute('aria-valuenow'), '180');
+      sep.emit('keydown', keyEvent('ArrowRight'));
+      assert.equal(sep.getAttribute('aria-valuenow'), '190');
+      sep.emit('keydown', keyEvent('End'));
+      assert.equal(sep.getAttribute('aria-valuenow'), sep.getAttribute('aria-valuemax'));
+      container.querySelector('[data-action="toggle-sidebar"]').click();
+      assert.equal(container.querySelector('.braid-wb-sidebar').inert, true);
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
 test('P2-14 settings and inspector dialogs restore focus after Escape', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, doc, container }) => {
     enableFocusTracking(doc);
@@ -163,6 +207,8 @@ test('P2-14 settings and inspector dialogs restore focus after Escape', async ()
     const dialog = doc.body.querySelector('.braid-modal-dialog');
     assert.ok(dialog);
     assert.equal(dialog.getAttribute('role'), 'dialog');
+    assert.equal(dialog.getAttribute('aria-modal'), 'true');
+    assert.ok(dialog.getAttribute('aria-label'));
     assert.equal(doc.activeElement, dialog);
     doc.emit('keydown', keyEvent('Escape'));
     assert.equal(doc.body.querySelector('.braid-modal-dialog'), null);
@@ -356,6 +402,7 @@ test('P2-14 notification click focuses the finished job and scrolls it into view
     };
     const backendJob = {
       id: 'backend-1',
+      execution_id: 'backend-exec',
       target: 'agy',
       status: 'running',
       model: 'gemini-4-neon',
@@ -435,7 +482,11 @@ test('P2-14 notification click focuses the finished job and scrolls it into view
         'a job that finished running raises exactly one notification'
       );
       assert.match(notices[0].opts.body, /backend/iu, 'the body names the project');
-      assert.equal(notices[0].opts.tag, backendJob.id);
+      assert.deepEqual(JSON.parse(notices[0].opts.tag), [
+        'traj-backend',
+        backendJob.id,
+        backendJob.execution_id,
+      ]);
 
       const windowCalls = [];
       const prevWindow = globalThis.window;
@@ -647,5 +698,116 @@ test('P2-14 40x workbench mount/destroy leaks no shared store or document listen
       true,
       'every visibility observer is disconnected'
     );
+  });
+});
+
+test('H06: command palette owns Ctrl/Cmd+K, IME, Tab and focus only while visible', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc, container }) => {
+    enableFocusTracking(doc);
+    const before = doc.listenerCount('keydown');
+    let writes = 0;
+    const write = () => {
+      writes++;
+    };
+    const wb = BraidBoard.mountWorkbench(
+      container,
+      makeAdapter({
+        sendJob: write,
+        continueJob: write,
+        deleteJobs: write,
+        patchSettings: write,
+      })
+    );
+    const command = () => container.querySelector('.braid-command-input');
+    const press = (extra = {}) => {
+      const ev = keyEvent('k', { target: doc.body, ctrlKey: true, ...extra });
+      doc.emit('keydown', ev);
+      return ev.prevented;
+    };
+    try {
+      await flushMicrotasks();
+      const button = container.querySelector('[data-action="open-command-palette"]');
+      const card = container.querySelectorAll('.braid-wb-card').at(-1);
+      card.click();
+      card.focus();
+      for (const extra of [
+        { isComposing: true },
+        { keyCode: 229 },
+        { target: container.querySelector('.braid-wb-search') },
+        { target: { isContentEditable: true } },
+        { altKey: true },
+      ])
+        assert.equal(press(extra), false);
+      const modal = doc.createElement('div');
+      modal.className = 'braid-modal-overlay';
+      doc.body.appendChild(modal);
+      assert.equal(press(), false);
+      modal.remove();
+      doc.hidden = true;
+      assert.equal(press(), false);
+      doc.hidden = false;
+      assert.equal(command(), null);
+      assert.equal(press(), true);
+      assert.equal(container.querySelector('.braid-wb-card.is-selected'), card);
+      const input = command();
+      assert.ok(input);
+      assert.equal(doc.activeElement, input);
+      input.emit('compositionstart');
+      input.emit('keydown', keyEvent('Enter', { target: input }));
+      assert.equal(command(), input);
+      input.emit('compositionend');
+      input.emit('keydown', keyEvent('ArrowDown', { target: input }));
+      assert.equal(
+        container.querySelector('.braid-command-result.is-active').dataset.commandResult,
+        '1'
+      );
+      const tab = keyEvent('Tab', { shiftKey: true, target: input });
+      doc.emit('keydown', tab);
+      assert.equal(tab.prevented, true);
+      doc.emit('keydown', keyEvent('Escape'));
+      assert.equal(doc.activeElement, card);
+      assert.equal(command(), null);
+      button.click();
+      button.isConnected = false;
+      doc.emit('keydown', keyEvent('Escape'));
+      assert.ok(container.contains(doc.activeElement));
+      assert.notEqual(doc.activeElement, button);
+      assert.equal(press({ ctrlKey: false, metaKey: true }), true);
+      assert.equal(writes, 0);
+    } finally {
+      wb.destroy();
+    }
+    assert.equal(doc.listenerCount('keydown'), before);
+    assert.equal(command(), null);
+  });
+});
+
+test('H06: keyboard return restores the reading tab focus, not a detached trigger', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    enableFocusTracking(doc);
+    const wb = BraidBoard.mountWorkbench(container, makeAdapter());
+    const go = async (id) => {
+      doc.emit('keydown', keyEvent('k', { ctrlKey: true, target: doc.activeElement }));
+      const input = container.querySelector('.braid-command-input');
+      input.value = id;
+      input.emit('input', { target: input });
+      input.emit('keydown', keyEvent('Enter', { target: input }));
+      await flushMicrotasks();
+    };
+    try {
+      await flushMicrotasks();
+      await go('job-a');
+      container.querySelector('[data-ins-tab="trace"]').click();
+      const tab = container.querySelector('.braid-ins-tab.is-active');
+      tab.focus();
+      container.querySelector('.braid-ins').emit('focusin', { target: tab });
+      await go('job-b');
+      assert.equal(doc.activeElement.dataset.jobId, 'job-b');
+      await go('job-a');
+      assert.equal(doc.activeElement.dataset.insTab, 'trace');
+      assert.notEqual(doc.activeElement, tab);
+    } finally {
+      wb.destroy();
+    }
   });
 });

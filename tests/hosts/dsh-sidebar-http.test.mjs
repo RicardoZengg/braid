@@ -7,7 +7,12 @@ import { apply as applyDshPlugin } from '../../dsh/index.mjs';
 import { workspaceTrajectoryDir } from '../../src/config.mjs';
 import { cancelBoardJob, listWorkspaceBoard } from '../../src/sidebar-state.mjs';
 import { ROOT_DIR } from '../helpers/paths.mjs';
-import { loadDshClientModule, runBraidInHome, withTempWorkspaces } from '../helpers/sidebar.mjs';
+import {
+  cancelTarget,
+  loadDshClientModule,
+  runBraidInHome,
+  withTempWorkspaces,
+} from '../helpers/sidebar.mjs';
 
 function mountConnectionFetch(services = {}) {
   const routes = new Map();
@@ -153,6 +158,20 @@ test('DSH /api/braid/ctl registers via connection.fetch and isolates sessions', 
       const listJson = await listRes.json();
       assert.equal(listJson.jobs[0].id, jobA);
       assert.equal(listJson.jobs[0].caller_match, true);
+      const steer = {
+        action: 'steer:receipt',
+        id: jobA,
+        trajectoryId: listJson.trajectory_id,
+        executionId: listJson.jobs[0].execution_id,
+        operationId: 'missing',
+      };
+      const read = await postJson(mounted.route, { ...steer, sessionId: 'sess-a' });
+      assert.equal((await read.json()).reason, 'receipt_not_found');
+      assert.equal((await postJson(mounted.route, { ...steer, sessionId: 'sess-b' })).status, 400);
+      assert.equal(
+        (await postJson(mounted.route, { action: 'steer', fallbackLatest: true })).status,
+        400
+      );
 
       const persistedRes = await postJson(mounted.route, { sessionId: 'sess-b', action: 'list' });
       assert.equal(persistedRes.status, 200);
@@ -184,8 +203,10 @@ test('DSH /api/braid/ctl registers via connection.fetch and isolates sessions', 
         sessionId: 'sess-a',
         action: 'cancel',
         id: jobB,
+        ...(await cancelTarget(() => listWorkspaceBoard(repoB).jobs[0])),
       });
-      assert.equal(crossRes.status, 404);
+      assert.equal(crossRes.status, 400);
+      assert.match((await crossRes.json()).error, /repo family/u);
       assert.equal(listWorkspaceBoard(repoB).jobs[0].status, 'running');
 
       // Malformed bodies return 400
@@ -199,8 +220,12 @@ test('DSH /api/braid/ctl registers via connection.fetch and isolates sessions', 
         sessionId: 'sess-a',
         action: 'cancel',
         id: jobA,
+        ...(await cancelTarget(async () => {
+          const response = await postJson(mounted.route, { sessionId: 'sess-a', action: 'list' });
+          return (await response.json()).jobs.find((j) => j.id === jobA);
+        })),
       });
-      assert.equal(okCancel.status, 200);
+      assert.equal(okCancel.status, 200, await okCancel.clone().text());
       assert.equal((await okCancel.json()).status, 'canceled');
 
       assert.equal(mounted.isDisposed(), false);
@@ -256,8 +281,12 @@ test('DSH /api/braid/events streams SSE, isolates sessions, and pushes mutations
         sessionId: 'sess-a',
         action: 'cancel',
         id: jobA,
+        ...(await cancelTarget(async () => {
+          const response = await postJson(mounted.route, { sessionId: 'sess-a', action: 'list' });
+          return (await response.json()).jobs.find((j) => j.id === jobA);
+        })),
       });
-      assert.equal(cancelRes.status, 200);
+      assert.equal(cancelRes.status, 200, await cancelRes.clone().text());
       const mutated = await reader.next(5000, (frame) => frame.data?.reason === 'cancel');
       assert.equal(mutated.event, 'board_changed');
 

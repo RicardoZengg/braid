@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { checkTargetCliContract } from '../../src/contract-check.mjs';
 import { claudeDriver, resolveClaudeModelAndEffort } from '../../src/drivers/claude.mjs';
+import { codexDriver } from '../../src/drivers/codex.mjs';
 import { dshDriver, resolveDshModelAndEffort } from '../../src/drivers/dsh.mjs';
 import { extractDshAgentDefaultModelFromText } from '../../src/drivers/dsh-protocol.mjs';
 import { listActiveTargetIds } from '../../src/drivers/index.mjs';
@@ -245,6 +246,39 @@ test('claude assistant usage feeds context_usage and modelUsage supplies the win
   assert.equal(fin.payload.usage.input_tokens, 1_200);
 });
 
+test('07-4: only new running tool keys advance the internal start revision', () => {
+  for (const [driver, start, result, terminal] of [
+    [
+      dshDriver,
+      (id) => ({ type: 'tool_call', id, name: 'shell' }),
+      (id) => ({ type: 'tool_result', id, output: 'ok' }),
+      { type: 'final', text: 'done' },
+    ],
+    [
+      codexDriver,
+      (id) => ({ type: 'item.started', item: { id, type: 'command_execution' } }),
+      (id) => ({ type: 'item.completed', item: { id, type: 'command_execution' } }),
+      { type: 'turn.completed' },
+    ],
+  ]) {
+    const session = driver.createStreamSession({});
+    assert.equal(session.acceptEvent(result('result-only')), false);
+    assert.equal(session.snapshot().total_tool_calls, 1);
+    assert.equal(session.toolStartRevision(), 0);
+    for (const event of [start('a'), start('a'), result('a')]) {
+      assert.equal(session.acceptEvent(event), false);
+      assert.equal(session.toolStartRevision(), 1);
+    }
+    for (let n = 0; n < 6; n++) session.acceptEvent(start(String(n)));
+    session.acceptEvent(start('a'));
+    assert.equal(session.toolStartRevision(), 7);
+    assert.equal(session.acceptEvent(terminal), true);
+    assert.equal(session.isTurnCompleted(), true);
+    assert.equal(session.toolStartRevision(), 7);
+    assert.equal('toolStartRevision' in session.snapshot(), false);
+  }
+});
+
 test('claude and dsh tool results reuse the call input, so long paths never fake a loop', () => {
   const longPath = `src/${'nested/'.repeat(30)}Service.java`;
   const claude = claudeDriver.createStreamSession();
@@ -331,6 +365,7 @@ test('dsh model/effort resolution, out-of-tree --patch overlay, and stream proje
       'danger-full-access'
     );
     assert.equal(invInherit.args.at(-1), '-');
+    assert.equal(invInherit.stdinText, 'check tests');
 
     // Opt-out via BRAID_DSH_ISOLATE_SESSIONS=0 omits --patch completely for inherit
     process.env.BRAID_DSH_ISOLATE_SESSIONS = '0';
@@ -382,6 +417,8 @@ test('dsh model/effort resolution, out-of-tree --patch overlay, and stream proje
     ]);
     assert.equal(invPatched.args[invPatched.args.indexOf('--permission-mode') + 1], 'read-only');
     assert.equal(invPatched.args[invPatched.args.indexOf('--session-id') + 1], 'dsh-s9');
+    assert.equal(invPatched.args.at(-1), '-');
+    assert.equal(invPatched.stdinText, 'deep fix');
 
     // Stream projection
     let seenSession = null;

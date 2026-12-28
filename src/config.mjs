@@ -9,6 +9,7 @@ import {
 } from './config-defaults.mjs';
 import {
   applyConfigPatch,
+  applyRoutingPatch,
   CONFIG_AGENT_TARGETS,
   CONFIG_SET_DEFAULT_KEYS,
   CONFIG_SET_TARGETS,
@@ -18,6 +19,7 @@ import {
   isRoutingMode,
   isValidRetainedDays,
   isValidRetainedJobs,
+  normalizeDisplayOrder,
   normalizeRoutingCooldown,
   normalizeRoutingStringList,
   parseCallbackSetting,
@@ -195,8 +197,38 @@ function mergeGroupWithProvenance({
 
 function mergeFlatGroup(targetObj, incomingObj, prefix, allowedKeys, ctx) {
   if (!incomingObj || typeof incomingObj !== 'object' || Array.isArray(incomingObj)) return;
-  for (const [k, v] of Object.entries(incomingObj)) {
+  for (const [k, value] of Object.entries(incomingObj)) {
     if (allowedKeys && !allowedKeys.has(k)) continue;
+    if (k === 'modelOrder') {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      for (const [id, ids] of Object.entries(value)) {
+        if (!CONFIG_AGENT_TARGETS.has(id)) continue;
+        const order = normalizeDisplayOrder(ids);
+        if (!order) continue;
+        targetObj.modelOrder ??= {};
+        targetObj.modelOrder[id] = order;
+        const key = `${prefix}.modelOrder.${id}`;
+        ctx.overrides[key] = { value: order, source: ctx.filePath, scope: ctx.scope };
+        ctx.keys.push(key);
+      }
+      continue;
+    }
+    if (k === 'scenarioOrder') {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      for (const [group, ids] of Object.entries(value)) {
+        if (!isSafeMapKey(group)) continue;
+        const order = normalizeDisplayOrder(ids);
+        if (!order) continue;
+        targetObj.scenarioOrder ??= {};
+        targetObj.scenarioOrder[group] = order;
+        const key = `${prefix}.scenarioOrder.${group}`;
+        ctx.overrides[key] = { value: order, source: ctx.filePath, scope: ctx.scope };
+        ctx.keys.push(key);
+      }
+      continue;
+    }
+    const v = k === 'agentOrder' ? normalizeDisplayOrder(value, true) : value;
+    if (k === 'agentOrder' && !v) continue;
     targetObj[k] = v;
     const dotted = `${prefix}.${k}`;
     ctx.overrides[dotted] = { value: v, source: ctx.filePath, scope: ctx.scope };
@@ -541,12 +573,14 @@ export function loadEffectiveConfig({
   workspaceRoot = process.cwd(),
   explicitConfigPath = null,
   includeRoutingLayers = false,
+  routingDraft = undefined,
 } = {}) {
   let merged = structuredClone(BUILTIN_CONFIG);
   const loadedFiles = [];
   const sources = [];
   const overrides = {};
   const routingLayers = [];
+  let globalRoutingUi = {};
 
   const applyLayer = (scope, filePath, data) => {
     if (includeRoutingLayers && data.routing !== undefined) {
@@ -563,6 +597,16 @@ export function loadEffectiveConfig({
 
   for (const candidate of nonWorkspaceConfigCandidates(workspaceRoot)) {
     const data = readJsonIfExists(candidate.path, includeRoutingLayers);
+    if (candidate.scope === 'global') {
+      if (includeRoutingLayers) globalRoutingUi = routingUiPreferences(data?.ui);
+      if (routingDraft !== undefined) {
+        // 与保存共用稀疏补丁语义。首次配置也在全局层合并，随后仍由项目覆盖。
+        const draft = { ...data };
+        applyRoutingPatch(draft, { routing: routingDraft });
+        applyLayer(candidate.scope, candidate.path, draft);
+        continue;
+      }
+    }
     if (data) applyLayer(candidate.scope, candidate.path, data);
   }
 
@@ -590,7 +634,7 @@ export function loadEffectiveConfig({
 
   return {
     config: merged,
-    ...(includeRoutingLayers ? { routingLayers } : {}),
+    ...(includeRoutingLayers ? { routingLayers, globalRoutingUi } : {}),
     loadedFiles,
     sources,
     overrides,
@@ -710,9 +754,21 @@ export function setGlobalConfigValue(assignment) {
   return { path: file, group, target, key, value };
 }
 
-export function routingRevision(routing) {
+function routingUiPreferences(ui) {
+  return {
+    ...(Array.isArray(ui?.profileOrder) && { profileOrder: ui.profileOrder }),
+    ...(ui?.scenarioOrder &&
+      typeof ui.scenarioOrder === 'object' &&
+      !Array.isArray(ui.scenarioOrder) && {
+        scenarioOrder: ui.scenarioOrder,
+      }),
+  };
+}
+
+export function routingRevision(routing, ui) {
+  const order = routingUiPreferences(ui);
   return createHash('sha256')
-    .update(JSON.stringify(routing ?? {}))
+    .update(JSON.stringify(Object.keys(order).length ? [routing ?? {}, order] : (routing ?? {})))
     .digest('hex');
 }
 
@@ -727,7 +783,7 @@ export function patchGlobalConfig(patch, { expectedRoutingRevision } = {}) {
     const latest = readGlobalConfigObject(file);
     if (
       expectedRoutingRevision !== undefined &&
-      expectedRoutingRevision !== routingRevision(latest.routing)
+      expectedRoutingRevision !== routingRevision(latest.routing, latest.ui)
     ) {
       const err = new Error('Routing configuration changed. Reload and review your changes.');
       err.code = 'ROUTING_CONFLICT';

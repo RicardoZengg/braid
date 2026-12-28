@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { boundSnapshot, heartbeatAgeSeconds } from './observation.mjs';
+import { boundSnapshot, progressHealth, redactActivity, redactActivities } from './observation.mjs';
 import { computeContextWatermark } from './context-window.mjs';
 import { getDriver } from './drivers/index.mjs';
 import {
@@ -9,10 +9,20 @@ import {
   MAX_BACKGROUND_MS,
   MAX_BACKGROUND_TIMEOUT,
 } from './cli-args.mjs';
-import { findJob, liveJobStatus, repoRoot, resolveJob } from './job-store.mjs';
+import {
+  findJob,
+  inspectJob,
+  currentExecution,
+  hasCurrentResult,
+  jobMonitor,
+  readFinalStatusMeta,
+  sameWorker,
+  repoRoot,
+  resolveJob,
+} from './job-store.mjs';
 import { redactSensitiveText } from './guardrails.mjs';
 import { derivePendingDecision, parseDecisionBlock } from './pending-decision.mjs';
-import { fileExistsRetry, readTextRetry } from './state-lock.mjs';
+import { readTextRetry } from './state-lock.mjs';
 
 export const CRASH_SANDBOX_HINT =
   'The worker pid is not visible from this process. If the job was started from an ' +
@@ -170,13 +180,14 @@ function buildRecoveryHint(job) {
   };
 }
 
-export function diagnosticPacket(job) {
+export function diagnosticPacket(job, view = inspectJob(job)) {
   let logBytes = null;
   try {
     logBytes = fs.statSync(job.log_file).size;
   } catch {}
-  const status = liveJobStatus(job);
+  const { status } = view;
   return {
+    ...jobMonitor({ ...job, ...view }),
     job_id: job.id,
     target: job.target,
     readonly: Boolean(job.readonly),
@@ -189,7 +200,7 @@ export function diagnosticPacket(job) {
     target_pid: job.target_pid || null,
     log_bytes: logBytes,
     log_state: computeLogState(logBytes),
-    result_exists: fileExistsRetry(job.result_file),
+    result_exists: hasCurrentResult(job),
     log_file: job.log_file,
     events_file: job.events_file || null,
     conversation_id: job.conversation_id || null,
@@ -203,7 +214,7 @@ export function diagnosticPacket(job) {
   };
 }
 
-export function readObservation(job) {
+export function readObservation(job, view = inspectJob(job)) {
   let snapshot = {
     live_state: 'initializing',
     recent_activities: [],
@@ -212,7 +223,10 @@ export function readObservation(job) {
     warnings: ['No activity record is available for this job yet.'],
   };
   try {
-    snapshot = JSON.parse(readTextRetry(job.progress_file));
+    snapshot = currentExecution(job, JSON.parse(readTextRetry(job.progress_file))) || snapshot;
+    if (snapshot.active_tool)
+      snapshot.active_tool.summary = redactActivity(snapshot.active_tool.summary);
+    snapshot.recent_activities = redactActivities(snapshot.recent_activities);
   } catch {}
   const pendingDecision = derivePendingDecision(job, snapshot);
   return boundSnapshot({
@@ -220,11 +234,12 @@ export function readObservation(job) {
     job_id: job.id,
     target: job.target,
     readonly: Boolean(job.readonly),
-    status: liveJobStatus(job),
+    status: view.status,
+    ...jobMonitor({ ...job, ...view }),
     started_at: job.started_at,
     observed_at: new Date().toISOString(),
     elapsed_seconds: Math.max(0, Math.round((Date.now() - Date.parse(job.started_at)) / 1000)),
-    heartbeat_age_seconds: heartbeatAgeSeconds(snapshot.last_event_at),
+    ...progressHealth(job, snapshot),
     // Transport liveness (`last_event_at`) vs. effective progress (`last_progress_at`), plus the
     // bounded advisory loop notice. All three stay inside the `<= 8 KiB` contract.
     last_progress_at: snapshot.last_progress_at || null,
@@ -251,6 +266,8 @@ function defaultFailureReason(status) {
 }
 
 function nonDoneSummary(status, reason, gate) {
+  if (status === 'attention' && reason === 'waiting_approval')
+    return 'Workflow is waiting for approval.';
   if (status === 'attention' && reason === 'blocked') {
     if (gate?.reason === 'missing') return 'Required verification evidence is missing.';
     if (gate?.reason === 'failed') return 'Required verification failed.';
@@ -285,19 +302,20 @@ function attachNonDoneObservationFields(snapshot, job, final, status) {
 }
 
 export function readTerminalObservation(job, status) {
-  let final = {};
-  try {
-    final = JSON.parse(readTextRetry(job.result_file + '.status.json'));
-  } catch {}
+  const final = readFinalStatusMeta(job) || {};
   const finishedAt = job.finished_at || final.finished_at || null;
   const native = final.native || job.native;
   const endMs = Date.parse(finishedAt) || Date.now();
   // A child that ended its turn on a decision never got one: surface it without changing the
   // job's real status (the orchestrator decides and continues).
+  const available = hasCurrentResult(job);
   const pendingDecision = derivePendingDecision(job, {
-    pending_decision: parseDecisionBlock(readTail(job.result_file, 8192), { strict: true }),
+    pending_decision: available
+      ? parseDecisionBlock(readTail(job.result_file, 8192), { strict: true })
+      : null,
   });
   const snapshot = {
+    ...jobMonitor(job),
     job_id: job.id,
     target: job.target,
     readonly: Boolean(job.readonly),
@@ -307,7 +325,7 @@ export function readTerminalObservation(job, status) {
     observed_at: new Date().toISOString(),
     elapsed_seconds: Math.max(0, Math.round((endMs - Date.parse(job.started_at)) / 1000)),
     result_file: job.result_file,
-    result_available: fileExistsRetry(job.result_file),
+    result_available: available,
     ...(native ? { native } : {}),
     ...(pendingDecision ? { pending_decision: pendingDecision } : {}),
     collection: {
@@ -354,11 +372,11 @@ export function formatSettledJobResponse(initialJob, status, { redact = false } 
   let job = initialJob;
   if (job.status === 'running') {
     try {
-      job = { ...job, ...JSON.parse(readTextRetry(job.result_file + '.status.json')) };
+      job = { ...job, ...readFinalStatusMeta(job), status };
     } catch {}
   }
   let body = null;
-  if (job.result_file) {
+  if (hasCurrentResult(job)) {
     try {
       body = readTextRetry(job.result_file);
       if (redact && typeof body === 'string') body = redactSensitiveText(body);
@@ -386,23 +404,42 @@ export function writeSettledJobResponse(initialJob, status, { redact = false } =
   return formatted.trailingNewline;
 }
 
+export function readJobResponse(initial, root, workerCheck) {
+  let job = initial;
+  let view = inspectJob(job, workerCheck && (() => workerCheck));
+  if (view.status === 'running') {
+    const snapshot = readObservation(job, view);
+    const latest = findJob(job.id, root);
+    if (
+      sameWorker(latest, job) &&
+      latest.status === 'running' &&
+      latest.cancel_requested_at === job.cancel_requested_at &&
+      !readFinalStatusMeta(latest)
+    )
+      return { job, snapshot };
+    const check = sameWorker(latest, job) && view.worker_check;
+    job = latest;
+    view = inspectJob(job, check && (() => check));
+    if (view.status === 'running') return { job, snapshot: readObservation(job, view) };
+  }
+  return { job: { ...job, ...view } };
+}
+
 export function renderJobResponse(
   initial,
-  { observeOnly = false, root = repoRoot(), redact = false } = {}
+  { observeOnly = false, root = repoRoot(), redact = false, workerCheck } = {}
 ) {
   const resolved = resolveJob(initial.id, root);
-  let job = resolved.job;
-  const jobRoot = resolved.root;
-  let status = liveJobStatus(job);
-  if (status === 'running') {
-    const snapshot = readObservation(job);
-    job = findJob(job.id, jobRoot);
-    status = liveJobStatus(job);
-    if (status === 'running') {
-      process.stdout.write(JSON.stringify(snapshot) + '\n');
-      process.exitCode = 2;
-      return;
-    }
+  const { job, snapshot } = readJobResponse(
+    resolved.job,
+    resolved.root,
+    sameWorker(resolved.job, initial) && workerCheck
+  );
+  const status = job.status;
+  if (snapshot) {
+    process.stdout.write(JSON.stringify(snapshot) + '\n');
+    process.exitCode = 2;
+    return;
   }
   if (observeOnly) {
     process.stdout.write(JSON.stringify(readTerminalObservation(job, status)) + '\n');

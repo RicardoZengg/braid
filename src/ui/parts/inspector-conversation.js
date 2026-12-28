@@ -508,42 +508,65 @@ function createInspectorConversation(ctx) {
     head.appendChild(el('strong', 'braid-next-step-title', title));
     box.appendChild(head);
     box.appendChild(el('div', 'braid-next-step-desc', desc));
-    const actions = el('div', 'braid-next-step-actions');
-    const diffBtn = el('button', 'braid-mini-btn', tr.insOpenDiffBtn);
-    diffBtn.type = 'button';
-    diffBtn.setAttribute('data-action', 'open-diff');
-    diffBtn.addEventListener('click', () => {
-      if (typeof ctx.openDiffView === 'function') ctx.openDiffView();
-      else {
-        st.activeTab = 'diff';
-        if (typeof ctx.ensureDiff === 'function') void ctx.ensureDiff();
-        render();
-      }
-    });
-    actions.appendChild(diffBtn);
-    if (!isLiveRunning(status) && adapter && typeof adapter.restartJob === 'function') {
-      const retryBtn = el('button', 'braid-mini-btn', tr.insQuickRetryBtn);
-      retryBtn.type = 'button';
-      retryBtn.disabled = Boolean(st.dispatchingAction);
-      retryBtn.setAttribute('data-action', 'restart-job');
-      retryBtn.addEventListener('click', () => {
-        if (typeof ctx.handleQuickRetry === 'function') void ctx.handleQuickRetry();
-      });
-      actions.appendChild(retryBtn);
-    }
-    const alts = enabledAgentAlternatives(job.target, getEnabledAgents(), getUiPrefs());
-    if (!isLiveRunning(status) && alts.length > 0) {
-      const hoBtn = el('button', 'braid-mini-btn', tr.insQuickHandoffBtn);
-      hoBtn.type = 'button';
-      hoBtn.setAttribute('data-action', 'handoff-from-summary');
-      hoBtn.addEventListener('click', () => {
-        st.showHandoffMenu = true;
-        render();
-      });
-      actions.appendChild(hoBtn);
-    }
-    box.appendChild(actions);
     return box;
+  }
+
+  function moreActions(tr) {
+    const job = st.job;
+    const more = el('details', 'braid-ins-more');
+    more.appendChild(el('summary', 'braid-mini-btn', tr.insMore));
+    const canFork =
+      !isLiveRunning(job.status) &&
+      adapter &&
+      (typeof adapter.forkJob === 'function' || typeof adapter.prefillInput === 'function');
+    if (canFork) {
+      const forkBtn = el('button', 'braid-mini-btn', tr.forkBtn);
+      forkBtn.type = 'button';
+      forkBtn.disabled = Boolean(ctx.recoveryBlocked('fork')) || Boolean(st.dispatchingAction);
+      forkBtn.setAttribute('data-action', 'fork-job');
+      forkBtn.title = tr.forkBtnTip;
+      forkBtn.addEventListener('click', () => {
+        if (typeof ctx.handleForkJob === 'function') void ctx.handleForkJob();
+      });
+      more.appendChild(forkBtn);
+    }
+    const mdBtn = el('button', 'braid-ghost-btn', tr.insExportMd);
+    mdBtn.type = 'button';
+    mdBtn.disabled = Boolean(st.exportingMd);
+    mdBtn.setAttribute('data-action', 'export-markdown');
+    mdBtn.addEventListener('click', async () => {
+      if (st.exportingMd) return;
+      let md = '';
+      if (adapter && typeof adapter.exportMarkdown === 'function') {
+        st.exportingMd = true;
+        render();
+        try {
+          const res = await adapter.exportMarkdown(st.job.id, {
+            trajectoryId: activeTrajectoryId(),
+            includeThread: true,
+          });
+          if (res && res.ok && typeof res.markdown === 'string') md = res.markdown;
+        } catch {
+          /* fall back to client-side redacted markdown */
+        } finally {
+          st.exportingMd = false;
+          if (!st.destroyed) render();
+        }
+      }
+      if (st.destroyed || st.job?.id !== job.id) return;
+      if (!md) md = buildJobMarkdownExport(job, st.detail);
+      const ok = await copyTextSafe(md);
+      if (ok) showBraidToast(tr.insExportMdToast || tr.copiedInline, 'ok');
+    });
+    more.appendChild(mdBtn);
+
+    if (!isLiveRunning(job.status)) {
+      const contBtn = el('button', 'braid-ghost-btn', tr.continueCopy);
+      contBtn.type = 'button';
+      contBtn.addEventListener('click', () => emitCmd(buildContinueCmd(st.job)));
+      more.appendChild(contBtn);
+    }
+    return more;
   }
 
   function renderCompletionSummary(tr) {
@@ -657,25 +680,10 @@ function createInspectorConversation(ctx) {
     actions.appendChild(openDiff);
     const handoffSummaryBtn = buildCopyHandoffSummaryBtn(tr, 'braid-mini-btn');
     if (handoffSummaryBtn) actions.appendChild(handoffSummaryBtn);
-    const canFork =
-      !isLiveRunning(job.status) &&
-      adapter &&
-      (typeof adapter.forkJob === 'function' || typeof adapter.prefillInput === 'function');
-    if (canFork) {
-      const forkBtn = el('button', 'braid-mini-btn', tr.forkBtn);
-      forkBtn.type = 'button';
-      forkBtn.disabled = Boolean(st.dispatchingAction);
-      forkBtn.setAttribute('data-action', 'fork-job');
-      forkBtn.title = tr.forkBtnTip;
-      forkBtn.addEventListener('click', () => {
-        if (typeof ctx.handleForkJob === 'function') void ctx.handleForkJob();
-      });
-      actions.appendChild(forkBtn);
-    }
     if (adapter && typeof adapter.restartJob === 'function') {
       const retryBtn = el('button', 'braid-mini-btn', tr.insQuickRetryBtn);
       retryBtn.type = 'button';
-      retryBtn.disabled = Boolean(st.dispatchingAction);
+      retryBtn.disabled = Boolean(ctx.recoveryBlocked('restart')) || Boolean(st.dispatchingAction);
       retryBtn.setAttribute('data-action', 'restart-job');
       retryBtn.addEventListener('click', () => {
         if (typeof ctx.handleQuickRetry === 'function') void ctx.handleQuickRetry();
@@ -686,9 +694,10 @@ function createInspectorConversation(ctx) {
     if (alts.length > 0) {
       const hoBtn = el('button', 'braid-mini-btn', tr.insQuickHandoffBtn);
       hoBtn.type = 'button';
+      hoBtn.disabled = Boolean(ctx.recoveryBlocked('handoff'));
       hoBtn.setAttribute('data-action', 'handoff-from-summary');
       hoBtn.addEventListener('click', () => {
-        st.showHandoffMenu = true;
+        st.showHandoffMenu = !st.showHandoffMenu;
         render();
       });
       actions.appendChild(hoBtn);
@@ -696,14 +705,30 @@ function createInspectorConversation(ctx) {
     if (st.diffComments.length > 0) {
       const reviewBtn = el('button', 'braid-ins-btn is-primary', tr.diffContinueWithReviewBtn);
       reviewBtn.type = 'button';
-      reviewBtn.disabled = Boolean(st.sendingReview);
+      reviewBtn.disabled = Boolean(ctx.recoveryBlocked('continue')) || Boolean(st.sendingReview);
       reviewBtn.setAttribute('data-action', 'continue-with-review');
       reviewBtn.addEventListener('click', () => {
         if (typeof ctx.continueWithReview === 'function') void ctx.continueWithReview();
       });
       actions.appendChild(reviewBtn);
     }
+    actions.appendChild(moreActions(tr));
     wrap.appendChild(actions);
+    if (st.showHandoffMenu && st.job.status !== 'running') {
+      const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents(), getUiPrefs());
+      if (alts.length > 0) {
+        const hoRow = el('div', 'braid-rec-alts');
+        for (const alt of alts) {
+          const b = el('button', 'braid-mini-btn', `→ ${alt}`);
+          b.type = 'button';
+          b.disabled = Boolean(st.dispatchingAction || ctx.recoveryBlocked('handoff'));
+          b.setAttribute('data-handoff-agent', alt);
+          b.addEventListener('click', () => void ctx.triggerHandoffTo(alt));
+          hoRow.appendChild(b);
+        }
+        wrap.appendChild(hoRow);
+      }
+    }
     return wrap;
   }
 
@@ -712,6 +737,7 @@ function createInspectorConversation(ctx) {
     const box = el('div', 'braid-msg-assistant');
     const isRunning = st.job.status === 'running' || st.job.status === 'queued';
 
+    if (st.detailError && !st.detail) return box;
     if (st.detailLoading && !st.detail) {
       box.appendChild(el('div', 'braid-ins-muted', tr.loadingDetail));
       return box;
@@ -797,19 +823,16 @@ function createInspectorConversation(ctx) {
       );
       const verification = d.verification || st.job.verification;
       if (verification) {
-        const stale = d.verification_freshness === 'stale';
-        const passed = stale ? tr.verifyStaleBadge : tr.verifyPassedBadge;
-        const verifyTone = !verification.ok ? 'is-error' : stale ? 'is-attention' : 'is-done';
-        const verifyChip = el(
+        const { state: verifyState } = verificationTone(verification, d.verification_freshness);
+        const tone =
+          verifyState === 'fail' ? 'is-error' : verifyState === 'pass' ? 'is-done' : 'is-attention';
+        const chip = el(
           'span',
-          `braid-status-chip ${verifyTone}`,
-          verification.ok ? passed : tr.verifyFailedBadge
+          `braid-status-chip ${tone}`,
+          verificationBadgeText(verification, d.verification_freshness, tr)
         );
-        verifyChip.setAttribute(
-          'data-verify-state',
-          !verification.ok ? 'fail' : stale ? 'stale' : 'pass'
-        );
-        summary.appendChild(verifyChip);
+        chip.setAttribute('data-verify-state', verifyState);
+        summary.appendChild(chip);
       }
       const callbacks = summarizeCallbackStatus(d.callback_receipts);
       if (callbacks) {
@@ -870,56 +893,7 @@ function createInspectorConversation(ctx) {
     });
     acts.appendChild(modeBtn);
 
-    const mdBtn = el('button', 'braid-ghost-btn', tr.insExportMd);
-    mdBtn.type = 'button';
-    mdBtn.disabled = Boolean(st.exportingMd);
-    mdBtn.setAttribute('data-action', 'export-markdown');
-    mdBtn.addEventListener('click', async () => {
-      if (st.exportingMd) return;
-      let md = '';
-      if (adapter && typeof adapter.exportMarkdown === 'function') {
-        st.exportingMd = true;
-        render();
-        try {
-          const res = await adapter.exportMarkdown(st.job.id, {
-            trajectoryId: activeTrajectoryId(),
-            includeThread: true,
-          });
-          if (res && res.ok && typeof res.markdown === 'string') md = res.markdown;
-        } catch {
-          /* fall back to client-side redacted markdown */
-        } finally {
-          st.exportingMd = false;
-          if (!st.destroyed) render();
-        }
-      }
-      if (!md) md = buildJobMarkdownExport(st.job, st.detail);
-      const ok = await copyTextSafe(md);
-      if (ok) showBraidToast(tr.insExportMdToast || tr.copiedInline, 'ok');
-    });
-    acts.appendChild(mdBtn);
-
-    const handoffSummaryBtn = buildCopyHandoffSummaryBtn(tr, 'braid-ghost-btn');
-    if (handoffSummaryBtn) acts.appendChild(handoffSummaryBtn);
-
-    if (st.job.status !== 'running') {
-      const contBtn = el('button', 'braid-ghost-btn', tr.continueCopy);
-      contBtn.type = 'button';
-      contBtn.addEventListener('click', () => emitCmd(buildContinueCmd(st.job)));
-      acts.appendChild(contBtn);
-
-      const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents(), getUiPrefs());
-      if (alts.length > 0) {
-        const hoBtn = el('button', 'braid-ghost-btn', `${tr.handoffBtn} ▾`);
-        hoBtn.type = 'button';
-        hoBtn.setAttribute('data-action', 'toggle-handoff');
-        hoBtn.addEventListener('click', () => {
-          st.showHandoffMenu = !st.showHandoffMenu;
-          render();
-        });
-        acts.appendChild(hoBtn);
-      }
-    }
+    if (isRunning) acts.appendChild(moreActions(tr));
     const jobData = (st.detail && st.detail.job) || st.job;
     const usage = extractUsageSummary(jobData);
     const metricsRow = renderInspectorMetrics(tr, st, {
@@ -952,21 +926,6 @@ function createInspectorConversation(ctx) {
     foot.appendChild(meta);
     box.appendChild(foot);
 
-    if (st.showHandoffMenu && st.job.status !== 'running') {
-      const alts = enabledAgentAlternatives(st.job.target, getEnabledAgents(), getUiPrefs());
-      if (alts.length > 0) {
-        const hoRow = el('div', 'braid-rec-alts');
-        for (const alt of alts) {
-          const b = el('button', 'braid-mini-btn', `→ ${alt}`);
-          b.type = 'button';
-          b.disabled = Boolean(st.dispatchingAction);
-          b.setAttribute('data-handoff-agent', alt);
-          b.addEventListener('click', () => void ctx.triggerHandoffTo(alt));
-          hoRow.appendChild(b);
-        }
-        box.appendChild(hoRow);
-      }
-    }
     return box;
   }
 

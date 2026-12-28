@@ -45,10 +45,13 @@ function renderSettingsAgentsTab(ctx, tr) {
   const enabledWrap = el('div', 'braid-set-agent-cards');
   const disabledWrap = el('div', 'braid-set-agent-cards is-disabled-group');
   let disabledCount = 0;
-  const visibleMeta = SETTINGS_AGENT_META.filter((meta) =>
-    visibleAgentIds(st.uiPrefs).includes(meta.id)
-  );
-  for (const meta of visibleMeta) {
+  const cards = new Map(SETTINGS_AGENT_META.map((meta) => [meta.id, meta]));
+  const enabledHandle = ctx.order.bind(enabledWrap, '', true);
+  const disabledHandle = ctx.order.bind(disabledWrap, '', false);
+  ctx.order.feedback(frag, '');
+  for (const id of visibleAgentIds(st.uiPrefs, ctx.order.ids('', cards.keys()))) {
+    const meta = cards.get(id);
+    if (!meta) continue;
     const enabled = st.enabledAgents[meta.id] !== false;
     if (!enabled) disabledCount += 1;
     const tInfo = st.targets && st.targets[meta.id];
@@ -57,6 +60,8 @@ function renderSettingsAgentsTab(ctx, tr) {
     card.setAttribute('data-agent-id', meta.id);
     const row = el('div', 'braid-set-agent-row');
     const left = el('div', 'braid-set-agent-left');
+    const handle = enabled ? enabledHandle : disabledHandle;
+    left.appendChild(handle(card, meta.id, meta.label));
     left.appendChild(brandIcon(meta.id, 18));
     const info = el('div', 'braid-set-agent-info');
     const nameLine = el('div', 'braid-set-agent-name-line');

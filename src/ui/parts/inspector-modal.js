@@ -1,3 +1,26 @@
+function braidTabStops(panel) {
+  return Array.from(
+    panel.querySelectorAll('button,input,textarea,select,a[href],summary,[tabindex]')
+  ).filter(
+    (node) =>
+      !node.disabled &&
+      node.tabIndex >= 0 &&
+      !node.closest?.('[inert]') &&
+      node.getClientRects().length
+  );
+}
+
+function trapBraidTab(ev, panel) {
+  const controls = braidTabStops(panel);
+  const first = controls[0];
+  const last = controls.at(-1);
+  const active = document.activeElement;
+  if (!controls.includes(active) || active === (ev.shiftKey ? first : last)) {
+    ev.preventDefault();
+    ((ev.shiftKey ? last : first) || panel).focus?.();
+  }
+}
+
 function openInspector(opts) {
   if (typeof document === 'undefined' || !document.body) return null;
   const host = opts?.adapter?.host || 'agy';
@@ -8,6 +31,11 @@ function openInspector(opts) {
   const dialog = el('div', 'braid-modal-dialog');
   dialog.tabIndex = -1;
   dialog.setAttribute('role', 'dialog');
+  dialog.setAttribute('aria-modal', 'true');
+  dialog.setAttribute(
+    'aria-label',
+    (I18N[opts.getLang?.() || readSavedLang()] || I18N.en).insMetaTitle
+  );
   overlay.appendChild(dialog);
 
   let ctrl = null;
@@ -22,6 +50,7 @@ function openInspector(opts) {
         ? Object.assign({}, turnHint, {
             _trajectory_id:
               turnHint._trajectory_id ||
+              turnHint.trajectory_id ||
               (currentJob && currentJob._trajectory_id) ||
               opts.trajectoryId ||
               null,
@@ -32,6 +61,14 @@ function openInspector(opts) {
             status: 'done',
             _trajectory_id: (currentJob && currentJob._trajectory_id) || opts.trajectoryId || null,
           });
+    if (
+      (turnHint?.execution_id && nextJob.execution_id !== turnHint.execution_id) ||
+      (turnHint?.trajectory_id && nextJob.trajectory_id !== turnHint.trajectory_id)
+    ) {
+      const tr = I18N[opts.getLang?.() || readSavedLang()] || I18N.en;
+      showBraidToast(tr.recoveryStale, 'info');
+      return;
+    }
     currentJob = nextJob;
     if (ctrl) ctrl.setJob(nextJob);
     if (typeof opts.onSelectJobId === 'function') opts.onSelectJobId(jobId, turnHint);
@@ -42,11 +79,20 @@ function openInspector(opts) {
     if (typeof document.removeEventListener === 'function') {
       document.removeEventListener('keydown', onKey);
     }
+    unsubscribe();
     if (ctrl) ctrl.destroy();
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-    trigger?.focus?.();
+    restoreFocusSafely(trigger, () => {
+      if (opts.restoreFocus) opts.restoreFocus();
+      else braidTabStops(document.body)[0]?.focus?.();
+    });
   };
+  const unsubscribe = subscribeSharedUi((next, prev) => {
+    const change = next.jobsRemoved;
+    if (change !== prev.jobsRemoved && isRemovedJob(currentJob, change, opts.trajectoryId)) close();
+  });
   const onKey = (ev) => {
+    if (ev?.key === 'Tab') trapBraidTab(ev, dialog);
     if (ev && ev.key === 'Escape') {
       if (typeof ev.preventDefault === 'function') ev.preventDefault();
       if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
@@ -68,14 +114,15 @@ function openInspector(opts) {
     getParentTitle: opts.getParentTitle,
     trajectoryId: opts.trajectoryId,
     onSelectJobId: selectJobInModal,
+    deleteSessionJob: opts.deleteSessionJob,
     onDeleted: (id) => {
       if (typeof opts.onDeleted === 'function') opts.onDeleted(id);
-      close();
+      if (currentJob?.id === id) close();
     },
     onChanged: opts.onChanged,
     onClose: close,
   });
-  ctrl.setJob(opts.job, opts.initialTab);
+  ctrl.setJob(opts.job, opts.initialTab, opts.recoveryReason);
   dialog.focus?.();
   return { close };
 }

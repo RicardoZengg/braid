@@ -414,11 +414,14 @@ export function launchHandoffJob({
   readonly,
   permissions = null,
   explicitConfigPath = null,
+  authorize = null,
   trajectoryDir = null,
 } = {}) {
   const resolved = resolveHandoffInputs({ workspace, jobId, to, trajectoryDir });
   if (resolved.err) return resolved.err;
   const { driver, found, prev, targetCwd } = resolved;
+  if (authorize && !authorize(prev))
+    return failHandoff(409, 'Source execution changed. Refresh the task.');
   try {
     const { config } = loadEffectiveConfig({ workspaceRoot: found.root, explicitConfigPath });
     const fallbackTimeout = config?.timeouts?.send || DEFAULT_SEND_TIMEOUT;

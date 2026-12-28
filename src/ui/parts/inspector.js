@@ -30,7 +30,7 @@ function createInspectorController(container, opts) {
   // A job picked from any workspace's block must be read and mutated in the trajectory that owns
   // it, never in the workspace this controller was mounted for.
   function activeTrajectoryId() {
-    return (st.job && st.job._trajectory_id) || trajectoryId || undefined;
+    return st.job?._trajectory_id || st.job?.trajectory_id || trajectoryId || undefined;
   }
 
   const st = {
@@ -44,6 +44,7 @@ function createInspectorController(container, opts) {
     detailStamp: '',
     detailRev: 0,
     detailLoading: false,
+    detailError: '',
     detailSeq: 0,
     fullLoading: false,
     diff: null,
@@ -79,7 +80,7 @@ function createInspectorController(container, opts) {
     diffInFlightKey: '',
     exportingMd: false,
     copyingHandoff: false,
-    dispatchingAction: false,
+    dispatchingAction: null,
     deleteConfirm: false,
     deleteTimer: null,
     canceling: false,
@@ -118,6 +119,12 @@ function createInspectorController(container, opts) {
   container.textContent = '';
   container.appendChild(root);
 
+  root.addEventListener('focusin', (ev) => {
+    if (ev.target?.classList?.contains('braid-followup-input')) st.readingFocus = 'composer';
+    else if (ev.target?.dataset?.insTab) st.readingFocus = 'tab';
+    else st.readingFocus = null;
+  });
+
   // Late-bound so every renderer factory can be created in any order.
   const ctx = {
     st,
@@ -133,6 +140,7 @@ function createInspectorController(container, opts) {
     onToggleSidebar,
     onSelectJobId,
     onDeleted,
+    deleteSessionJob: opts.deleteSessionJob,
     onChanged,
     onClose,
     onNewDelegation: opts.onNewDelegation || null,
@@ -142,15 +150,40 @@ function createInspectorController(container, opts) {
     onSwitchWorkspace: opts.onSwitchWorkspace || null,
     render: (opts) => render(opts),
     ensureDetail: (full, silent) => ensureDetail(full, silent),
+    isDocVisible,
+    detailBlocked: () => Boolean(!st.job || st.detailError || st.job._board_stale),
+    recoveryBlocked: (action) => recoveryBlock(st.job, st.detail, action, ctx.detailBlocked()),
+    // 只允许当前轮次的回包改变选中项或解除忙碌状态。
+    beginAction() {
+      const action = {};
+      st.dispatchingAction = action;
+      return () => !st.destroyed && st.dispatchingAction === action;
+    },
+    retryDetail() {
+      if (st.job?._board_stale) onChanged?.();
+      st.recoveryPreview = null;
+      st.diffSeq++;
+      st.diffInFlightKey = '';
+      st.diffLoading = false;
+      st.diffStamp = '';
+      for (const key of diffCache.keys()) {
+        if (key.startsWith(`${activeTrajectoryId()}::${st.job?.id}:`)) diffCache.delete(key);
+      }
+      st.detailStamp = '';
+      void ensureDetail(false, false);
+    },
     ensureDiff: (silent) => ensureDiff(silent),
     emitCmd: (cmd) => emitCmd(cmd),
     clearDelTimer: () => clearDelTimer(),
   };
 
   function render(opts) {
-    return ctx.renderView(opts);
+    ctx.steer.refresh();
+    ctx.renderView(opts);
+    if (st.restoreFocusFrom && !st.detailLoading) restoreReadingFocus();
   }
 
+  ctx.steer = createInspectorSteer(ctx);
   Object.assign(
     ctx,
     createInspectorActions(ctx),
@@ -173,12 +206,28 @@ function createInspectorController(container, opts) {
   function mergeIncrementalDetail(res, jobId) {
     const base = st.detail;
     const timeline = mergeIncrementalTimeline(base.timeline, res.timeline, LIVE_TIMELINE_MAX_ITEMS);
-    st.detail = Object.assign({}, base, { timeline });
+    // 增量只携带列表摘要。资格变化时保留旧证据时间，但不复用旧动作。
+    const before = base.job;
+    const after = res.job;
+    const changed =
+      after &&
+      (before?.recovery?.revision !== after.recovery?.revision ||
+        before?.recovery?.blocked !== after.recovery?.blocked ||
+        before?.worker_state !== after.worker_state ||
+        before?.recovery?.reasons.join() !== after.recovery?.reasons.join());
+    st.detail = { ...base, timeline };
+    if (changed || res.full_refresh_required) {
+      st.recoveryPreview = null;
+      st.detail.recovery = { checked_at: base.recovery?.checked_at, blocked: 'stale_snapshot' };
+    } else if (after) {
+      st.detail.job = { ...before, ...after, recovery: before?.recovery };
+    }
     if (res.progress) st.detail.progress = res.progress;
     if (res.job) st.job = Object.assign({}, st.job, res.job);
     st.detailJobId = jobId;
     st.detailRev += 1;
     st.detailStamp = jobContentStamp(st.job);
+    return changed || res.full_refresh_required;
   }
 
   function diffCacheKey(jobId, stamp) {
@@ -187,7 +236,7 @@ function createInspectorController(container, opts) {
       (st.job && (st.job.workspace_root || st.job._workspace_root || st.job.cwd)) ||
       '';
     const mode = st.diffMode;
-    return `${scope}::${jobId}:${mode}:${stamp}`;
+    return `${scope}::${jobId}:${st.job?.execution_id || ''}:${mode}:${stamp}`;
   }
 
   function rememberDiff(cacheKey, res) {
@@ -232,7 +281,7 @@ function createInspectorController(container, opts) {
     if (!silent) render();
     const seq = (st.detailSeq += 1);
     const trajId = activeTrajectoryId();
-    const reqOpts = { full: useFull, trajectoryId: trajId };
+    const reqOpts = { full: useFull, trajectoryId: trajId, executionId: st.job.execution_id };
     if (incremental) {
       reqOpts.sinceOffset = Number(st.detail.timeline.byte_offset);
       reqOpts.timelineOnly = true;
@@ -241,23 +290,61 @@ function createInspectorController(container, opts) {
       const res = await adapter.fetchDetail(jobId, reqOpts);
       if (seq !== st.detailSeq || st.destroyed) return;
       if (st.job?.id !== jobId || activeTrajectoryId() !== trajId) return;
-      if (res && res.ok) {
-        if (incremental && res.incremental) {
-          mergeIncrementalDetail(res, jobId);
-          // The events file rotated or the job settled: follow up with one authoritative snapshot.
-          if (res.full_refresh_required) void ensureDetail(true, true);
-        } else {
-          st.detail = res;
-          st.detailJobId = jobId;
-          st.detailRev += 1;
-          if (res.job) st.job = Object.assign({}, st.job, res.job);
-          st.detailStamp = jobContentStamp(st.job);
+      if (!res?.ok) throw res || new Error();
+      if (res.job?.trajectory_id && trajId && res.job.trajectory_id !== trajId)
+        throw new Error('Trajectory changed');
+      if (
+        (res.job_id && res.job_id !== jobId) ||
+        (res.job?.id && res.job.id !== jobId) ||
+        (res.job?.execution_seq && res.job.execution_seq < st.job.execution_seq) ||
+        (st.job.recovery &&
+          (!res.job?.recovery || !res.job.execution_id || res.job.trajectory_id !== trajId))
+      )
+        throw new Error('Evidence changed');
+      if (
+        res.job?.execution_id &&
+        st.job.execution_id &&
+        res.job.execution_id !== st.job.execution_id
+      )
+        throw new Error('Execution changed');
+      if (res.job?.execution_id) {
+        const merged = { ...st.job, ...res.job };
+        const key = draftKeyForJob(st.job, trajId);
+        if (draftKeyForJob(merged, trajId) !== key) {
+          if (st.job.execution_id) throw new Error('Owner changed');
+          // 由后继链接打开的占位行在详情返回后才有执行身份。
+          flushJobDraft(jobId);
+          st.job = merged;
+          hydrateJobDraft(jobId);
         }
-        maybePrefetchDiff();
-        st.lastRefreshAt = Date.now();
       }
-    } catch {
-      /* keep prior state */
+      st.detailError = '';
+      if (incremental && res.incremental) {
+        if (mergeIncrementalDetail(res, jobId)) {
+          st.detailStamp = '';
+          render({ deferIfTyping: true });
+          return ensureDetail(Boolean(res.full_refresh_required), true);
+        }
+      } else {
+        st.detail = res;
+        st.detailJobId = jobId;
+        st.detailRev += 1;
+        if (res.job) st.job = Object.assign({}, st.job, res.job);
+        st.detailStamp = jobContentStamp(st.job);
+      }
+      if (!res.incremental && res.job?.recovery) opts.onRecoveryEvidence?.(res.job);
+      if (!st.job.recovery?.reasons.length) maybePrefetchDiff();
+      st.lastRefreshAt = Date.now();
+    } catch (err) {
+      if (seq !== st.detailSeq || st.destroyed) return;
+      clearDelTimer();
+      // 不展示宿主原始异常（可能包含绝对路径、令牌或正文）。
+      const status = Number(err?.status);
+      st.detailError =
+        status === 404 || err?.not_found
+          ? t().insMissing
+          : t().insReadFailed +
+            (Number.isInteger(status) && status >= 400 && status < 600 ? ` HTTP ${status}` : '');
     } finally {
       if (seq === st.detailSeq) {
         st.detailLoading = false;
@@ -293,6 +380,7 @@ function createInspectorController(container, opts) {
     try {
       const res = await adapter.fetchDiff(jobId, {
         trajectoryId: activeTrajectoryId(),
+        executionId: st.job.execution_id,
         mode: st.diffMode,
       });
       if (seq !== st.diffSeq) return;
@@ -401,6 +489,8 @@ function createInspectorController(container, opts) {
     if (visible === false) {
       stopLivePoll();
       stopTickTimer();
+      ctx.steer.pause();
+      if (st.job) flushJobDraft(st.job.id);
       st.missedWhileHidden = true;
       return;
     }
@@ -410,6 +500,7 @@ function createInspectorController(container, opts) {
       !st.lastRefreshAt ||
       Date.now() - st.lastRefreshAt >= LIVE_DETAIL_POLL_MS;
     st.missedWhileHidden = false;
+    void ctx.steer.check();
     if (!st.job) return;
     const status = String(st.job.status || '');
     const live = status === 'running' || status === 'queued';
@@ -421,10 +512,34 @@ function createInspectorController(container, opts) {
     startTickTimer();
   }
 
+  function restoreReadingFocus() {
+    // 等详情节点挂载；用户已移到别处时不再抢焦点。
+    const from = st.restoreFocusFrom;
+    st.restoreFocusFrom = null;
+    if (!from || from !== document.activeElement || !st.readingFocus || !st.detail) return;
+    const selector =
+      st.readingFocus === 'composer' ? '.braid-followup-input' : '.braid-ins-tab.is-active';
+    root.querySelector(selector)?.focus?.({ preventScroll: true });
+  }
+
   function hydrateJobDraft(jobId) {
     const draftKey = jobId ? draftKeyForJob(st.job || { id: jobId }, activeTrajectoryId()) : '';
-    const saved = draftKey ? loadJobDraft(draftKey) : null;
+    const legacyKey =
+      jobId && (st.job.execution_seq ?? 1) === 1
+        ? draftKeyForJob(st.job, activeTrajectoryId(), true)
+        : null;
+    if (draftKey && !loadJobDraft(draftKey)) {
+      const previous = draftKeyForJob(st.job, activeTrajectoryId(), false, false);
+      if (previous !== draftKey && loadJobDraft(previous)) loadJobDraft(draftKey, previous);
+    }
+    if (draftKey && st.job.execution_id && !loadJobDraft(draftKey)) {
+      const oldKey = draftKeyForJob({ ...st.job, execution_id: null }, activeTrajectoryId());
+      if (loadJobDraft(oldKey)) loadJobDraft(draftKey, oldKey);
+    }
+    const saved = draftKey ? loadJobDraft(draftKey, legacyKey) : null;
     const reading = saved?.reading;
+    st.readingFocus = reading?.focus;
+    st.restoreFocusFrom = null;
     st.activeTab = reading?.tab || 'conversation';
     st.diffFilterQuery = reading?.query || '';
     st.hideGeneratedDiff = reading?.hideGenerated !== false;
@@ -449,6 +564,7 @@ function createInspectorController(container, opts) {
     st.diffDraftBaseHead = (saved && saved.diffDraftBaseHead) || '';
     st.followupDraft = (saved && saved.followupDraft) || '';
     st.followupDraftStamp = (saved && saved.followupDraftStamp) || '';
+    ctx.steer.reset(draftKey, saved);
   }
 
   function flushJobDraft(jobId) {
@@ -477,19 +593,41 @@ function createInspectorController(container, opts) {
   }
 
   return {
-    setJob(job, initialTab) {
+    setJob(job, initialTab, reason) {
       if (st.destroyed) return;
       const prevId = st.job && st.job.id;
       const nextId = job && job.id;
       const prevTraj = (st.job && st.job._trajectory_id) || null;
       const nextTraj = (job && job._trajectory_id) || null;
-      const sameJob = prevId === nextId && prevTraj === nextTraj;
+      const sameJob =
+        prevId === nextId &&
+        prevTraj === nextTraj &&
+        st.job?.trajectory_id === job?.trajectory_id &&
+        st.job?.execution_id === job?.execution_id &&
+        (st.job?.root_caller?.host || st.job?.caller_host) ===
+          (job?.root_caller?.host || job?.caller_host) &&
+        st.job?.root_caller?.session_id === job?.root_caller?.session_id &&
+        (st.job?.caller_session_id || null) === (job?.caller_session_id || null) &&
+        (st.job?.execution_seq ?? 1) === (job?.execution_seq ?? 1);
+      const staleChanged = Boolean(st.job?._board_stale) !== Boolean(job?._board_stale);
       const prevStamp = jobContentStamp(st.job);
       if (prevId && !sameJob) flushJobDraft(prevId);
+      if (!sameJob || reason || job?.recovery?.revision !== st.job?.recovery?.revision) {
+        st.recoveryReason = reason || null;
+        st.recoveryPreview = null;
+      }
       st.job = job || null;
       const nextStamp = jobContentStamp(st.job);
       if (!sameJob) {
         clearDelTimer();
+        stopLivePoll();
+        st.detailSeq++;
+        st.dispatchingAction = null;
+        st.retryingCallback = null;
+        st.flowActionPending = '';
+        st.detailLoading = st.fullLoading = false;
+        st.detailError = '';
+        st.lastRefreshAt = 0;
         st.mainScrollEl = null;
         st.diffSeq += 1;
         st.diffInFlightKey = '';
@@ -527,10 +665,14 @@ function createInspectorController(container, opts) {
       }
       // Board refreshes re-send the same job every few hundred ms; only rebuild when it changed.
       const changed = !sameJob || nextStamp !== prevStamp;
-      if (changed || initialTab) render({ deferIfTyping: sameJob });
+      if (sameJob && !changed) ctx.steer.refresh();
+      if (staleChanged) clearDelTimer();
+      if (changed || initialTab || staleChanged || reason)
+        render({ deferIfTyping: sameJob, force: !sameJob || Boolean(reason) });
       if (st.job) {
         const silent = sameJob && Boolean(st.detail);
-        if (changed || (!st.detail && !st.detailLoading)) {
+        if (reason) st.detailStamp = '';
+        if (changed || reason || (!st.detail && !st.detailLoading && !st.detailError)) {
           void ensureDetail(false, silent);
           if (st.activeTab === 'diff') void ensureDiff(sameJob && Boolean(st.diff));
         }
@@ -541,6 +683,11 @@ function createInspectorController(container, opts) {
         stopTickTimer();
       }
     },
+    focusReading() {
+      if (!st.readingFocus) return;
+      st.restoreFocusFrom = document.activeElement;
+      if (!st.detailLoading) restoreReadingFocus();
+    },
     notifyBoardEvent(payload) {
       if (!isDocVisible() || !st.job) return;
       if (payload?.timelineOnly && st.activeTab === 'diff') return;
@@ -549,6 +696,7 @@ function createInspectorController(container, opts) {
       if (ids.length > 0) {
         if (st.job.target !== 'flow' && !ids.includes(st.job.id)) return;
       } else if (evJobId && evJobId !== st.job.id && st.job.target !== 'flow') return;
+      if (!payload?.timelineOnly) void ctx.steer.check();
       scheduleThrottledSseDetailRefresh();
     },
     refresh() {
@@ -564,10 +712,13 @@ function createInspectorController(container, opts) {
       render({ deferIfTyping: true });
     },
     // The host board tells us when the SSE stream is healthy: its events replace the fallback poll.
-    setSseLive(connected) {
+    setSseLive(connected, missedEvents) {
       if (st.destroyed) return;
-      if (connected) stopLiveTimer();
-      else startLivePoll();
+      if (!connected) return startLivePoll();
+      stopLiveTimer();
+      // 断线期间可能仅追加了事件，列表版本不变也要按原偏移补读。
+      if (missedEvents) void ctx.steer.check();
+      if (missedEvents && isLiveRunning(st.job?.status)) void refreshLiveDetail();
     },
     closeAside() {
       if (st.destroyed) return;
@@ -579,6 +730,7 @@ function createInspectorController(container, opts) {
     destroy() {
       if (st.destroyed) return;
       if (st.job && st.job.id) flushJobDraft(st.job.id);
+      ctx.steer.pause();
       st.destroyed = true;
       st.detailSeq += 1;
       st.diffSeq += 1;

@@ -21,7 +21,7 @@ import {
   workspaceTrajectoryDir,
   writeConfigTemplate,
 } from '../targets.mjs';
-import { discoverAllModels, MODEL_TARGETS } from '../model-catalog.mjs';
+import { discoverAllModelsAsync, MODEL_TARGETS } from '../model-catalog.mjs';
 import { die } from '../cli-args.mjs';
 import { repoRoot } from '../job-store.mjs';
 import {
@@ -48,11 +48,12 @@ function pingTarget(targetId, binary, config) {
     readonly: true,
     permissions,
   });
-  const spawnCmd = buildSpawnCommand(binary, inv.args);
+  const cwd = inv.cwd || workspace;
+  const spawnCmd = buildSpawnCommand(binary, inv.args, process.platform, process.env, cwd);
   const t0 = Date.now();
   return new Promise((resolve) => {
     const child = spawn(spawnCmd.cmd, spawnCmd.args, {
-      cwd: inv.cwd || workspace,
+      cwd,
       windowsHide: true,
       windowsVerbatimArguments: Boolean(spawnCmd.windowsVerbatimArguments),
       stdio: [inv.stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
@@ -317,12 +318,15 @@ function printConfigOverridesSummary(overrides) {
   }
 }
 
-export function cmdModels(opts) {
+export async function cmdModels(opts) {
   const requested = opts.to ? [String(opts.to).trim().toLowerCase()] : undefined;
   if (requested && !MODEL_TARGETS.includes(requested[0])) {
     die(`unknown target "${opts.to}"; expected ${MODEL_TARGETS.join(', ')}`);
   }
-  const result = discoverAllModels({ targets: requested, refresh: Boolean(opts.refresh) });
+  const result = await discoverAllModelsAsync({
+    targets: requested,
+    refresh: Boolean(opts.refresh),
+  });
   if (opts.json) {
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
     return;

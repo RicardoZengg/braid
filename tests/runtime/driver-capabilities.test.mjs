@@ -26,6 +26,7 @@ const EXPECTED_CAPABILITIES = {
   agy: {
     efforts: ['low', 'medium', 'high', 'xhigh'],
     supportsResume: true,
+    nativeSteer: false,
     supportsSandbox: true,
     readonly: true,
     defaultContextLimit: 1_000_000,
@@ -35,6 +36,7 @@ const EXPECTED_CAPABILITIES = {
   codex: {
     efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
     supportsResume: true,
+    nativeSteer: false,
     supportsSandbox: true,
     readonly: true,
     defaultContextLimit: 400_000,
@@ -44,6 +46,7 @@ const EXPECTED_CAPABILITIES = {
   claude: {
     efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     supportsResume: true,
+    nativeSteer: false,
     supportsSandbox: true,
     readonly: true,
     defaultContextLimit: 200_000,
@@ -53,6 +56,7 @@ const EXPECTED_CAPABILITIES = {
   dsh: {
     efforts: ['off', 'low', 'high', 'max'],
     supportsResume: true,
+    nativeSteer: false,
     supportsSandbox: true,
     readonly: true,
     defaultContextLimit: 1_048_576,
@@ -60,8 +64,9 @@ const EXPECTED_CAPABILITIES = {
     effortEncodedInModel: false,
   },
   grok: {
-    efforts: ['low', 'medium', 'high', 'xhigh'],
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     supportsResume: true,
+    nativeSteer: false,
     supportsSandbox: true,
     readonly: true,
     defaultContextLimit: 256_000,

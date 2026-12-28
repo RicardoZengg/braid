@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter, getEventListeners } from 'node:events';
+import { PassThrough } from 'node:stream';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,12 +11,21 @@ import {
   bornAfterParent,
   parseBorn,
   parseWindowsProcessTable,
+  identityTableAsync,
   processIdentity,
   processTable,
+  createExecutionTree,
+  createProcessProbeScheduler,
+  createWorkerProbe,
+  createWorkerProbeAsync,
+  probeWindowsProcessTable,
+  runProbeCommand,
   signalGroup,
   stopExecution,
   tree,
+  verifiedDescendants,
   windowsProcessTable,
+  workerIdentityAsync,
 } from '../../src/process-tree.mjs';
 import { SRC_DIR } from '../helpers/paths.mjs';
 
@@ -193,6 +204,738 @@ test('windowsProcessTable: requests 100ns ISO-8601 via PowerShell and falls back
   assert.equal(windowsProcessTable(failingRunner), null);
 });
 
+test('07-2: async table probe keeps deadline and fallback source', async () => {
+  const calls = [];
+  const fakeRunner = (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    if (cmd === 'powershell') return { status: 1, error: new Error('CIM denied'), stdout: '' };
+    return {
+      status: 0,
+      stdout:
+        'CreationDate               ParentProcessId  ProcessId\n' +
+        '20260912130500.000000+000  4                1234\r\n',
+      stderr: '',
+    };
+  };
+  const result = await probeWindowsProcessTable({
+    platform: 'win32',
+    runner: fakeRunner,
+    timeoutMs: 1000,
+    purpose: 'tree',
+    sampleRound: 7,
+  });
+  assert.equal(result.status, 'success');
+  assert.equal(result.source, 'wmic');
+  assert.equal(result.sample_round, 7);
+  assert.equal(result.rows[0].pid, 1234);
+  assert.deepEqual(
+    calls.map(({ cmd, opts }) => [cmd, opts.windowsHide, opts.cwd]),
+    [
+      ['powershell', true, os.tmpdir()],
+      ['wmic', true, os.tmpdir()],
+    ]
+  );
+});
+
+test('07-2 P06: failed CIM with rows tries WMIC without mixing snapshots', async () => {
+  for (const fallback of ['missing', 'empty', 'success']) {
+    const calls = [];
+    const result = await probeWindowsProcessTable({
+      platform: 'win32',
+      runner(cmd) {
+        calls.push(cmd);
+        if (cmd === 'powershell') return { status: 1, stdout: '42 2 2026-12-01T00:00:00Z\r\n' };
+        if (fallback === 'missing') throw Object.assign(Error('missing WMIC'), { code: 'ENOENT' });
+        if (fallback === 'empty') return { status: 0, stdout: '' };
+        return { status: 0, stdout: '20260912130500.000000+000 4 1234\r\n' };
+      },
+    });
+    assert.deepEqual(calls, ['powershell', 'wmic']);
+    if (fallback === 'success') {
+      assert.deepEqual(
+        result.rows.map((row) => row.pid),
+        [1234]
+      );
+      assert.equal(result.source, 'wmic');
+      assert.equal(result.status, 'success');
+      assert.equal(result.fallback_from.reason, 'command_failed');
+    } else {
+      assert.deepEqual(
+        result.rows.map((row) => row.pid),
+        [42]
+      );
+      assert.equal(result.source, 'cim');
+      assert.equal(result.status, 'partial');
+      if (fallback === 'missing') assert.equal(result.fallback_error.error_code, 'ENOENT');
+      else assert.equal(result.fallback_error.reason, 'empty_output');
+    }
+  }
+});
+
+test('07-2 P06: WMIC preserves blank creation dates without granting ownership', async () => {
+  const stdout = [
+    'CreationDate               ParentProcessId  ProcessId',
+    '                           0                0',
+    '20260912130500.000000+000  4                1234',
+    '                           1234             1235',
+    '20260912130501.000000+000  1235             1236',
+  ].join('\r\n');
+  const result = await probeWindowsProcessTable({
+    platform: 'win32',
+    runner: (cmd) => (cmd === 'wmic' ? { status: 0, stdout } : { status: 1 }),
+  });
+  assert.equal(result.reason, 'creation_time_unavailable');
+  assert.equal(result.malformed_rows, 0);
+  assert.deepEqual(result.rows, parseWindowsProcessTable(stdout));
+  assert.equal(result.rows[0].pid, 0);
+  assert.equal(result.rows[2].born, 'unknown');
+  assert.deepEqual(verifiedDescendants(result.rows[1], result.rows), []);
+});
+
+test('07-2: cancellation releases probe and keeps timers alive', async () => {
+  const makeChild = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.killed = false;
+    child.kill = () => {
+      child.killed = true;
+      setImmediate(() => {
+        child.emit('exit', null, 'SIGTERM');
+        child.emit('close', null, 'SIGTERM');
+      });
+      return true;
+    };
+    return child;
+  };
+  const controller = new AbortController();
+  const child = makeChild();
+  let ticks = 0;
+  const timer = setInterval(() => {
+    ticks += 1;
+  }, 5);
+  const probe = runProbeCommand('powershell', [], {
+    runner: () => child,
+    signal: controller.signal,
+    timeoutMs: 100,
+  });
+  await pause(25);
+  controller.abort();
+  const result = await probe;
+  clearInterval(timer);
+  assert.equal(result.status, 'canceled');
+  assert.equal(child.killed, true);
+  assert.ok(ticks >= 2, `expected timer callbacks while probe was in flight, got ${ticks}`);
+  assert.equal(child.listenerCount('close'), 0);
+  assert.equal(child.stdout.listenerCount('data'), 0);
+});
+
+test('07-2: per-worker scheduler has one active probe and prioritizes cleanup', async () => {
+  let starts = 0;
+  const deferred = [];
+  const scheduler = createProcessProbeScheduler({
+    probe: ({ signal, sampleRound, priority }) =>
+      new Promise((resolve) => {
+        starts += 1;
+        const finish = (result) =>
+          resolve({ status: 'success', rows: [], sampleRound, priority, ...result });
+        signal.addEventListener('abort', () => finish({ status: 'canceled' }), { once: true });
+        deferred.push(finish);
+      }),
+  });
+  const first = scheduler.request({ sampleRound: 1 });
+  const second = scheduler.request({ sampleRound: 2 });
+  const cleanup = scheduler.request({ priority: 'cleanup', sampleRound: 3 });
+  assert.equal(starts, 1);
+  await scheduler.cancelNormal();
+  assert.equal(starts, 2);
+  deferred.at(-1)({});
+  const [firstResult, secondResult, cleanupResult] = await Promise.all([first, second, cleanup]);
+  assert.equal(firstResult.status, 'canceled');
+  assert.equal(secondResult.status, 'canceled');
+  assert.equal(cleanupResult.priority, 'cleanup');
+  assert.equal(starts, 2);
+  scheduler.dispose();
+});
+
+test('07-2 P06: limits, expired CIM and cancellation never start WMIC', async () => {
+  for (const pipe of ['stdout', 'stderr']) {
+    const starts = [];
+    const result = await probeWindowsProcessTable({
+      platform: 'win32',
+      maxStdoutBytes: 3,
+      maxStderrBytes: 3,
+      runner(command) {
+        starts.push(command);
+        return { status: 0, [pipe]: 'abcd' };
+      },
+    });
+    assert.deepEqual(starts, ['powershell']);
+    assert.equal(result.reason, 'output_limit');
+    assert.equal(result.source, 'cim');
+    assert.deepEqual(result.rows, []);
+  }
+
+  for (const stop of ['timeout', 'canceled', 'failure']) {
+    const controller = new AbortController();
+    const starts = [];
+    let time = 100;
+    const result = await probeWindowsProcessTable({
+      platform: 'win32',
+      now: () => time,
+      timeoutMs: 30,
+      deadlineAt: 120,
+      signal: controller.signal,
+      runner(command) {
+        starts.push(command);
+        if (command === 'powershell') {
+          time += 15;
+          if (stop === 'canceled') controller.abort();
+          return { status: 1, stderr: 'CIM denied' };
+        }
+        if (stop === 'timeout') {
+          time += 6;
+          return { status: 0, stdout: '20260912130500.000000+000 4 13\r\n' };
+        }
+        throw Object.assign(Error('missing WMIC'), { code: 'ENOENT' });
+      },
+    });
+    assert.equal(result.status, stop);
+    assert.equal(starts.length, stop === 'canceled' ? 1 : 2);
+    assert.deepEqual(result.rows, []);
+    if (stop === 'canceled') continue;
+    assert.equal(result.source, 'wmic');
+    assert.equal(result.fallback_from.source, 'cim');
+    assert.equal(result.fallback_from.reason, 'command_failed');
+    if (stop === 'failure') assert.equal(result.error_code, 'ENOENT');
+  }
+});
+
+test('07-2 P06: overflow waits for exit and releases both pipes without fallback', async () => {
+  for (const pipe of ['stdout', 'stderr']) {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    const controller = new AbortController();
+    let starts = 0;
+    let exited = false;
+    let killed = false;
+    child.kill = () => {
+      killed = true;
+      setImmediate(() => {
+        exited = true;
+        child.emit('exit', null, 'SIGKILL');
+      });
+      return true;
+    };
+    const pending = probeWindowsProcessTable({
+      platform: 'win32',
+      signal: controller.signal,
+      maxStdoutBytes: 4,
+      maxStderrBytes: 4,
+      runner: () => {
+        starts++;
+        return child;
+      },
+    });
+    child[pipe].write('123');
+    child[pipe].write('45');
+    assert.equal(killed, true);
+    const result = await pending;
+    assert.equal(exited, true);
+    assert.equal(result.exit_confirmed, true);
+    assert.equal(result.reason, 'output_limit');
+    assert.equal(starts, 1);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+    assert.equal(child.eventNames().length, 0);
+    for (const stream of [child.stdout, child.stderr]) {
+      assert.equal(stream.destroyed, true);
+      assert.equal(stream.listenerCount('data'), 0);
+      assert.equal(stream.listenerCount('error'), 0);
+    }
+  }
+});
+
+test('07-2 P06: an unconfirmed exit or stale sample cannot release cleanup evidence', async () => {
+  let starts = 0;
+  const scheduler = createProcessProbeScheduler({
+    probe() {
+      starts++;
+      return { status: 'timeout', exit_confirmed: false };
+    },
+  });
+  await scheduler.request();
+  const blocked = await scheduler.request({ priority: 'cleanup' });
+  assert.equal(blocked.reason, 'exit_unconfirmed');
+  assert.equal(starts, 1);
+  scheduler.dispose();
+
+  const stale = createProcessProbeScheduler({
+    probe: () => ({ status: 'success', rows: [{ pid: 31 }], sample_round: 1 }),
+  });
+  const result = await stale.request({ priority: 'cleanup', sampleRound: 2 });
+  assert.equal(result.reason, 'stale_snapshot');
+  assert.equal(result.rows, undefined);
+  stale.dispose();
+});
+
+test('07-2 P06: preserve good CRLF rows and reject ambiguous or missing evidence', async () => {
+  const born = '2026-09-13T11:33:32.546Z';
+  const stdout = [
+    'ProcessId ParentProcessId CreationDate',
+    '--------- --------------- ------------',
+    `23 10 ${born}`,
+    '24 23 2026-09-13T11:33:32.546',
+    '25 23 2026-09-13T11:33:32.5460001Z',
+    '26 23',
+    '27 23bad',
+    '28',
+  ].join('\r\n');
+  const result = await probeWindowsProcessTable({
+    platform: 'win32',
+    runner: () => ({ status: 0, stdout }),
+  });
+  assert.equal(result.status, 'partial');
+  assert.equal(result.malformed_rows, 2);
+  assert.deepEqual(result.rows, parseWindowsProcessTable(stdout));
+  assert.deepEqual(
+    verifiedDescendants(result.rows[0], result.rows).map((row) => row.pid),
+    [25]
+  );
+  const table = () => result.rows;
+  const opts = { kill() {}, table, now: () => 10 };
+  const sync = createWorkerProbe(opts);
+  const asyncProbe = createWorkerProbeAsync(opts);
+  for (const [pid, reason] of [
+    [23, 'creation_time_matches'],
+    [24, 'creation_time_unavailable'],
+    [25, 'ambiguous_precision'],
+    [26, 'creation_time_unavailable'],
+    [28, 'identity_unavailable'],
+  ]) {
+    const job = { pid, worker_identity: { pid, born } };
+    assert.equal(sync(job).reason, reason);
+    assert.deepEqual(await asyncProbe(job), sync(job));
+  }
+  for (const code of ['EPERM', 'ESRCH', 'EIO']) {
+    const kill = () => {
+      throw Object.assign(Error(), { code });
+    };
+    const job = { pid: 23, worker_identity: { pid: 23, born } };
+    const check = await createWorkerProbeAsync({ ...opts, kill })(job);
+    assert.deepEqual(check, createWorkerProbe({ ...opts, kill })(job));
+    assert.equal(check.state, code === 'ESRCH' ? 'exited' : 'unknown');
+  }
+  const denied = await createWorkerProbeAsync({
+    isPidAlive() {
+      throw Object.assign(Error(), { code: 'EPERM' });
+    },
+  })({ pid: 23 });
+  assert.equal(denied.reason, 'permission_denied');
+  for (const text of ['', '24 23 2026-09-13T11:33:32.546', '26 23']) {
+    const partial = await probeWindowsProcessTable({
+      platform: 'win32',
+      runner: () => ({ status: 0, stdout: text }),
+    });
+    assert.equal(partial.status, 'partial');
+  }
+});
+
+test('07-2 P06: missing creation times cannot mask a failed or noisy cleanup query', async () => {
+  for (const status of [0, 1]) {
+    const result = await probeWindowsProcessTable({
+      platform: 'win32',
+      purpose: 'cleanup',
+      runner(cmd) {
+        if (cmd === 'wmic') throw Object.assign(Error('missing WMIC'), { code: 'ENOENT' });
+        return { status, stdout: '42 2 2026-12-01T00:00:00Z\r\n47 2\r\n', stderr: 'Access denied' };
+      },
+    });
+    assert.equal(result.status, 'partial');
+    assert.equal(result.rows[0].pid, 42);
+    const execution = createExecutionTree({ child: { pid: 31, exitCode: 0, signalCode: null } });
+    const cleanup = await execution.stop(() => result, Date.now() + 1000);
+    assert.deepEqual(cleanup, { confirmed: false, reason: 'incomplete_snapshot' });
+    assert.equal(result.reason, status ? 'command_failed' : 'stderr_output');
+  }
+});
+
+test('07-2 P06: conflicting PID rows cannot identify a worker or establish parentage', async () => {
+  const born = '2026-12-01T00:00:00Z';
+  const stdout = [
+    `30 2 ${born}`,
+    `31 30 ${born}`,
+    '31 30 2026-12-01T00:00:01Z',
+    `32 31 ${born}`,
+    `33 30 ${born}`,
+  ].join('\r\n');
+  const options = { platform: 'win32', runner: () => ({ status: 0, stdout }), kill() {} };
+  const sample = await probeWindowsProcessTable(options);
+  assert.equal(sample.status, 'partial');
+  const rows = parseWindowsProcessTable(stdout);
+  const job = { pid: 31, worker_identity: { pid: 31, born } };
+  assert.equal(await workerIdentityAsync(31, options), null);
+  assert.equal(createWorkerProbe({ ...options, table: () => rows })(job).state, 'unknown');
+  assert.equal((await createWorkerProbeAsync(options)(job)).state, 'unknown');
+  assert.deepEqual(verifiedDescendants(rows[0], rows), [rows[4]]);
+  assert.deepEqual(verifiedDescendants(rows[1], rows), []);
+});
+
+test('07-2 P06: cancellation or expiry before delivery invalidates identity evidence', async () => {
+  for (const status of ['canceled', 'timeout']) {
+    const controller = new AbortController();
+    let time = 100;
+    const options = {
+      platform: 'win32',
+      signal: controller.signal,
+      now: () => time,
+      deadlineAt: 200,
+      detailed: true,
+      runner: () => ({ status: 0, stdout: '31 0 2026-12-01T00:00:00.000000Z\r\n' }),
+    };
+    const pending = workerIdentityAsync(31, options);
+    if (status === 'canceled') controller.abort();
+    else time = 200;
+    const result = await pending;
+    assert.equal(result.status, status);
+    assert.equal(result.source, 'powershell');
+    assert.equal(result.exit_confirmed, true);
+    assert.equal(result.identity, null);
+    assert.deepEqual(result.rows, []);
+  }
+});
+
+test('07-2 P06: cancellation and expiry after parsing invalidate tree and identity', async () => {
+  for (const probe of [
+    probeWindowsProcessTable,
+    (opts) => workerIdentityAsync(31, opts),
+    (opts) => identityTableAsync(undefined, opts),
+  ]) {
+    for (const [status, budget] of [
+      ['canceled', {}],
+      ['timeout', { deadlineAt: 200 }],
+      ['timeout', { timeoutMs: 100 }],
+    ]) {
+      const controller = new AbortController();
+      let time = 100;
+      const pending = probe({
+        platform: 'win32',
+        signal: controller.signal,
+        ...budget,
+        now: () => time,
+        detailed: true,
+        runner: () => ({ status: 0, stdout: '31 0 2026-12-01T00:00:00Z\r\n' }),
+      });
+      queueMicrotask(() => {
+        if (status === 'canceled') controller.abort();
+        else time = 200;
+      });
+      const result = await pending;
+      assert.equal(result.status, status);
+      assert.deepEqual(result.rows, []);
+      assert.ok(!result.identity);
+    }
+  }
+});
+
+test('07-2 P06: a canceled or expired read cannot reuse cached worker identities', async () => {
+  const born = '2026-12-01T00:00:00Z';
+  const jobs = [31, 32].map((pid) => ({ pid, worker_identity: { pid, born } }));
+  for (const cancel of [true, false]) {
+    const controller = new AbortController();
+    let time = 100;
+    let starts = 0;
+    const read = createWorkerProbeAsync({
+      signal: controller.signal,
+      now: () => time,
+      deadlineAt: 200,
+      kill() {},
+      table() {
+        starts++;
+        return jobs.map((job) => job.worker_identity);
+      },
+    });
+    assert.equal((await read(jobs[0])).state, 'matched');
+    if (cancel) controller.abort();
+    else time = 200;
+    assert.equal((await read(jobs[1])).state, 'unknown');
+    assert.equal(starts, 1);
+  }
+});
+
+test('07-2 P02: one lazy batch per read, separate single-PID requests, no tree probe', async () => {
+  const calls = [];
+  const born = '2026-12-01T00:00:00.000000Z';
+  const options = {
+    platform: 'win32',
+    kill() {},
+    runner(command, args, opts) {
+      calls.push({ command, args, opts });
+      return { status: 0, stdout: `31 0 ${born}\r\n32 0 ${born}\r\n` };
+    },
+  };
+  const read = createWorkerProbeAsync(options);
+  const jobs = [31, 32, 33].map((pid) => ({ pid, worker_identity: { pid, born } }));
+  const states = await Promise.all(jobs.map(read));
+  assert.deepEqual(
+    states.map((check) => check.state),
+    ['matched', 'matched', 'unknown']
+  );
+  assert.equal(calls.length, 1);
+  await createWorkerProbeAsync(options)(jobs[0]);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(await workerIdentityAsync(31, options), { pid: 31, born });
+  for (const pid of [0, 1, -10, NaN, '31', 2 ** 45]) {
+    assert.equal(await workerIdentityAsync(pid, options), null);
+  }
+  assert.equal(calls.length, 3);
+  assert.match(calls[0].args.at(-1), /GetProcesses\(\)/);
+  assert.match(calls[2].args.at(-1), /GetProcessById\(31\)/);
+  for (const { command, args, opts } of calls) {
+    assert.equal(command, 'powershell');
+    assert.ok(args.includes('-NonInteractive'));
+    assert.doesNotMatch(args.at(-1), /Get-CimInstance/);
+    assert.equal(opts.windowsHide, true);
+    assert.equal(opts.cwd, os.tmpdir());
+  }
+});
+
+test('07-2 P02: three workers each coalesce 100 requests into two serial probes', async () => {
+  const workers = Array.from({ length: 3 }, async () => {
+    let running = 0;
+    let peak = 0;
+    const rounds = [];
+    const scheduler = createProcessProbeScheduler({
+      probe: async ({ sampleRound }) => {
+        peak = Math.max(peak, ++running);
+        rounds.push(sampleRound);
+        await pause(5);
+        running--;
+        return { status: 'success', rows: [], sample_round: sampleRound };
+      },
+    });
+    const requests = Array.from({ length: 100 }, () => scheduler.request());
+    assert.equal(new Set(requests).size, 2);
+    const results = await Promise.all(requests);
+    assert.deepEqual(rounds, [1, 2]);
+    assert.ok(results.slice(1).every((row) => row.sample_round === 2));
+    assert.equal(peak, 1);
+    assert.equal(scheduler.inFlight, false);
+    scheduler.dispose();
+  });
+  await Promise.all(workers);
+});
+
+test('07-2 P06: losing the first waiter does not discard a shared pending sample', async () => {
+  for (const cancel of [true, false]) {
+    const controller = new AbortController();
+    const rounds = [];
+    let release;
+    const scheduler = createProcessProbeScheduler({
+      async probe({ sampleRound }) {
+        rounds.push(sampleRound);
+        if (sampleRound === 1) await new Promise((resolve) => (release = resolve));
+        return { status: 'success', sample_round: sampleRound, rows: [] };
+      },
+    });
+    const first = scheduler.request();
+    const leader = scheduler.request({ signal: controller.signal, timeoutMs: 25 });
+    const follower = scheduler.request();
+    if (cancel) controller.abort();
+    const result = await leader;
+    release();
+    assert.equal(result.reason, cancel ? 'canceled' : 'deadline_expired');
+    assert.equal((await first).status, 'success');
+    assert.equal((await follower).status, 'success');
+    assert.deepEqual(rounds, [1, 2]);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+    scheduler.dispose();
+  }
+});
+
+test('07-2 P06: shared samples respect caller cancellation, deadline and round', async () => {
+  let release;
+  const rounds = [];
+  const scheduler = createProcessProbeScheduler({
+    async probe({ sampleRound }) {
+      rounds.push(sampleRound);
+      if (sampleRound === 1) await new Promise((resolve) => (release = resolve));
+      return { status: 'success', sample_round: sampleRound, rows: [{ pid: 42 }] };
+    },
+  });
+  const first = scheduler.request();
+  const pending = scheduler.request();
+  const controller = new AbortController();
+  const canceled = scheduler.request({ signal: controller.signal });
+  const expired = scheduler.request({ timeoutMs: 10 });
+  const different = scheduler.request({ sampleRound: 3 });
+  controller.abort();
+  await pause(25);
+  release();
+  assert.equal((await canceled).status, 'canceled');
+  assert.equal((await expired).status, 'timeout');
+  assert.equal((await different).rows, undefined);
+  assert.equal((await first).status, 'success');
+  assert.equal((await pending).status, 'success');
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  assert.deepEqual(rounds, [1, 2]);
+  scheduler.dispose();
+});
+
+test('07-2 P06: rejected cancellation cannot certify exit or allow cleanup to start', async () => {
+  let starts = 0;
+  const scheduler = createProcessProbeScheduler({
+    probe({ signal }) {
+      starts++;
+      return new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(Error('probe failed')), { once: true });
+      });
+    },
+  });
+  const normal = scheduler.request();
+  const cleanup = scheduler.request({ priority: 'cleanup', timeoutMs: 100 });
+  assert.equal((await normal).exit_confirmed, false);
+  assert.equal((await cleanup).reason, 'exit_unconfirmed');
+  assert.equal(starts, 1);
+  scheduler.dispose();
+});
+
+test('07-2 P06: cancelNormal waits for physical exit after the reader times out', async () => {
+  let release;
+  const scheduler = createProcessProbeScheduler({
+    probe: () => new Promise((resolve) => (release = resolve)),
+  });
+  try {
+    const first = await scheduler.request({ timeoutMs: 15 });
+    assert.equal(first.exit_confirmed, false);
+    assert.equal(await scheduler.cancelNormal({ timeoutMs: 10 }), false);
+    assert.equal(scheduler.inFlight, true);
+    const stopped = scheduler.cancelNormal({ timeoutMs: 1000 });
+    setImmediate(() => release({ status: 'canceled', exit_confirmed: true }));
+    assert.equal(await stopped, true);
+    assert.equal(scheduler.inFlight, false);
+  } finally {
+    scheduler.dispose();
+  }
+});
+
+test('07-2 P06: a late exit releases only the probe slot, never the old snapshot', async () => {
+  for (const dispose of [false, true]) {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    const detached = new Promise((resolve) => (child.unref = resolve));
+    const starts = [];
+    const scheduler = createProcessProbeScheduler({
+      probe: (options) =>
+        probeWindowsProcessTable({
+          ...options,
+          platform: 'win32',
+          runner() {
+            starts.push(options.priority);
+            if (starts.length === 1) return child;
+            return { status: 0, stdout: '32 2 2026-12-01T00:00:00Z\r\n' };
+          },
+        }),
+    });
+    try {
+      const first = scheduler.request({ timeoutMs: 30 });
+      child.stdout.write('31 2 2026-12-01T00:00:00Z\r\n');
+      await detached;
+      assert.equal((await first).exit_confirmed, false);
+      assert.equal(child.stdout.destroyed, true);
+      assert.equal(child.stderr.destroyed, true);
+      const cleanup = scheduler.request({ priority: 'cleanup', timeoutMs: 1000 });
+      assert.deepEqual(starts, ['normal']);
+      if (dispose) {
+        scheduler.dispose();
+        assert.equal((await cleanup).status, 'canceled');
+      } else {
+        child.emit('exit', null, 'SIGKILL');
+        const result = await cleanup;
+        assert.equal(result.status, 'success');
+        assert.deepEqual(
+          result.rows.map((row) => row.pid),
+          [32]
+        );
+        assert.deepEqual(starts, ['normal', 'cleanup']);
+      }
+      assert.equal(child.listenerCount('exit'), 0);
+    } finally {
+      scheduler.dispose();
+    }
+  }
+});
+
+test('07-2 P06: late results cannot serve cleanup or start a concurrent probe', async () => {
+  let release;
+  let starts = 0;
+  const accepted = [];
+  const scheduler = createProcessProbeScheduler({
+    probe: () => {
+      starts++;
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    },
+    onResult(result) {
+      if (result.status === 'success') accepted.push(result);
+    },
+  });
+  const first = scheduler.request();
+  const queued = scheduler.request();
+  const cleanup = scheduler.request({ priority: 'cleanup', timeoutMs: 30 });
+  assert.equal((await queued).status, 'canceled');
+  assert.equal((await scheduler.request()).status, 'canceled');
+  const result = await cleanup;
+  assert.equal(result.status, 'timeout');
+  assert.equal(result.exit_confirmed, false);
+  assert.notEqual((await first).status, 'success');
+  assert.equal(starts, 1);
+  assert.equal(scheduler.inFlight, true);
+  release({ status: 'success', rows: [{ pid: 42 }] });
+  await pause(0);
+  assert.equal(scheduler.inFlight, false);
+  assert.deepEqual(accepted, []);
+  scheduler.dispose();
+});
+
+test('07-2 P06: failed, canceled and read-only snapshots cannot authorize cleanup', async () => {
+  const root = { pid: 90001, parent: 2, born: '2026-12-01T00:00:00Z' };
+  const signals = [];
+  const originalKill = process.kill;
+  process.kill = (pid, signal) => signals.push([pid, signal]);
+  try {
+    for (const sample of [
+      { status: 'success', purpose: 'identity_batch' },
+      { status: 'timeout' },
+      { status: 'canceled' },
+      { status: 'failure' },
+    ]) {
+      await stopExecution(root, [], async () => ({ ...sample, rows: [root] }), 0);
+    }
+    assert.deepEqual(signals, []);
+    let reads = 0;
+    await stopExecution(
+      root,
+      [],
+      async () => {
+        reads++;
+        return reads === 1 ? [root] : [{ ...root, born: '2026-12-02T00:00:00Z' }];
+      },
+      0
+    );
+    assert.deepEqual(
+      signals.filter(([, signal]) => signal !== 0),
+      [[root.pid, 'SIGTERM']]
+    );
+    assert.equal(reads, 2);
+  } finally {
+    process.kill = originalKill;
+  }
+});
+
 test('signalGroup: win32 calls taskkill /PID /F (no /T) + fallback; POSIX signals -pid', () => {
   const calls = [];
   signalGroup(
@@ -354,3 +1097,315 @@ test(
     assert.equal(alive(orphan.pid), true, 'unrelated orphan must survive');
   }
 );
+
+test('M03-M04: missing evidence and send-time identity recheck', async () => {
+  const { createWorkerProbe, sameBorn } = await import('../../src/process-tree.mjs');
+  const { terminateVerifiedWorker } = await import('../../src/commands/cancel-tree.mjs');
+  const pid = 12345,
+    born = '2026-09-13T11:33:32.546Z';
+  const job = { pid, worker_started_at: born, worker_identity: { pid, born } };
+  const signals = [];
+  const opts = {
+    platform: 'linux',
+    kill: (n, sig) => {
+      if (sig !== 0) signals.push([n, sig]);
+    },
+  };
+  for (const stamp of [
+    'unknown',
+    null,
+    '',
+    'bad',
+    '2026-02-30T00:00:00Z',
+    '2026-09-13T11:33:32.546',
+  ])
+    assert.equal(sameBorn(stamp, stamp), false);
+  for (const stamp of ['20260913193332.546000+480', '2026-09-13T19:33:32.5460000+08:00'])
+    assert.equal(sameBorn(born, stamp), true);
+  for (const extra of [
+    { table: () => null },
+    {
+      table: () => {
+        throw Error();
+      },
+    },
+    { table: () => [{ pid, born: 'unknown' }] },
+    { table: () => [{ pid, born: '2026-09-13T11:33:32.5460001Z' }] },
+    {
+      kill: () => {
+        throw Object.assign(Error(), { code: 'EPERM' });
+      },
+    },
+  ]) {
+    const probe = createWorkerProbe({ ...opts, ...extra });
+    assert.equal(probe(job).state, 'unknown');
+    terminateVerifiedWorker(job, { ...opts, ...extra });
+  }
+  let current = born;
+  const probeOpts = { ...opts, table: () => [{ pid, born: current }] };
+  assert.equal(createWorkerProbe(probeOpts)(job).state, 'matched');
+  current = '2026-09-13T11:33:42Z';
+  assert.equal(createWorkerProbe(probeOpts)({ ...job, worker_identity: null }).state, 'reused');
+  terminateVerifiedWorker(job, probeOpts);
+  assert.deepEqual(signals, []);
+  current = born;
+  terminateVerifiedWorker(job, { ...probeOpts, platform: 'win32' });
+  assert.deepEqual(signals, []);
+  terminateVerifiedWorker(job, probeOpts);
+  assert.deepEqual(signals, [[pid, 'SIGTERM']]);
+});
+
+test('07-6: 500 PID reuse checks share one identity table', () => {
+  const job = {
+    pid: 90420,
+    worker_identity: { pid: 90420, born: '2026-12-01T00:00:00Z' },
+  };
+  let tableReads = 0;
+  const probe = createWorkerProbe({
+    kill: () => {},
+    table: () => {
+      tableReads++;
+      return [{ pid: 90420, born: '2026-12-01T00:00:01Z' }];
+    },
+  });
+  for (let i = 0; i < 500; i++) assert.equal(probe(job).state, 'reused');
+  assert.equal(tableReads, 1);
+});
+
+test('M04/M05: never adopt a subtree through unknown parentage or a reused root', async () => {
+  const { verifiedDescendants } = await import('../../src/process-tree.mjs');
+  const born = '2026-12-01T00:00:00Z';
+  const root = { pid: 42, born };
+  const child = { pid: 43, parent: 42, born: 'unknown' };
+  const rows = [root, child, { pid: 44, parent: 43, born }];
+  assert.deepEqual(verifiedDescendants(root, rows), []);
+  child.born = born;
+  assert.deepEqual(
+    verifiedDescendants(root, rows).map((r) => r.pid),
+    [43, 44]
+  );
+  assert.deepEqual(verifiedDescendants({ ...root, born: '2026-11-01T00:00:00Z' }, rows), []);
+});
+
+test('07-1 baseline: a saved leaf remains reclaimable after root and middle exit', async () => {
+  const { stopExecution, tree, verifiedDescendants } = await import('../../src/process-tree.mjs');
+  const root = { pid: 90101, parent: 1, born: '2026-12-01T00:00:00Z' };
+  const middle = { pid: 90102, parent: root.pid, born: '2026-12-01T00:00:01Z' };
+  const leaf = { pid: 90103, parent: middle.pid, born: '2026-12-01T00:00:02Z' };
+  const fullSnapshot = [root, middle, leaf];
+  const afterRootAndMiddleExit = [leaf];
+
+  assert.deepEqual(
+    verifiedDescendants(root, fullSnapshot).map((row) => row.pid),
+    [middle.pid, leaf.pid],
+    'the baseline snapshot must capture both descendants before the parents exit'
+  );
+  assert.deepEqual(
+    tree(root.pid, afterRootAndMiddleExit),
+    [],
+    'a fresh table cannot reconstruct a chain after both parent rows disappear'
+  );
+
+  const signals = [];
+  const originalKill = process.kill;
+  process.kill = (pid, signal) => {
+    if (signal === 0) {
+      throw Object.assign(new Error('synthetic process table'), { code: 'ESRCH' });
+    }
+    signals.push([pid, signal]);
+  };
+  try {
+    await stopExecution(root, [], () => afterRootAndMiddleExit, 0);
+    assert.deepEqual(
+      signals,
+      [],
+      'without a saved identity the candidate cannot infer an unseen leaf from a partial table'
+    );
+
+    let reads = 0;
+    await stopExecution(root, [leaf], () => (reads++ === 0 ? afterRootAndMiddleExit : []), 0);
+  } finally {
+    process.kill = originalKill;
+  }
+  assert.deepEqual(
+    signals,
+    [[leaf.pid, 'SIGTERM']],
+    'a previously verified leaf receives the cleanup signal even after its parents exit'
+  );
+});
+
+test('07-3: only a live child born inside the launch window can establish ownership', async () => {
+  const startedAt = Date.parse('2026-12-01T00:00:00.000Z');
+  const child = { pid: 90131, exitCode: null, signalCode: null };
+  const root = { pid: child.pid, parent: process.pid, born: new Date(startedAt).toISOString() };
+  const tree = createExecutionTree({ child, startedAt, spawnedAt: startedAt + 20 });
+  for (const row of [
+    { ...root, parent: 1 },
+    { ...root, born: 'unknown' },
+    { ...root, born: '2026-12-01T00:00:00' },
+    { ...root, born: '2026-12-01T00:00:02Z' },
+    { ...root, born: '2026-11-30T23:59:58Z' },
+  ]) {
+    tree.sample([row]);
+    assert.equal(tree.getRoot(), null);
+  }
+  const leaf = { pid: 90132, parent: child.pid, born: '2026-12-01T00:00:01Z' };
+  tree.sample([root, leaf]);
+  assert.deepEqual(tree.getRoot(), root);
+  tree.sample([root]);
+  assert.deepEqual(tree.getKnown(), [leaf]);
+  const replacement = { ...leaf, born: '2026-12-01T00:00:02Z' };
+  const newChild = { pid: 90133, parent: leaf.pid, born: '2026-12-01T00:00:03Z' };
+  tree.sample([root, replacement, newChild]);
+  tree.sample([root, replacement, newChild]);
+  assert.deepEqual(tree.getKnown(), []);
+  child.exitCode = 0;
+  const late = createExecutionTree({ child, startedAt, spawnedAt: startedAt + 20 });
+  late.sample([root, leaf]);
+  assert.equal(late.getRoot(), null);
+  assert.deepEqual(late.getKnown(), []);
+});
+
+test('07-3: retry missing rows and exclude reused subtrees before escalation', async (t) => {
+  const root = { pid: 90101, parent: 1, born: '2026-12-01T00:00:00Z' };
+  const leaf = { pid: 90103, parent: 90102, born: '2026-12-01T00:00:02Z' };
+  const replacement = { ...leaf, born: '2026-12-01T00:00:03Z' };
+  const extra = { pid: 90104, parent: leaf.pid, born: '2026-12-01T00:00:04Z' };
+  const signals = [];
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (signal) signals.push([pid, signal]);
+    else if (pid === root.pid) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+    return true;
+  });
+  const deadlines = [];
+  const table = async ({ deadlineAt }) => {
+    deadlines.push(deadlineAt);
+    if (deadlines.length === 1) return [];
+    if (deadlines.length === 2) return [leaf, { ...extra, born: 'unknown' }];
+    return [replacement, extra];
+  };
+  await stopExecution(root, [leaf], table, 5);
+  assert.deepEqual(signals, [[leaf.pid, 'SIGTERM']]);
+  assert.equal(new Set(deadlines).size, 1);
+  assert.ok(deadlines.length >= 3);
+});
+
+test('07-3: an unreadable recheck never authorizes escalation or confirms cleanup', async (t) => {
+  const root = { pid: 90121, parent: 1, born: '2026-12-01T00:00:00Z' };
+  const signals = [];
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (signal) signals.push([pid, signal]);
+    return true;
+  });
+  let reads = 0;
+  const table = () => (++reads === 1 ? [root] : { status: 'failure', rows: [root] });
+  assert.equal(await stopExecution(root, [], table, 0), false);
+  assert.deepEqual(signals, [[root.pid, 'SIGTERM']]);
+});
+
+test('07-1 baseline: real root-first exit reclaims a saved leaf', { timeout: 90000 }, async (t) => {
+  const { stopExecution, verifiedDescendants } = await import('../../src/process-tree.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-baseline-chain-'));
+  const marker = path.join(dir, 'chain');
+  const middleStop = path.join(dir, 'middle.stop');
+  const rootStop = path.join(dir, 'root.stop');
+  const leafFile = path.join(dir, 'leaf.mjs');
+  const middleFile = path.join(dir, 'middle.mjs');
+  const rootFile = path.join(dir, 'root.mjs');
+  const killSafe = (pid) => {
+    if (!pid) return;
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {}
+  };
+  const waitFor = async (predicate, timeoutMs = 15000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await pause(100);
+    }
+    return predicate();
+  };
+
+  fs.writeFileSync(leafFile, 'setInterval(() => {}, 1000);\n');
+  fs.writeFileSync(
+    middleFile,
+    [
+      "import fs from 'node:fs';",
+      "import { spawn } from 'node:child_process';",
+      'const [markerFile, leafScript, stopFile] = process.argv.slice(2);',
+      'const leaf = spawn(',
+      "  process.execPath, [leafScript], { detached: true, stdio: 'ignore',",
+      '  windowsHide: true });',
+      'fs.writeFileSync(markerFile, JSON.stringify({ pid: process.pid, leaf: leaf.pid }));',
+      'const timer = setInterval(() => {',
+      '  if (fs.existsSync(stopFile)) { clearInterval(timer); process.exit(0); }',
+      '}, 20);',
+    ].join('\n')
+  );
+  fs.writeFileSync(
+    rootFile,
+    [
+      "import fs from 'node:fs';",
+      "import { spawn } from 'node:child_process';",
+      'const [markerFile, middleScript, middleMarker,',
+      '  leafScript, middleStopFile, rootStopFile] = process.argv.slice(2);',
+      'const middle = spawn(',
+      '  process.execPath, [middleScript, middleMarker, leafScript, middleStopFile], {',
+      "  stdio: 'ignore', windowsHide: true });",
+      'fs.writeFileSync(markerFile, JSON.stringify({ pid: process.pid, middle: middle.pid }));',
+      'const timer = setInterval(() => {',
+      '  if (fs.existsSync(rootStopFile)) { clearInterval(timer); process.exit(0); }',
+      '}, 20);',
+    ].join('\n')
+  );
+
+  let root;
+  let middlePid;
+  let leafPid;
+  t.after(() => {
+    killSafe(leafPid);
+    killSafe(middlePid);
+    killSafe(root?.pid);
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  root = spawn(
+    process.execPath,
+    [rootFile, `${marker}.root`, middleFile, `${marker}.middle`, leafFile, middleStop, rootStop],
+    { stdio: 'ignore', windowsHide: true }
+  );
+  assert.ok(
+    await waitFor(() => fs.existsSync(`${marker}.root`) && fs.existsSync(`${marker}.middle`)),
+    'root and middle must publish their PIDs'
+  );
+  const rootRecord = JSON.parse(fs.readFileSync(`${marker}.root`, 'utf8'));
+  const middleRecord = JSON.parse(fs.readFileSync(`${marker}.middle`, 'utf8'));
+  middlePid = middleRecord.pid;
+  leafPid = middleRecord.leaf;
+  assert.equal(rootRecord.pid, root.pid);
+  assert.equal(rootRecord.middle, middlePid);
+
+  let rootIdentity;
+  let known;
+  assert.ok(
+    await waitFor(() => {
+      const rows = processTable();
+      rootIdentity = rows?.find((row) => row.pid === root.pid) || null;
+      known = rootIdentity ? verifiedDescendants(rootIdentity, rows) : [];
+      return known.some((row) => row.pid === middlePid) && known.some((row) => row.pid === leafPid);
+    }, 30000),
+    'the initial snapshot must contain root, middle, and leaf'
+  );
+  assert.ok(rootIdentity && known?.length >= 2);
+
+  fs.writeFileSync(middleStop, 'stop\n');
+  assert.equal(await waitFor(() => !alive(middlePid)), true, 'middle must exit first');
+  assert.equal(alive(leafPid), true, 'leaf must remain after middle exits');
+  fs.writeFileSync(rootStop, 'stop\n');
+  assert.equal(await waitFor(() => !alive(root.pid)), true, 'root must exit after middle');
+  assert.equal(alive(leafPid), true, 'leaf must remain after root exits');
+
+  await stopExecution(rootIdentity, known, processTable, 1000);
+  assert.equal(await waitFor(() => !alive(leafPid)), true, 'saved leaf must be reclaimed');
+});

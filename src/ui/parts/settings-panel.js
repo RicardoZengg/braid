@@ -39,9 +39,9 @@ function mountSettings(container, adapter, opts) {
     targets: null,
     contracts: null,
     trajectories: null,
-    trajectoriesLoading: false,
     worktrees: null,
-    worktreesLoading: false,
+    worktreesLoading: null,
+    worktreesFailed: false,
     worktreeForceConfirm: null,
     worktreePreflight: {},
     worktreePreflightLoading: null,
@@ -53,7 +53,12 @@ function mountSettings(container, adapter, opts) {
     showDisabledAgents: false,
     trajJobs: new Map(),
     trajTrees: new Map(),
-    trajLoading: new Set(),
+    trajLoading: new Map(),
+    readErrors: new Map(),
+    deletingJobs: new Set(),
+    checkingJobs: new Map(),
+    removedJobs: new Map(),
+    deleteReasons: new Map(),
     selectedJobs: new Map(),
     sessionSearch: '',
     deleteConfirmKey: null,
@@ -111,8 +116,10 @@ function mountSettings(container, adapter, opts) {
   Object.assign(ctx, createSettingsData(ctx));
 
   function render() {
-    if (st.destroyed) return;
+    if (st.destroyed || ctx.order.deferRender()) return;
+    ctx.order.rememberFocus();
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const restoreSessions = st.activeTab === 'sessions' && rememberSessionPosition(root, activeEl);
     const keepSearchFocus = Boolean(ctx.sessionSearchRef && activeEl === ctx.sessionSearchRef);
     const prevSelStart =
       keepSearchFocus && typeof ctx.sessionSearchRef.selectionStart === 'number'
@@ -236,7 +243,9 @@ function mountSettings(container, adapter, opts) {
     else if (st.activeTab === 'sessions') body.appendChild(renderSettingsSessionsTab(ctx, tr));
     else body.appendChild(renderSettingsRuntimeTab(ctx, tr));
     root.appendChild(body);
+    ctx.order.restoreFocus();
 
+    if (restoreSessions) restoreSessions(body);
     if (keepSearchFocus && ctx.sessionSearchRef) {
       focusSafe(ctx.sessionSearchRef);
       if (
@@ -294,9 +303,11 @@ function mountSettings(container, adapter, opts) {
       if (st.destroyed) return;
       st.destroyed = true;
       mpState.destroyed = true;
+      ctx.order.cancel();
       stopTheme();
       ctx.clearDelConfirm();
       ctx.destroyModelPicker();
+      ctx.sessionInspector?.close();
       if (st.searchIndex) {
         st.searchIndex.clear();
         st.searchIndex = null;

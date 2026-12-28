@@ -99,6 +99,21 @@ function parseWorktreeListPorcelain(raw) {
   return list;
 }
 
+// 只核验登记与分支，不走完整清单的脏文件、提交和合并探测。
+export function matchesManagedWorktree(workspaceRoot, branch) {
+  const { root, dir } = repoWorktreeBucket(workspaceRoot);
+  const key = normalizePathKey(workspaceRoot);
+  if (!branch || normalizePathKey(path.dirname(workspaceRoot)) !== normalizePathKey(dir))
+    return false;
+  const list = gitExec(['worktree', 'list', '--porcelain'], root);
+  return (
+    list.code === 0 &&
+    parseWorktreeListPorcelain(list.out).some(
+      (item) => normalizePathKey(item.path) === key && item.branch === branch
+    )
+  );
+}
+
 function normalizePathKey(p) {
   try {
     const rp = realpathNative(p);

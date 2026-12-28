@@ -11,6 +11,7 @@ import {
   withFakeBoardEnv,
 } from '../helpers/fake-dom.mjs';
 import { executeControlAction } from '../../src/control-actions.mjs';
+import { withTempWorkspaces } from '../helpers/sidebar.mjs';
 import { applyConfigPatch } from '../../src/config-patch.mjs';
 import { readAppResource } from '../../src/mcp/codex-app.mjs';
 
@@ -529,6 +530,362 @@ test('v1.6 config: ui.showSecondaryAgents accepts booleans only', () => {
     () => applyConfigPatch({}, { ui: { showSecondaryAgents: 1 } }),
     /invalid ui\.showSecondaryAgents \(expected boolean\)/
   );
+});
+
+test('display orders reject unsafe values and merge one model list per config layer', async () => {
+  for (const ui of [
+    { agentOrder: 'codex' },
+    { agentOrder: [false] },
+    { agentOrder: ['unknown'] },
+    { agentOrder: [] },
+    { modelOrder: null },
+    { modelOrder: [] },
+    { modelOrder: { unknown: ['ok'] } },
+    { modelOrder: { codex: null } },
+    { modelOrder: { codex: [' '] } },
+    { modelOrder: { codex: [123] } },
+    { modelOrder: { codex: ['__proto__'] } },
+    { modelOrder: { constructor: ['ok'] } },
+    JSON.parse('{"modelOrder":{"__proto__":["ok"]}}'),
+  ])
+    assert.throws(() => applyConfigPatch({}, { ui }), /invalid ui/);
+
+  await withTempWorkspaces(2, async ({ repos, home }) => {
+    const [first, second] = repos;
+    const local = { ui: { modelOrder: { dsh: ['local'], codex: [false] } } };
+    const file = path.join(first, 'braid.config.json');
+    fs.writeFileSync(file, JSON.stringify(local));
+    const patch = (ui) =>
+      executeControlAction({
+        action: 'settings:patch',
+        workspace: first,
+        payload: { patch: { ui } },
+      });
+    const get = async (workspace, currentHost) =>
+      (await executeControlAction({ action: 'settings:get', workspace, currentHost })).body;
+    assert.equal((await get(second, 'dsh')).config.ui.modelOrder, undefined);
+    assert.ok((await patch({ theme: 'dark', modelOrder: { dsh: ['global'] } })).ok);
+    assert.ok(
+      (
+        await patch({
+          agentOrder: ['codex', 'agy', 'agy'],
+          modelOrder: { codex: ['inherit', 'x/a', 'y/a', 'x/a'] },
+        })
+      ).ok
+    );
+    const disk = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
+    assert.deepEqual(disk.ui.agentOrder, ['codex', 'agy']);
+    assert.deepEqual(disk.ui.modelOrder, { dsh: ['global'], codex: ['x/a', 'y/a'] });
+    assert.equal(disk.ui.theme, 'dark');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), local);
+    for (const host of ['agy', 'codex', 'dsh']) {
+      const scoped = await get(first, host);
+      assert.deepEqual(scoped.config.ui.modelOrder, { dsh: ['local'], codex: ['x/a', 'y/a'] });
+      assert.equal(scoped.overrides['ui.modelOrder.dsh'].scope, 'workspace');
+      assert.deepEqual((await get(second, host)).config.ui.modelOrder, disk.ui.modelOrder);
+    }
+  });
+});
+
+function moveHandle(root, id, key) {
+  const handle = root.querySelectorAll('.braid-order-handle').find((n) => n.dataset.orderId === id);
+  assert.ok(handle?.getAttribute('aria-label'), id);
+  handle.emit('keydown', { key, preventDefault() {}, stopPropagation() {} });
+}
+
+test('Agent ordering preserves hidden and disabled slots and survives reopen', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const patches = [];
+    const ui = { agentOrder: ['agy', 'claude', 'dsh', 'codex', 'grok'] };
+    const adapter = {
+      getSettings: async () => ({
+        ok: true,
+        config: { ui },
+        enabled_agents: { ...ALL_AGENTS, dsh: false },
+        targets: {},
+      }),
+      patchSettings: async (patch) => {
+        patches.push(patch);
+        Object.assign(ui, patch.ui);
+        return { ok: true, config: { ui } };
+      },
+    };
+    const cards = () =>
+      container.querySelectorAll('.braid-set-agent-card').map((n) => n.dataset.agentId);
+    let panel = BraidBoard.mountSettings(container, adapter);
+    await flushMicrotasks();
+    moveHandle(container, 'agy', 'ArrowUp');
+    moveHandle(container, 'codex', 'ArrowUp');
+    assert.deepEqual(cards(), ['codex', 'agy']);
+    container.querySelector('.braid-set-fold-toggle').click();
+    moveHandle(container, 'dsh', 'ArrowUp');
+    assert.deepEqual(cards(), ['codex', 'agy', 'dsh']);
+    await flushMicrotasks();
+    assert.deepEqual(patches, [{ ui: { agentOrder: ['codex', 'claude', 'dsh', 'agy', 'grok'] } }]);
+    panel.destroy();
+    ui.showSecondaryAgents = true;
+    panel = BraidBoard.mountSettings(container, adapter);
+    await flushMicrotasks();
+    assert.deepEqual(cards(), ['codex', 'claude', 'agy', 'grok']);
+    panel.destroy();
+  });
+});
+
+test('send and ask share complete model IDs, retaining absent IDs and selection', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const patches = [];
+    const ui = { modelOrder: { codex: ['x/a', 'b', 'y/a'] } };
+    const ids = ['x/a', 'y/a', 'd', 'x/a'];
+    const adapter = {
+      getSettings: async () => ({ ok: true, config: { ui }, targets: {} }),
+      patchSettings: async (patch) => {
+        patches.push(patch);
+        Object.assign(ui, patch.ui);
+        return { ok: true };
+      },
+      listModels: async () => ({
+        ok: true,
+        targets: {
+          codex: { models: ids.map((id) => ({ id, label: 'Same', efforts: ['low', 'high'] })) },
+        },
+        defaults: { codex: { model: 'x/a', effort: 'high', askModel: 'x/a', askEffort: 'high' } },
+      }),
+    };
+    const choices = () =>
+      container.querySelectorAll('.braid-model-option').map((n) => n.dataset.value);
+    const open = (index) => container.querySelectorAll('.braid-model-select')[index].click();
+    let panel = BraidBoard.mountSettings(container, adapter);
+    await flushMicrotasks();
+    open(0);
+    assert.deepEqual(choices(), ['inherit', 'x/a', 'y/a', 'd']);
+    assert.equal(container.querySelectorAll('.braid-model-order-row').length, 3);
+    moveHandle(container, 'y/a', 'ArrowUp');
+    moveHandle(container, 'y/a', 'ArrowUp');
+    await flushMicrotasks();
+    assert.deepEqual(patches, [{ ui: { modelOrder: { codex: ['y/a', 'b', 'x/a', 'd'] } } }]);
+    assert.deepEqual(choices(), ['inherit', 'y/a', 'x/a', 'd']);
+    assert.equal(container.querySelector('.braid-effort-slider').value, '1');
+    container.querySelectorAll('.braid-model-option')[2].click();
+    open(1);
+    assert.deepEqual(choices(), ['inherit', 'y/a', 'x/a', 'd']);
+    assert.equal(container.querySelector('.braid-model-select').dataset.value, 'x/a');
+    panel.destroy();
+    ids.push('b');
+    panel = BraidBoard.mountSettings(container, { ...adapter });
+    await flushMicrotasks();
+    open(0);
+    assert.deepEqual(choices(), ['inherit', 'y/a', 'b', 'x/a', 'd']);
+    assert.equal(patches.length, 1);
+    panel.destroy();
+  });
+});
+
+test('serial order writes roll back to the last success and expire stale retries', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const writes = [];
+    const panel = BraidBoard.mountSettings(container, {
+      getSettings: async () => ({ ok: true, config: { ui: { theme: 'light' } }, targets: {} }),
+      patchSettings: (patch) => new Promise((resolve) => writes.push({ patch, resolve })),
+    });
+    const cards = () =>
+      container.querySelectorAll('.braid-set-agent-card').map((n) => n.dataset.agentId);
+    const settle = async (index, ok) => {
+      writes[index].resolve({ ok, config: { ui: { theme: 'dark' } } });
+      await flushMicrotasks();
+    };
+    await flushMicrotasks();
+    moveHandle(container, 'dsh', 'ArrowUp');
+    moveHandle(container, 'dsh', 'ArrowUp');
+    panel.refresh();
+    await flushMicrotasks();
+    assert.equal(writes.length, 1);
+    assert.deepEqual(cards(), ['dsh', 'agy', 'codex']);
+    await settle(0, false);
+    assert.deepEqual(cards(), ['dsh', 'agy', 'codex']);
+    assert.equal(container.querySelector('.braid-order-retry'), null);
+    await settle(1, true);
+    moveHandle(container, 'dsh', 'ArrowDown');
+    moveHandle(container, 'dsh', 'ArrowDown');
+    await flushMicrotasks();
+    await settle(2, true);
+    await settle(3, false);
+    assert.deepEqual(cards(), ['agy', 'dsh', 'codex']);
+    const retry = container.querySelector('.braid-order-retry');
+    retry.click();
+    await flushMicrotasks();
+    assert.deepEqual(writes[4].patch, writes[3].patch);
+    await settle(4, false);
+    const stale = container.querySelector('.braid-order-retry');
+    moveHandle(container, 'dsh', 'ArrowUp');
+    stale.click();
+    await flushMicrotasks();
+    assert.equal(writes.length, 6);
+    await settle(5, true);
+    assert.deepEqual(cards(), ['dsh', 'agy', 'codex']);
+    panel.destroy();
+  });
+});
+
+test('a fresh settings read retires a failed retry only when its saved order changed', async () => {
+  await withTempWorkspaces(1, async ({ repos: [workspace] }) => {
+    const patch = (ui) =>
+      executeControlAction({ action: 'settings:patch', workspace, payload: { patch: { ui } } });
+    const read = async () =>
+      (await executeControlAction({ action: 'settings:get', workspace })).body;
+    await patch({ agentOrder: ['agy', 'codex', 'dsh'] });
+    await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+      let attempts = 0;
+      const panel = BraidBoard.mountSettings(container, {
+        getSettings: async () => ({ ...(await read()), targets: {} }),
+        patchSettings: async ({ ui }) => {
+          if (++attempts === 1) throw new Error('offline');
+          return (await patch(ui)).body;
+        },
+      });
+      await flushMicrotasks();
+      moveHandle(container, 'codex', 'ArrowUp');
+      await flushMicrotasks();
+      await patch({ theme: 'dark' });
+      panel.refresh();
+      await flushMicrotasks();
+      const retry = container.querySelector('.braid-order-retry');
+      assert.ok(retry);
+      const latest = ['dsh', 'agy', 'codex'];
+      await patch({ agentOrder: latest });
+      panel.refresh();
+      await flushMicrotasks();
+      retry.click();
+      await flushMicrotasks();
+      assert.equal(attempts, 1);
+      assert.equal(container.querySelector('.braid-order-retry'), null);
+      assert.equal(container.querySelector('.braid-set-agent-card').dataset.agentId, 'dsh');
+      assert.deepEqual((await read()).config.ui.agentOrder, latest);
+      panel.destroy();
+    });
+  });
+});
+
+test('reopening waits for writes and workspace orders stay local', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const pending = [];
+    const ui = {};
+    let overrides = {};
+    const adapter = {
+      getSettings: async () => ({ ok: true, config: { ui: { ...ui } }, overrides, targets: {} }),
+      patchSettings: (patch) =>
+        new Promise((resolve) => {
+          pending.push(() => {
+            Object.assign(ui, patch.ui);
+            resolve({ ok: true });
+          });
+        }),
+    };
+    const panel = BraidBoard.mountSettings(container, adapter);
+    assert.ok(container.querySelector('.braid-order-handle').disabled);
+    await flushMicrotasks();
+    moveHandle(container, 'dsh', 'ArrowUp');
+    moveHandle(container, 'dsh', 'ArrowUp');
+    panel.destroy();
+    const reopened = BraidBoard.mountSettings(container, adapter);
+    await flushMicrotasks();
+    assert.equal(pending.length, 1);
+    pending.shift()();
+    await flushMicrotasks();
+    pending.shift()();
+    await flushMicrotasks();
+    assert.equal(container.querySelector('.braid-set-agent-card').dataset.agentId, 'dsh');
+    let late;
+    const get = adapter.getSettings;
+    adapter.getSettings = () => new Promise((resolve) => (late = resolve));
+    reopened.refresh();
+    adapter.getSettings = get;
+    overrides = { 'ui.agentOrder': { scope: 'workspace' } };
+    reopened.refresh();
+    await flushMicrotasks();
+    late({ ok: true, config: { ui: { agentOrder: ['agy', 'dsh'] } } });
+    await flushMicrotasks();
+    assert.equal(container.querySelector('.braid-set-agent-card').dataset.agentId, 'dsh');
+    assert.ok(container.querySelector('.braid-order-handle').disabled);
+    moveHandle(container, 'dsh', 'ArrowDown');
+    await flushMicrotasks();
+    assert.equal(pending.length, 0);
+    reopened.destroy();
+  });
+});
+
+test('drag release checks live model IDs, cancels safely and cleans up its listeners', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    const previousWindow = globalThis.window;
+    const win = createFakeNode('window');
+    globalThis.window = Object.assign(win, { innerHeight: 800, innerWidth: 500 });
+    let panel;
+    try {
+      let refresh;
+      const patches = [];
+      const models = (ids) => ({
+        ok: true,
+        targets: { codex: { models: ids.map((id) => ({ id })) } },
+      });
+      panel = BraidBoard.mountSettings(container, {
+        getSettings: async () => ({ ok: true, config: { ui: {} }, targets: {} }),
+        listModels: async (opts) =>
+          opts.refresh ? new Promise((resolve) => (refresh = resolve)) : models(['a', 'b', 'c']),
+        patchSettings: async (patch) => {
+          patches.push(patch);
+          return { ok: true };
+        },
+      });
+      await flushMicrotasks();
+      const event = (clientY) => ({ clientX: 25, clientY, button: 0, pointerId: 7 });
+      const start = () => {
+        const list = container.querySelector('.braid-model-listbox');
+        list.getBoundingClientRect = () => ({ top: 0, bottom: 160, left: 0, right: 100 });
+        const rows = list.querySelectorAll('.braid-model-order-row');
+        rows.forEach((row, i) => {
+          row.getBoundingClientRect = () => ({ top: 40 * i, bottom: 40 * (i + 1) });
+        });
+        rows[2].querySelector('.braid-order-handle').emit('pointerdown', event(99));
+        doc.emit('pointermove', event(5));
+        assert.equal(rows[0].dataset.orderInsert, 'top');
+        return list;
+      };
+      const open = () => {
+        container.querySelector('[data-action="settings-refresh-models"]').click();
+        container.querySelector('.braid-model-select').click();
+      };
+      open();
+      start();
+      doc.emit('pointercancel', event(5));
+      start();
+      win.emit('keydown', { key: 'Escape', preventDefault() {}, stopPropagation() {} });
+      const list = start();
+      refresh(models(['b', 'c', 'd']));
+      await flushMicrotasks();
+      assert.equal(container.querySelector('.braid-model-listbox'), list);
+      doc.emit('pointerup', event(5));
+      await flushMicrotasks();
+      assert.equal(patches.length, 0);
+      assert.equal(doc.listenerCount('pointerup'), 0);
+      container.querySelector('.braid-model-select').click();
+      open();
+      start();
+      refresh(models(['x', 'b', 'c', 'd']));
+      await flushMicrotasks();
+      doc.emit('pointerup', event(5));
+      await flushMicrotasks();
+      assert.deepEqual(patches, [{ ui: { modelOrder: { codex: ['x', 'd', 'b', 'c'] } } }]);
+      start();
+      panel.destroy();
+      for (const type of ['pointermove', 'pointerup', 'pointercancel']) {
+        assert.equal(doc.listenerCount(type), 0);
+      }
+      assert.equal(container.querySelector('.braid-model-popover'), null);
+    } finally {
+      panel?.destroy();
+      if (previousWindow === undefined) delete globalThis.window;
+      else globalThis.window = previousWindow;
+    }
+  });
 });
 
 test('v1.6 header & picker: secondary agents hide until opt-in', async () => {

@@ -1,25 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_CANCEL_GRACE_MS, parseValidSendTimeout } from '../cli-args.mjs';
-import { cancelJobTree, settleFlowDescendants } from '../commands/lifecycle.mjs';
+import { cancelAndWait } from '../commands/cancel-tree.mjs';
+import { cancelJobTree } from '../commands/lifecycle.mjs';
 import { redactSensitiveText } from '../guardrails.mjs';
 import { buildFlowRecoveryHint } from '../job-diagnostics.mjs';
-import {
-  liveJobStatus,
-  lookupJob,
-  pidAlive,
-  recoverWorkerExit,
-  updateState,
-} from '../job-store.mjs';
+import { inspectJob, lookupJob } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
-import { signalGroup } from '../process-tree.mjs';
 import { buildWorkflowApprovalEvidence } from './approval-evidence.mjs';
 import {
   cleanupManagedWorktree,
   createManagedWorktree,
   resolveWorktreeAnchoredCwd,
 } from '../worktree.mjs';
-import { jobWatchPaths, watchWait } from '../watch-wait.mjs';
+import {
+  createWaitProbe,
+  DEFAULT_WAIT_IDENTITY_RECHECK_MS,
+  jobWatchPaths,
+  watchWait,
+} from '../watch-wait.mjs';
 import { spawnDetachedWorkerProcess } from '../worker-shared.mjs';
 import {
   attachStagedFlowResumePid,
@@ -329,6 +328,7 @@ export async function runStagedWorkflow({
   let verificationDeadline = Infinity;
   const retryGrace = new Map();
   const cancelRequested = new Set();
+  const childProbe = createWaitProbe({ identityRecheckMs: DEFAULT_WAIT_IDENTITY_RECHECK_MS });
 
   while (true) {
     if (signal?.aborted) {
@@ -350,7 +350,7 @@ export async function runStagedWorkflow({
         if (inMemStage.phase === 'waiting_approval') inMemStage.phase = 'pending';
       }
     }
-    const rawObs = collectChildObservations(flowJobId, root);
+    const rawObs = collectChildObservations(flowJobId, root, { probe: childProbe });
     const observations = await finalizeCompletedTaskResults(
       flowJobId,
       def,
@@ -385,7 +385,7 @@ export async function runStagedWorkflow({
           };
         }
       }
-      matchedStageOutputs = collectStageOutputs(def, observedWf, root);
+      matchedStageOutputs = collectStageOutputs(def, observedWf, root, { probe: childProbe });
     }
     const reduced = reduceStagedWorkflow(def, wf, observations, {
       verificationExpired: Date.now() >= verificationDeadline,
@@ -459,7 +459,9 @@ export async function runStagedWorkflow({
     if (settled) return settled;
 
     if (reduced.toDispatch.length > 0) {
-      const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root);
+      const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root, {
+        probe: childProbe,
+      });
       const skippedStages = new Set(
         (wf.stages || []).filter((s) => s.phase === 'skipped').map((s) => s.key)
       );
@@ -486,6 +488,7 @@ export async function runStagedWorkflow({
     const waitedFrom = stateFileSignature(job);
     await watchWait({
       paths: jobWatchPaths(job),
+      watchFile: 'state.json',
       signal,
       deadline: verificationDeadline,
       fallbackMs: STAGE_FALLBACK_MS,
@@ -506,62 +509,50 @@ function collectCurrentWorkflow(flowId, root) {
 export async function cancelStagedFlowRun(
   flowId,
   workspaceRoot,
-  { graceMs = DEFAULT_CANCEL_GRACE_MS } = {}
+  { graceMs = DEFAULT_CANCEL_GRACE_MS, expected: snapshot } = {}
 ) {
   const found = lookupJob(flowId, workspaceRoot);
   if (!found?.job) {
     return { ok: false, notFound: true, error: `Flow job "${flowId}" not found.` };
   }
   const targetRoot = found.root;
-  const canceled = cancelStagedWorkflowCheckpoint(flowId, targetRoot);
-  if (!canceled.ok || canceled.notFound) return canceled;
-  const activeIds = Array.isArray(canceled.child_job_ids) ? canceled.child_job_ids : [];
-  if (!canceled.was_running && activeIds.length === 0) return canceled;
-  try {
-    cancelJobTree(flowId, targetRoot);
-  } catch {}
-  const settled = await settleFlowDescendants(flowId, targetRoot, graceMs);
-  // 子 worker 可能已退出，父进程在收到退出通知前就因取消而终止。
-  for (const id of activeIds) {
-    const child = lookupJob(id, targetRoot);
-    if (child?.job.status === 'running' && !pidAlive(child.job.pid)) {
-      recoverWorkerExit(id, child.root, child.job.pid, child.job.workflow?.execution_seq ?? 1);
-    }
+  const view = inspectJob(found.job);
+  // 身份未知时只请求协作取消，不抢先覆盖仍可能提交的终态或撤销启动认领。
+  if (view.status === 'running' && view.worker_check.state === 'unknown') {
+    if (snapshot) return { ok: false, error: 'Worker identity changed. Refresh the flow.' };
+    const settled = await cancelAndWait(flowId, targetRoot, {
+      waitMs: graceMs,
+      expected: found.job,
+    });
+    return {
+      ...settled,
+      flow_id: flowId,
+      was_running: true,
+      error: settled.ok ? undefined : settled.message,
+    };
   }
-  if (canceled.was_running) {
-    const deadline = Date.now() + graceMs;
-    while (Date.now() < deadline) {
-      const current = lookupJob(flowId, targetRoot)?.job;
-      if (!current || liveJobStatus(current) !== 'running') break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    // If the worker exited superseded after the seq bump, settle the row as canceled.
-    updateState((state) => {
-      const current = (state.jobs || []).find((j) => j.id === flowId);
-      if (!current || current.workflow?.execution_seq !== canceled.execution_seq) return;
-      if (current.status === 'running' && current.workflow?.phase === 'canceled') {
-        current.status = 'canceled';
-        current.reason = 'canceled';
-        current.finished_at = new Date().toISOString();
-      }
-    }, targetRoot);
-  }
-  return { ...canceled, settled };
+  const canceled =
+    view.status === 'running' || view.status === 'attention'
+      ? cancelStagedWorkflowCheckpoint(flowId, targetRoot, { expected: found.job, snapshot })
+      : {
+          ok: true,
+          already_terminal: true,
+          flow_id: flowId,
+          status: view.status,
+          execution_seq: found.job.workflow?.execution_seq,
+        };
+  if (!canceled.ok) return canceled;
+  const expected = {
+    ...found.job,
+    workflow: { ...found.job.workflow, execution_seq: canceled.execution_seq ?? 1 },
+  };
+  const settled = await cancelAndWait(flowId, targetRoot, { waitMs: graceMs, expected });
+  if (!settled.ok) return { ...canceled, ok: false, error: settled.message, settled };
+  return { ...canceled, status: settled.status, settled };
 }
 
 function spawnClaimedFlowWorker(flowId, targetRoot, claim, spawnWorker, extra = {}) {
   const job = claim.job;
-  if (job.result_file) {
-    try {
-      fs.unlinkSync(`${job.result_file}.status.json`);
-    } catch {}
-  }
-  // A stale cancel marker would make the new worker abort on its first poll.
-  if (job.spec_file) {
-    try {
-      fs.unlinkSync(`${job.spec_file}.cancel`);
-    } catch {}
-  }
   let child;
   try {
     child = spawnWorker(flowId, job.cwd || targetRoot, job.log_file, '_flow_worker');
@@ -578,12 +569,10 @@ function spawnClaimedFlowWorker(flowId, targetRoot, claim, spawnWorker, extra = 
     claimToken: claim.claim_token,
     executionSeq: claim.execution_seq,
     pid: child.pid,
+    workerIdentity: child.workerIdentity,
   });
-  // A newer generation took over during the spawn: drop the extra child, never adopt its PID.
+  // A superseded worker rejects its own startup; never signal a bare PID.
   if (attached.stale) {
-    try {
-      signalGroup(child.pid, 'SIGTERM');
-    } catch {}
     return { ok: true, flow_id: flowId, status: 'running', already_running: true };
   }
   return { ok: true, flow_id: flowId, status: 'running', pid: child.pid, ...extra };
@@ -592,13 +581,22 @@ function spawnClaimedFlowWorker(flowId, targetRoot, claim, spawnWorker, extra = 
 export function resumeStagedFlowWorker(
   flowId,
   workspaceRoot,
-  { approveStageKey = null, approvedVia = 'ui', spawnWorker = spawnDetachedWorkerProcess } = {}
+  {
+    approveStageKey = null,
+    approvedVia = 'ui',
+    expected,
+    spawnWorker = spawnDetachedWorkerProcess,
+  } = {}
 ) {
   const found = lookupJob(flowId, workspaceRoot);
   if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };
   const targetRoot = found.root;
   // Claim before spawning: a second resume sees the claim and never starts a parent worker.
-  const claim = claimStagedFlowResume(flowId, targetRoot, { approveStageKey, approvedVia });
+  const claim = claimStagedFlowResume(flowId, targetRoot, {
+    approveStageKey,
+    approvedVia,
+    expected,
+  });
   if (!claim.ok) return claim;
   if (claim.claimed !== true) {
     return {
@@ -619,7 +617,7 @@ export function resumeStagedFlowWorker(
 export function rerunStagedFlowWorker(
   flowId,
   workspaceRoot,
-  { fromStageKey, spawnWorker = spawnDetachedWorkerProcess } = {}
+  { fromStageKey, expected, spawnWorker = spawnDetachedWorkerProcess } = {}
 ) {
   const found = lookupJob(flowId, workspaceRoot);
   if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };
@@ -639,7 +637,7 @@ export function rerunStagedFlowWorker(
   } catch (err) {
     return { ok: false, error: err?.why || err?.message || 'Invalid workflow definition.' };
   }
-  const claim = claimStagedFlowRerun(flowId, targetRoot, { fromStageKey, def });
+  const claim = claimStagedFlowRerun(flowId, targetRoot, { fromStageKey, def, expected });
   if (!claim.ok) return claim;
   return spawnClaimedFlowWorker(flowId, targetRoot, claim, spawnWorker, {
     execution_seq: claim.execution_seq,

@@ -25,7 +25,6 @@ import {
 import { renderJobResponse } from '../job-diagnostics.mjs';
 import { finishJob, makeJobId, repoRoot, updateState, workspaceStateDir } from '../job-store.mjs';
 import { createActivityTracker } from '../observation.mjs';
-import { processIdentity } from '../process-tree.mjs';
 import {
   buildJobArtifactPaths,
   DEFAULT_CANCEL_GRACE_MS,
@@ -145,10 +144,13 @@ async function executeFlowInProcess({ flowJobId, job, spec, root, signal, trace,
     configPath: spec.explicit_config_path || null,
     permissions: spec.permissions || null,
     progressFile: job.progress_file,
+    executionSeq: job.workflow?.execution_seq ?? 1,
     signal: flowAbort.signal,
     closed: false,
     ownerPid: process.pid,
-    ownerIdentity: processIdentity(process.pid),
+    ownerIdentity: job.worker_identity,
+    ownerIdentityPromise: null,
+    ownerIdentityResolved: Boolean(job.worker_identity?.born),
     tracker: createActivityTracker(),
     rosterFiles,
     trace,
@@ -274,6 +276,7 @@ export async function cmdFlowWorker(flowJobId) {
           : { status: 'done', warnings: false };
       const finishedFlow = finishJob(flowJobId, body, finishMeta, root, {
         expectedSeq: job.workflow?.execution_seq ?? 1,
+        expectedWorker: job,
       });
       if (!finishedFlow) return;
       await runPostFinishHooks(finishedFlow, {
@@ -289,11 +292,13 @@ export async function cmdFlowWorker(flowJobId) {
     },
     async onError({ error, root }) {
       cleanupFlowRosterFiles(rosterFiles, jobsDir, flowJobId);
-      const settled = await settleFlowDescendants(flowJobId, root, DEFAULT_CANCEL_GRACE_MS);
-      if (!settled.ok && error && typeof error === 'object') {
-        const extra = formatIncompleteTeardown(settled);
-        error.reason = 'incomplete_teardown';
-        error.message = `${error.message || 'Flow execution failed.'} (${extra})`;
+      if (error?.reason !== 'incomplete_teardown') {
+        const settled = await settleFlowDescendants(flowJobId, root, DEFAULT_CANCEL_GRACE_MS);
+        if (!settled.ok && error && typeof error === 'object') {
+          const extra = formatIncompleteTeardown(settled);
+          error.reason = 'incomplete_teardown';
+          error.message = `${error.message || 'Flow execution failed.'} (${extra})`;
+        }
       }
       try {
         if (trace) saveFlowTrace(trace, root);
@@ -389,6 +394,7 @@ async function dispatchFlow(opts) {
 
   const child = spawnDetachedWorkerProcess(created.id, cwd, created.paths.log_file, '_flow_worker');
   created.record.pid = child.pid;
+  created.record.worker_identity = child.workerIdentity;
   updateState((state) => state.jobs.push(created.record), root);
   if (opts.wait) {
     process.stderr.write(

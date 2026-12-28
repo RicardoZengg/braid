@@ -142,6 +142,7 @@ function createModelPickerView(ctx) {
           ctx.buildModelLine(tr, targetId, 'ask', models, targetDefaults, targetMappings)
         );
       slot.appendChild(lines);
+      if (!state.openMenuKey?.startsWith(targetId + ':')) ctx.order?.feedback(slot, targetId);
       if (probe && probe.status !== 'cached') slot.appendChild(probeHint(tr, targetId, probe));
       if (
         state.modelsNoticeTone === 'error' &&
@@ -191,11 +192,14 @@ function createModelPickerView(ctx) {
       do {
         ctx.needsRerender = false;
         // Rebuilding mid-drag would detach the focused range input; defer until release.
-        if (ctx.effortDragging && ctx.openPopoverEl) {
+        if (ctx.order?.active || (ctx.effortDragging && ctx.openPopoverEl)) {
           ctx.deferredDragRender = true;
           break;
         }
+        ctx.deferredDragRender = false;
+        ctx.order?.rememberFocus();
         renderModelsNow(force);
+        ctx.order?.restoreFocus(true);
         force = false;
       } while (ctx.needsRerender && !state.destroyed);
     } finally {

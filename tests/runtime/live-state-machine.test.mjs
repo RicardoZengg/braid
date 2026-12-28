@@ -660,3 +660,44 @@ test('a settled job without progress.json keeps terminal usage and live_state', 
     assert.equal(paused.live_state, 'waiting_approval');
   });
 });
+
+test('M06: startup, tool, reconnect and effective progress clocks', async () => {
+  const { progressHealth } = await import('../../src/observation.mjs');
+  const start = Date.parse('2026-12-10T12:00:00Z');
+  const at = (ms) => new Date(start + ms).toISOString();
+  const job = { id: 'fake', status: 'running', started_at: at(0), stall_timeout: '10s' };
+  const health = (snapshot, ms) => progressHealth(job, snapshot, start + ms);
+  assert.equal(health({}, 0).heartbeat_age_seconds, null);
+  assert.equal(health({}, 10000).stale_busy, true);
+  const snap = { live_state: 'reconnecting', last_event_at: at(10000), last_progress_at: at(1000) };
+  assert.equal(health(snap, 10999).stale_busy, undefined);
+  assert.equal(health(snap, 11000).stale_busy, true);
+  snap.last_event_at = at(12000);
+  assert.equal(health(snap, 12000).progress_age_seconds, 11);
+  snap.live_state = 'tool_running';
+  assert.equal(health(snap, 12000).stale_busy, undefined);
+  snap.live_state = 'thinking';
+  snap.last_progress_at = at(13000);
+  assert.equal(health(snap, 13000).stale_busy, undefined);
+  job.stall_timeout = 'none';
+  assert.equal(health(snap, 9999999).stale_busy, undefined);
+  await withTempWorkspace(async ({ repo }) => {
+    job.progress_file = path.join(repo, 'progress.json');
+    const stuck_notice = { pattern: 'repeated_error', count: 4 };
+    fs.writeFileSync(
+      job.progress_file,
+      JSON.stringify({
+        ...snap,
+        stuck_notice,
+        active_tool: { name: 'bash', summary: 'check --token DEMO_SECRET' },
+        recent_activities: [{ input_preview: 'check --password=DEMO_SECRET' }],
+      })
+    );
+    const observation = readObservation(job);
+    assert.equal(observation.status, 'running');
+    assert.equal(observation.worker_check.state, 'unknown');
+    assert.deepEqual(observation.stuck_notice, stuck_notice);
+    assert.doesNotMatch(JSON.stringify(observation), /DEMO_SECRET/);
+    assert.ok(bytes(observation) + 1 <= 8192);
+  });
+});

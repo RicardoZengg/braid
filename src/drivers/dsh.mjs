@@ -281,6 +281,7 @@ export const dshDriver = {
     readonly = false,
     permissions = 'unrestricted',
     conversationId = null,
+    isolateSessions,
   }) {
     const effectiveReadonly = kind === 'ask' || Boolean(readonly);
     const permPreset =
@@ -289,7 +290,13 @@ export const dshDriver = {
         : effectiveReadonly
           ? 'read-only'
           : 'workspace-write';
-    const patchFile = writeDshModelPatchFile({ workspace, model, effort, conversationId });
+    const patchFile = writeDshModelPatchFile({
+      workspace,
+      model,
+      effort,
+      conversationId,
+      isolateSessions,
+    });
 
     const args = [
       '--profile',

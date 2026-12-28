@@ -69,8 +69,25 @@ if (uniqueFiles.length === 0) {
   process.exit(1);
 }
 
+const HOST_SESSION_ENV_KEYS = [
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'ANTIGRAVITY_LS_ADDRESS',
+  'ANTIGRAVITY_CSRF_TOKEN',
+  'ANTIGRAVITY_SIDECAR_WEB_PORT',
+  'ANTIGRAVITY_SIDECAR_UI_TOKEN',
+  'BRAID_CALLER_HOST',
+  'BRAID_CALLER_SESSION_ID',
+  'BRAID_CALLER_SESSION_TITLE',
+  'CODEX_THREAD_ID',
+  'DSH_SESSION_ID',
+];
+
+const testEnv = { ...process.env };
+for (const key of HOST_SESSION_ENV_KEYS) delete testEnv[key];
+
 const res = spawnSync(process.execPath, ['--test', ...flags, ...uniqueFiles], {
   cwd: ROOT_DIR,
   stdio: 'inherit',
+  env: testEnv,
 });
 process.exit(res.status ?? 1);

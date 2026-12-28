@@ -1,3 +1,4 @@
+import { redactActivity } from './observation.mjs';
 import { noteToolTiming } from './context-window.mjs';
 
 const THINKING_CAP = 1200;
@@ -48,7 +49,7 @@ function capText(value, cap, tail = false) {
 function previewValue(value) {
   if (value === undefined || value === null) return '';
   const text = typeof value === 'string' ? value : (JSON.stringify(value) ?? '');
-  return capText(text, PREVIEW_CAP);
+  return capText(redactActivity(text), PREVIEW_CAP);
 }
 
 function firstString(...candidates) {

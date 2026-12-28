@@ -157,6 +157,7 @@ window.__ModuleLoader__.load({
       'delete',
       'archive',
       'continue',
+      'steer',
       'restart',
       'handoff',
       'fork',
@@ -192,6 +193,13 @@ window.__ModuleLoader__.load({
         const msg =
           (data && typeof data === 'object' && (data.error || data.message)) ||
           `Braid API request failed (HTTP ${res.status})`;
+        if (
+          (payload.action === 'steer' || payload.action?.startsWith('steer:')) &&
+          [403, 409].includes(res.status) &&
+          data?.reason
+        )
+          return data;
+        if (res.status === 404 && Array.isArray(data?.not_found)) return data;
         const err = new Error(msg);
         err.status = res.status;
         if (data && typeof data === 'object' && data.dirty) {
@@ -206,7 +214,12 @@ window.__ModuleLoader__.load({
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
         throw new Error('Unexpected non-JSON response from Braid API');
       }
-      if (data.ok && payload && MUTATING.has(payload.action)) {
+      if (
+        data.ok &&
+        payload &&
+        MUTATING.has(payload.action) &&
+        (payload.action !== 'steer' || data.claimed)
+      ) {
         const ev = {
           type: 'board_changed',
           reason: payload.action,
@@ -265,8 +278,12 @@ window.__ModuleLoader__.load({
         const b = Object.assign({ action }, payload || {});
         if (callOpts && callOpts.global) {
           if (
-            (action === 'doctor' || action === 'settings:get' || action === 'routing:status') &&
-            pinTraj
+            (action === 'doctor' ||
+              action === 'settings:get' ||
+              action === 'routing:status' ||
+              action === 'routing:preview') &&
+            pinTraj &&
+            !b.trajectoryId
           )
             b.trajectoryId = pinTraj;
           if (action === 'usage' && b.days === undefined) b.days = 30;
@@ -310,6 +327,7 @@ window.__ModuleLoader__.load({
         writeInvoke,
         overrides: {
           getInitialState: () => ({ workspaceLabel: '', sessionId: getSid() }),
+          steerScope: () => JSON.stringify([getSid(), pinSid, pinTraj]),
           subscribe(fn) {
             if (!lRef) return () => {};
             lRef.current.add(fn);

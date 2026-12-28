@@ -89,7 +89,7 @@ test('agent .run(), synthesize, non-string prompt guard, .continue(), and schema
     const fgRes = runFlowBraid(['flow', 'unit', '--foreground', '--prompt', 'Verify primitives'], {
       cwd: repo,
     });
-    assert.equal(fgRes.code, 0, fgRes.stderr);
+    assert.equal(fgRes.code, 0, `${fgRes.stderr}\n${fgRes.stdout}`);
     assert.match(fgRes.stdout, /ALL_UNIT_OK modelB=gpt-6\.0-astra items=repaired/);
   } finally {
     fs.rmSync(repo, RM_OPTS);

@@ -46,6 +46,7 @@ function createBoardData(ctx) {
   // Archive one card in place. The server expands `includeThread`, so every sibling turn of the
   // thread moves with it and the card leaves this session's list on the next render.
   async function toggleArchiveJob(job) {
+    if (!job || state.destroyed || state.boardStale || job._ambiguous) return;
     if (!adapter || typeof adapter.archiveJobs !== 'function') return;
     if (state.archivingIds.has(job.id)) return;
     const nextArchived = !job.archived_at;
@@ -182,11 +183,16 @@ function createBoardData(ctx) {
   }
 
   async function handleCardRetry(job) {
-    if (!job || state.destroyed) return;
+    if (
+      !job ||
+      state.destroyed ||
+      recoveryBlock(job, state.details.get(job.id), 'restart', state.boardStale)
+    )
+      return;
     const tr = t();
     if (adapter && typeof adapter.restartJob === 'function') {
       try {
-        const res = await adapter.restartJob({ id: job.id });
+        const res = await adapter.restartJob({ id: job.id, ...recoveryTarget(job) });
         if (res && res.ok) {
           showBraidToast(tr.directRestartSentToast, 'ok');
           if (typeof ctx.refresh === 'function') await ctx.refresh({ force: true });
@@ -211,12 +217,18 @@ function createBoardData(ctx) {
   }
 
   async function handleCardHandoff(job, targetId) {
-    if (!job || !targetId || state.destroyed) return;
+    if (
+      !job ||
+      !targetId ||
+      state.destroyed ||
+      recoveryBlock(job, state.details.get(job.id), 'handoff', state.boardStale)
+    )
+      return;
     const tr = t();
     state.handoffMenuJobId = null;
     if (adapter && typeof adapter.handoffJob === 'function') {
       try {
-        const res = await adapter.handoffJob({ id: job.id, to: targetId });
+        const res = await adapter.handoffJob({ id: job.id, to: targetId, ...recoveryTarget(job) });
         if (res && res.ok) {
           showBraidToast(tr.handoffSentToast(targetId), 'ok');
           if (typeof ctx.refresh === 'function') await ctx.refresh({ force: true });
@@ -295,6 +307,31 @@ function createBoardData(ctx) {
       if (force || wantFull) state.detailQueued.add(jobId);
       return;
     }
+    const rev = state.scopeRev;
+    const source = state.jobs.find((job) => job.id === jobId);
+    if (!source || source._ambiguous) return;
+    const round = source.execution_seq;
+    const current = () =>
+      !state.destroyed &&
+      rev === state.scopeRev &&
+      state.jobs.some(
+        (j) =>
+          !j._ambiguous &&
+          j.id === jobId &&
+          j.trajectory_id === source.trajectory_id &&
+          j.execution_id === source.execution_id &&
+          j.execution_seq === round &&
+          j.recovery?.revision === source.recovery?.revision
+      );
+    const markUnavailable = () => {
+      if (!current()) return;
+      const previous = state.details.get(jobId);
+      state.details.set(jobId, {
+        ...previous,
+        ok: false,
+        recovery: { checked_at: previous?.recovery?.checked_at, blocked: 'stale_snapshot' },
+      });
+    };
     state.detailLoading.add(jobId);
     if (wantFull) {
       state.fullLoading.add(jobId);
@@ -303,17 +340,32 @@ function createBoardData(ctx) {
     try {
       const existing = state.details.get(jobId);
       const useFull = wantFull || Boolean(existing && existing.full);
-      const detail = await adapter.fetchDetail(jobId, useFull ? { full: true } : undefined);
-      if (!state.destroyed && detail && detail.ok !== false) {
+      const detail = await adapter.fetchDetail(jobId, {
+        full: useFull,
+        trajectoryId: source.trajectory_id,
+        executionId: source.execution_id,
+      });
+      if (
+        !state.destroyed &&
+        rev === state.scopeRev &&
+        detail &&
+        detail.ok !== false &&
+        current() &&
+        (!source.execution_id || detail.job?.execution_id === source.execution_id) &&
+        (!source.trajectory_id || detail.job?.trajectory_id === source.trajectory_id) &&
+        (!detail.job?.execution_seq || !round || detail.job.execution_seq === round)
+      ) {
         state.details.set(jobId, detail);
-      }
+      } else markUnavailable();
     } catch {
-      /* ignore */
+      markUnavailable();
     } finally {
-      state.detailLoading.delete(jobId);
-      state.fullLoading.delete(jobId);
+      if (rev === state.scopeRev) {
+        state.detailLoading.delete(jobId);
+        state.fullLoading.delete(jobId);
+      }
     }
-    if (state.destroyed) return;
+    if (state.destroyed || rev !== state.scopeRev) return;
     ctx.renderCardById(jobId);
     if (state.detailQueued.has(jobId)) {
       const stillRelevant = state.expanded.has(jobId) && state.jobs.some((j) => j.id === jobId);
@@ -327,11 +379,14 @@ function createBoardData(ctx) {
   }
 
   async function handleCancel(jobId) {
+    const job = state.jobs.find((j) => j.id === jobId);
+    if (!job || recoveryBlock(job, state.details.get(jobId), 'cancel', state.boardStale)) return;
+    if (state.boardStale) return;
     if (state.destroyed || !adapter || !adapter.cancelJob || state.canceling.has(jobId)) return;
     state.canceling.add(jobId);
     ctx.renderCardById(jobId);
     try {
-      const res = await adapter.cancelJob(jobId);
+      const res = await adapter.cancelJob(jobId, recoveryTarget(job));
       if (state.destroyed) return;
       if (res && res.ok === false && res.message) state.error = res.message;
     } catch (err) {
@@ -342,7 +397,22 @@ function createBoardData(ctx) {
     }
   }
 
+  function removeJobs(gone) {
+    state.jobs = state.jobs.filter((j) => !gone.has(j.id));
+    for (const id of gone) {
+      state.expanded.delete(id);
+      state.details.delete(id);
+      state.expandedBlocks.delete(`${id}:q`);
+      state.expandedBlocks.delete(`${id}:r`);
+      state.expandedEnvelopes.delete(id);
+      state.expandedTraces.delete(id);
+      state.rawReplyMode.delete(id);
+    }
+    state.sessionTree = pruneSessionTree(state.sessionTree, state.jobs);
+  }
+
   async function executeDelete(jobId, opts) {
+    if (state.boardStale) return;
     if (state.destroyed || !adapter || typeof adapter.deleteJobs !== 'function') return;
     if (state.deletingIds.has(jobId)) return;
     clearInlineDeleteConfirm();
@@ -356,16 +426,7 @@ function createBoardData(ctx) {
         state.error = (res && (res.error || res.message)) || 'Failed to delete task.';
       } else if (Array.isArray(res.deleted) && res.deleted.length > 0) {
         const gone = new Set(res.deleted);
-        state.jobs = state.jobs.filter((j) => !gone.has(j.id));
-        for (const id of gone) {
-          state.expanded.delete(id);
-          state.details.delete(id);
-          state.expandedBlocks.delete(`${id}:q`);
-          state.expandedBlocks.delete(`${id}:r`);
-          state.expandedEnvelopes.delete(id);
-          state.expandedTraces.delete(id);
-          state.rawReplyMode.delete(id);
-        }
+        removeJobs(gone);
         state.error = '';
       } else if (Array.isArray(res.skipped_running) && res.skipped_running.length > 0) {
         state.cascadeDeleteId = jobId;
@@ -384,6 +445,7 @@ function createBoardData(ctx) {
   }
 
   function requestDeleteJob(job) {
+    if (state.boardStale) return;
     if (!adapter || typeof adapter.deleteJobs !== 'function' || state.deletingIds.has(job.id)) {
       return;
     }
@@ -427,6 +489,7 @@ function createBoardData(ctx) {
     toggleSettingsDrawer,
     loadDetail,
     handleCancel,
+    removeJobs,
     executeDelete,
     requestDeleteJob,
     handleCardRetry,

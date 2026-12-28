@@ -5,6 +5,7 @@ import { callTool, TOOLS } from '../src/mcp/tools.mjs';
 import { CONFIGURABLE_AGENT_IDS, isAgentEnabled, loadEffectiveConfig } from '../src/config.mjs';
 import {
   executeControlAction,
+  isSteerAction,
   GLOBAL_CONTROL_ACTIONS,
   resolveControlWorkspace,
 } from '../src/control-actions.mjs';
@@ -191,13 +192,18 @@ async function runCtlAction(
   const action = String(payload?.action || 'list').trim();
   if (connCtx) {
     await syncDeletedSessions(connCtx, cwd, action);
-    await reinjectFinishedReports(connCtx, cwd, action, trajectoryDir);
+    if (!(action === 'detail' && payload.executionId))
+      await reinjectFinishedReports(connCtx, cwd, action, trajectoryDir);
   }
   return executeControlAction({
     action,
     workspace: cwd,
     trajectoryDir,
     sessionId,
+    steerAccess:
+      isSteerAction(action) && (sessionId || (connCtx && payload.trajectoryId))
+        ? { canSteer: true, global: !sessionId }
+        : null,
     payload: payload || {},
     liveTitles,
     currentHost: 'dsh',
@@ -242,6 +248,7 @@ const PUSH_CONTROL_ACTIONS = new Set([
   'cancel',
   'delete',
   'archive',
+  'steer',
   'continue',
   'restart',
   'handoff',
@@ -263,6 +270,7 @@ const WORKSPACE_WRITE_ACTIONS = new Set([
   'cancel',
   'delete',
   'archive',
+  'steer',
   'continue',
   'restart',
   'handoff',
@@ -276,7 +284,7 @@ const WORKSPACE_WRITE_ACTIONS = new Set([
 
 // DSH UI refreshes instantly from `/api/braid/events` instead of polling after each mutation.
 function pushControlChange(sseHub, cwd, action, res, { before = null, trajectoryDir = null } = {}) {
-  if (!res.ok) return;
+  if (!res.ok || (action === 'steer' && !res.body.claimed)) return;
   if (action === 'trajectory:delete') {
     if (res.body?.trajectory_dir) sseHub.releaseDirWatcher(res.body.trajectory_dir);
     // Only clients on the deleted trajectory's repo family need to refresh.
@@ -374,7 +382,7 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
     if (
       boundWorkspace &&
       resolved.workspace &&
-      action === 'fork' &&
+      (action === 'fork' || isSteerAction(action) || payload.recoveryRevision) &&
       !isInSameRepoFamily(boundWorkspace, repoRoot(boundWorkspace), repoRoot(resolved.workspace))
     ) {
       return ctlHttpJson(
@@ -440,7 +448,7 @@ async function handleSessionlessCtl(connCtx, sseHub, action, payload, liveTitles
   if (payload.fallbackLatest !== true) {
     return ctlHttpJson({ ok: false, error: 'Missing sessionId.' }, 400);
   }
-  if (WORKSPACE_WRITE_ACTIONS.has(action)) {
+  if (WORKSPACE_WRITE_ACTIONS.has(action) || isSteerAction(action)) {
     return ctlHttpJson(
       { ok: false, error: 'Mutating actions need a sessionId or trajectoryId.' },
       400

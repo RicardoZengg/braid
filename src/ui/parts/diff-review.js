@@ -69,21 +69,22 @@ function isEmptyDraftRecord(rec) {
   const hasComments = Array.isArray(rec.diffComments) && rec.diffComments.length > 0;
   const hasActive = Boolean(String(rec.activeCommentDraft || '').trim());
   const hasFollowup = Boolean(String(rec.followupDraft || '').trim());
-  return !hasComments && !hasActive && !hasFollowup && !rec.reading;
+  return !hasComments && !hasActive && !hasFollowup && !rec.reading && !rec.steerKey;
 }
 
-function loadJobDraft(jobId) {
+function loadJobDraft(jobId, legacyKey) {
   if (!jobId) return null;
   hydrateDraftStoreOnce();
   const direct = braidDraftStoreMem.get(jobId);
   if (direct) return direct;
-  const text = String(jobId);
-  const sep = text.lastIndexOf('::');
-  if (sep !== -1) {
-    const legacy = text.slice(sep + 2);
-    if (legacy && braidDraftStoreMem.has(legacy)) return braidDraftStoreMem.get(legacy);
-  }
-  return null;
+  // 旧草稿只迁移一次，不能让多个父会话或后续执行同时继承。
+  if (!legacyKey) return null;
+  const key = braidDraftStoreMem.has(legacyKey) ? legacyKey : legacyKey.split('::').at(-1);
+  const old = braidDraftStoreMem.get(key);
+  if (!old) return null;
+  braidDraftStoreMem.delete(key);
+  braidDraftStoreMem.set(jobId, old);
+  return old;
 }
 
 function saveJobDraft(jobId, patch, immediate) {
@@ -640,11 +641,14 @@ function renderInteractiveDiffTab({
     );
     sendBtn.type = 'button';
     sendBtn.title = tr.diffSendReviewBtn;
-    sendBtn.disabled = Boolean(st.sendingReview);
+    const blocked = () =>
+      recoveryBlock(st.job, st.detail, 'continue', st.detailError || st.job?._board_stale);
+    sendBtn.disabled = Boolean(st.sendingReview || blocked());
+    if (blocked()) sendBtn.title = recoveryMessage(blocked(), tr);
     sendBtn.setAttribute('data-action', 'send-diff-review');
     sendBtn.addEventListener('click', async () => {
       const prompt = composeDiffReviewPrompt(st.diffComments);
-      if (!prompt) return;
+      if (!prompt || blocked()) return;
       const targetJobId = st.job.id;
       if (canDirectContinue) {
         st.sendingReview = true;
@@ -654,6 +658,7 @@ function renderInteractiveDiffTab({
             id: targetJobId,
             prompt,
             trajectoryId: trajectoryId || undefined,
+            ...recoveryTarget(st.job, st.detail),
           });
           if (res && res.ok) {
             if (draftKey) {

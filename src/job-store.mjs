@@ -5,7 +5,14 @@ import { loadEffectiveConfig, workspaceTrajectoryDir } from './config.mjs';
 import { sh } from './envelope.mjs';
 import { cleanJobArtifacts, planArtifactCleanup } from './job-artifacts.mjs';
 import { registerRepoTrajectory, resolveFamilyTrajectories } from './repo-family.mjs';
-import { fileExistsRetry, readTextRetry, replaceFile, withStateLock } from './state-lock.mjs';
+import { createWorkerProbe } from './process-tree.mjs';
+import {
+  stateLockHeld,
+  fileExistsRetry,
+  readTextRetry,
+  replaceFile,
+  withStateLock,
+} from './state-lock.mjs';
 import { atomicJSON } from './stream-worker.mjs';
 import { die, DEFAULT_MAX_RETAINED_DAYS, MAX_RETAINED_JOBS } from './cli-args.mjs';
 
@@ -87,63 +94,218 @@ export function pidAlive(pid) {
   }
 }
 
-function readFinalStatusMeta(job) {
+export function currentExecution(job, value) {
+  return (value?.execution_seq ?? 1) === (job.workflow?.execution_seq ?? 1) ? value : null;
+}
+
+export function readFinalStatusMeta(job) {
   if (!job?.result_file) return null;
   try {
-    const final = JSON.parse(readTextRetry(job.result_file + '.status.json'));
-    if (final.execution_seq && final.execution_seq !== job.workflow?.execution_seq) return null;
-    return final;
+    return currentExecution(job, JSON.parse(readTextRetry(job.result_file + '.status.json')));
   } catch {
     return null;
   }
 }
 
-// 仅由本轮 worker 的退出监听调用。已发布的终态优先于进程退出推断。
-export function recoverWorkerExit(id, root, pid, executionSeq) {
-  return updateState((state) => {
-    const job = state.jobs.find((item) => item.id === id);
-    if (!job || job.pid !== pid || (job.workflow?.execution_seq ?? 1) !== executionSeq) return null;
-    if (job.status === 'running') {
-      const final = readFinalStatusMeta(job);
-      if (TERMINAL_STATUSES.has(final?.status)) {
-        const { status, reason, finished_at, failure_certainty, warnings, native, verification } =
-          final;
-        Object.assign(job, {
-          status,
-          reason,
-          finished_at,
-          failure_certainty,
-          warnings,
-          native,
-          verification,
-        });
-      } else {
-        job.status = job.cancel_requested_at ? 'canceled' : 'crashed';
-        job.reason = job.cancel_requested_at ? 'canceled' : 'worker_crashed';
-        job.finished_at = new Date().toISOString();
-      }
-    }
-    for (const receipt of job.callback_receipts || []) {
-      if (receipt.execution_seq !== executionSeq || receipt.status !== 'pending') continue;
-      receipt.status = 'unknown';
-      receipt.error = 'Delivery interrupted. Verify with the receiver.';
-    }
-    return job;
-  }, root);
-}
-
-export function liveJobStatus(job) {
-  if (TERMINAL_STATUSES.has(job.status)) return job.status;
-  // 分段流终态报告先于 state.json 发布。父进程仍在提交时，避免 wait 提前返回未落盘的终态。
-  if (job.workflow && pidAlive(job.pid)) return 'running';
+// Flow 重跑复用结果文件路径，旧正文只能在本轮终态元数据发布后读取。
+export function hasCurrentResult(job) {
+  if (!job.result_file || !fileExistsRetry(job.result_file)) return false;
+  if (!job.workflow) return true;
+  if (job.status === 'running') return false;
   const final = readFinalStatusMeta(job);
-  if (final && TERMINAL_STATUSES.has(final.status)) return final.status;
-  if (pidAlive(job.pid)) return 'running';
-  return !job.spec_file && fileExistsRetry(job.result_file) ? 'done' : 'crashed';
+  if (final) return TERMINAL_STATUSES.has(final.status) && final.status === job.status;
+  return (
+    (job.workflow.execution_seq ?? 1) === 1 && !fileExistsRetry(job.result_file + '.status.json')
+  );
 }
 
-export function refreshJobs(state) {
-  for (const job of state.jobs || []) job.status = liveJobStatus(job);
+function cancelMarker(job) {
+  if (job.cancel_requested_at || !job.spec_file) return job.cancel_requested_at;
+  // 标记先于 state.json 落盘；只接受本轮派发以后的时间戳。
+  try {
+    const stamp = readTextRetry(job.spec_file + '.cancel').trim();
+    const start = job.workflow?.execution_seq > 1 ? job.execution_started_at : job.started_at;
+    if (Date.parse(stamp) >= Date.parse(start)) return stamp;
+  } catch (error) {
+    if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+  }
+}
+
+export function sameExecution(job, prior) {
+  return Boolean(
+    job &&
+    prior &&
+    job.id === prior.id &&
+    job.started_at === prior.started_at &&
+    job.spec_file === prior.spec_file &&
+    (job.workflow?.execution_seq ?? 1) === (prior.workflow?.execution_seq ?? 1)
+  );
+}
+
+export function sameWorker(job, prior) {
+  return (
+    sameExecution(job, prior) &&
+    job.pid === prior.pid &&
+    job.worker_started_at === prior.worker_started_at &&
+    job.worker_identity?.pid === prior.worker_identity?.pid &&
+    job.worker_identity?.born === prior.worker_identity?.born
+  );
+}
+
+// 同一个 worker 的启动登记、身份补写和清理回执只能依次推进。普通任务没有独立的轮次号。
+export function sameTargetExecution(job, prior) {
+  return (
+    sameWorker(job, prior) &&
+    job.target_pid === prior.target_pid &&
+    job.execution_started_at === prior.execution_started_at &&
+    job.hard_deadline_at === prior.hard_deadline_at &&
+    job.target_identity?.pid === prior.target_identity?.pid &&
+    job.target_identity?.born === prior.target_identity?.born &&
+    job.target_identity?.parent === prior.target_identity?.parent &&
+    job.tree_cleanup?.confirmed === prior.tree_cleanup?.confirmed &&
+    job.tree_cleanup?.reason === prior.tree_cleanup?.reason
+  );
+}
+
+// 旧记录没有清理回执，仍由调用方核验 worker 和目标。新记录必须明确确认。
+export function treeCleanupReason(job) {
+  const receipt = job.tree_cleanup;
+  if (receipt == null || receipt.confirmed === true) return null;
+  return typeof receipt.reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/u.test(receipt.reason)
+    ? receipt.reason
+    : 'cleanup_unconfirmed';
+}
+
+export function workerGone(check) {
+  return check?.state === 'exited' || check?.state === 'reused';
+}
+
+// Read-only projection. Never query the OS process table from a locked mutation or prune.
+export function inspectJob(job, probe) {
+  if (TERMINAL_STATUSES.has(job.status)) return { status: job.status };
+  const check =
+    typeof probe === 'function'
+      ? probe
+      : createWorkerProbe(stateLockHeld() ? { table: () => null } : {});
+  const worker_check = check(job);
+  const gone = workerGone(worker_check);
+  const final = readFinalStatusMeta(job);
+  // Flow publishes its report before committing the checkpoint. Do not release wait early.
+  if (
+    TERMINAL_STATUSES.has(final?.status) &&
+    (!job.workflow || gone || (!job.pid && !job.workflow.resume_claim_token))
+  ) {
+    return {
+      status: final.status,
+      reason: final.reason,
+      finished_at: final.finished_at,
+      worker_check,
+    };
+  }
+  if (!job.pid && !job.spec_file && fileExistsRetry(job.result_file))
+    return { status: 'done', worker_check };
+  if (!gone) return { status: 'running', worker_check };
+  const cancel_requested_at = cancelMarker(job);
+  if (cancel_requested_at)
+    return { status: 'canceled', reason: 'canceled', cancel_requested_at, worker_check };
+  if (job.workflow?.phase === 'waiting_approval')
+    return { status: 'attention', reason: 'waiting_approval', worker_check };
+  if (!job.spec_file && fileExistsRetry(job.result_file)) return { status: 'done', worker_check };
+  return { status: 'crashed', reason: 'worker_crashed', worker_check };
+}
+
+// Caller either received the child exit event or revalidated the exact record under the lock.
+export function applyWorkerExit(job, check) {
+  if (job.status === 'running') {
+    const view = inspectJob(job, () => check);
+    const final = readFinalStatusMeta(job);
+    if (TERMINAL_STATUSES.has(final?.status)) {
+      for (const key of [
+        'status',
+        'reason',
+        'finished_at',
+        'failure_certainty',
+        'warnings',
+        'native',
+        'verification',
+      ]) {
+        if (Object.hasOwn(final, key)) job[key] = final[key];
+      }
+    } else {
+      job.status = view.status;
+      job.reason = view.reason;
+      if (view.cancel_requested_at) job.cancel_requested_at = view.cancel_requested_at;
+    }
+    job.finished_at ||= new Date().toISOString();
+    job.worker_check = check;
+  }
+  for (const receipt of job.callback_receipts || []) {
+    if (!currentExecution(job, receipt) || receipt.status !== 'pending') continue;
+    receipt.status = 'unknown';
+    receipt.error = 'Delivery interrupted. Verify with the receiver.';
+  }
+  return job;
+}
+
+export function recoverWorkerExit(id, root, pid, executionSeq, prior) {
+  return updateTrajectoryState(
+    workspaceStateDir(root),
+    (state) => {
+      const job = state.jobs.find((item) => item.id === id);
+      if (
+        !job ||
+        job.pid !== pid ||
+        (job.workflow?.execution_seq ?? 1) !== executionSeq ||
+        (prior && !sameWorker(job, prior))
+      )
+        return null;
+      return applyWorkerExit(job, {
+        state: 'exited',
+        reason: 'exit_notification',
+        checked_at: new Date().toISOString(),
+      });
+    },
+    { skipNull: true }
+  );
+}
+
+export function liveJobStatus(job, probe) {
+  return inspectJob(job, probe).status;
+}
+
+export function currentCallbacks(job) {
+  return Array.isArray(job.callback_receipts)
+    ? job.callback_receipts.filter((r) => currentExecution(job, r))
+    : [];
+}
+
+export function jobMonitor(job) {
+  const worker = job.worker_check;
+  const report = job.report_reinject;
+  const callbacks = currentCallbacks(job).map(({ kind, status, outcome_unknown }) => ({
+    kind,
+    status: outcome_unknown ? 'unknown' : status,
+    retryable: status === 'failed' && !outcome_unknown,
+  }));
+  return {
+    execution_seq: job.workflow?.execution_seq ?? 1,
+    worker_started_at: job.worker_started_at ?? null,
+    ...(worker ? { worker_check: worker } : {}),
+    ...(job.cancel_requested_at ? { cancel_requested_at: job.cancel_requested_at } : {}),
+    ...(worker?.state === 'unknown'
+      ? {
+          next_step:
+            'Identity unverified; no signal authorized. Recheck with braid observe ' + job.id,
+        }
+      : {}),
+    ...(report || callbacks.length
+      ? { delivery: { report: report?.status ?? null, callbacks } }
+      : {}),
+  };
+}
+
+export function refreshJobs(state, probe = createWorkerProbe()) {
+  for (const job of state.jobs || []) Object.assign(job, inspectJob(job, probe));
 }
 
 function terminalCompletedMs(job) {
@@ -192,7 +354,7 @@ export function collectActiveFlowIds(jobs) {
 
 export function isJobProtectedFromPrune(job, activeFlowIds = new Set()) {
   if (!job) return false;
-  if (liveJobStatus(job) === 'running') return true;
+  if (job.status === 'running' || liveJobStatus(job) === 'running') return true;
   if (job.archived_at) return true;
   const wfPhase = job.workflow?.phase;
   if (wfPhase && wfPhase !== 'done' && wfPhase !== 'failed') return true;
@@ -311,6 +473,13 @@ function commitState(file, state, before) {
   const kept = new Set(state.jobs.map((job) => job.id));
   const removed = before.filter((job) => !kept.has(job.id));
   for (const job of removed) delete state.sessions[job.id];
+  if (removed.length && state.pending_followups) {
+    state.pending_followups = state.pending_followups.filter((item) => kept.has(item.job_id));
+  }
+  if (removed.length && Array.isArray(state.steer_receipts)) {
+    const deleted = new Set(removed.map((job) => job.id));
+    state.steer_receipts = state.steer_receipts.filter((row) => !deleted.has(row?.job_id));
+  }
   const dir = path.dirname(file);
   const plan = removed.length ? planArtifactCleanup(dir, removed) : [];
   if (plan.length) state.pending_artifacts = [...(state.pending_artifacts || []), ...plan];
@@ -397,7 +566,7 @@ export function maybePruneExpiredJobs(
 
 // Mutate one trajectory directory directly, for trajectories whose workspace_root
 // is unknown (legacy dirs whose hash no longer maps back to a live repo path).
-export function updateTrajectoryState(trajDir, mutator) {
+export function updateTrajectoryState(trajDir, mutator, { skipNull = false } = {}) {
   const file = path.join(trajDir, 'state.json');
   return withStateLock(path.join(trajDir, 'state.lock'), () => {
     const state = loadStateFile(file);
@@ -405,7 +574,7 @@ export function updateTrajectoryState(trajDir, mutator) {
     state.sessions ||= {};
     const before = state.jobs;
     const result = mutator(state);
-    commitState(file, state, before);
+    if (!skipNull || result !== null) commitState(file, state, before);
     return result;
   });
 }
@@ -431,15 +600,6 @@ export function loadTrajectoryJobs(trajDir, { strict = false } = {}) {
     if (err?.code === 'ENOENT') return [];
     if (strict) throw err;
     return [];
-  }
-}
-
-function readJsonQuiet(file) {
-  if (!file) return null;
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return null;
   }
 }
 
@@ -501,7 +661,7 @@ export function extractWorkspaceDeltaPaths(job) {
     if (clean && !paths.includes(clean)) paths.push(clean);
   };
   for (const entry of Array.isArray(job?.workspace_delta) ? job.workspace_delta : []) push(entry);
-  const finalMeta = readJsonQuiet(job?.result_file ? `${job.result_file}.status.json` : '');
+  const finalMeta = readFinalStatusMeta(job);
   for (const entry of Array.isArray(finalMeta?.workspace_delta) ? finalMeta.workspace_delta : []) {
     push(entry);
   }
@@ -570,7 +730,7 @@ export function finishJob(
   bodyOrBuilder,
   fieldsOrBuilder,
   root,
-  { expectedSeq = null } = {}
+  { expectedSeq = null, expectedWorker = null } = {}
 ) {
   function publish(current) {
     const extra =
@@ -582,17 +742,13 @@ export function finishJob(
     return fields;
   }
 
-  // 分段流必须在同一锁内核对轮次并发布结果，避免旧轮次覆盖取消或重跑的终态。
-  const current = expectedSeq === null ? findJob(jobId, root) : null;
-  const published = current ? publish(current) : null;
+  // 报告与状态在同一把锁内发布，迟到的 worker 不得改写新一轮的正文。
   return updateState((state) => {
     const job = state.jobs.find((j) => j.id === jobId);
-    if (!job) return null;
+    if (!job || job.status !== 'running') return null;
     if (expectedSeq !== null && (job.workflow?.execution_seq ?? 1) !== expectedSeq) return null;
-    if (current && job.workflow?.execution_seq !== current.workflow?.execution_seq) {
-      return { ...current, ...published };
-    }
-    const fields = published ?? publish(job);
+    if (expectedWorker && !sameTargetExecution(job, expectedWorker)) return null;
+    const fields = publish(job);
     const seq = (Number.isInteger(state.completed_seq) ? state.completed_seq : 0) + 1;
     state.completed_seq = seq;
     Object.assign(job, fields, { completed_seq: seq });

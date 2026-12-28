@@ -2,7 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  currentExecution,
+  inspectJob,
   liveJobStatus,
+  sameWorker,
   loadState,
   loadTrajectoryJobs,
   lookupJob,
@@ -12,11 +15,16 @@ import {
   workspaceStateDir,
   writeJobResult,
 } from '../job-store.mjs';
+import { createWorkerProbe } from '../process-tree.mjs';
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
 import { stripDeliverableFooter } from '../envelope.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import { atomicJSON } from '../stream-worker.mjs';
-import { computeVerificationFreshness, formatVerificationFooter } from '../verify-runner.mjs';
+import {
+  computeVerificationFreshness,
+  formatVerificationFooter,
+  verificationResult,
+} from '../verify-runner.mjs';
 import { FlowError } from './errors.mjs';
 import {
   computeAffectedStages,
@@ -144,14 +152,36 @@ export function saveWorkflowCheckpoint(flowId, workflow, root, { expectedSeq = n
   }, root);
 }
 
+function sameFlowSnapshot(job, expected) {
+  return (
+    sameWorker(job, expected) &&
+    job.status === expected.status &&
+    job.permissions === expected.permissions &&
+    job.readonly === expected.readonly &&
+    job.caller_host === expected.caller_host &&
+    job.caller_session_id === expected.caller_session_id &&
+    JSON.stringify(job.root_caller) === JSON.stringify(expected.root_caller) &&
+    JSON.stringify(job.workflow) === JSON.stringify(expected.workflow)
+  );
+}
+
 /**
  * Cancel a staged flow checkpoint. Bumping `execution_seq` first makes any in-flight worker's
  * next checkpoint write stale, so a late worker can never clobber the canceled record.
  */
-export function cancelStagedWorkflowCheckpoint(flowId, root, { trajectoryDir = null } = {}) {
+export function cancelStagedWorkflowCheckpoint(
+  flowId,
+  root,
+  { trajectoryDir = null, expected = null, snapshot = null } = {}
+) {
   const cancel = (state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
     if (!job) return { ok: false, notFound: true, error: `Flow job "${flowId}" not found.` };
+    if (
+      (snapshot && !sameFlowSnapshot(job, snapshot)) ||
+      (expected && (!sameWorker(job, expected) || job.status !== expected.status))
+    )
+      return { ok: false, error: 'Flow execution changed; recheck before canceling.' };
     const status = liveJobStatus(job);
     const isPausedApproval = status === 'attention' && job.workflow?.phase === 'waiting_approval';
     const isCancelable = status === 'running' || isPausedApproval;
@@ -164,6 +194,15 @@ export function cancelStagedWorkflowCheckpoint(flowId, root, { trajectoryDir = n
         workflow_phase: job.workflow?.phase || null,
         execution_seq: job.workflow?.execution_seq || null,
         was_running: false,
+      };
+    }
+    if (job.workflow?.phase === 'canceled' && status === 'running') {
+      return {
+        ok: true,
+        was_running: true,
+        flow_id: flowId,
+        status,
+        execution_seq: job.workflow.execution_seq,
       };
     }
     const childJobIds = [];
@@ -179,6 +218,7 @@ export function cancelStagedWorkflowCheckpoint(flowId, root, { trajectoryDir = n
     const canceledAt = new Date().toISOString();
     if (job.workflow) {
       const wf = job.workflow;
+      archiveDeliveryReceipts(job, Number(wf.execution_seq) || 1);
       wf.execution_seq = (Number(wf.execution_seq) || 1) + 1;
       delete wf.resume_claim_token;
       delete wf.resume_claimed_at;
@@ -443,9 +483,9 @@ function missingVerification(wf, stage, root) {
     const verification = child?.verification;
     if (
       isStaleTaskExecution(task, child) ||
-      !verification?.ok ||
+      verificationResult(verification) !== true ||
       verification.command !== task.verify ||
-      computeVerificationFreshness(verification, child.cwd || root, memo) === 'stale'
+      computeVerificationFreshness(verification, child.cwd, memo) !== 'current'
     )
       return slot;
   }
@@ -515,6 +555,7 @@ export function approveStagedWorkflow(flowId, stageKey, { approvedVia = 'cli', r
     const approval = approveStageInWorkflow(wf, stageKey, approvedVia, targetRoot);
     if (!approval.ok) return approval;
     if (!approval.already_approved && liveJobStatus(job) !== 'running') {
+      archiveDeliveryReceipts(job, Number(wf.execution_seq) || 1);
       wf.execution_seq = (Number(wf.execution_seq) || 1) + 1;
     }
     return { ...approval, flow_id: flowId, root: targetRoot };
@@ -529,10 +570,7 @@ function resumeClaimFresh(wf, nowMs, ttlMs) {
   return Number.isFinite(claimedAt) && nowMs - claimedAt < ttlMs;
 }
 
-/** Archive prior run delivery receipts, bump generation, and arm a fresh worker claim. */
-function armFlowResumeClaim(job, wf) {
-  const claimToken = randomUUID();
-  const priorSeq = Number(wf.execution_seq) || 1;
+function archiveDeliveryReceipts(job, priorSeq) {
   if (Array.isArray(job.callback_receipts) && job.callback_receipts.length > 0) {
     const archived = job.callback_receipts.map((item) =>
       item && typeof item === 'object'
@@ -546,17 +584,28 @@ function armFlowResumeClaim(job, wf) {
     const history = Array.isArray(job.report_reinject_history) ? job.report_reinject_history : [];
     job.report_reinject_history = [...history, job.report_reinject].slice(-20);
   }
+  delete job.callback_receipts;
+  delete job.callback_summary;
+  delete job.report_reinject;
+}
+
+function armFlowResumeClaim(job, wf) {
+  const claimToken = randomUUID();
+  const priorSeq = Number(wf.execution_seq) || 1;
+  archiveDeliveryReceipts(job, priorSeq);
   wf.execution_seq = priorSeq + 1;
   wf.phase = 'running';
   wf.resume_claim_token = claimToken;
   wf.resume_claimed_at = new Date().toISOString();
   job.status = 'running';
+  // Remove stale artifacts before publishing the claim, not after a new cancel may arrive.
+  if (job.spec_file) fs.rmSync(job.spec_file + '.cancel', { force: true });
+  if (job.result_file) fs.rmSync(job.result_file + '.status.json', { force: true });
+  delete job.worker_check;
+  job.execution_started_at = wf.resume_claimed_at;
   job.pid = null;
   job.finished_at = null;
   job.reason = null;
-  delete job.callback_receipts;
-  delete job.callback_summary;
-  delete job.report_reinject;
   delete job.warnings;
   delete job.failure_certainty;
   // Drop the previous run's cancel request and identity so a quick cancel-after-resume
@@ -575,7 +624,7 @@ function armFlowResumeClaim(job, wf) {
 export function claimStagedFlowResume(
   flowId,
   root,
-  { approveStageKey = null, approvedVia = 'ui', claimTtlMs = RESUME_CLAIM_TTL_MS } = {}
+  { approveStageKey = null, approvedVia = 'ui', expected, claimTtlMs = RESUME_CLAIM_TTL_MS } = {}
 ) {
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
@@ -583,6 +632,8 @@ export function claimStagedFlowResume(
     const wf = job.workflow;
     if (!wf) return { ok: false, error: `Job "${flowId}" is not a resumable staged workflow.` };
     if (wf.phase === 'done') return { ok: false, error: `Flow job "${flowId}" already finished.` };
+    if (expected && !sameFlowSnapshot(job, expected))
+      return { ok: false, conflict: true, error: 'Approval evidence changed. Refresh the flow.' };
     let approvedStage = null;
     let alreadyApproved = false;
     if (approveStageKey !== null || wf.phase === 'waiting_approval') {
@@ -592,8 +643,9 @@ export function claimStagedFlowResume(
       alreadyApproved = approval.already_approved;
     }
     const busy =
-      liveJobStatus(job) === 'running' ||
-      (job.status === 'running' && resumeClaimFresh(wf, Date.now(), claimTtlMs));
+      job.status === 'running' && wf.resume_claim_token && !job.pid
+        ? resumeClaimFresh(wf, Date.now(), claimTtlMs)
+        : liveJobStatus(job) === 'running';
     if (busy || (alreadyApproved && wf.phase === 'waiting_approval')) {
       return {
         ok: true,
@@ -621,7 +673,7 @@ export function claimStagedFlowResume(
 export function claimStagedFlowRerun(
   flowId,
   root,
-  { fromStageKey, def, claimTtlMs = RESUME_CLAIM_TTL_MS } = {}
+  { fromStageKey, def, expected, claimTtlMs = RESUME_CLAIM_TTL_MS } = {}
 ) {
   let affected;
   try {
@@ -636,6 +688,8 @@ export function claimStagedFlowRerun(
     if (!job || !wf) {
       return { ok: false, error: `Job "${flowId}" is not a staged checkpointed workflow.` };
     }
+    if (expected && !sameFlowSnapshot(job, expected))
+      return { ok: false, conflict: true, error: 'Flow execution changed. Refresh the flow.' };
     if (wf.definition_hash !== def.definitionHash) {
       return {
         ok: false,
@@ -645,8 +699,9 @@ export function claimStagedFlowRerun(
       };
     }
     if (
-      liveJobStatus(job) === 'running' ||
-      (job.status === 'running' && resumeClaimFresh(wf, Date.now(), claimTtlMs))
+      job.status === 'running' && wf.resume_claim_token && !job.pid
+        ? resumeClaimFresh(wf, Date.now(), claimTtlMs)
+        : liveJobStatus(job) === 'running'
     ) {
       return {
         ok: false,
@@ -739,7 +794,11 @@ export function claimStagedFlowRerun(
 }
 
 /** Record the spawned PID only while the claim is still the newest generation. */
-export function attachStagedFlowResumePid(flowId, root, { claimToken, executionSeq, pid }) {
+export function attachStagedFlowResumePid(
+  flowId,
+  root,
+  { claimToken, executionSeq, pid, workerIdentity = null }
+) {
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
     const wf = job?.workflow;
@@ -747,6 +806,7 @@ export function attachStagedFlowResumePid(flowId, root, { claimToken, executionS
       return { ok: false, stale: true };
     }
     job.pid = pid;
+    job.worker_identity = workerIdentity;
     delete wf.resume_claim_token;
     delete wf.resume_claimed_at;
     return { ok: true, pid };
@@ -778,7 +838,7 @@ export function releaseStagedFlowResumeClaim(
   }, root);
 }
 
-export function collectChildObservations(flowId, root) {
+export function collectChildObservations(flowId, root, { probe = createWorkerProbe() } = {}) {
   const state = loadState(root);
   const flowJob = (state.jobs || []).find((j) => j.id === flowId);
   if (!flowJob?.workflow?.tasks) return {};
@@ -792,12 +852,16 @@ export function collectChildObservations(flowId, root) {
     let progress = null;
     try {
       if (child.progress_file && fs.existsSync(child.progress_file)) {
-        progress = JSON.parse(fs.readFileSync(child.progress_file, 'utf8'));
+        progress = currentExecution(
+          child,
+          JSON.parse(fs.readFileSync(child.progress_file, 'utf8'))
+        );
       }
     } catch {}
+    Object.assign(child, inspectJob(child, probe));
     obs[slot] = {
       job_id: child.id,
-      status: liveJobStatus(child),
+      status: child.status,
       job: child,
       error: child.reason || null,
       result_ref: tState.result_ref || null,
@@ -812,9 +876,9 @@ export function collectChildObservations(flowId, root) {
   return obs;
 }
 
-export function collectStageOutputs(def, wf, root) {
+export function collectStageOutputs(def, wf, root, { probe } = {}) {
   const outputs = {};
-  const obs = collectChildObservations(wf._flowId || '', root);
+  const obs = collectChildObservations(wf._flowId || '', root, probe ? { probe } : undefined);
   for (const stage of def.stages) {
     const sObj = {};
     let hasAny = false;

@@ -30,8 +30,22 @@ function createInspectorTrace(ctx) {
     return { rounds, maxRetries };
   }
 
+  function approvalBlocked(stageKey) {
+    const evidence = st.detail?.recovery;
+    return (
+      !evidence?.approval_revision ||
+      !Array.isArray(evidence.blocked_stages) ||
+      evidence.blocked_stages.includes(stageKey) ||
+      !st.detail.workflow_approval_evidence?.approvals?.some(
+        (a) => a.waiting_stage.key === stageKey
+      )
+    );
+  }
+
   async function runFlowAction(action, payload, toastKey, tr) {
-    if (!st.job || st.flowActionPending) return;
+    if (!st.job || st.flowActionPending || ctx.recoveryBlocked('flow:' + action)) return;
+    if (action === 'approve' && approvalBlocked(payload.stageKey)) return;
+    const key = draftKeyForJob(st.job, activeTrajectoryId());
     const targetId = st.job.id;
     const methodName =
       action === 'approve' ? 'approveFlow' : action === 'cancel' ? 'cancelFlow' : 'rerunFlow';
@@ -53,8 +67,9 @@ function createInspectorTrace(ctx) {
       const res = await method({
         flowId: targetId,
         ...payload,
-        ...(typeof activeTrajectoryId === 'function' ? { trajectoryId: activeTrajectoryId() } : {}),
+        ...recoveryTarget(st.job, st.detail),
       });
+      if (st.destroyed || !st.job || draftKeyForJob(st.job, activeTrajectoryId()) !== key) return;
       if (res && res.ok) {
         showBraidToast(tr[toastKey], 'ok');
         if (typeof onChanged === 'function') onChanged(targetId);
@@ -65,8 +80,10 @@ function createInspectorTrace(ctx) {
     } catch (err) {
       showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
     } finally {
-      st.flowActionPending = '';
-      if (!st.destroyed && st.job && st.job.id === targetId) render({ force: true });
+      if (!st.destroyed && st.job && draftKeyForJob(st.job, activeTrajectoryId()) === key) {
+        st.flowActionPending = '';
+        render({ force: true });
+      }
     }
   }
 
@@ -88,7 +105,7 @@ function createInspectorTrace(ctx) {
         if (task.verification)
           parts.push(
             task.verification.command,
-            task.verification.ok ? tr.statusDone : tr.statusFailed
+            verificationBadgeText(task.verification, task.verification.freshness, tr)
           );
         if (task.summary_excerpt) parts.push(task.summary_excerpt);
         group.appendChild(el('div', '', parts.filter(Boolean).join(' · ')));
@@ -132,7 +149,7 @@ function createInspectorTrace(ctx) {
         jobStatus === 'attention' ||
         ['running', 'waiting_approval', 'canceling_siblings'].includes(wfPhase) ||
         isWaitingApproval);
-    const busy = Boolean(st.flowActionPending);
+    const busy = Boolean(st.flowActionPending || ctx.recoveryBlocked());
 
     const panel = el('section', 'braid-flow-panel');
     panel.setAttribute('data-flow-panel', 'true');
@@ -221,7 +238,9 @@ function createInspectorTrace(ctx) {
         if (evidence) main.appendChild(evidence);
         const approveBtn = el('button', 'braid-mini-btn is-primary', tr.flowApproveBtn);
         approveBtn.type = 'button';
-        approveBtn.disabled = busy;
+        approveBtn.disabled = busy || approvalBlocked(stage.key);
+        if (approveBtn.disabled)
+          approveBtn.title = recoveryMessage(ctx.recoveryBlocked() || 'stale_snapshot', tr);
         approveBtn.setAttribute('data-action', 'flow-approve');
         approveBtn.setAttribute('data-flow-stage', stage.key);
         approveBtn.addEventListener('click', () => {

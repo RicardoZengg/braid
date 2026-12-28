@@ -191,20 +191,24 @@ function createWorkbenchFixture() {
     listTrajectories: async () => ({
       ok: true,
       session_titles: { 'sess-alpha': 'Braid 委派任务功能优化' },
-      trajectories: buildFixtureTrajectories(state.deletedTrajectories),
+      trajectories: buildFixtureTrajectories(state.deletedTrajectories).map((item) =>
+        item.is_active ? { ...item, total: jobs.length } : item
+      ),
     }),
     deleteTrajectory: async (opts) => {
       state.deletedTrajectories.push(opts.trajectoryId);
       return { ok: true, deleted: true, id: opts.trajectoryId };
     },
-    fetchTrajectoryJobs: async () => ({
+    fetchTrajectoryJobs: async (id) => ({
       ok: true,
-      jobs,
+      jobs: id === 'traj-1' ? [...jobs] : [],
       session_titles: { 'sess-alpha': 'Braid 委派任务功能优化' },
     }),
     deleteJobs: async (opts) => {
       state.deletedBatches.push(opts);
-      return { ok: true, deleted: opts.ids || [] };
+      const deleted = jobs.filter((job) => opts.ids.includes(job.id)).map((job) => job.id);
+      jobs.splice(0, jobs.length, ...jobs.filter((job) => !deleted.includes(job.id)));
+      return { ok: true, deleted };
     },
   };
   return { adapter, jobs, state };
@@ -243,6 +247,7 @@ test('BraidBoard mountSettings renders 3 dense tabs, sessions delete, and palett
     confirmedRow.children.at(-1).click();
     await flushMicrotasks();
     assert.deepEqual(state.deletedBatches[0].ids, ['agy-p2-1']);
+    assert.equal(container.querySelector('[data-job-id="agy-p2-1"]'), null);
 
     container.querySelector('[data-delete-session="sess-alpha"]').click();
     assert.match(
@@ -251,7 +256,8 @@ test('BraidBoard mountSettings renders 3 dense tabs, sessions delete, and palett
     );
     container.querySelector('[data-delete-session="sess-alpha"]').click();
     await flushMicrotasks();
-    assert.deepEqual(state.deletedBatches[1].ids, ['agy-p2-1', 'agy-p2-0']);
+    assert.deepEqual(state.deletedBatches[1].ids, ['agy-p2-0']);
+    assert.equal(container.querySelector('[data-session-group="sess-alpha"]'), null);
 
     container.querySelector('.braid-set-tab[data-settings-tab="runtime"]').click();
     container.querySelector('.braid-set-radio-card[data-security-mode="readonly"]').click();
@@ -731,5 +737,308 @@ test('diff mode bar survives unavailable ranges and explains why', async () => {
     assert.match(collectText(overlay), /没有产生新的提交/u);
     assert.ok(overlay.querySelector('[data-diff-unavailable="no_commits_in_turn"]'));
     modal.close();
+  });
+});
+
+function delayedRead() {
+  let finish;
+  const promise = new Promise((resolve) => {
+    finish = resolve;
+  });
+  return { promise, finish };
+}
+
+function confirmClick(container, selector) {
+  container.querySelector(selector).click();
+  container.querySelector(selector).click();
+}
+
+test('settings removes acknowledged jobs and coalesces stale reads', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, state } = createWorkbenchFixture();
+    const inst = BraidBoard.mountSettings(container, adapter, { initialTab: 'sessions' });
+    await flushMicrotasks();
+    const q = (s) => container.querySelector(s);
+    const search = q('.braid-set-search');
+    search.value = 'braid';
+    search.emit('input', { target: search });
+    await flushMicrotasks();
+    for (const id of ['agy-p2-1', 'agy-p2-0']) {
+      const box = q('[data-job-id="' + id + '"]').querySelector('.braid-set-chk');
+      box.checked = true;
+      box.emit('change');
+    }
+    const reads = [],
+      summaries = [];
+    for (const [method, queue] of [
+      ['fetchTrajectoryJobs', reads],
+      ['listTrajectories', summaries],
+    ]) {
+      const fetch = adapter[method];
+      adapter[method] = (...args) => {
+        if (args[0] === 'traj-ghost-empty') return fetch(...args);
+        const snapshot = fetch(...args);
+        const gate = delayedRead();
+        queue.push(() => gate.finish(snapshot));
+        return gate.promise;
+      };
+    }
+    q('[data-action="settings-refresh-sessions"]').click();
+    summaries.shift()();
+    await flushMicrotasks();
+    q('[data-action="settings-refresh-sessions"]').click();
+    q('.braid-set-body').scrollTop = 73;
+    const del = () => q('[data-job-id="agy-p2-1"]').children.at(-1);
+    del().click();
+    del().click();
+    await flushMicrotasks();
+    const check = () => {
+      assert.equal(Boolean(q('[data-job-id="agy-p2-1"]')), false, 'old job visible after receipt');
+      assert.ok(q('[data-job-id="agy-p2-0"]').querySelector('.braid-set-chk').checked);
+      assert.equal(q('.braid-set-search').value, 'braid');
+      assert.equal(q('[data-search-count]').dataset.searchCount, '2');
+      assert.equal(q('.braid-set-body').scrollTop, 73);
+      assert.ok(q('[data-project-id="traj-ghost-empty"]'));
+    };
+    check();
+    assert.deepEqual([reads.length, summaries.length], [1, 1]);
+    reads.shift()();
+    summaries.shift()();
+    await flushMicrotasks();
+    check();
+    assert.deepEqual([reads.length, summaries.length], [1, 1]);
+    confirmClick(container, '[data-delete-session="sess-alpha"]');
+    await flushMicrotasks();
+    assert.deepEqual(
+      state.deletedBatches.map((b) => b.ids),
+      [['agy-p2-1'], ['agy-p2-0']]
+    );
+    for (let i = 0; i < 2; i++) {
+      assert.equal(Boolean(q('[data-session-group="sess-alpha"]')), false);
+      assert.equal(q('[data-search-count]').dataset.searchCount, '1');
+      assert.deepEqual([reads.length, summaries.length], [1, 1]);
+      reads.shift()();
+      summaries.shift()();
+      await flushMicrotasks();
+    }
+    assert.deepEqual([reads.length, summaries.length], [0, 0]);
+    assert.equal(q('[data-session-group="sess-alpha"]'), null);
+    inst.destroy();
+  });
+});
+
+test('settings deletion reclassifies the surviving turn and clears the last detail', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    const { adapter, jobs } = createWorkbenchFixture();
+    jobs.pop();
+    jobs[0].status = 'error';
+    adapter.fetchBoard = async () => ({ trajectory_id: 'traj-1', jobs: [...jobs] });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    const panel = doc.createElement('div');
+    const settings = BraidBoard.mountSettings(panel, adapter, { initialTab: 'sessions' });
+    await flushMicrotasks();
+    const card = () => container.querySelector('.braid-wb-card.is-selected')?.dataset.jobId;
+    assert.equal(card(), 'agy-p2-1');
+    adapter.listTrajectories = adapter.fetchTrajectoryJobs = () => new Promise(() => {});
+    confirmClick(panel, '[data-session-control="row"]');
+    await flushMicrotasks();
+    container.querySelector('[data-wb-nav="completed"]').click();
+    await flushMicrotasks();
+    assert.equal(card(), 'agy-p2-0');
+    assert.ok(container.querySelector('[data-action="delete-job"]'));
+    confirmClick(panel, '[data-delete-session="sess-alpha"]');
+    await flushMicrotasks();
+    assert.equal(container.querySelector('.braid-wb-card'), null);
+    assert.equal(container.querySelector('[data-action="delete-job"]'), null);
+    assert.equal(container.querySelector('.braid-ins-md'), null);
+    settings.destroy();
+    wb.destroy();
+  });
+});
+
+test('settings scopes batch confirmation and checks skipped and missing ids', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    const { adapter, jobs, state } = createWorkbenchFixture();
+    jobs[1].status = 'running';
+    const gate = delayedRead();
+    adapter.deleteJobs = async (opts) => {
+      state.deletedBatches.push(opts);
+      return gate.promise;
+    };
+    const inst = BraidBoard.mountSettings(container, adapter, { initialTab: 'sessions' });
+    await flushMicrotasks();
+    const q = (s) => container.querySelector(s);
+    const all = q('[data-session-control="select-all"]');
+    all.checked = true;
+    all.emit('change');
+    q('.braid-set-sess-btn').click();
+    const batch = '[data-action="settings-batch-delete"]';
+    q(batch).click();
+    assert.match(collectText(q('.braid-set-warnbar')), /agy-p2-1.*agy-p2-0.*codex-p2-2/);
+    const button = q(batch);
+    button.click();
+    button.click();
+    assert.equal(q(batch).disabled, true);
+    assert.equal(state.deletedBatches.length, 1);
+    assert.equal(state.deletedBatches[0].cancelRunning, false);
+    const check = delayedRead();
+    adapter.fetchTrajectoryJobs = () => check.promise;
+    gate.finish({
+      ok: true,
+      deleted: ['agy-p2-1'],
+      skipped_running: [{ id: 'agy-p2-0', error: 'worker identity unknown' }],
+      not_found: ['codex-p2-2'],
+    });
+    await flushMicrotasks();
+    assert.match(collectText(doc.body), /已删除 1 条，跳过 1 条任务，1 条未找到/);
+    assert.equal(q(batch).disabled, true);
+    check.finish({ ok: true, jobs: [jobs[1]] });
+    await flushMicrotasks();
+    assert.equal(q('.braid-set-job-row'), null, 'collapsed group stays closed');
+    q('.braid-set-sess-btn').click();
+    assert.match(collectText(q('.braid-set-sess-jobs')), /worker identity unknown/);
+    confirmClick(container, batch);
+    assert.deepEqual(state.deletedBatches[1].ids, ['agy-p2-0']);
+    inst.destroy();
+    await flushMicrotasks();
+    assert.equal(container.children.length, 0);
+  });
+});
+
+test('settings unknown receipt blocks duplicate cancellation until read retry', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    const { adapter, jobs, state } = createWorkbenchFixture();
+    jobs[0].status = 'running';
+    const inst = BraidBoard.mountSettings(container, adapter, { initialTab: 'sessions' });
+    await flushMicrotasks();
+    const q = (s) => container.querySelector(s);
+    const row = '[data-session-control="row"]';
+    const failure = delayedRead();
+    adapter.fetchTrajectoryJobs = () => failure.promise;
+    adapter.deleteJobs = async (opts) => {
+      state.deletedBatches.push(opts);
+      throw new Error('timeout');
+    };
+    q(row).click();
+    assert.match(collectText(container), /停止进程/);
+    q(row).click();
+    await flushMicrotasks();
+    assert.equal(state.deletedBatches[0].cancelRunning, true);
+    assert.match(collectText(doc.body), /删除结果未确认/);
+    assert.equal(q(row).disabled, true);
+    failure.finish({ ok: false, error: 'read failure' });
+    await flushMicrotasks();
+    assert.equal(q(row).disabled, true);
+    assert.ok(q('[data-job-id="agy-p2-1"]'));
+    adapter.fetchTrajectoryJobs = async () => ({ ok: true, jobs: jobs.slice(1) });
+    q('[data-retry-sessions="traj-1"]').click();
+    await flushMicrotasks();
+    assert.equal(q('[data-job-id="agy-p2-1"]'), null);
+    assert.equal(state.deletedBatches.length, 1);
+    assert.equal(q('[data-retry-sessions]'), null);
+    inst.destroy();
+  });
+});
+
+test('settings modal applies confirmed cascade and keeps the empty workspace', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    const { adapter, jobs, state } = createWorkbenchFixture();
+    jobs.splice(2);
+    jobs[0].worktree_name = null;
+    adapter.listWorktrees = async () => ({
+      ok: true,
+      worktrees: [
+        {
+          name: 'wt-a',
+          trajectory_id: 'traj-1',
+          latest_job_id: jobs[0].id,
+          job_count: 1,
+          branch: 'demo',
+        },
+      ],
+    });
+    const inst = BraidBoard.mountSettings(container, adapter, { initialTab: 'sessions' });
+    await flushMicrotasks();
+    const q = (s) => container.querySelector(s);
+    const gate = delayedRead();
+    adapter.deleteJobs = async (opts) => {
+      state.deletedBatches.push(opts);
+      return gate.promise;
+    };
+    adapter.listTrajectories = async () => {
+      throw Error('offline');
+    };
+    adapter.fetchTrajectoryJobs = async () => {
+      throw Error('offline');
+    };
+    adapter.listWorktrees = async () => {
+      throw Error('offline');
+    };
+    q('[data-session-control="inspect"]').click();
+    await flushMicrotasks();
+    confirmClick(doc.body, '[data-action="delete-job"]');
+    assert.equal(q('[data-session-control="row"]').disabled, true);
+    assert.ok(doc.body.querySelector('.braid-modal-overlay'));
+    gate.finish({ ok: true, deleted: jobs.map((job) => job.id) });
+    await flushMicrotasks();
+    assert.equal(state.deletedBatches[0].trajectoryId, 'traj-1');
+    assert.deepEqual(state.deletedBatches[0].ids, ['agy-p2-1']);
+    assert.equal(doc.body.querySelector('.braid-modal-overlay'), null);
+    assert.equal(q('.braid-set-sess-group'), null);
+    assert.equal(q('[data-session-control="select-all"]'), null);
+    assert.ok(q('[data-project-id="traj-1"]'));
+    assert.equal(container.querySelectorAll('[data-retry-sessions]').length, 2);
+    assert.match(collectText(q('[data-worktree-name="wt-a"]')), /0/);
+    assert.deepEqual(state.deletedTrajectories, []);
+    inst.destroy();
+  });
+});
+
+test('settings failed write and missing receipt details never imply deletion', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
+    const { adapter } = createWorkbenchFixture();
+    const inst = BraidBoard.mountSettings(container, adapter, { initialTab: 'sessions' });
+    await flushMicrotasks();
+    const row = '[data-session-control="row"]';
+    adapter.deleteJobs = async () => ({ ok: false, error: 'ENOSPC' });
+    confirmClick(container, row);
+    await flushMicrotasks();
+    assert.match(collectText(doc.body), /ENOSPC/);
+    assert.equal(container.querySelector(row).disabled, false);
+    const gate = delayedRead();
+    adapter.fetchTrajectoryJobs = () => gate.promise;
+    adapter.deleteJobs = async () => ({ ok: true });
+    confirmClick(container, row);
+    await flushMicrotasks();
+    assert.ok(container.querySelector('[data-job-id="agy-p2-1"]'));
+    assert.equal(container.querySelector(row).disabled, true);
+    inst.destroy();
+    gate.finish({ ok: true, jobs: [] });
+    await flushMicrotasks();
+    assert.equal(container.children.length, 0);
+  });
+});
+
+test('settings rejects a pre-delete Worktree count and rereads it once', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, jobs } = createWorkbenchFixture();
+    jobs.splice(1);
+    const gate = delayedRead();
+    let reads = 0;
+    adapter.listWorktrees = async () => {
+      const count = jobs.length;
+      if (++reads === 1) await gate.promise;
+      return { ok: true, worktrees: [{ name: 'temp', trajectory_id: 'traj-1', job_count: count }] };
+    };
+    const inst = BraidBoard.mountSettings(container, adapter, { initialTab: 'sessions' });
+    await flushMicrotasks();
+    confirmClick(container, '[data-session-control="row"]');
+    await flushMicrotasks();
+    gate.finish();
+    await flushMicrotasks();
+    assert.equal(reads, 2);
+    assert.equal(container.querySelector('.braid-set-job-row'), null);
+    assert.match(collectText(container.querySelector('[data-worktree-name="temp"]')), /0 个任务/);
+    inst.destroy();
   });
 });

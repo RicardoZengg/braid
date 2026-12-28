@@ -125,6 +125,7 @@ export function launchForkJob({
   readonly,
   permissions = null,
   explicitConfigPath = null,
+  authorize = null,
   trajectoryDir = null,
   worktree = null,
   baseCommit = null,
@@ -164,6 +165,8 @@ export function launchForkJob({
   const resolved = resolveForkInputs({ workspace, jobId, to, trajectoryDir });
   if (resolved.err) return resolved.err;
   const { driver, found, prev, targetCwd } = resolved;
+  if (authorize && !authorize(prev))
+    return failFork(409, 'Source execution changed. Refresh the task.');
   try {
     let selectedBase = null;
     if (worktreeOpt) {

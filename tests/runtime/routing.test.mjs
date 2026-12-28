@@ -510,7 +510,7 @@ test('effort validation filters unsupported targets from request or scenario', (
   assert.equal(supported.recommended.target, 'claude');
   assert.equal(supported.recommended.effort, 'max');
 
-  const scenarioUnsupported = evaluate(
+  const grokMax = evaluate(
     { cwd: '/work/demo' },
     {
       config: makeConfig({
@@ -521,8 +521,22 @@ test('effort validation filters unsupported targets from request or scenario', (
       }),
     }
   );
+  assert.equal(grokMax.recommended.target, 'grok');
+  assert.equal(grokMax.recommended.effort, 'max');
+
+  const scenarioUnsupported = evaluate(
+    { cwd: '/work/demo' },
+    {
+      config: makeConfig({
+        routing: {
+          candidates: ['codex'],
+          scenarios: { default: { effort: 'max' } },
+        },
+      }),
+    }
+  );
   assert.equal(scenarioUnsupported.decision, 'keep_local');
-  assert.deepEqual(excludedOf(scenarioUnsupported, 'grok').reasons, ['unsupported_effort']);
+  assert.deepEqual(excludedOf(scenarioUnsupported, 'codex').reasons, ['unsupported_effort']);
 });
 
 test('all candidates excluded returns keep_local without unisolated downgrade', () => {
@@ -1200,7 +1214,8 @@ test('session reservation admits one process per session at limit one', async ()
     const moduleUrl = new URL('../../src/routing-state.mjs', import.meta.url).href;
     const source = [
       'import { reserveSessionAutoDelegate } from ' + JSON.stringify(moduleUrl) + ';',
-      'console.log(reserveSessionAutoDelegate({sessionKey: process.argv[1], maxPerSession: 1}).ok)',
+      'const claim = reserveSessionAutoDelegate({sessionKey: process.argv[1], maxPerSession: 1});',
+      'process.stdout.write(JSON.stringify(claim.ok));',
     ].join('\n');
     const reserve = async (id) => {
       const { stdout } = await promisify(execFile)(

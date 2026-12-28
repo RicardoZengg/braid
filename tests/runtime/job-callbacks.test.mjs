@@ -10,9 +10,12 @@ import { BUILTIN_CONFIG } from '../../src/config-defaults.mjs';
 import { loadEffectiveConfig, patchGlobalConfig } from '../../src/config.mjs';
 import {
   buildCallbackPayload,
+  callbackRetryReason,
+  callbackTargetFingerprint,
   dispatchJobCallbacks,
   resolveCallbackEventName,
 } from '../../src/job-callbacks.mjs';
+import { executeControlAction } from '../../src/control-actions.mjs';
 import { claimStagedFlowResume } from '../../src/flow/checkpoint.mjs';
 import {
   loadState,
@@ -21,7 +24,8 @@ import {
   updateState,
   workspaceStateDir,
 } from '../../src/job-store.mjs';
-import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
+import { recoveryTarget, runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 const API_KEY = `sk-${'a'.repeat(32)}`;
 const GITHUB_TOKEN = `ghp_${'b'.repeat(30)}`;
@@ -589,6 +593,46 @@ test('cancellation supersedes a stale approval phase and respects the event filt
   assert.equal(payload.exit_code, 4);
 });
 
+test('concurrent callback retries single-flight the channel and preserve attempts', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const job = makeJob(repo);
+    updateState((state) => state.jobs.push(job), repo);
+    const retryCommand = 'node -e "setTimeout(() => process.exit(0), 250)"';
+    const failedConfig = { callbacks: { command: retryCommand } };
+    await dispatchJobCallbacks(job, {
+      root: repo,
+      config: failedConfig,
+      spawnImpl: () => {
+        throw new Error('initial failure');
+      },
+    });
+    const current = loadState(repo).jobs[0];
+    const retryConfig = {
+      callbacks: { command: retryCommand },
+    };
+    const first = dispatchJobCallbacks(current, {
+      root: repo,
+      config: retryConfig,
+      retryKind: 'command',
+    });
+    const deadline = Date.now() + 3000;
+    while (loadState(repo).jobs[0].callback_receipts[0]?.status !== 'pending') {
+      if (Date.now() >= deadline) assert.fail('callback retry did not claim the channel');
+      await delay(10);
+    }
+    const second = await dispatchJobCallbacks(current, {
+      root: repo,
+      config: retryConfig,
+      retryKind: 'command',
+    });
+    assert.deepEqual(second, [], 'the second retry is rejected before sending');
+    const [firstReceipts] = await Promise.all([first]);
+    assert.equal(firstReceipts[0].status, 'delivered');
+    const saved = loadState(repo).jobs[0].callback_receipts[0];
+    assert.equal(saved.status, 'delivered');
+    assert.equal(saved.attempts, 2);
+  });
+});
 test('interrupted delivery preserves confirmed channels and rejects late replies', async () => {
   await withTempWorkspace(async ({ repo }) => {
     const job = makeJob(repo, { pid: process.pid });
@@ -622,5 +666,83 @@ test('interrupted delivery preserves confirmed channels and rejects late replies
     assert.equal(interrupted.callback_receipts[0].status, 'unknown');
     assert.equal(interrupted.callback_receipts[1].status, 'delivered');
     assert.deepEqual(saved.callback_receipts, interrupted.callback_receipts);
+  });
+});
+
+test('P9/P10/P11: non-zero command unknown, idempotent fingerprint, stale attemptId', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    // P10: webhookIdempotent toggles target fingerprint
+    const fpFalse = callbackTargetFingerprint('webhook', 'https://hooks.example.test', {
+      webhookIdempotent: false,
+    });
+    const fpTrue = callbackTargetFingerprint('webhook', 'https://hooks.example.test', {
+      webhookIdempotent: true,
+    });
+    assert.notEqual(fpFalse, fpTrue);
+
+    // P9: non-zero exit command persisted with root becomes status=unknown / outcome_unknown=true
+    const failScript = path.join(repo, 'fail-nonzero.mjs');
+    fs.writeFileSync(failScript, 'process.exit(2);\n');
+    const cmdJob = makeJob(repo, { id: 'codex-cb-p9' });
+    updateState((state) => state.jobs.push(cmdJob), repo);
+    const cmdConfig = { callbacks: { command: `"${process.execPath}" "${failScript}"` } };
+    const [cmdReceipt] = await dispatchJobCallbacks(cmdJob, { root: repo, config: cmdConfig });
+    assert.equal(cmdReceipt.outcome_unknown, true);
+    assert.equal(cmdReceipt.status, 'unknown');
+    assert.equal(
+      callbackRetryReason(loadState(repo).jobs[0], cmdConfig, 'command'),
+      'outcome_unknown'
+    );
+
+    // P10 + P11: webhook retry rejects changed webhookIdempotent and stale attemptId
+    const hookJob = makeJob(repo, { id: 'codex-cb-p10' });
+    updateState((state) => state.jobs.push(hookJob), repo);
+    const hookUrl = 'https://hooks.example.test/p10';
+    setupCallbacks(repo, { webhookUrl: hookUrl, webhookIdempotent: false });
+    const [initial] = await dispatchJobCallbacks(hookJob, {
+      root: repo,
+      config: { callbacks: { webhookUrl: hookUrl, webhookIdempotent: false } },
+      fetchImpl: async () => ({ ok: false, status: 503 }),
+    });
+    assert.equal(initial.status, 'failed');
+    const savedHook = loadState(repo).jobs.find((j) => j.id === hookJob.id);
+    assert.equal(
+      callbackRetryReason(
+        savedHook,
+        { callbacks: { webhookUrl: hookUrl, webhookIdempotent: true } },
+        'webhook'
+      ),
+      'config_changed'
+    );
+    assert.equal(
+      callbackRetryReason(
+        savedHook,
+        { callbacks: { webhookUrl: hookUrl, webhookIdempotent: false } },
+        'webhook',
+        { expectedAttemptId: 'stale-attempt-id' }
+      ),
+      'execution_changed'
+    );
+    const boardJob = listWorkspaceBoard(repo).jobs.find((j) => j.id === hookJob.id);
+    const staleCtl = await executeControlAction({
+      action: 'callback:retry',
+      workspace: repo,
+      payload: {
+        id: hookJob.id,
+        kind: 'webhook',
+        attemptId: 'stale-attempt-id',
+        ...recoveryTarget(boardJob),
+      },
+    });
+    assert.equal(staleCtl.status, 409);
+    assert.equal(staleCtl.body.reason, 'stale_snapshot');
+    const directStale = await dispatchJobCallbacks(savedHook, {
+      root: repo,
+      config: { callbacks: { webhookUrl: hookUrl, webhookIdempotent: false } },
+      retryKind: 'webhook',
+      expectedAttemptId: 'stale-attempt-id',
+      fetchImpl: okFetch(),
+    });
+    assert.deepEqual(directStale, []);
   });
 });

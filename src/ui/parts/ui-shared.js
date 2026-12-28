@@ -143,6 +143,20 @@ function focusSafe(node) {
   if (node && typeof node.focus === 'function') node.focus();
 }
 
+function restoreFocusSafely(trigger, fallback) {
+  if (
+    trigger?.focus &&
+    trigger.isConnected !== false &&
+    !trigger.disabled &&
+    !trigger.closest?.('[inert]') &&
+    trigger.getClientRects?.().length !== 0
+  ) {
+    trigger.focus();
+    return;
+  }
+  if (typeof fallback === 'function') fallback();
+}
+
 // Shell-safe inside a double-quoted argument: escape \ " $ ` and fold newlines.
 function shellQuotePrompt(value) {
   return String(value == null ? '' : value)
@@ -513,11 +527,12 @@ function visibleAgentIds(uiPrefs, order) {
 
 function collapseThreadedJobs(jobs, groupThreads, expandedThreadRoots) {
   if (!groupThreads || !Array.isArray(jobs) || jobs.length < 2) return jobs;
-  const byId = new Map(jobs.map((j) => [j.id, j]));
+  const key = (job, id) => JSON.stringify([job.trajectory_id, id]);
+  const byId = new Map(jobs.map((j) => [key(j, j.id), j]));
   const superseded = new Set();
   for (const job of jobs) {
     const parentId = job.continued_from || job.restarted_from || null;
-    if (parentId && byId.has(parentId)) superseded.add(parentId);
+    if (parentId && byId.has(key(job, parentId))) superseded.add(key(job, parentId));
   }
   if (superseded.size === 0) return jobs;
   const rootOf = (job) => {
@@ -525,14 +540,14 @@ function collapseThreadedJobs(jobs, groupThreads, expandedThreadRoots) {
     const seen = new Set();
     while (cur && (cur.continued_from || cur.restarted_from)) {
       const pId = cur.continued_from || cur.restarted_from;
-      if (!byId.has(pId) || seen.has(pId)) break;
+      if (!byId.has(key(job, pId)) || seen.has(pId)) break;
       seen.add(pId);
-      cur = byId.get(pId);
+      cur = byId.get(key(job, pId));
     }
     return cur ? cur.id : job.id;
   };
   return jobs.filter((job) => {
-    if (!superseded.has(job.id)) return true;
+    if (!superseded.has(key(job, job.id))) return true;
     return Boolean(expandedThreadRoots && expandedThreadRoots.has(rootOf(job)));
   });
 }

@@ -34,7 +34,7 @@ import { callTool, TOOLS } from '../../src/mcp/tools.mjs';
 import { FAKE_FLOW_CLI } from '../helpers/flow.mjs';
 import { flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 import { BRAID_BIN } from '../helpers/paths.mjs';
-import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { recoveryTarget, runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 const LEGACY_HASH = '06471a7ac389afbf';
 const BUDGET_BYTES = 7800;
@@ -765,6 +765,9 @@ test('Inspector trace flow panel renders approvals, cancel and rerun controls', 
     const calls = [];
     const makeJob = (phase, stages) => ({
       id: 'flow-ui',
+      trajectory_id: 'traj-ui',
+      execution_id: 'exec-2',
+      recovery: { revision: 'r2', reasons: phase === 'done' ? [] : ['approval'] },
       target: 'flow',
       status: phase === 'done' ? 'done' : 'attention',
       ...(phase === 'done' ? {} : { reason: 'waiting_approval' }),
@@ -786,6 +789,13 @@ test('Inspector trace flow panel renders approvals, cancel and rerun controls', 
       fetchBoard: async () => ({ workspace: '/ws', jobs: [job] }),
       fetchDetail: async () => ({
         ok: true,
+        recovery: { actions: {}, approval_revision: 'approval-2', blocked_stages: [] },
+        workflow_approval_evidence: {
+          approvals: job.workflow.stages.map((waiting_stage) => ({
+            waiting_stage,
+            dependencies: [],
+          })),
+        },
         job_id: job.id,
         job,
         prompt: '',
@@ -891,10 +901,14 @@ test('flow control actions enforce repo-family isolation and stage approval', as
     saveFlowJob(repo, 'flow-ctl', { workflow: wf });
     saveFlowJob(repo, 'flow-ctl-cancel', { workflow: wf });
 
+    const snapshot = (flowId) => {
+      const detail = readBoardJobDetail(repo, flowId);
+      return { flowId, ...recoveryTarget(detail.job, detail.recovery) };
+    };
     const missing = await executeControlAction({
       action: 'flow:approve',
       workspace: repo,
-      payload: { flowId: 'flow-ctl' },
+      payload: { ...snapshot('flow-ctl') },
     });
     assert.equal(missing.status, 400);
     assert.equal(missing.body.ok, false);
@@ -907,7 +921,7 @@ test('flow control actions enforce repo-family isolation and stage approval', as
       const override = await executeControlAction({
         action: 'flow:cancel',
         workspace: repo,
-        payload: { flowId: 'flow-ctl-cancel', workspace: otherRepo, repoRoot: otherRepo },
+        payload: { ...snapshot('flow-ctl-cancel'), workspace: otherRepo, repoRoot: otherRepo },
       });
       assert.equal(override.status, 400);
       assert.equal(override.body.ok, false);
@@ -921,7 +935,7 @@ test('flow control actions enforce repo-family isolation and stage approval', as
     const canceled = await executeControlAction({
       action: 'flow:cancel',
       workspace: repo,
-      payload: { flowId: 'flow-ctl-cancel' },
+      payload: { ...snapshot('flow-ctl-cancel') },
     });
     assert.equal(canceled.status, 200, JSON.stringify(canceled.body));
     assert.equal(canceled.body.ok, true);
@@ -930,16 +944,27 @@ test('flow control actions enforce repo-family isolation and stage approval', as
     assert.deepEqual(afterCancel.workflow.waiting_stages, []);
 
     // Mark the job live so resume reports already_running without spawning a detached worker.
+    const { workerIdentity } = await import('../../src/process-tree.mjs');
+    const identity = workerIdentity(process.pid);
     updateState((state) => {
       const job = state.jobs.find((j) => j.id === 'flow-ctl');
       job.status = 'running';
       job.pid = process.pid;
+      job.worker_identity = identity;
       job.reason = null;
     }, repo);
+    const before = loadState(repo);
+    const stale = await executeControlAction({
+      action: 'flow:approve',
+      workspace: repo,
+      payload: { ...snapshot('flow-ctl'), stageKey: 'b', approvalRevision: 'old' },
+    });
+    assert.equal(stale.body.reason, 'approval_changed');
+    assert.deepEqual(loadState(repo), before);
     const approved = await executeControlAction({
       action: 'flow:approve',
       workspace: repo,
-      payload: { flowId: 'flow-ctl', stageKey: 'b' },
+      payload: { ...snapshot('flow-ctl'), stageKey: 'b' },
     });
     assert.equal(approved.status, 200, JSON.stringify(approved.body));
     assert.equal(approved.body.ok, true);
@@ -952,7 +977,7 @@ test('flow control actions enforce repo-family isolation and stage approval', as
     const rerunMissing = await executeControlAction({
       action: 'flow:rerun',
       workspace: repo,
-      payload: { flowId: 'flow-ctl' },
+      payload: { ...snapshot('flow-ctl') },
     });
     assert.equal(rerunMissing.status, 400);
     assert.match(rerunMissing.body.error, /fromStage/u);

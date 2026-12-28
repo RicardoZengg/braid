@@ -16,11 +16,11 @@ import {
 import { resolveHostSessions } from '../../src/host-sessions.mjs';
 import { appCaller, readAppResource } from '../../src/mcp/codex-app.mjs';
 import { boardAction } from '../../src/codex-board.mjs';
-import { workspaceStateDir } from '../../src/job-store.mjs';
+import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { workspaceTrajectoryDir } from '../../src/config.mjs';
 import { readSessionNotes } from '../../src/session-tree.mjs';
 import { createManagedWorktree } from '../../src/worktree.mjs';
-import { withTempWorkspace } from '../helpers/sidebar.mjs';
+import { recoveryTarget, withTempWorkspace } from '../helpers/sidebar.mjs';
 import { RELEASES_PAGE_URL } from '../../src/update-check.mjs';
 
 test('Codex board isolates threads, restores workspace and follows archive', async () => {
@@ -99,7 +99,9 @@ test('Codex board isolates threads, restores workspace and follows archive', asy
       true
     );
     assert.equal((await board('beta', 'list', { sessionId: 'alpha' })).isError, true);
-    const next = await board('alpha', 'continue', { id: a.job_id, prompt: 'next' });
+    const followup = { id: a.job_id, prompt: 'next' };
+    assert.equal((await board('alpha', 'continue', followup)).reason, 'stale_snapshot');
+    const next = await board('alpha', 'continue', { ...followup, ...recoveryTarget(own.jobs[0]) });
     assert.ok(next.job_id, JSON.stringify(next));
     await wait(next.job_id);
     assert.equal((await board('alpha', 'list')).jobs.length, 2);
@@ -817,5 +819,73 @@ test('Codex board routes handoff summary and scoped session notes', async () => 
       ),
       /Unknown or invalid trajectoryId/u
     );
+  });
+});
+
+test('P7: steer:receipt stays readable in Codex thread after workspace deletion', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const deletedDir = path.join(path.dirname(repo), `codex-deleted-${Date.now()}`);
+    fs.mkdirSync(deletedDir, { recursive: true });
+    const trajDir = workspaceTrajectoryDir(deletedDir);
+    const trajectoryId = path.basename(trajDir);
+    const now = new Date().toISOString();
+    const specFile = path.join(trajDir, 'jobs', 'codex-del-1.spec.json');
+    fs.mkdirSync(path.dirname(specFile), { recursive: true });
+    fs.writeFileSync(specFile, '{}');
+    const job = {
+      id: 'codex-del-1',
+      target: 'codex',
+      status: 'done',
+      readonly: true,
+      permissions: 'unrestricted',
+      cwd: deletedDir,
+      started_at: now,
+      finished_at: now,
+      spec_file: specFile,
+      conversation_id: 'conv-del-1',
+      caller_host: 'codex',
+      caller_session_id: 'thr-del-1',
+      root_caller: { host: 'codex', session_id: 'thr-del-1' },
+    };
+    const { steerExecutionId, registerSteer } = await import('../../src/steer.mjs');
+    const executionId = steerExecutionId(job);
+    updateState((state) => state.jobs.push(job), deletedDir);
+    const reg = registerSteer(
+      {
+        entry: 'workbench',
+        host: 'codex',
+        sessionId: 'thr-del-1',
+        canSteer: true,
+        roots: [deletedDir],
+      },
+      {
+        jobId: job.id,
+        trajectoryId,
+        executionId,
+        operationId: 'op-deleted-cwd',
+        prompt: 'follow up',
+      },
+      { probe: () => ({ state: 'exited' }) }
+    );
+    assert.equal(reg.ok, true, JSON.stringify(reg));
+    fs.rmSync(deletedDir, { recursive: true, force: true });
+
+    const receipt = await boardAction(
+      {
+        surface: 'thread',
+        action: 'steer:receipt',
+        payload: {
+          sessionId: 'thr-del-1',
+          workspace: deletedDir,
+          trajectoryId,
+          id: job.id,
+          executionId,
+          operationId: 'op-deleted-cwd',
+        },
+      },
+      'thr-del-1'
+    );
+    assert.equal(receipt.ok, true, JSON.stringify(receipt));
+    assert.equal(receipt.receipt.operation_id, 'op-deleted-cwd');
   });
 });

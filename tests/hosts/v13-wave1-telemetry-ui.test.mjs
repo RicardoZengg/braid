@@ -321,6 +321,37 @@ test('a stalled stream shows separate transport and progress clocks', async (t) 
   });
 });
 
+test('H03: an execution-bound stall offers evidence, not cancel-and-restart', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const job = boardJob({
+      stale_busy: true,
+      worker_state: 'matched',
+      trajectory_id: 'test-trajectory',
+      execution_id: 'test-execution',
+      recovery: {
+        reasons: ['execution'],
+        revision: 'initial',
+        verification: 'none',
+        delivery: 'none',
+      },
+    });
+    const { adapter, calls } = makeAdapter([job], { recovery: { actions: {}, checked_at: NOW } });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      const strip = container.querySelector('[data-live-notice="stalled"]');
+      assert.ok(container.querySelector('[data-recovery-center="execution"]'));
+      assert.equal(strip.querySelector('[data-action="stalled-cancel-retry"]'), null);
+      assert.equal(strip.querySelector('[data-action="stalled-handoff"]'), null);
+      strip.querySelector('[data-action="stalled-view-log"]').click();
+      await flushMicrotasks();
+      assert.equal(calls.cancel + calls.restart + calls.diff, 0);
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
 test('reconnecting, stalled and definite/unknown recovery notices stay distinct', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const reconnecting = makeAdapter([boardJob()], {

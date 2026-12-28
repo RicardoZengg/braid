@@ -8,11 +8,16 @@ function createWorkbenchSidebar(ctx) {
     toggleSidebar,
     toggleQuickTheme,
     openDispatchModal,
+    openCommandPalette,
+    isWorkspacePinned,
+    toggleWorkspacePinned,
     locateTask,
     selectJob,
     switchNav,
     runBatchArchive,
     runBatchDelete,
+    retryBatchResult,
+    recheckBatchResult,
     refreshBoard,
     collectVisibleThreads,
     collectVisibleWorkspaces,
@@ -36,6 +41,7 @@ function createWorkbenchSidebar(ctx) {
   let batchBar = null;
   let batchLeft = null;
   let batchRight = null;
+  let batchResultPanel = null;
   const navRefs = new Map();
 
   function ensureSkeleton() {
@@ -65,6 +71,14 @@ function createWorkbenchSidebar(ctx) {
     newBtn.append(newPlus, newLabel);
     newBtn.addEventListener('click', () => openDispatchModal(newBtn));
 
+    const commandBtn = el('button', 'braid-wb-command-btn');
+    commandBtn.type = 'button';
+    commandBtn.setAttribute('data-action', 'open-command-palette');
+    commandBtn.addEventListener('click', () => openCommandPalette(commandBtn));
+    const commandLabel = el('span', 'braid-wb-command-label', tr.wbCommandPalette);
+    const commandKey = el('kbd', 'braid-wb-command-key', 'Ctrl K');
+    commandBtn.append(commandLabel, commandKey);
+
     const nav = el('nav', 'braid-wb-sb-nav');
     const navGroupTasks = el('div', 'braid-wb-nav-group');
     navGroupTasks.setAttribute('data-wb-nav-group', 'tasks');
@@ -83,6 +97,7 @@ function createWorkbenchSidebar(ctx) {
     const searchInput = el('input', 'braid-wb-search');
     searchInput.type = 'search';
     bindImeInput(searchInput, (ev) => {
+      ctx.onViewChange();
       st.searchQuery = (ev && ev.target && ev.target.value) || '';
       renderSidebar();
     });
@@ -156,6 +171,7 @@ function createWorkbenchSidebar(ctx) {
     sidebar.append(
       head,
       newBtn,
+      commandBtn,
       telemetry,
       nav,
       searchWrap,
@@ -175,6 +191,8 @@ function createWorkbenchSidebar(ctx) {
       telemetry,
       newBtn,
       newLabel,
+      commandBtn,
+      commandLabel,
       colBtn,
       searchWrap,
       searchInput,
@@ -207,6 +225,8 @@ function createWorkbenchSidebar(ctx) {
     onShowTasks,
     onSwitchWorkspace,
     clearSearch,
+    isWorkspacePinned,
+    toggleWorkspacePinned,
     onActivateThread,
   });
 
@@ -318,6 +338,7 @@ function createWorkbenchSidebar(ctx) {
     left.appendChild(label);
     btn.appendChild(left);
     btn.addEventListener('click', () => {
+      ctx.onViewChange();
       st.userPickedNav = true;
       switchNav(item.id);
     });
@@ -340,6 +361,7 @@ function createWorkbenchSidebar(ctx) {
         b.type = 'button';
         b.setAttribute('data-wb-filter', def.id);
         b.addEventListener('click', () => {
+          ctx.onViewChange();
           st.filter = def.id;
           renderSidebar();
         });
@@ -442,6 +464,10 @@ function createWorkbenchSidebar(ctx) {
     renderSidebar();
   }
 
+  function staleSelection() {
+    return st.jobs.some((job) => job._board_stale && st.selectedThreadIds.has(boardJobKey(job)));
+  }
+
   function runBatchAction(id) {
     if (id === 'select-all') {
       toggleSelectAll();
@@ -455,6 +481,7 @@ function createWorkbenchSidebar(ctx) {
       void runBatchArchive(selected, st.nav !== 'ledger');
       return;
     }
+    if (staleSelection()) return;
     if (!st.batchDeleteArmed) {
       st.batchDeleteArmed = true;
       st.batchDeleteArmedFor = selected.join(',');
@@ -487,7 +514,7 @@ function createWorkbenchSidebar(ctx) {
     node.textContent = st.batchDeleteArmed
       ? `${tr.deleteConfirmInline} (${count})`
       : tr.setSessionsBatchDel(count);
-    node.disabled = count === 0 || Boolean(st.batchDeleting);
+    node.disabled = count === 0 || Boolean(st.batchDeleting) || staleSelection();
   }
 
   function buildBatchBtn(tr, id) {
@@ -527,7 +554,7 @@ function createWorkbenchSidebar(ctx) {
     }
     // Leaving the checked set (or re-checking a row) disarms an unconfirmed delete.
     const sig = selectedVisibleIds().join(',');
-    if (st.batchDeleteArmed && st.batchDeleteArmedFor !== sig) {
+    if (st.batchDeleteArmed && (st.batchDeleteArmedFor !== sig || staleSelection())) {
       st.batchDeleteArmed = false;
       st.batchDeleteArmedFor = '';
     }
@@ -535,6 +562,103 @@ function createWorkbenchSidebar(ctx) {
     const right = [{ id: 'archive' }];
     if (adapter && typeof adapter.deleteJobs === 'function') right.push({ id: 'delete' });
     paintBatchGroup(batchRight, tr, right);
+  }
+
+  function paintBatchResult(tr) {
+    if (batchResultPanel?.parentNode) batchResultPanel.parentNode.removeChild(batchResultPanel);
+    batchResultPanel = null;
+    const result = st.batchResult;
+    if (!result || !Array.isArray(result.results) || result.results.length === 0) return;
+    const counts = { success: 0, skipped: 0, failed: 0, pending: 0 };
+    for (const item of result.results) {
+      if (Object.prototype.hasOwnProperty.call(counts, item.status)) counts[item.status] += 1;
+    }
+    const panel = el('section', 'braid-wb-batch-result');
+    panel.setAttribute('data-batch-result', result.operation || 'batch');
+    panel.setAttribute('role', 'status');
+    const head = el('div', 'braid-wb-batch-result-head');
+    head.appendChild(el('strong', 'braid-wb-batch-result-title', tr.batchResultTitle));
+    const close = el('button', 'braid-mini-btn', tr.batchResultClose);
+    close.type = 'button';
+    close.setAttribute('data-action', 'close-batch-result');
+    close.addEventListener('click', () => {
+      st.batchResult = null;
+      renderSidebar();
+    });
+    head.appendChild(close);
+    panel.appendChild(head);
+    panel.appendChild(
+      el(
+        'div',
+        'braid-wb-batch-result-summary',
+        tr.batchResultSummary(counts.success, counts.skipped, counts.failed, counts.pending)
+      )
+    );
+    const list = el('ul', 'braid-wb-batch-result-list');
+    for (const item of result.results) {
+      const row = el('li', `braid-wb-batch-result-row is-${item.status}`);
+      row.setAttribute('data-batch-result-id', item.id);
+      const label =
+        item.status === 'success'
+          ? tr.batchResultSuccess
+          : item.status === 'skipped'
+            ? tr.batchResultSkipped
+            : item.status === 'failed'
+              ? tr.batchResultFailed
+              : tr.batchResultPending;
+      const workspace = item.workspace || item.trajectoryId || '';
+      row.append(
+        el(
+          'span',
+          'braid-wb-batch-result-meta',
+          [
+            tr.batchResultAction(result.operation, result.archived),
+            workspace && `${tr.batchResultWorkspace}: ${workspace}`,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        ),
+        el('span', 'braid-wb-batch-result-id', item.label || item.id),
+        el('span', 'braid-wb-batch-result-state', label),
+        el('span', 'braid-wb-batch-result-reason', tr.batchResultReason(item.reason)),
+        el('span', 'braid-wb-batch-result-next', tr.batchResultNext(item.next))
+      );
+      if (item.status === 'failed') {
+        const locate = el('button', 'braid-mini-btn', tr.wbLocateTask);
+        locate.type = 'button';
+        locate.setAttribute('data-action', 'locate-failed-job');
+        locate.addEventListener('click', () => {
+          if (st.batchResult === result)
+            ctx.onFocusJob({
+              jobId: item.id,
+              trajectoryId: item.trajectoryId,
+              executionId: item.executionId,
+              parentKey: item.parentKey,
+            });
+        });
+        row.appendChild(locate);
+      }
+      list.appendChild(row);
+    }
+    panel.appendChild(list);
+    if (counts.failed > 0 && typeof retryBatchResult === 'function') {
+      const retry = el('button', 'braid-mini-btn', tr.batchResultRetry);
+      retry.type = 'button';
+      retry.disabled = Boolean(st.batchInFlight);
+      retry.setAttribute('data-action', 'retry-batch-result');
+      retry.addEventListener('click', () => void retryBatchResult(st.batchResult));
+      panel.appendChild(retry);
+    }
+    if (counts.pending > 0 && typeof recheckBatchResult === 'function') {
+      const recheck = el('button', 'braid-mini-btn', tr.batchResultRecheck);
+      recheck.type = 'button';
+      recheck.disabled = Boolean(st.batchInFlight);
+      recheck.setAttribute('data-action', 'recheck-batch-result');
+      recheck.addEventListener('click', () => void recheckBatchResult(st.batchResult));
+      panel.appendChild(recheck);
+    }
+    batchResultPanel = panel;
+    sidebar.insertBefore(panel, sidebarSkeleton.scroll);
   }
 
   // A strip click is a user pick: the smart landing must not bounce it back on the next poll.
@@ -563,6 +687,12 @@ function createWorkbenchSidebar(ctx) {
       if (sb.newBtn.title !== tr.wbNewDelegationTip) sb.newBtn.title = tr.wbNewDelegationTip;
       if (sb.newLabel && sb.newLabel.textContent !== tr.wbNewDelegation) {
         sb.newLabel.textContent = tr.wbNewDelegation;
+      }
+    }
+    if (sb.commandBtn) {
+      sb.commandBtn.title = tr.wbCommandPaletteTip;
+      if (sb.commandLabel && sb.commandLabel.textContent !== tr.wbCommandPalette) {
+        sb.commandLabel.textContent = tr.wbCommandPalette;
       }
     }
     if (sb.navGroupTasksLabel && sb.navGroupTasksLabel.textContent !== tr.wbNavGroupTasks) {
@@ -622,6 +752,7 @@ function createWorkbenchSidebar(ctx) {
     if (isSystemView) {
       patchKeyedChildren(sb.scroll, []);
       paintBatchBar(tr, false);
+      paintBatchResult(tr);
       renderSidebarExpandAffordance();
       return;
     }
@@ -643,6 +774,7 @@ function createWorkbenchSidebar(ctx) {
     );
     paintTreeHeader(tr, canBatchArchive);
     paintBatchBar(tr, canBatchArchive);
+    paintBatchResult(tr);
 
     const emptyText = searchQuery
       ? tr.wbSearchNoResults(searchQuery)
@@ -678,6 +810,7 @@ function createWorkbenchSidebar(ctx) {
       batchBar = null;
       batchLeft = null;
       batchRight = null;
+      batchResultPanel = null;
       visibleHeadIds = [];
     },
   };

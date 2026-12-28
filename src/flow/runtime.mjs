@@ -13,6 +13,12 @@ import { launchDetachedJob } from '../job-worker.mjs';
 import { boundSnapshot, createActivityTracker, excerpt } from '../observation.mjs';
 import { fileExistsRetry, readTextRetry } from '../state-lock.mjs';
 import { atomicJSON } from '../stream-worker.mjs';
+import {
+  createWaitProbe,
+  DEFAULT_WAIT_IDENTITY_RECHECK_MS,
+  jobWatchPaths,
+  watchWait,
+} from '../watch-wait.mjs';
 import { DEFAULT_CANCEL_GRACE_MS } from '../worker-shared.mjs';
 import {
   captureGitBaseline,
@@ -31,6 +37,7 @@ import {
 import { recordTraceStep } from './trace.mjs';
 
 const POLL_INTERVAL_MS = 80;
+const WAIT_FALLBACK_MS = 200;
 const STEP_FAILURE_PREVIEW_BYTES = 600;
 const ERROR_PREVIEW_CHARS = 120;
 const flowContextStorage = new AsyncLocalStorage();
@@ -62,6 +69,8 @@ export function ensureFlowContext() {
     closed: false,
     ownerPid: process.pid,
     ownerIdentity: null,
+    ownerIdentityPromise: null,
+    ownerIdentityResolved: false,
     tracker: createActivityTracker(),
     rosterFiles: new Set(),
     trace: null,
@@ -87,7 +96,10 @@ export function publishFlowStage(ctx, { phase, stepLabel, status = 'running', te
   if (text) ctx.tracker.updateText({ key: stepLabel || phase || 'flow', text, status });
   if (phase) ctx.tracker.setPhase(phase);
   try {
-    atomicJSON(ctx.progressFile, boundSnapshot(ctx.tracker.snapshot()));
+    atomicJSON(
+      ctx.progressFile,
+      boundSnapshot({ ...ctx.tracker.snapshot(), execution_seq: ctx.executionSeq ?? 1 })
+    );
   } catch {}
 }
 
@@ -123,24 +135,97 @@ function formatCancelWaitError(jobId, status, root, watch, timedOut) {
   return 'Flow execution canceled.';
 }
 
-async function awaitDetachedJob(jobId, root, isAborted) {
-  const watch = { deadline: 0, error: null };
-  while (true) {
-    stepCancelWatch(jobId, root, isAborted, watch);
-    const job = (loadState(root).jobs || []).find((j) => j.id === jobId);
-    if (!job) throw new Error(`Child job "${jobId}" disappeared from state.json.`);
-    const status = liveJobStatus(job);
-    const settled =
-      status !== 'running' && (!watch.deadline || !hasRunningDescendants(jobId, root));
-    const timedOut = Boolean(watch.deadline && Date.now() >= watch.deadline);
-    if (settled || timedOut) {
-      if (watch.deadline) {
-        const msg = formatCancelWaitError(jobId, status, root, watch, timedOut);
-        throw Object.assign(new Error(msg), { reason: 'canceled', jobId });
-      }
-      return { job, status };
+function linkAbortSignals(signals) {
+  const active = signals.filter(Boolean);
+  if (!active.length) return { signal: null, dispose() {} };
+  if (active.length === 1) return { signal: active[0], dispose() {} };
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  for (const s of active) {
+    if (s.aborted) {
+      controller.abort();
+      return { signal: controller.signal, dispose() {} };
     }
-    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+    s.addEventListener('abort', onAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    dispose() {
+      for (const s of active) s.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
+export async function awaitDetachedJob(jobId, root, isAborted, signals = []) {
+  const watch = { deadline: 0, error: null };
+  const ctx = flowContextStorage.getStore() ?? {};
+  const waitProbe = (ctx.childWaitProbe ??= createWaitProbe({
+    identityRecheckMs: DEFAULT_WAIT_IDENTITY_RECHECK_MS,
+    refreshPeers: true,
+  }));
+  const { signal, dispose } = linkAbortSignals(signals);
+  // The shared probe owns one identity timer for all child waiters. Its getter reloads the exact
+  // trajectory snapshot so a rerun/PID reuse is never judged from the last callback's object.
+  waitProbe.registerWaiter(jobId, {
+    getJob: () => {
+      try {
+        return (loadState(root).jobs || []).find((item) => item.id === jobId) || null;
+      } catch {
+        return null;
+      }
+    },
+  });
+  try {
+    while (true) {
+      stepCancelWatch(jobId, root, isAborted, watch);
+      const readCurrent = () => {
+        const jobs = loadState(root).jobs || [];
+        const found = jobs.find((j) => j.id === jobId);
+        if (!found) throw new Error(`Child job "${jobId}" disappeared from state.json.`);
+        // Cancellation teardown always uses fresh uncached verification; normal waiting uses the
+        // throttled wait probe so 200ms fallback ticks do not spawn PowerShell.
+        const currentStatus = watch.deadline
+          ? liveJobStatus(found)
+          : liveJobStatus(found, (job) => waitProbe(job, jobs));
+        return { job: found, status: currentStatus };
+      };
+      let { job, status } = readCurrent();
+      const checkDone = () => ({
+        settled: status !== 'running' && (!watch.deadline || !hasRunningDescendants(jobId, root)),
+        timedOut: Boolean(watch.deadline && Date.now() >= watch.deadline),
+      });
+      let state = checkDone();
+      if (!state.settled && !state.timedOut) {
+        if (watch.deadline) {
+          await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+          continue;
+        }
+        await watchWait({
+          paths: jobWatchPaths(job),
+          watchFile: 'state.json',
+          signal,
+          fallbackMs: WAIT_FALLBACK_MS,
+          repeat: true,
+          check: () => {
+            if (isAborted()) return true;
+            ({ job, status } = readCurrent());
+            return status !== 'running';
+          },
+        });
+        if (isAborted() && !watch.deadline) continue;
+        state = checkDone();
+      }
+      if (state.settled || state.timedOut) {
+        if (watch.deadline) {
+          const msg = formatCancelWaitError(jobId, status, root, watch, state.timedOut);
+          throw Object.assign(new Error(msg), { reason: 'canceled', jobId });
+        }
+        return { job, status };
+      }
+    }
+  } finally {
+    waitProbe.forget(jobId);
+    dispose();
   }
 }
 
@@ -214,7 +299,10 @@ async function executeRawTurn(ctx, preset, prompt, opts) {
   assertFlowAdmissionOpen(ctx, opts.signal);
   const record = launchDetachedJob(buildTurnJobOptions(ctx, preset, prompt, opts));
   const childRoot = repoRoot(opts.cwd);
-  const { job, status } = await awaitDetachedJob(record.id, childRoot, isAborted);
+  const { job, status } = await awaitDetachedJob(record.id, childRoot, isAborted, [
+    ctx.signal,
+    opts.signal,
+  ]);
   const { rawText, cleanText } = readFinishedTurnText(job, status);
   return { job, rawText, cleanText };
 }

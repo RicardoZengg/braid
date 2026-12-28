@@ -80,10 +80,18 @@ export function runWorkspaceVerification({
   };
 }
 
+// 兼容缺少退出码的旧记录，但超时、非零退出或非布尔 ok 不能当作通过。
+export function verificationResult(v) {
+  if (v?.ok === false || v?.timed_out || (v?.exit_code != null && Number(v.exit_code) !== 0))
+    return false;
+  return v?.ok === true ? true : null;
+}
+
 // `memo` dedupes probes inside one board-detail build. A TTL cache would be
 // wrong here: an unstaged edit changes the fingerprint without touching .git/index.
 export function computeVerificationFreshness(verification, cwd, memo = null) {
   if (!verification || !verification.verified_at) return null;
+  if (!Number.isFinite(Date.parse(verification.verified_at))) return 'unknown';
   if (!verification.status_fingerprint && !verification.git_head) return 'unknown';
   if (!cwd || !fs.existsSync(cwd)) return 'unknown';
   const live = memo?.has(cwd) ? memo.get(cwd) : captureWorkspaceFingerprint(cwd);

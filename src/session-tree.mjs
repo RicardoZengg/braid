@@ -199,9 +199,10 @@ function buildThreadRecord(threadKey, turns) {
   );
   const head = ordered[ordered.length - 1];
   const anyRunning = ordered.some((j) => j.status === 'running' || j.status === 'queued');
-  const anyAttention = !anyRunning && threadNeedsAttention(head);
+  const anyAttention =
+    Boolean(head.recovery?.reasons.length) || (!anyRunning && threadNeedsAttention(head));
   const allArchived = ordered.every((j) => Boolean(j.archived_at));
-  const latestAt = head.finished_at || head.started_at || '';
+  const latestAt = head.recovery?.latest_at || head.finished_at || head.started_at || '';
   const wtStatus =
     head.worktree_status || (head.worktree_name ? classifyWorktreePath(head.workspace_root) : null);
   const storedCleanup = typeof head.needs_cleanup === 'boolean' ? head.needs_cleanup : null;
@@ -209,6 +210,7 @@ function buildThreadRecord(threadKey, turns) {
     thread_key: threadKey,
     thread_id: head.thread_id || ordered[0].id,
     head_job_id: head.id,
+    trajectory_id: head.trajectory_id,
     target: head.target,
     model: head.model || null,
     effort: head.effort || null,
@@ -296,7 +298,13 @@ export function buildSessionTree(
 ) {
   const list = Array.isArray(jobs) ? jobs : [];
   const sessionMap = new Map();
-  const threadKeyOf = buildThreadKeyResolver(list);
+  const byTrajectory = new Map();
+  for (const job of list) {
+    if (!byTrajectory.has(job.trajectory_id)) byTrajectory.set(job.trajectory_id, []);
+    byTrajectory.get(job.trajectory_id).push(job);
+  }
+  const resolvers = new Map();
+  for (const [id, turns] of byTrajectory) resolvers.set(id, buildThreadKeyResolver(turns));
   const notes = sessionNotes && typeof sessionNotes === 'object' ? sessionNotes : {};
 
   for (const job of list) {
@@ -311,10 +319,13 @@ export function buildSessionTree(
       sNode.title = parent.title;
       sNode.title_source = parent.title_source;
     }
-    const stamp = job.finished_at || job.started_at || '';
+    const stamp = job.recovery?.latest_at || job.finished_at || job.started_at || '';
     if (stamp > sNode.latest_at) sNode.latest_at = stamp;
 
-    const tKey = threadKeyOf(job);
+    const threadKeyOf = resolvers.get(job.trajectory_id);
+    const tKey = job.trajectory_id
+      ? JSON.stringify([job.trajectory_id, threadKeyOf(job)])
+      : threadKeyOf(job);
     if (!sNode.threadBuckets.has(tKey)) sNode.threadBuckets.set(tKey, []);
     sNode.threadBuckets.get(tKey).push(job);
   }

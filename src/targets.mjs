@@ -57,7 +57,7 @@ export function savePinnedTargets(targets) {
 
 export const CANDIDATE_SPECS = mapAgentSpecs((spec) => spec.binary);
 
-function isExecutableFile(filePath, { allowNodeScript = true } = {}) {
+export function isExecutableFile(filePath, { allowNodeScript = true } = {}) {
   if (!filePath) return false;
   try {
     const stat = fs.statSync(filePath);
@@ -124,19 +124,77 @@ export function resolveTargetBinary(targetId) {
   return null;
 }
 
-function unwrapNodeCmdShim(binary) {
+// 仅识别这个完整模板。PATHEXT 的修改在 endLocal 时撤销，其他版本可能在其后再次改写。
+const NPM_CMD_PREFIX = [
+  '@ECHO off',
+  'GOTO start',
+  ':find_dp0',
+  'SET dp0=%~dp0',
+  'EXIT /b',
+  ':start',
+  'SETLOCAL',
+  'CALL :find_dp0',
+  'IF EXIST "%dp0%\\node.exe" (',
+  '  SET "_prog=%dp0%\\node.exe"',
+  ') ELSE (',
+  '  SET "_prog=node"',
+  '  SET PATHEXT=%PATHEXT:;.JS;=;%',
+  ')',
+  'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\',
+].join('\n');
+
+function shimUsesCurrentNode(dir, env, cwd) {
+  const local = path.join(dir, 'node.exe');
+  const sameNode = (file) =>
+    fs.realpathSync.native(file) === fs.realpathSync.native(process.execPath);
+  if (fs.existsSync(local)) return sameNode(local);
+
+  // cmd 按子进程的 cwd、Path 和 PATHEXT 找 node。遇到同名包装或不确定的搜索顺序交回脚本。
+  const keys = Object.keys(env).sort();
+  const get = (key) => {
+    const name = keys.find((entry) => entry.toUpperCase() === key);
+    return name && env[name];
+  };
+  const exts = String(get('PATHEXT') || '')
+    .toLowerCase()
+    .split(';')
+    .filter(Boolean);
+  if (!exts.includes('.exe') || !exts.every((ext) => /^\.[a-z0-9]+$/.test(ext))) return false;
+  const dirs = String(get('PATH') || '')
+    .split(';')
+    .filter(Boolean);
+  if (get('NODEFAULTCURRENTDIRECTORYINEXEPATH') === undefined) dirs.unshift(cwd);
+  for (const entry of dirs) {
+    const folder = entry.replace(/^"|"$/g, '');
+    if (!path.isAbsolute(folder)) return false;
+    for (const ext of exts) {
+      const candidate = path.join(folder, 'node' + ext);
+      if (fs.existsSync(candidate)) return ext === '.exe' && sameNode(candidate);
+    }
+  }
+  return false;
+}
+
+function unwrapNodeCmdShim(binary, platform, env, cwd) {
   let fd;
   try {
+    if (platform === 'win32' && !path.isAbsolute(binary)) return null;
     fd = fs.openSync(binary, 'r');
-    const buf = Buffer.alloc(4096);
-    const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
-    const text = buf.subarray(0, bytes).toString('utf8');
-    if (!/node|%_prog%/i.test(text)) return null;
-    const match = /%(?:~)?dp0%[\\/]*([^"%*\r\n]+?\.(?:mjs|cjs|js))"?\s+%\*/i.exec(text);
+    const { size } = fs.fstatSync(fd);
+    if (!size || size > 4096) return null;
+    const buf = Buffer.alloc(size);
+    if (fs.readSync(fd, buf, 0, size, 0) !== size) return null;
+    const text = buf.toString('utf8').replaceAll('\r\n', '\n');
+    if (!text.startsWith(NPM_CMD_PREFIX)) return null;
+    const match = /^([\w.@+ -][\w.@+ \\/-]*\.(?:mjs|cjs|js))" %\*\n?$/i.exec(
+      text.slice(NPM_CMD_PREFIX.length)
+    );
     if (!match) return null;
-    const rel = match[1].replaceAll('\\', '/').replace(/^\/+/, '');
-    const scriptPath = path.resolve(path.dirname(binary), rel);
-    return fs.existsSync(scriptPath) ? scriptPath : null;
+    const dir = path.dirname(binary);
+    const scriptPath = path.resolve(dir, match[1].replaceAll('\\', '/'));
+    if (!fs.statSync(scriptPath).isFile()) return null;
+    if (platform === 'win32' && !shimUsesCurrentNode(dir, env, cwd ?? process.cwd())) return null;
+    return scriptPath;
   } catch {
     return null;
   } finally {
@@ -148,7 +206,8 @@ function quoteCmdArg(value) {
   const str = String(value);
   if (str.length === 0) return '""';
   if (!/[\s"&|<>()^%!;,=]/.test(str)) return str;
-  const escaped = str.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
+  // 成对的双引号让 cmd 保持引用状态，避免后面的 & 或 | 被当作命令分隔符。
+  const escaped = str.replace(/(\\+)(?=["%]|$)/g, '$1$1').replaceAll('"', '""');
   return `"${escaped.replaceAll('%', '"^%"')}"`;
 }
 
@@ -171,12 +230,18 @@ function hasEnvNodeShebang(binary) {
   }
 }
 
-export function buildSpawnCommand(binary, args, platform = process.platform, env = process.env) {
+export function buildSpawnCommand(
+  binary,
+  args,
+  platform = process.platform,
+  env = process.env,
+  cwd
+) {
   if (/\.(mjs|cjs|js)$/i.test(binary)) {
     return { cmd: process.execPath, args: [binary, ...args], windowsVerbatimArguments: false };
   }
   if (/\.(cmd|bat)$/i.test(binary)) {
-    const unwrapped = unwrapNodeCmdShim(binary);
+    const unwrapped = unwrapNodeCmdShim(binary, platform, env, cwd);
     if (unwrapped) {
       return {
         cmd: process.execPath,

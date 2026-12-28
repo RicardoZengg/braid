@@ -105,6 +105,9 @@ function releaseAcquiredLock(lock, owner) {
   }
 }
 
+let lockDepth = 0;
+export const stateLockHeld = () => lockDepth > 0;
+
 /** Publish a nonempty lock directory atomically and reap dead holders safely. */
 export function withStateLock(lock, change) {
   const owner = `owner-${process.pid}-${randomUUID()}`;
@@ -136,7 +139,12 @@ export function withStateLock(lock, change) {
       }
       pause();
     }
-    return change();
+    lockDepth++;
+    try {
+      return change();
+    } finally {
+      lockDepth--;
+    }
   } catch (error) {
     primaryError = error;
     throw error;

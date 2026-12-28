@@ -1,5 +1,6 @@
 import os from 'node:os';
 import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JOB_EXIT_CODES } from './cli-args.mjs';
 import { isHttpUrl } from './config-patch.mjs';
@@ -101,6 +102,43 @@ function resolveCallbackTargets(cfg) {
   const rawUrl = typeof cfg?.webhookUrl === 'string' ? cfg.webhookUrl.trim() : '';
   const command = typeof cfg?.command === 'string' ? cfg.command.trim() : '';
   return { events, webhookUrl: rawUrl && isHttpUrl(rawUrl) ? rawUrl : null, command };
+}
+
+export function callbackTargetFingerprint(kind, target, { webhookIdempotent = false } = {}) {
+  const suffix = kind === 'webhook' ? `\0${webhookIdempotent ? '1' : '0'}` : '';
+  return createHash('sha256')
+    .update(`${String(kind || '')}\0${String(target || '')}${suffix}`, 'utf8')
+    .digest('hex');
+}
+
+export function callbackRetryReason(job, config, kind, { expectedAttemptId = null } = {}) {
+  const selected = String(kind || '').trim();
+  if (selected !== 'webhook' && selected !== 'command') return 'invalid_kind';
+  const receipt = (job?.callback_receipts || []).find((item) => item?.kind === selected);
+  if (!receipt) return 'missing_receipt';
+  if (receipt.status === 'unknown' || receipt.outcome_unknown) return 'outcome_unknown';
+  if (receipt.status === 'pending') return 'in_flight';
+  if (receipt.status !== 'failed') return 'not_failed';
+  if (!sameExecution(job, receipt)) return 'execution_changed';
+  if (expectedAttemptId && receipt.attempt_id !== expectedAttemptId) return 'execution_changed';
+  const { events, webhookUrl, command } = resolveCallbackTargets(config?.callbacks);
+  if (!events.includes(resolveCallbackEventName(job))) return 'config_changed';
+  const target = selected === 'webhook' ? webhookUrl : command;
+  if (!target) return 'config_changed';
+  const fingerprint = callbackTargetFingerprint(selected, target, {
+    webhookIdempotent: config?.callbacks?.webhookIdempotent === true,
+  });
+  if (!receipt.target_fingerprint || receipt.target_fingerprint !== fingerprint)
+    return 'config_changed';
+  return null;
+}
+
+export function retryableCallbackKinds(job, config) {
+  const { events } = resolveCallbackTargets(config?.callbacks);
+  if (!events.includes(resolveCallbackEventName(job))) return [];
+  return (job.callback_receipts || [])
+    .filter((r) => !callbackRetryReason(job, config, r?.kind))
+    .map((r) => r.kind);
 }
 
 async function deliverWebhook({ url, payload, event, timeoutMs, fetchImpl, idempotencyKey }) {
@@ -256,7 +294,8 @@ function deliverCommand({ command, payload, job, event, timeoutMs, spawnImpl }) 
         error,
         exitCode: Number.isInteger(code) ? code : null,
       });
-      if (signal) failed.outcome_unknown = true;
+      // 子进程已启动运行，无论是信号中断还是非零退出都无法排除部分外部副作用。
+      failed.outcome_unknown = true;
       finish(failed);
     });
     writeCallbackStdin(child, payload);
@@ -278,7 +317,16 @@ function sameExecution(job, identity) {
 }
 
 // 在产生外部副作用之前占用渠道。并行补投只能有一个获准发送。
-function claimCallbacks(root, job, kinds, retryKind, summary) {
+function claimCallbacks(
+  root,
+  job,
+  kinds,
+  retryKind,
+  summary,
+  authorize,
+  targetFingerprints,
+  expectedAttemptId = null
+) {
   const identity = callbackIdentity(job);
   const pending = kinds.map((kind) => ({
     ...identity,
@@ -286,12 +334,14 @@ function claimCallbacks(root, job, kinds, retryKind, summary) {
     status: 'pending',
     at: new Date().toISOString(),
     attempts: 1,
+    attempt_id: randomUUID(),
+    target_fingerprint: targetFingerprints[kind] || null,
   }));
   if (!root) return retryKind ? [] : pending;
   return updateState((state) => {
     const current = state.jobs.find((item) => item.id === job.id);
     if (!current) return retryKind ? [] : pending;
-    if (!sameExecution(current, identity)) return [];
+    if (!sameExecution(current, identity) || (authorize && !authorize(current))) return [];
     const existing = current.callback_receipts || [];
     if (!retryKind) {
       if (existing.length) return [];
@@ -299,9 +349,18 @@ function claimCallbacks(root, job, kinds, retryKind, summary) {
       current.callback_summary = summary;
       return pending;
     }
-    const index = existing.findIndex((item) => item.kind === retryKind);
+    const index = existing.findIndex(
+      (item) => item.kind === retryKind && sameExecution(current, item)
+    );
     const prior = existing[index];
-    if (prior?.status !== 'failed' || prior.outcome_unknown || !sameExecution(current, prior))
+    if (
+      prior?.status !== 'failed' ||
+      prior.outcome_unknown ||
+      !sameExecution(current, prior) ||
+      (expectedAttemptId && prior.attempt_id !== expectedAttemptId) ||
+      !targetFingerprints[retryKind] ||
+      prior.target_fingerprint !== targetFingerprints[retryKind]
+    )
       return [];
     pending[0].attempts += prior.attempts || 1;
     existing[index] = pending[0];
@@ -317,7 +376,12 @@ function saveReceipt(root, receipt) {
       (current) => {
         if (!sameExecution(current, receipt)) return;
         const pending = current.callback_receipts?.find((item) => item.kind === receipt.kind);
-        if (pending?.status === 'pending') Object.assign(pending, receipt);
+        if (
+          pending?.status === 'pending' &&
+          pending.attempt_id &&
+          pending.attempt_id === receipt.attempt_id
+        )
+          Object.assign(pending, receipt);
       },
       root
     );
@@ -335,6 +399,8 @@ export async function dispatchJobCallbacks(
     root = null,
     resultText = '',
     retryKind = null,
+    expectedAttemptId = null,
+    authorize = null,
     fetchImpl = globalThis.fetch,
     spawnImpl = spawn,
   } = {}
@@ -351,7 +417,25 @@ export async function dispatchJobCallbacks(
   if (!kinds.length) return [];
   const timeoutMs = clampTimeoutMs(cfg.timeoutMs);
   const payload = buildCallbackPayload(job, { resultText });
-  const pending = claimCallbacks(root, job, kinds, retryKind, payload.summary);
+  const targetFingerprints = {
+    ...(webhookUrl && {
+      webhook: callbackTargetFingerprint('webhook', webhookUrl, {
+        webhookIdempotent: cfg.webhookIdempotent === true,
+      }),
+    }),
+    ...(command && { command: callbackTargetFingerprint('command', command) }),
+  };
+  if (retryKind && callbackRetryReason(job, config, retryKind, { expectedAttemptId })) return [];
+  const pending = claimCallbacks(
+    root,
+    job,
+    kinds,
+    retryKind,
+    payload.summary,
+    authorize,
+    targetFingerprints,
+    expectedAttemptId
+  );
   const receipts = await Promise.all(
     pending.map(async (channel) => {
       const result =

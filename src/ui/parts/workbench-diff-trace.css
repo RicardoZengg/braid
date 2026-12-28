@@ -565,6 +565,22 @@
   overflow-wrap: anywhere;
 }
 
+.braid-recovery-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.braid-recovery-links [aria-pressed='true'] {
+  border-color: var(--braid-amber);
+}
+
+.braid-recovery-center .braid-rec-msg,
+.braid-recovery-state {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .braid-rec-actions,
 .braid-rec-alts {
   display: flex;

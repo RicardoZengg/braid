@@ -437,6 +437,7 @@ function evaluatePolicy(req, deps, session) {
     if (denyList.includes(id)) reasons.push('scenario_denied');
     if (allowList.length > 0 && !allowList.includes(id)) reasons.push('scenario_not_allowed');
     if (!known) {
+      deps.onCandidate?.({ target: id, model: null });
       reasons.push('unknown_target');
       excluded.push({ target: id, reasons });
       continue;
@@ -453,6 +454,7 @@ function evaluatePolicy(req, deps, session) {
         ? config.mappings[id][rawModel]
         : rawModel;
     const model = rawModel;
+    deps.onCandidate?.({ target: id, model });
     let cooledUntil = null;
     if (cooldownEnabled) {
       const cooldownMap = routingState().cooldowns || {};

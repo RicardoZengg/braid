@@ -8,10 +8,13 @@ import { callTool, TOOLS } from '../../src/mcp/tools.mjs';
 import { appTools } from '../../src/mcp/codex-app.mjs';
 import { runInProcess } from '../../src/mcp/in-process.mjs';
 import { workspaceStateDir } from '../../src/job-store.mjs';
+import { jobStatusOutcome } from '../../src/job-status.mjs';
+import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
+import { readBoardJobDetail } from '../../src/sidebar-detail.mjs';
 import { MODELS_CACHE_VERSION } from '../../src/model-catalog.mjs';
 import { apply as applyDshPlugin } from '../../dsh/index.mjs';
 import { BRAID_BIN } from '../helpers/paths.mjs';
-import { withTempWorkspace } from '../helpers/sidebar.mjs';
+import { mockWorkerTable, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 // v1.3 added `braid_wait.fail_fast`; the ceiling still has to hold every registered tool.
 const BUDGET_BYTES = 7800;
@@ -391,6 +394,70 @@ test('braid_status slims single-job records unless verbose: true', async () => {
   });
 });
 
+test('07-6: status and board share a table within each read only', async (t) => {
+  await withTempWorkspace(async ({ repo }) => {
+    const file = path.join(workspaceStateDir(repo), 'state.json');
+    const worker = { pid: process.pid, born: STARTED_AT };
+    const live = {
+      id: 'live',
+      cwd: repo,
+      target: 'codex',
+      status: 'running',
+      started_at: STARTED_AT,
+      pid: worker.pid,
+      worker_identity: worker,
+    };
+    const mixed = [
+      live,
+      { ...live, id: 'unknown', worker_identity: null },
+      { ...live, id: 'other', worker_identity: { ...worker, born: FINISHED_AT } },
+    ];
+    let reads = 0;
+    let born = STARTED_AT;
+    mockWorkerTable(t, () => {
+      reads++;
+      return born;
+    });
+    for (const size of [1, 50, 200, 500]) {
+      const done = Array.from({ length: size }, (_, i) => ({
+        ...live,
+        id: 'done-' + i,
+        status: 'done',
+        finished_at: FINISHED_AT,
+      }));
+      for (const extra of [[], mixed]) {
+        const jobs = [...done, ...extra];
+        const original = JSON.stringify({ workspace_root: repo, jobs });
+        fs.writeFileSync(file, original);
+        const expected = extra.length ? 1 : 0;
+        reads = 0;
+        const cli = jobStatusOutcome(repo);
+        assert.equal(reads, expected);
+        const mcp = await runInProcess(BRAID_BIN, 'braid_status', {}, repo);
+        assert.equal(mcp.stdout, cli.text);
+        assert.equal(reads, expected * 2);
+        const board = listWorkspaceBoard(repo, { ifNoneMatch: null });
+        assert.equal(board.jobs.length, jobs.length);
+        assert.equal(reads, expected * 3);
+        if (extra.length) {
+          const states = mixed.map(({ id }) => board.jobs.find((j) => j.id === id).worker_state);
+          assert.deepEqual(states, ['matched', 'unknown', 'reused']);
+          const detail = readBoardJobDetail(repo, live.id);
+          assert.equal(detail.job.worker_state, 'matched');
+          assert.equal(reads, 4);
+        }
+        assert.equal(fs.readFileSync(file, 'utf8'), original);
+      }
+    }
+    const etag = listWorkspaceBoard(repo, { ifNoneMatch: null }).etag;
+    born = FINISHED_AT;
+    const next = listWorkspaceBoard(repo, { ifNoneMatch: etag });
+    assert.equal(next.jobs.find((j) => j.id === live.id).worker_state, 'reused');
+    born = null;
+    assert.equal(readBoardJobDetail(repo, live.id).job.worker_state, 'unknown');
+  });
+});
+
 test('braid_status uses the same fields, redaction and errors on both MCP paths', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
     const secret = 'ghp_' + 'b'.repeat(24);
@@ -428,7 +495,7 @@ test('braid_status uses the same fields, redaction and errors on both MCP paths'
       windowsHide: true,
     });
     assert.equal(cli.status, 5);
-    assert.deepEqual(JSON.parse(cli.stdout), job);
+    assert.deepEqual(JSON.parse(cli.stdout), { ...job, execution_seq: 1, worker_started_at: null });
   });
 });
 
@@ -519,4 +586,93 @@ test('dsh registers braid_models, braid_worktree, braid_restart and braid_flow f
     'cancel',
     'rerun',
   ]);
+});
+
+test('M02/M05/M07: current execution and delivery across CLI, MCP and board', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { listWorkspaceBoard, readBoardJobDetail } = await import('../../src/sidebar-state.mjs');
+    const { listAllTrajectories } = await import('../../src/job-manage.mjs');
+    const job = seedJob(repo, 'flow-current', {
+      target: 'flow',
+      workflow: { execution_seq: 2, phase: 'done' },
+      report_reinject: { status: 'pending' },
+      callback_receipts: [
+        { kind: 'webhook', execution_seq: 1, status: 'delivered' },
+        { kind: 'command', execution_seq: 2, status: 'unknown' },
+        { kind: 'webhook', execution_seq: 2, status: 'failed' },
+      ],
+    });
+    const crashed = seedJob(repo, 'flow-stale', {
+      status: 'running',
+      pid: 2147483646,
+      finished_at: null,
+      workflow: { execution_seq: 2 },
+    });
+    fs.writeFileSync(
+      crashed.result_file + '.status.json',
+      JSON.stringify({ status: 'done', execution_seq: 1, reason: 'previous' })
+    );
+    const file = path.join(workspaceStateDir(repo), 'state.json');
+    const before = fs.readFileSync(file);
+    for (const [id, status] of [
+      [job.id, 'done'],
+      [crashed.id, 'crashed'],
+    ]) {
+      const cli = spawnSync(process.execPath, [BRAID_BIN, 'observe', id], {
+        cwd: repo,
+        windowsHide: true,
+        encoding: 'utf8',
+      });
+      const parsed = JSON.parse(cli.stdout);
+      assert.equal(parsed.status, status);
+      assert.equal(parsed.execution_seq, 2);
+      for (let i = 0; i < 2; i++) {
+        const fast = await runInProcess(BRAID_BIN, 'braid_observe', { id }, repo);
+        const result = JSON.parse(fast.stdout);
+        assert.equal(result.status, status);
+        assert.equal(result.execution_seq, 2);
+        assert.equal(fast.exitCode, cli.status);
+        assert.deepEqual(result.delivery, parsed.delivery);
+        if (status === 'done') {
+          assert.equal(result.delivery.report, 'pending');
+          assert.deepEqual(
+            result.delivery.callbacks.map((x) => x.retryable),
+            [false, true]
+          );
+        } else {
+          assert.equal(result.reason, 'worker_crashed');
+          assert.equal(result.result_available, false);
+          assert.equal(parsed.result_available, false);
+          const staleResult = await runInProcess(BRAID_BIN, 'braid_result', { id }, repo);
+          assert.equal(staleResult.exitCode, 1);
+          assert.doesNotMatch(staleResult.stdout, /Reply body/);
+          for (const cmd of ['result', 'wait']) {
+            const response = spawnSync(process.execPath, [BRAID_BIN, cmd, id], {
+              cwd: repo,
+              windowsHide: true,
+              encoding: 'utf8',
+            });
+            assert.equal(response.status, cmd === 'result' ? 1 : 3);
+            assert.doesNotMatch(response.stdout, /Reply body/);
+          }
+        }
+        const detail = readBoardJobDetail(repo, id);
+        assert.equal(detail.job.status, status);
+        if (status === 'crashed') {
+          assert.equal(detail.job.has_result, false);
+          assert.doesNotMatch(detail.result_text, /Reply body/);
+          assert.doesNotMatch(detail.job.latest_text, /Reply body/);
+        } else {
+          assert.equal(detail.job.callback_receipts.count, 2);
+          assert.equal(detail.callback_receipts.length, 2);
+        }
+        assert.equal(listWorkspaceBoard(repo).jobs.find((j) => j.id === id).status, status);
+      }
+    }
+    const summary = listAllTrajectories().find((t) => t.workspace_root === repo);
+    assert.equal(summary.running, 0);
+    assert.equal(summary.done, 1);
+    assert.equal(summary.error, 1);
+    assert.deepEqual(fs.readFileSync(file), before);
+  });
 });

@@ -1,6 +1,12 @@
+import { redactSensitiveText } from './guardrails.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { normalizeUsageTokens } from './context-window.mjs';
-import { boundPendingDecision, parseDecisionBlock } from './pending-decision.mjs';
+import {
+  boundPendingDecision,
+  parseDecisionBlock,
+  DEFAULT_TOOL_STALL_WARN_MS,
+  resolveStallThresholdMs,
+} from './pending-decision.mjs';
 import { createStuckDetector } from './stuck-detector.mjs';
 
 const SNAPSHOT_MAX_BYTES = 8192;
@@ -31,6 +37,52 @@ export const bytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8')
 export function heartbeatAgeSeconds(lastEventAt, now = Date.now()) {
   const lastMs = Date.parse(lastEventAt || '');
   return Number.isFinite(lastMs) ? Math.max(0, Math.round((now - lastMs) / 1000)) : null;
+}
+
+export function progressHealth(job, snapshot, now = Date.now(), thresholdMs) {
+  const tool =
+    snapshot?.live_state === 'tool_running' ||
+    (snapshot?.live_state === 'stalled' && snapshot.active_tool);
+  const start = job.execution_started_at || job.worker_started_at || job.started_at;
+  const last = snapshot?.last_progress_at || start;
+  const idle = heartbeatAgeSeconds(last, now);
+  const anchor = Date.parse((tool && snapshot.last_event_at) || last || '');
+  const ms = Number.isFinite(anchor) ? Math.max(0, now - anchor) : null;
+  const base = resolveStallThresholdMs({
+    stallTimeout: job.stall_timeout,
+    effort: job.effort,
+    observedStepIntervalsMs: snapshot?.step_intervals_ms,
+  });
+  const threshold =
+    thresholdMs ??
+    (tool ? Number(process.env.BRAID_TOOL_STALL_WARN_MS) || DEFAULT_TOOL_STALL_WARN_MS : base);
+  const stale =
+    base > 0 &&
+    threshold > 0 &&
+    snapshot?.live_state !== 'waiting_approval' &&
+    (snapshot?.live_state === 'stalled' || ms >= threshold);
+  return {
+    heartbeat_age_seconds: heartbeatAgeSeconds(snapshot?.last_event_at, now),
+    progress_age_seconds: idle,
+    ...(stale ? { stale_busy: true, stale_silence_ms: ms } : {}),
+  };
+}
+
+export function redactActivity(value) {
+  if (typeof value !== 'string') return value;
+  return redactSensitiveText(value).replace(
+    /((?:--|\b)(?:api[_-]?key|access[_-]?token|token|password|secret|authorization)["']?\s*(?:[=:]\s*|\s+)).*/giu,
+    '$1[REDACTED]'
+  );
+}
+
+export function redactActivities(activities) {
+  if (!Array.isArray(activities)) return [];
+  return activities.map((item) => ({
+    ...item,
+    ...(item?.input_preview ? { input_preview: redactActivity(item.input_preview) } : {}),
+    ...(item?.output_preview ? { output_preview: redactActivity(item.output_preview) } : {}),
+  }));
 }
 
 export function excerpt(value, limit, tail = false) {
@@ -174,12 +226,18 @@ function populateActivityItem(item, { tool, status, input, output, now }) {
   item.updated_at = now;
   item.status = status || item.status || 'running';
   if (input !== undefined) {
-    const inp = excerpt(input, 240);
+    const inp = excerpt(
+      redactActivity(typeof input === 'string' ? input : JSON.stringify(input)),
+      240
+    );
     item.input_preview = inp.text;
     item.input_truncated = inp.truncated;
   }
   if (output !== undefined) {
-    const out = excerpt(output, 240);
+    const out = excerpt(
+      redactActivity(typeof output === 'string' ? output : JSON.stringify(output)),
+      240
+    );
     item.output_preview = out.text;
     item.output_truncated = out.truncated;
   }
@@ -295,7 +353,8 @@ function recordTouchedFileIn(data, filePath) {
 function applyActivity(data, seenToolKeys, toolState, params, now) {
   const { key, stepIndex = null, tool, status, input, output, touchedFiles = [] } = params;
   for (const filePath of touchedFiles) recordTouchedFileIn(data, filePath);
-  if (!seenToolKeys.has(key)) {
+  const firstSeen = !seenToolKeys.has(key);
+  if (firstSeen) {
     seenToolKeys.add(key);
     data.total_tool_calls += 1;
   }
@@ -307,6 +366,8 @@ function applyActivity(data, seenToolKeys, toolState, params, now) {
     if (data.recent_activities.length > 5) data.recent_activities.shift();
   }
   populateActivityItem(item, { tool, status, input, output, now });
+  // 首条记录也可能是结果。只统计本轮首次出现且已被接纳的运行中活动。
+  if (firstSeen && item.status === 'running') toolState.startRevision++;
   data.phase = inferPhaseFromTool(item.tool, item.input_preview);
   syncToolState(data, toolState, item);
   data.turn_seq += 1;
@@ -354,7 +415,7 @@ export function createActivityTracker() {
   // Per-tool bookkeeping: who owns `active_tool`, plus each call's raw input for its completion.
   // The input map is bounded and an entry is dropped once its call completes, so a reused key
   // can never read stale arguments.
-  const toolState = { activeKey: null, inputs: new Map() };
+  const toolState = { activeKey: null, inputs: new Map(), startRevision: 0 };
   const stuckDetector = createStuckDetector();
   // `latest_text` is tail-bounded, so the decision block is parsed from its own accumulator;
   // a delta stream may split the tag across chunks.
@@ -469,6 +530,7 @@ export function createActivityTracker() {
     upsertActivity,
     updateText,
     snapshot,
+    toolStartRevision: () => toolState.startRevision,
     setLiveState,
     setReconnecting,
     setUsage,

@@ -1,5 +1,6 @@
 /* Read-only staged workflow status snapshot shared by `braid flow status` and the MCP fast path. */
 import fs from 'node:fs';
+import { hasCurrentResult } from '../job-store.mjs';
 import { buildWorkflowApprovalEvidence } from './approval-evidence.mjs';
 import { effectiveStageDependencies, waitingStageKeys } from './staged.mjs';
 
@@ -77,7 +78,12 @@ export function buildFlowStatusSnapshot(job, { status = null, root } = {}) {
   let terminalSummary = null;
   if (terminal) {
     terminalSummary =
-      readResultPreview(job.result_file) || wf.error || job.reason || wf.phase || jobStatus || null;
+      (hasCurrentResult({ ...job, status: jobStatus }) && readResultPreview(job.result_file)) ||
+      wf.error ||
+      job.reason ||
+      wf.phase ||
+      jobStatus ||
+      null;
   }
   return {
     ok: true,

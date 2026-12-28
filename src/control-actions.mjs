@@ -3,6 +3,7 @@ import { etagMatches } from './board-cache.mjs';
 import {
   enabledAgentsMap,
   globalConfigFilePath,
+  isAgentEnabled,
   isSameDirPath,
   loadEffectiveConfig,
   patchGlobalConfig,
@@ -25,8 +26,15 @@ import {
   resolveTrajectoryWorkspaceById,
   runEnvironmentDoctor,
 } from './job-manage.mjs';
-import { liveJobStatus, loadState, loadTrajectoryJobs, lookupJob, repoRoot } from './job-store.mjs';
-import { discoverAllModelsAsync } from './model-catalog.mjs';
+import {
+  currentCallbacks,
+  liveJobStatus,
+  loadState,
+  loadTrajectoryJobs,
+  lookupJob,
+  repoRoot,
+} from './job-store.mjs';
+import { discoverAllModelsAsync, MODEL_TARGETS } from './model-catalog.mjs';
 import {
   cancelBoardJob,
   listWorkspaceBoard,
@@ -36,10 +44,17 @@ import {
 import { dispatchSend, formatSendJsonPayload } from './dispatch-service.mjs';
 import { launchForkJob } from './fork.mjs';
 import { buildCompactHandoffSummary, launchHandoffJob } from './handoff.mjs';
-import { dispatchJobCallbacks } from './job-callbacks.mjs';
+import { callbackRetryReason, dispatchJobCallbacks } from './job-callbacks.mjs';
 import { collectUsageLedger } from './usage-ledger.mjs';
 import { discoverAllTargetsAsync } from './targets.mjs';
-import { continueJobFromControl, restartJobFromControl } from './sidecar/exec-actions.mjs';
+import { recoveryRevision } from './recovery.mjs';
+import { previewSteer, readSteerReceipt } from './steer.mjs';
+import { executeSteer, steerRoots } from './steer-runtime.mjs';
+import {
+  continueJobFromControl,
+  restartJobFromControl,
+  MAX_CONTROL_PROMPT_BYTES,
+} from './sidecar/exec-actions.mjs';
 import {
   cancelStagedFlowRun,
   rerunStagedFlowWorker,
@@ -54,6 +69,7 @@ import {
 import { isInSameRepoFamily, resolveFamilyTrajectories } from './repo-family.mjs';
 import { resolveEffectiveRouting } from './config-patch.mjs';
 import { getActiveCooldowns, readRoutingState, resetRoutingState } from './routing-state.mjs';
+import { evaluateRoute } from './routing.mjs';
 import { saveSessionNote } from './session-tree.mjs';
 import {
   applyBraidUpdate,
@@ -75,6 +91,7 @@ export const GLOBAL_CONTROL_ACTIONS = new Set([
   'worktree:list',
   'worktree:preflight',
   'routing:status',
+  'routing:preview',
   'routing:reset',
   'update:check',
   'update:apply',
@@ -175,9 +192,10 @@ export function resolveControlWorkspace({
 }
 
 // A live repo trajectory keeps repo-family resolution so sibling worktree jobs stay visible and
-// operable; only legacy/drifted dirs (or an explicit `trajectory:jobs` read) pin one directory.
+// operable; explicit `trajectory:jobs` reads and `delete`/`archive` mutations stay pinned to the
+// requested trajectory so cross-repo conversation_id links never widen deletion/archival scope.
 function shouldIsolateTrajectory(workspace, trajDir, action) {
-  if (action === 'trajectory:jobs') return true;
+  if (action === 'trajectory:jobs' || action === 'delete' || action === 'archive') return true;
   if (!workspace) return true;
   try {
     return !isSameDirPath(workspaceTrajectoryDir(repoRoot(workspace)), trajDir);
@@ -226,8 +244,8 @@ function handleSettingsPatch(workspace, payload) {
       body: {
         ok: true,
         path: applied.path,
-        ...(Object.hasOwn(patch, 'routing') && {
-          routing_revision: routingRevision(applied.config.routing),
+        ...((Object.hasOwn(patch, 'routing') || payload.routing_revision !== undefined) && {
+          routing_revision: routingRevision(applied.config.routing, applied.config.ui),
         }),
         config: loaded.config,
         enabled_agents: enabledAgentsMap(loaded.config),
@@ -276,26 +294,44 @@ function handleConfigSet(workspace, payload) {
 
 async function handleModels(workspace, payload) {
   const target = typeof payload?.target === 'string' ? payload.target.trim() : '';
+  const effective = readEffectiveModelConfig(workspace);
+  const refresh = Boolean(payload?.refresh);
+  let deferTargets;
+  if (!target && !refresh && payload?.includeDisabled !== true) {
+    const loaded = loadEffectiveConfig({
+      workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null,
+    });
+    const disabled = MODEL_TARGETS.filter((id) => !isAgentEnabled(loaded.config, id));
+    if (disabled.length > 0 && disabled.length < MODEL_TARGETS.length) {
+      deferTargets = new Set(disabled);
+    }
+  }
   const result = await discoverAllModelsAsync({
     targets: target ? [target] : undefined,
-    refresh: Boolean(payload?.refresh),
+    refresh,
     fast: Boolean(payload?.fast),
+    deferTargets,
   });
   return {
     ok: true,
     status: 200,
-    body: { ok: true, ...result, ...readEffectiveModelConfig(workspace) },
+    body: { ok: true, ...result, ...effective },
   };
 }
 
 async function handleDelete(workspace, payload, trajectoryDir) {
   const ids = Array.isArray(payload?.ids) ? payload.ids : payload?.id ? [payload.id] : [];
+  const pinnedDir =
+    trajectoryDir ||
+    (typeof payload?.trajectoryId === 'string' && payload.trajectoryId.trim()
+      ? resolveTrajectoryDirById(payload.trajectoryId.trim())
+      : null);
   const res = await deleteWorkspaceJobs(workspace, {
     ids,
     includeThread: Boolean(payload?.includeThread),
     includeFlowChildren: Boolean(payload?.includeFlowChildren),
     cancelRunning: Boolean(payload?.cancelRunning),
-    trajectoryDir,
+    trajectoryDir: pinnedDir,
   });
   const status = res.ok ? 200 : res.not_found?.length ? 404 : 400;
   return { ok: res.ok, status, body: res };
@@ -303,12 +339,17 @@ async function handleDelete(workspace, payload, trajectoryDir) {
 
 function handleArchive(workspace, payload, trajectoryDir) {
   const ids = Array.isArray(payload?.ids) ? payload.ids : payload?.id ? [payload.id] : [];
+  const pinnedDir =
+    trajectoryDir ||
+    (typeof payload?.trajectoryId === 'string' && payload.trajectoryId.trim()
+      ? resolveTrajectoryDirById(payload.trajectoryId.trim())
+      : null);
   const res = archiveWorkspaceJobs(workspace, {
     ids,
     includeThread: payload?.includeThread !== false,
     includeFlowChildren: Boolean(payload?.includeFlowChildren),
     archived: payload?.archived !== false,
-    trajectoryDir,
+    trajectoryDir: pinnedDir,
   });
   return { ok: res.ok, status: res.ok ? 200 : 400, body: res };
 }
@@ -328,6 +369,7 @@ function handleListAction({
     callerSessionId: sessionId,
     currentHost,
     trajectoryDir: singleDir,
+    ifNoneMatch: payload?.etag,
     liveTitles,
   });
   if (etagMatches(payload?.etag, board.etag)) {
@@ -343,10 +385,16 @@ function handleJobLookupAction(workspace, payload, reader) {
   return { ok: result.ok, status: result.ok ? 200 : 404, body: result };
 }
 
-async function handleCancelAction({ workspace, trajectoryDir, payload, currentHost }) {
+async function handleCancelAction({ workspace, trajectoryDir, payload, currentHost, expected }) {
   const id = extractJobId(payload);
   if (!id) return { ok: false, status: 400, body: { ok: false, error: 'Missing job id' } };
-  const res = await cancelBoardJob(workspace, id, { trajectoryDir });
+  const res = await cancelBoardJob(workspace, id, {
+    trajectoryDir,
+    ...(expected && {
+      expected,
+      authorize: (current) => recoveryRevision(current) === payload.recoveryRevision,
+    }),
+  });
   const status = currentHost === 'dsh' && !res.ok ? (res.status === null ? 404 : 400) : 200;
   return { ok: res.ok, status, body: res };
 }
@@ -369,8 +417,8 @@ function buildControlSendOptions({ workspace, sessionId, payload, currentHost, c
     worktree: p.worktree === 'auto' ? true : p.worktree,
     mirrorEnv: Boolean(p.mirrorEnv || p.mirror_env),
     verifyCmd: p.verifyCmd || p.verify || null,
-    callerHost: p.callerHost || currentHost || null,
-    callerSessionId: p.callerSessionId || sessionId || null,
+    callerHost: currentHost || null,
+    callerSessionId: sessionId || null,
     callerSessionTitle: p.callerSessionTitle || null,
   };
 }
@@ -402,6 +450,7 @@ function handleHandoffAction({ workspace, trajectoryDir, payload }) {
     workspace,
     trajectoryDir,
     jobId: payload?.id || payload?.jobId,
+    authorize: (job) => recoveryRevision(job) === payload.recoveryRevision,
     to: payload?.to,
     prompt: payload?.prompt || '',
     model: payload?.model,
@@ -424,6 +473,7 @@ function handleForkAction({
     workspace,
     trajectoryDir,
     jobId: p.id || p.jobId,
+    authorize: (job) => recoveryRevision(job) === p.recoveryRevision,
     to: p.to,
     prompt: p.prompt ?? '',
     model: p.model,
@@ -435,14 +485,14 @@ function handleForkAction({
     worktree: p.worktree,
     baseCommit: p.baseCommit ?? p.base_commit ?? null,
     mirrorEnv: Boolean(p.mirrorEnv || p.mirror_env),
-    callerHost: p.callerHost || currentHost || null,
-    callerSessionId: p.callerSessionId || sessionId || null,
+    callerHost: currentHost || null,
+    callerSessionId: sessionId || null,
     callerSessionTitle: p.callerSessionTitle || null,
   });
   return { ok: res.ok, status: res.status, body: res.body };
 }
 
-async function handleCallbackRetry({ workspace, trajectoryDir, payload }) {
+async function handleCallbackRetry({ workspace, trajectoryDir, payload, expected }) {
   const id = extractJobId(payload);
   const kind = String(payload?.kind || payload?.callbackKind || '').trim();
   if (!id) {
@@ -475,7 +525,13 @@ async function handleCallbackRetry({ workspace, trajectoryDir, payload }) {
   if (!job) {
     return { ok: false, status: 404, body: { ok: false, error: `Job "${id}" not found.` } };
   }
-  const receipts = Array.isArray(job.callback_receipts) ? job.callback_receipts : [];
+  if (
+    expected &&
+    (recoveryRevision(job) !== payload.recoveryRevision ||
+      !isSameDirPath(workspaceTrajectoryDir(stateRoot), trajectoryDir))
+  )
+    return { ok: false, status: 409, body: { ok: false, error: 'Callback execution changed.' } };
+  const receipts = currentCallbacks(job);
   const previous = receipts.find((item) => item?.kind === kind) || null;
   if (!previous) {
     return {
@@ -495,6 +551,17 @@ async function handleCallbackRetry({ workspace, trajectoryDir, payload }) {
       },
     };
   }
+  if (previous.status === 'pending') {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        ok: false,
+        code: 'callback_in_flight',
+        error: 'Callback delivery is already in progress.',
+      },
+    };
+  }
   if (previous.status !== 'failed') {
     return {
       ok: false,
@@ -505,11 +572,54 @@ async function handleCallbackRetry({ workspace, trajectoryDir, payload }) {
       },
     };
   }
+  const expectedAttemptId =
+    typeof payload?.attemptId === 'string' && payload.attemptId.trim()
+      ? payload.attemptId.trim()
+      : null;
+  if (expectedAttemptId && previous.attempt_id !== expectedAttemptId) {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        ok: false,
+        code: 'callback_execution_changed',
+        error: 'Callback execution changed. Refresh the delivery evidence.',
+      },
+    };
+  }
   const { config } = loadEffectiveConfig({ workspaceRoot: configRoot });
+  const retryReason = callbackRetryReason(job, config, kind, { expectedAttemptId });
+  if (retryReason) {
+    const messages = {
+      config_changed:
+        'Callback configuration changed. Refresh the delivery evidence before retrying.',
+      in_flight: 'Callback delivery is already in progress.',
+      outcome_unknown:
+        'Delivery outcome unknown. Verify with the receiver before taking further action.',
+      execution_changed: 'Callback execution changed. Refresh the delivery evidence.',
+    };
+    return {
+      ok: false,
+      status: ['in_flight', 'outcome_unknown', 'config_changed', 'execution_changed'].includes(
+        retryReason
+      )
+        ? 409
+        : 400,
+      body: {
+        ok: false,
+        code: `callback_${retryReason}`,
+        error:
+          messages[retryReason] ||
+          'Only a failed channel configured for the current execution can be retried.',
+      },
+    };
+  }
   const [receipt] = await dispatchJobCallbacks(job, {
     config,
     root: stateRoot,
     retryKind: kind,
+    expectedAttemptId,
+    authorize: expected && ((current) => recoveryRevision(current) === payload.recoveryRevision),
     resultText: job.callback_summary,
   });
   if (!receipt) {
@@ -758,6 +868,15 @@ function resolveBoundFlow(scope, payload) {
       error: { ok: false, status: 404, body: { ok: false, error: `Flow job "${id}" not found.` } },
     };
   }
+  if (
+    payload.recoveryRevision &&
+    (!isSameDirPath(scope.root, found.root) ||
+      recoveryRevision(found.job) !== payload.recoveryRevision)
+  ) {
+    return {
+      error: { ok: false, status: 409, body: { ok: false, error: 'Flow execution changed.' } },
+    };
+  }
   if (found.job.target !== 'flow' || !found.job.workflow) {
     return {
       error: {
@@ -770,7 +889,7 @@ function resolveBoundFlow(scope, payload) {
   return { id, found };
 }
 
-async function handleFlowApprove({ workspace, payload }) {
+async function handleFlowApprove({ workspace, payload, expected }) {
   const scope = resolveBoundFlowScope({ workspace, payload, action: 'flow:approve' });
   if (!scope.ok) return scope;
   const resolved = resolveBoundFlow(scope, payload);
@@ -781,6 +900,7 @@ async function handleFlowApprove({ workspace, payload }) {
   const resume = resumeStagedFlowWorker(id, found.root, {
     approveStageKey: stageKey,
     approvedVia: 'ui',
+    expected,
   });
   if (!resume.ok) {
     const status = resume.notFound ? 404 : resume.conflict ? 409 : 400;
@@ -808,13 +928,13 @@ async function handleFlowApprove({ workspace, payload }) {
   };
 }
 
-async function handleFlowCancel({ workspace, payload }) {
+async function handleFlowCancel({ workspace, payload, expected }) {
   const scope = resolveBoundFlowScope({ workspace, payload, action: 'flow:cancel' });
   if (!scope.ok) return scope;
   const resolved = resolveBoundFlow(scope, payload);
   if (resolved.error) return resolved.error;
   const { id, found } = resolved;
-  const canceled = await cancelStagedFlowRun(id, found.root);
+  const canceled = await cancelStagedFlowRun(id, found.root, { expected });
   if (!canceled.ok || canceled.notFound) {
     return {
       ok: false,
@@ -838,7 +958,7 @@ async function handleFlowCancel({ workspace, payload }) {
   };
 }
 
-function handleFlowRerun({ workspace, payload }) {
+function handleFlowRerun({ workspace, payload, expected }) {
   const scope = resolveBoundFlowScope({ workspace, payload, action: 'flow:rerun' });
   if (!scope.ok) return scope;
   const resolved = resolveBoundFlow(scope, payload);
@@ -860,7 +980,7 @@ function handleFlowRerun({ workspace, payload }) {
       },
     };
   }
-  const res = rerunStagedFlowWorker(id, found.root, { fromStageKey: fromStage });
+  const res = rerunStagedFlowWorker(id, found.root, { fromStageKey: fromStage, expected });
   if (!res.ok) {
     const status = res.running ? 409 : /not found/iu.test(res.error || '') ? 404 : 400;
     return {
@@ -1021,7 +1141,8 @@ function handleRoutingStatus({ workspace, payload }) {
       now,
       routing: loaded.config.routing,
       global_routing: globalRouting,
-      routing_revision: routingRevision(globalRouting),
+      global_routing_ui: loaded.globalRoutingUi,
+      routing_revision: routingRevision(globalRouting, loaded.globalRoutingUi),
       routing_overrides: loaded.routingLayers.filter((layer) => layer.scope !== 'global'),
       effective_routing: effectiveRouting,
       ui: loaded.config.ui,
@@ -1033,6 +1154,83 @@ function handleRoutingStatus({ workspace, payload }) {
       sessions,
     },
   };
+}
+
+function handleRoutingPreview({ workspace, payload, currentHost, sessionId }) {
+  const source = payload?.source === 'draft' ? 'draft' : 'effective';
+  const trajectoryId = String(payload?.trajectoryId || '').trim();
+  let previewWorkspace = workspace;
+  if (trajectoryId) {
+    const scope = resolveControlWorkspace({ trajectoryId });
+    if (!scope.ok) return { ok: false, status: 404, body: { ok: false, error: scope.error } };
+    previewWorkspace = scope.workspace;
+  }
+  const cwd = previewWorkspace || process.cwd();
+  const prompt = typeof payload?.prompt === 'string' ? payload.prompt : '';
+  if (!prompt.trim()) {
+    return {
+      ok: false,
+      status: 400,
+      body: { ok: false, error: 'Preview requires a task description.' },
+    };
+  }
+  let routingDraft;
+  if (source === 'draft') {
+    if (
+      !payload?.routing ||
+      typeof payload.routing !== 'object' ||
+      Array.isArray(payload.routing)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, error: 'Preview draft must be a routing object.' },
+      };
+    }
+    routingDraft = payload.routing;
+  }
+  try {
+    const loaded = loadEffectiveConfig({
+      workspaceRoot: previewWorkspace ? resolveBoardWorkspace(previewWorkspace) : null,
+      includeRoutingLayers: true,
+      routingDraft,
+    });
+    const attempts = [];
+    const evaluation = evaluateRoute(
+      {
+        cwd,
+        scenario: String(payload?.scenario || 'default').trim() || 'default',
+        prompt,
+        callerHost: currentHost || payload?.callerHost || null,
+        sessionId: sessionId || payload?.sessionId || null,
+        requireReadonly: payload?.requireReadonly === true,
+        requireWorktree: payload?.requireWorktree === true,
+        effort: payload?.effort || null,
+        files: Array.isArray(payload?.files) ? payload.files : [],
+      },
+      { config: loaded.config, onCandidate: (item) => attempts.push(item) }
+    );
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        source,
+        effective_mode: evaluation.mode,
+        matched_rules: evaluation.matched_rules,
+        attempt_order: attempts.map((item) => item.target),
+        attempts,
+        candidates: evaluation.candidates,
+        exclusions: evaluation.excluded,
+        remaining_budget: evaluation.session_budget?.remaining ?? null,
+        decision: evaluation.decision,
+        summary: evaluation.summary,
+        evaluation,
+      },
+    };
+  } catch (err) {
+    return { ok: false, status: 400, body: { ok: false, error: err.message } };
+  }
 }
 
 function handleRoutingReset({ payload }) {
@@ -1085,13 +1283,70 @@ async function handleUpdateApply({ payload, currentHost }) {
   return { ok: res.ok, status: res.ok ? 200 : res.downgraded ? 409 : 400, body: res };
 }
 
+// 授权只从宿主传入；旧桥接或仅有 payload 的调用不能开启纠偏。
+export function isSteerAction(action) {
+  return action === 'steer' || action === 'steer:preview' || action === 'steer:receipt';
+}
+
+async function handleSteer({
+  action,
+  workspace,
+  trajectoryDir,
+  sessionId,
+  currentHost,
+  steerAccess,
+  payload,
+}) {
+  const isReceipt = action === 'steer:receipt';
+  if (!workspace || (trajectoryDir && !isReceipt) || !steerAccess?.canSteer)
+    return { ok: false, status: 403, body: { ok: false, reason: 'forbidden' } };
+  const roots = steerRoots(repoRoot(workspace));
+  const scope = {
+    ...steerAccess,
+    requirePreview: true,
+    entry: 'workbench',
+    host: currentHost,
+    sessionId,
+    roots,
+    maxPromptBytes: MAX_CONTROL_PROMPT_BYTES,
+  };
+  const { trajectoryId, executionId, operationId, prompt, confirmedWorkerId, previewId } = payload;
+  const request = {
+    jobId: payload.id ?? payload.jobId,
+    trajectoryId,
+    executionId,
+    operationId,
+    prompt,
+    confirmedWorkerId,
+    previewId,
+  };
+  const result =
+    action === 'steer:preview'
+      ? previewSteer(scope, request)
+      : action === 'steer:receipt'
+        ? readSteerReceipt(scope, request)
+        : await executeSteer(scope, request);
+  return {
+    ok: result.ok,
+    status: result.ok ? 200 : result.reason === 'forbidden' ? 403 : 409,
+    body: result,
+  };
+}
+
 const CONTROL_ACTION_HANDLERS = {
+  'steer:preview': handleSteer,
+  'steer:receipt': handleSteer,
+  steer: handleSteer,
   list: handleListAction,
   'trajectory:jobs': handleListAction,
-  detail: ({ workspace, trajectoryDir, payload }) =>
+  detail: ({ workspace, trajectoryDir, payload, currentHost, sessionId }) =>
     handleJobLookupAction(workspace, payload, (ws, id, p) =>
       readBoardJobDetail(ws, id, {
         full: Boolean(p?.full),
+        trajectoryId: p.trajectoryId,
+        executionId: p.executionId,
+        currentHost,
+        sessionId,
         trajectoryDir,
         sinceOffset: p?.sinceOffset,
         timelineOnly: p?.timelineOnly,
@@ -1099,7 +1354,12 @@ const CONTROL_ACTION_HANDLERS = {
     ),
   diff: ({ workspace, trajectoryDir, payload }) =>
     handleJobLookupAction(workspace, payload, (ws, id) =>
-      readJobWorkspaceDiff(ws, id, { trajectoryDir, mode: payload?.mode })
+      readJobWorkspaceDiff(ws, id, {
+        trajectoryDir,
+        mode: payload?.mode,
+        executionId: payload.executionId,
+        trajectoryId: payload.trajectoryId,
+      })
     ),
   'export-markdown': ({ workspace, trajectoryDir, payload }) =>
     handleJobLookupAction(workspace, payload, (ws, id, p) =>
@@ -1138,6 +1398,7 @@ const CONTROL_ACTION_HANDLERS = {
     handleSettingsGet(workspace, payload, currentHost),
   'settings:patch': ({ workspace, payload }) => handleSettingsPatch(workspace, payload),
   'routing:status': handleRoutingStatus,
+  'routing:preview': handleRoutingPreview,
   'routing:reset': handleRoutingReset,
   'update:check': handleUpdateCheck,
   'update:apply': handleUpdateApply,
@@ -1163,6 +1424,106 @@ const CONTROL_ACTION_HANDLERS = {
   },
 };
 
+// 工作台恢复写入必须带原执行快照；缺字段不能回落到仅按任务 ID 查找的旧路径。
+const RECOVERY_ACTIONS = new Set([
+  'continue',
+  'restart',
+  'cancel',
+  'callback:retry',
+  'handoff',
+  'fork',
+  'flow:approve',
+  'flow:cancel',
+  'flow:rerun',
+]);
+
+function authorizeRecovery(act, { workspace, trajectoryDir, currentHost, sessionId, payload }) {
+  const reject = (reason = 'stale_snapshot') => ({
+    ok: false,
+    status: 409,
+    body: {
+      ok: false,
+      reason,
+      error: 'Recovery unavailable: ' + reason + '. Refresh the evidence.',
+    },
+  });
+  const id = act.startsWith('flow:') ? flowIdFromPayload(payload) : extractJobId(payload);
+  if (!workspace)
+    return { ok: false, status: 400, body: { ok: false, error: 'Job has no recorded workspace.' } };
+  try {
+    const bound = resolveFamilyBoundScope({ workspace, payload, action: act });
+    if (!bound.ok) return bound;
+    if (!id || !payload.trajectoryId || !payload.executionId || !payload.recoveryRevision)
+      return reject();
+    const dir = workspaceTrajectoryDir(bound.root);
+    if (
+      path.basename(dir) !== payload.trajectoryId ||
+      (trajectoryDir && !isSameDirPath(dir, trajectoryDir))
+    )
+      return reject('workspace_mismatch');
+    const detail = readBoardJobDetail(bound.root, id, {
+      trajectoryId: payload.trajectoryId,
+      executionId: payload.executionId,
+      currentHost,
+      sessionId,
+    });
+    if (!detail.ok || detail.job.recovery.revision !== payload.recoveryRevision) return reject();
+    const evidence = detail.recovery;
+    if (evidence.blocked) return reject(evidence.blocked);
+    if (evidence.actions[act]) return reject(evidence.actions[act]);
+    if (act === 'callback:retry') {
+      const kind = payload.kind || payload.callbackKind;
+      const receipt = detail.callback_receipts.find((entry) => entry.kind === kind);
+      if (payload.attemptId && receipt?.attempt_id !== payload.attemptId)
+        return reject('stale_snapshot');
+      if (
+        receipt?.status === 'failed' &&
+        !receipt.outcome_unknown &&
+        !evidence.retryable_channels.includes(kind)
+      )
+        return reject('channel_unavailable');
+    }
+    if (act === 'flow:approve' && !payload.stageKey) {
+      const keys = detail.workflow_approval_evidence?.approvals.map((a) => a.waiting_stage.key);
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, error: 'Specify stageKey: ' + (keys || []).join(', ') },
+      };
+    }
+    if (
+      ['continue', 'restart', 'handoff', 'fork'].includes(act) &&
+      ((detail.job.readonly && payload.readonly !== undefined && payload.readonly !== true) ||
+        (payload.permissions && payload.permissions !== detail.job.permissions) ||
+        payload.explicitConfigPath ||
+        payload.config)
+    )
+      return reject('permission_denied');
+    if (
+      act === 'flow:approve' &&
+      (!payload.approvalRevision ||
+        payload.approvalRevision !== evidence.approval_revision ||
+        evidence.blocked_stages.includes(payload.stageKey) ||
+        !detail.workflow_approval_evidence?.approvals.some(
+          (a) => a.waiting_stage.key === payload.stageKey
+        ))
+    )
+      return reject('approval_changed');
+    const matches = loadState(bound.root).jobs.filter((job) => job.id === id);
+    const [expected] = matches;
+    if (matches.length !== 1 || recoveryRevision(expected) !== payload.recoveryRevision)
+      return reject();
+    return {
+      ok: true,
+      expected,
+      workspace: bound.root,
+      trajectoryDir: act.startsWith('flow:') ? null : dir,
+    };
+  } catch {
+    return reject('state_unavailable');
+  }
+}
+
 export async function executeControlAction({
   action,
   workspace = null,
@@ -1170,6 +1531,7 @@ export async function executeControlAction({
   sessionId = null,
   payload = {},
   liveTitles = {},
+  steerAccess = null,
   currentHost = 'agy',
 } = {}) {
   const act = String(action || 'list').trim();
@@ -1183,5 +1545,27 @@ export async function executeControlAction({
       body: { ok: false, error: `Unknown control action "${act}"` },
     };
   }
-  return handler({ workspace, trajectoryDir, sessionId, payload, liveTitles, currentHost });
+  let expected;
+  if (RECOVERY_ACTIONS.has(act)) {
+    const scope = authorizeRecovery(act, {
+      workspace,
+      trajectoryDir,
+      currentHost,
+      sessionId,
+      payload,
+    });
+    if (!scope.ok) return scope;
+    ({ workspace, trajectoryDir, expected } = scope);
+  }
+  return handler({
+    expected,
+    action: act,
+    steerAccess,
+    workspace,
+    trajectoryDir,
+    sessionId,
+    payload,
+    liveTitles,
+    currentHost,
+  });
 }

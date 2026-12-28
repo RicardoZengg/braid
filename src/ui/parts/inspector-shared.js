@@ -84,6 +84,7 @@ function notifyBraidJobFinished(job, uiPrefs, tr) {
       if (Notification.permission === 'granted') {
         const isDone = job.status === 'done';
         const isNeedsYou =
+          Boolean(job.recovery?.reasons.length) ||
           job.status === 'error' ||
           job.status === 'crashed' ||
           job.status === 'attention' ||
@@ -96,7 +97,9 @@ function notifyBraidJobFinished(job, uiPrefs, tr) {
         const preview = (job.prompt_preview || job.id || '').slice(0, 120);
         // A cross-workspace notification must say which project finished.
         const body = wsLabel ? `${wsLabel} · ${preview}` : preview;
-        const notif = new Notification(title, { body, tag: job.id || undefined });
+        const trajectoryId = job._trajectory_id || job.trajectory_id || null;
+        const tag = JSON.stringify([trajectoryId, job.id, job.execution_id]);
+        const notif = new Notification(title, { body, tag });
         notif.onclick = () => {
           try {
             if (typeof window !== 'undefined' && typeof window.focus === 'function') window.focus();
@@ -105,7 +108,12 @@ function notifyBraidJobFinished(job, uiPrefs, tr) {
             patchSharedUi({
               focusJob: {
                 jobId: job.id,
-                trajectoryId: job._trajectory_id || job.trajectory_id || null,
+                executionId: job.execution_id,
+                executionSeq: job.execution_seq,
+                parentHost: job.root_caller?.host || job.caller_host,
+                parentSession: job.root_caller?.session_id || job.caller_session_id,
+                reason: job.recovery?.reasons[0],
+                trajectoryId,
                 workspace: job.workspace_root || job._workspace_root || job.workspace || null,
                 nav: isNeedsYou ? 'needs_you' : null,
                 seq: ++focusJobSeq,
@@ -209,14 +217,22 @@ function deliveryStamp(source) {
 function jobContentStamp(job) {
   if (!job) return '';
   const wfPhase = (job.workflow && job.workflow.phase) || job.workflow_phase || '';
-  const wfSeq = (job.workflow && job.workflow.execution_seq) || 0;
+  const wfSeq = job.execution_seq || job.workflow?.execution_seq || 1;
   return [
     job.id,
     job.status || '',
     job.finished_at || '',
     job.last_event_at || '',
     job.last_progress_at || '',
+    job.latest_text,
+    job.total_tool_calls,
     deliveryStamp(job),
+    job.recovery?.revision,
+    job.recovery?.blocked,
+    job.worker_check?.state,
+    job.worker_check?.reason,
+    job.cancel_requested_at,
+    job.stale_busy,
     JSON.stringify(job.verification),
     wfPhase,
     wfSeq,
@@ -285,7 +301,7 @@ function mergeIncrementalTimeline(prev, delta, cap) {
 
 const SCROLL_STICKY_PX = 48;
 
-function draftKeyForJob(jobOrId, trajectoryId) {
+function draftKeyForJob(jobOrId, trajectoryId, legacy = false, includeHost = true) {
   const job = jobOrId && typeof jobOrId === 'object' ? jobOrId : null;
   const id = typeof jobOrId === 'string' ? jobOrId : job?.id;
   if (!id) return '';
@@ -298,6 +314,16 @@ function draftKeyForJob(jobOrId, trajectoryId) {
       job?.cwd ||
       ''
   ).trim();
+  const parent = job?.caller_session_id || '';
+  const round = job?.execution_seq ?? job?.workflow?.execution_seq ?? 1;
+  const host = job?.root_caller?.host || job?.caller_host;
+  if (!legacy && (job?.execution_id || parent || round !== 1 || (includeHost && host))) {
+    const fields = [scope, parent, id, round];
+    if (job?.execution_id || (includeHost && host))
+      fields.push(job?.execution_id, job?.root_caller?.session_id);
+    if (includeHost && host) fields.push(host);
+    return JSON.stringify(fields);
+  }
   return scope ? `${scope}::${id}` : String(id);
 }
 
@@ -305,6 +331,7 @@ function draftKeyForJob(jobOrId, trajectoryId) {
 function inspectorReadingPosition(st) {
   return {
     tab: st.activeTab,
+    focus: st.readingFocus,
     query: st.diffFilterQuery,
     hideGenerated: st.hideGeneratedDiff,
     scroll: st.restoreScroll || st.mainScrollEl?.scrollTop || 0,

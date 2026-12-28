@@ -5,6 +5,12 @@ import { liveJobStatus, lookupJob } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { buildCompactHandoffSummary } from '../handoff.mjs';
 import {
+  createWaitProbe,
+  DEFAULT_WAIT_IDENTITY_RECHECK_MS,
+  jobWatchPaths,
+  watchWait,
+} from '../watch-wait.mjs';
+import {
   claimStagedTaskRetry,
   collectStageOutputs,
   markStagedTaskRunning,
@@ -26,7 +32,7 @@ import {
 } from './staged.mjs';
 import { recordTraceStep } from './trace.mjs';
 
-const REPAIR_POLL_MS = 80;
+const REPAIR_FALLBACK_MS = 200;
 const REPAIR_OVERHEAD_MS = 60_000;
 const SCHEMA_REPAIR_ROLE = ':schema-repair';
 export const VERIFICATION_GRACE_MS = 2000;
@@ -39,27 +45,41 @@ export function resolveConfiguredSendTimeout(root, explicitConfigPath) {
   return DEFAULT_SEND_TIMEOUT;
 }
 
-function waitForJob(jobId, root, signal, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const deadline = Date.now() + timeoutMs;
-    const tick = () => {
-      if (signal?.aborted) {
-        reject(Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' }));
-        return;
-      }
-      const found = lookupJob(jobId, root);
-      const job = found?.job || null;
-      const status = job ? liveJobStatus(job) : 'crashed';
-      if (job && ['done', 'error', 'crashed', 'canceled', 'attention'].includes(status)) {
-        resolve({ status, job });
-      } else if (Date.now() > deadline) {
-        resolve({ status: 'attention', job });
-      } else {
-        setTimeout(tick, REPAIR_POLL_MS);
-      }
-    };
-    tick();
-  });
+const TERMINAL_REPAIR_STATUSES = new Set(['done', 'error', 'crashed', 'canceled', 'attention']);
+
+async function waitForJob(jobId, root, signal, timeoutMs) {
+  if (signal?.aborted) {
+    throw Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' });
+  }
+  const deadline = Date.now() + timeoutMs;
+  const probe = createWaitProbe({ identityRecheckMs: DEFAULT_WAIT_IDENTITY_RECHECK_MS });
+  const readCurrent = () => {
+    const found = lookupJob(jobId, root);
+    const job = found?.job || null;
+    const status = job ? liveJobStatus(job, probe) : 'crashed';
+    return { job, status };
+  };
+  let current = readCurrent();
+  if (!current.job || !TERMINAL_REPAIR_STATUSES.has(current.status)) {
+    await watchWait({
+      paths: current.job ? jobWatchPaths(current.job) : [],
+      watchFile: 'state.json',
+      signal,
+      deadline,
+      fallbackMs: REPAIR_FALLBACK_MS,
+      repeat: true,
+      check: () => {
+        if (signal?.aborted) return true;
+        current = readCurrent();
+        return Boolean(current.job && TERMINAL_REPAIR_STATUSES.has(current.status));
+      },
+    });
+  }
+  if (signal?.aborted) {
+    throw Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' });
+  }
+  if (current.job && TERMINAL_REPAIR_STATUSES.has(current.status)) return current;
+  return { status: 'attention', job: current.job };
 }
 
 // Spec §3.2 item 2: at most ONE bounded .continue() repair, only with a resumable conversation.

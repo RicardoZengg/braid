@@ -197,7 +197,15 @@ export function scanTrajectoryExtras(trajDir) {
   return { hasConfig, extraFiles, orphanSpecs };
 }
 
-function evaluateDeletionSafety({ id, trajDir, stateRes, extras, activeWorkspace, includeExtras }) {
+function evaluateDeletionSafety({
+  id,
+  trajDir,
+  stateRes,
+  extras,
+  activeWorkspace,
+  includeExtras,
+  probe,
+}) {
   if (!stateRes.ok) {
     return {
       ok: false,
@@ -231,7 +239,7 @@ function evaluateDeletionSafety({ id, trajDir, stateRes, extras, activeWorkspace
     };
   }
   if (jobs.length > 0) {
-    const hasRunning = jobs.some((j) => liveJobStatus(j) === 'running');
+    const hasRunning = jobs.some((j) => liveJobStatus(j, probe) === 'running');
     const activeFlows = collectActiveFlowIds(jobs);
     const reasonCode = hasRunning
       ? 'has_running_jobs'
@@ -275,13 +283,13 @@ function evaluateDeletionSafety({ id, trajDir, stateRes, extras, activeWorkspace
   return { ok: true, status: 200, can_delete: true, reason_code: null, ...base };
 }
 
-export function inspectTrajectorySummaryMeta(trajDir, stateRes, activeWorkspace = null) {
+export function inspectTrajectorySummaryMeta(trajDir, stateRes, activeWorkspace = null, probe) {
   const extras = scanTrajectoryExtras(trajDir);
   const meta = readTrajectoryWorkspaceMeta(trajDir, stateRes.ok ? stateRes.state : null);
   const isActive = isActiveTrajectoryMatch(trajDir, meta.workspace_root, activeWorkspace);
   // `can_delete` mirrors the default `trajectory:delete` call (includeExtras: false), which
   // refuses when config/extras exist; `can_delete_with_extras` is the explicit-confirm path.
-  const base = { id: path.basename(trajDir), trajDir, stateRes, extras, activeWorkspace };
+  const base = { id: path.basename(trajDir), trajDir, stateRes, extras, activeWorkspace, probe };
   const evalRes = evaluateDeletionSafety({ ...base, includeExtras: false });
   const withExtras = evaluateDeletionSafety({ ...base, includeExtras: true });
   return {

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
+import { DEFAULT_CANCEL_GRACE_MS } from './cli-args.mjs';
 import { createParser, excerpt, boundSnapshot } from './observation.mjs';
 import {
   DEFAULT_TOOL_STALL_WARN_MS,
@@ -10,10 +11,8 @@ import {
 import { replaceFile } from './state-lock.mjs';
 import {
   isInspectionUnavailable,
-  matchesProcessIdentity,
-  processTable,
-  stopExecution,
-  tree,
+  createExecutionTree,
+  createProcessProbeScheduler,
 } from './process-tree.mjs';
 
 export {
@@ -37,56 +36,163 @@ export function atomicJSON(file, value) {
 // A harness that already delivered its final protocol event may linger on teardown: a short
 // grace after that event cleans the process tree instead of waiting forever.
 const DEFAULT_POST_COMPLETION_GRACE_MS = 15_000;
+const START_SAMPLE_DELAY_MS = 250;
 
 function resolvePostCompletionGraceMs(opts) {
   const raw = opts.postCompletionGraceMs ?? Number(process.env.BRAID_POST_COMPLETION_GRACE_MS);
   return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_POST_COMPLETION_GRACE_MS;
 }
 
-function createDescendantTracker(getChildPid) {
-  let root = null;
-  const tracked = new Map();
-  const track = () => {
-    const rows = processTable();
-    if (!rows) return null;
-    for (const [pid, old] of tracked) {
-      if (!rows.some((row) => row.pid === pid && row.born === old.born)) tracked.delete(pid);
+function createDescendantTracker(state, opts, session, safely) {
+  const { processProbe, update, watchProcessStarts, platform = process.platform } = opts;
+  const windows = platform === 'win32';
+  let lastRound = 0;
+  const record = (result, options) => {
+    if (state.stopping || options.priority === 'cleanup' || result?.status === 'canceled') return;
+    if (state.hardDeadline !== null && Date.now() >= state.hardDeadline) return;
+    if (
+      options.sampleRound <= lastRound ||
+      (result?.sample_round != null && result.sample_round !== options.sampleRound)
+    )
+      return;
+    lastRound = options.sampleRound;
+    if (result?.status === 'failure' || result?.status === 'timeout') {
+      session.warn(
+        `Process-tree inspection unavailable (${result.source || 'probe'}: ${result.reason}).`
+      );
+      return;
     }
-    const childPid = getChildPid();
-    if (!root && childPid) root = rows.find((row) => row.pid === childPid) || null;
-    if (matchesProcessIdentity(rows, root)) {
-      for (const row of tree(root.pid, rows)) tracked.set(row.pid, row);
+    const rows = Array.isArray(result) ? result : result?.rows;
+    if (
+      !Array.isArray(rows) ||
+      (result.purpose && result.purpose !== 'tree') ||
+      result.exit_confirmed === false
+    )
+      return;
+    const tree = state.tree;
+    const prior = tree.getRoot();
+    tree.sample(rows);
+    if (!prior && tree.getRoot()) {
+      update({ ...state.launch, target_identity: tree.getRoot() });
     }
-    if (root && !rows.some((row) => row.pid === root.pid && row.born !== root.born)) {
-      for (const row of rows) {
-        if (row.pid !== root.pid && row.group === root.pid) tracked.set(row.pid, row);
-      }
-    }
-    return rows;
   };
+  const scheduler = createProcessProbeScheduler({
+    probe: processProbe,
+    onResult: (result, options) => safely(() => record(result, options)),
+  });
+  const track = () => {
+    if (!state.stopping && state.child.exitCode === null && state.child.signalCode === null)
+      void scheduler.request({ deadlineAt: state.hardDeadline });
+  };
+  let delayed;
+  let subscription;
+  let ready = false;
+  let revision = 0;
+  const schedule = () => {
+    // 同批活动共享首个开始时间。持续到达的新活动不能把补采无限推迟。
+    if (!ready || delayed || state.stopping) return;
+    delayed = setTimeout(() => {
+      delayed = null;
+      track();
+    }, START_SAMPLE_DELAY_MS);
+  };
+  const stopTracking = () => {
+    clearTimeout(delayed);
+    ready = false;
+    subscription?.abort();
+  };
+  function start() {
+    // 通知只触发取表，不提供归属。订阅跟随 signal 释放，提前结束时恢复原调度。
+    if (windows && watchProcessStarts) {
+      subscription = new AbortController();
+      const { signal } = subscription;
+      let launching = true;
+      const onLoss = () => {
+        if (signal.aborted) return;
+        const gap = ready;
+        ready = false;
+        clearTimeout(delayed);
+        subscription.abort();
+        if (gap && !launching) track();
+      };
+      try {
+        const watching = watchProcessStarts({
+          pid: state.child.pid,
+          signal,
+          onReady() {
+            if (signal.aborted || ready) return;
+            ready = true;
+            // 异步订阅就绪后补一次，覆盖首次快照与订阅之间的空窗。
+            if (!launching) track();
+          },
+          onStart: schedule,
+          onLoss,
+        });
+        watching?.then(onLoss, onLoss);
+      } catch {
+        onLoss();
+      }
+      launching = false;
+    }
+    track();
+  }
   return {
-    track,
-    getRoot: () => root,
-    getKnown: () => [...tracked.values()],
+    start,
+    onTick() {
+      // P03：未订阅、尚未就绪或通知丢失时保留 07-3 的原频率。
+      if (!ready) track();
+    },
+    onActivity() {
+      if (!ready || state.postCompletionTimer) return;
+      const current = session.toolStartRevision?.() ?? 0;
+      if (current === revision) return;
+      revision = current;
+      schedule();
+    },
+    onTerminal() {
+      clearTimeout(delayed);
+      delayed = null;
+      if (windows && (ready || !state.tree.getRoot())) track();
+    },
+    getKnown: () => state.tree?.getKnown() || [],
+    async cleanup() {
+      stopTracking();
+      const deadlineAt = state.cleanupDeadline;
+      await scheduler.cancelNormal({ deadlineAt });
+      return state.tree.stop(scheduler, deadlineAt);
+    },
+    dispose() {
+      stopTracking();
+      scheduler.dispose();
+    },
   };
 }
 
-async function drainChildStreams(child, closed, session, displayName) {
+async function drainChildStreams(state) {
+  const { child, closed, cleanupDeadline } = state;
   let drainTimer;
+  let arm;
   const drained = await Promise.race([
     closed.then(() => true),
     new Promise((resolve) => {
-      drainTimer = setTimeout(() => resolve(false), 500);
+      // 从 exit 开始计排空宽限。继承管道的进程不能在慢查询期间一直写入本轮输出。
+      arm = () => {
+        clearTimeout(drainTimer);
+        const remaining = Math.max(0, cleanupDeadline - Date.now());
+        const delay = state.outcome ? Math.min(500, remaining) : remaining;
+        drainTimer = setTimeout(() => resolve(false), delay);
+      };
+      if (!state.outcome) child.once('exit', arm);
+      arm();
     }),
   ]);
   clearTimeout(drainTimer);
+  child.off('exit', arm);
   if (!drained) {
-    session.warn(
-      `${displayName} exited but inherited output pipes did not close; output drain was bounded.`
-    );
     child.stdout.destroy();
     child.stderr.destroy();
   }
+  return drained;
 }
 
 function buildMissingResultError({ driver, job, outcome, stdoutTail, stderr, native }) {
@@ -110,22 +216,22 @@ function buildMissingResultError({ driver, job, outcome, stdoutTail, stderr, nat
  * Resolve a stop reason. Only a `hard_timeout` whose turn actually completed is delivered
  * (e.g. the child hung during teardown); a mid-turn narration fragment never becomes `done`.
  */
-function applyStopReason({ reason, finalized, session, stderr }) {
+function applyStopReason({ reason, finalized, session, stderr, cleanupConfirmed }) {
   const hasCompletedResponse =
     finalized.completed !== false &&
     typeof finalized.payload?.response === 'string' &&
     Boolean(finalized.payload.response.trim());
+  if (finalized.streamFailure && reason !== 'canceled') return stderr;
   if (reason === 'post_completion_grace') {
-    // A native terminal error still owns the outcome.
-    if (finalized.streamFailure) return stderr;
     if (!hasCompletedResponse) {
       throw Object.assign(
         new Error('Target process lingered without delivering a complete response.'),
         { reason: 'missing_result', native: finalized.native }
       );
     }
-    const warning =
-      'Target process lingered after delivering its final response; cleaned up process tree.';
+    const warning = cleanupConfirmed
+      ? 'Target process lingered after delivering its final response; cleaned up process tree.'
+      : 'Target process lingered after delivering its final response; cleanup unconfirmed.';
     session.warn(warning);
     process.stderr.write(`braid warning: ${warning}\n`);
     return `${stderr}\n${warning}`.trim();
@@ -165,15 +271,16 @@ function evaluateFinalizedStream({
   finalized,
   outcome,
   reason,
+  cleanupConfirmed,
   spawnError,
   streamError,
   stdoutTail,
   stderr,
 }) {
-  if (streamError)
+  if (streamError && reason !== 'canceled')
     throw Object.assign(streamError, { reason: 'stream_error', native: finalized.native });
 
-  const nextStderr = applyStopReason({ reason, finalized, session, stderr });
+  const nextStderr = applyStopReason({ reason, finalized, session, stderr, cleanupConfirmed });
   if (spawnError) {
     const hint = spawnError.code === 'ENOENT' ? `\n${driver.installHint || ''}` : '';
     throw Object.assign(
@@ -231,7 +338,7 @@ function isIncompleteCrash(finalized, outcome, reason) {
 }
 
 function spawnTargetChild(binary, args, { cwd, env, stdinText, windowsVerbatimArguments = false }) {
-  const child = spawn(binary, args, {
+  return spawn(binary, args, {
     cwd,
     env,
     detached: process.platform !== 'win32',
@@ -239,14 +346,9 @@ function spawnTargetChild(binary, args, { cwd, env, stdinText, windowsVerbatimAr
     windowsVerbatimArguments: Boolean(windowsVerbatimArguments),
     stdio: [stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
-  if (stdinText !== null && child.stdin) {
-    child.stdin.on('error', () => {});
-    child.stdin.end(stdinText, 'utf8');
-  }
-  return child;
 }
 
-function createStreamLifecycle({ job, driver, session, procTracker, state }) {
+function createStreamLifecycle({ job, driver, session, procTracker, state, update }) {
   const publish = (checkOnly = false) => {
     const snapshot = session.snapshot();
     const changed = applyStallNotice(state, snapshot, session.warn, { procTracker });
@@ -258,31 +360,47 @@ function createStreamLifecycle({ job, driver, session, procTracker, state }) {
       boundSnapshot({ job_id: job.id, target: driver.id, ...snapshot })
     );
   };
-  const cleanup = async (initialRows = null) => {
-    if (
-      !procTracker.getRoot() &&
-      state.child?.exitCode === null &&
-      state.child.signalCode === null
-    ) {
-      state.child.kill('SIGTERM');
+  let resolveStopped;
+  const stopped = new Promise((resolve) => {
+    resolveStopped = resolve;
+  });
+  async function cleanup() {
+    const { child } = state;
+    if (!child.pid) return;
+    const [cleanupResult, drained] = await Promise.all([
+      procTracker.cleanup().catch(() => ({ confirmed: false, reason: 'cleanup_failed' })),
+      drainChildStreams(state),
+    ]);
+    let result = cleanupResult;
+    if (!state.outcome) {
+      child.stdin?.destroy();
+      child.unref();
+      if (result.confirmed) result = { confirmed: false, reason: 'target_exit_unconfirmed' };
+    } else if (!drained) {
+      session.warn(
+        `${driver.displayName} exited but inherited output pipes did not close; output drain was ` +
+          'bounded.'
+      );
+      if (result.confirmed) result = { confirmed: false, reason: 'inherited_pipes' };
     }
-    let rows = initialRows;
-    const table = () => {
-      const first = rows;
-      rows = null;
-      return first || processTable();
-    };
-    await stopExecution(procTracker.getRoot(), procTracker.getKnown(), table);
-    if (state.child?.exitCode === null && state.child.signalCode === null)
-      state.child.kill('SIGKILL');
-  };
-  const stop = (why) => {
-    if (why === 'canceled') state.reason = why;
-    if (state.stopping) return;
-    state.reason = why;
+    state.treeCleanup = result;
+    if (!result.confirmed) session.warn(`Process-tree cleanup unconfirmed (${result.reason}).`);
+    await update({ ...state.launch, tree_cleanup: result });
+  }
+  const stop = (why = null) => {
+    if (why === 'canceled' || !state.stopping) state.reason = why;
+    if (state.stopping) return state.stopping;
+    clearTimeout(state.deadline);
     clearTimeout(state.postCompletionTimer);
-    clearInterval(state.trackingTimer);
-    state.stopping = cleanup(procTracker.track());
+    clearInterval(state.progressTimer);
+    state.cleanupDeadline = Date.now() + state.cleanupTimeoutMs;
+    // 先发布唯一的清理任务，再允许探测取消、进程退出等回调重入。
+    state.stopping = stopped;
+    cleanup().then(resolveStopped, (error) => {
+      state.cleanupError = error;
+      resolveStopped();
+    });
+    return state.stopping;
   };
   const safely = (action) => {
     try {
@@ -292,11 +410,10 @@ function createStreamLifecycle({ job, driver, session, procTracker, state }) {
       stop('stream_error');
     }
   };
-  return { publish, cleanup, stop, abort: () => stop('canceled'), safely };
+  return { publish, stopped, stop, abort: () => stop('canceled'), safely };
 }
 
-function armPostCompletionGrace(ctx) {
-  const { state, session, stop } = ctx;
+function armPostCompletionGrace({ state, session, stop, procTracker }) {
   if (state.postCompletionTimer || state.stopping) return;
   // `isTurnCompleted()` means the turn's terminal event arrived (a native terminal error also
   // ends the turn): the grace only bounds teardown and never turns a failure into `done`.
@@ -305,6 +422,7 @@ function armPostCompletionGrace(ctx) {
     () => stop('post_completion_grace'),
     state.postCompletionGraceMs
   );
+  procTracker.onTerminal();
 }
 
 // Harnesses that emit no native timestamp still need an arrival time on every NDJSON record.
@@ -369,7 +487,9 @@ function wireChildOutputPipes({
   const stampWriter = createBraidStampWriter(rawFd);
   const parser = createParser(
     (event) => {
-      if (session.acceptEvent(event) && state.child?.exitCode === null) procTracker.track();
+      session.acceptEvent(event);
+      armPostCompletionGrace({ state, session, stop, procTracker });
+      procTracker.onActivity();
       if (Date.now() - state.lastPublish >= 100) publish();
       else if (!state.publishTimer) {
         state.publishTimer = setTimeout(() => {
@@ -377,11 +497,17 @@ function wireChildOutputPipes({
           safely(publish);
         }, 100);
       }
-      armPostCompletionGrace({ state, session, stop });
     },
     session.warn,
     64 * 1024 * 1024
   );
+  const onPipeError = (error) => {
+    if (state.stopping) return;
+    state.streamError ||= error;
+    stop('stream_error');
+  };
+  child.stdout.on('error', onPipeError);
+  child.stderr.on('error', onPipeError);
   child.stdout.on('data', (chunk) =>
     safely(() => {
       state.lastActivityAt = Date.now();
@@ -425,7 +551,7 @@ function createStreamState() {
     postCompletionTimer: null,
     postCompletionGraceMs: DEFAULT_POST_COMPLETION_GRACE_MS,
     publishTimer: null,
-    trackingTimer: null,
+    progressTimer: null,
     stopping: null,
     reason: null,
     spawnError: null,
@@ -433,16 +559,16 @@ function createStreamState() {
   };
 }
 
-function observeChildLifecycle(child, state) {
-  const exited = new Promise((resolve) => {
-    child.once('error', (error) => {
-      state.spawnError = error;
-      resolve({ exit: null, killedSignal: null });
-    });
-    child.once('exit', (exit, killedSignal) => resolve({ exit, killedSignal }));
+function observeChildLifecycle(child, state, stop) {
+  child.on('error', (error) => {
+    if (!state.stopping) state.spawnError ||= error;
+    stop();
   });
-  const closed = new Promise((resolve) => child.once('close', resolve));
-  return { exited, closed };
+  child.once('exit', (exit, killedSignal) => {
+    state.outcome = { exit, killedSignal };
+    stop();
+  });
+  state.closed = new Promise((resolve) => child.once('close', resolve));
 }
 
 /**
@@ -540,7 +666,8 @@ export function applyStallNotice(state, snapshot, warn, extra = {}) {
   const anchor = stallAnchorMs(state, snapshot);
   const baseThreshold = resolveStateStallMs(state);
   const threshold = activeStallThreshold(snapshot, baseThreshold, state.toolStallMs);
-  const blocked = threshold > 0 && Date.now() - anchor >= threshold && !state.stopping;
+  const blocked =
+    baseThreshold > 0 && threshold > 0 && Date.now() - anchor >= threshold && !state.stopping;
   const previous = state.stallAnchor;
   state.stallAnchor = blocked ? anchor : null;
 
@@ -584,54 +711,63 @@ export function applyStallNotice(state, snapshot, warn, extra = {}) {
 function startChildTracking(opts, ctx, rawFd, budget) {
   const { binary, args, stdinText = null, cwd, env = process.env, update, signal } = opts;
   const { state, procTracker, abort, stop } = ctx;
-  state.child = spawnTargetChild(binary, args, {
+  const startedAt = Date.now();
+  const launchChild = opts.spawnChild ?? spawnTargetChild;
+  state.child = launchChild(binary, args, {
     cwd,
     env,
     stdinText,
     windowsVerbatimArguments: opts.windowsVerbatimArguments,
   });
-  const lifecycle = observeChildLifecycle(state.child, state);
+  const spawnedAt = Date.now();
+  observeChildLifecycle(state.child, state, stop);
+  state.child.stdin?.on('error', () => {});
+  state.tree = createExecutionTree({ child: state.child, startedAt, spawnedAt });
   const { parser, stampWriter } = wireChildOutputPipes({ child: state.child, rawFd, ...ctx });
-  procTracker.track();
-  state.trackingTimer = setInterval(
-    () => {
-      procTracker.track();
-      ctx.safely(() => {
-        ctx.publish(true);
-        armPostCompletionGrace(ctx);
-      });
-    },
-    process.platform === 'win32' ? 5000 : 1000
-  );
-  const startedAt = Date.now();
   state.startedAt = startedAt;
   // `none` (or any non-finite budget) means no wall clock: no deadline record, no timer.
   const wallMs = Number.isFinite(budget) && budget > 0 ? budget : null;
   const hardDeadline = wallMs === null ? null : startedAt + wallMs;
-  update({
+  state.hardDeadline = hardDeadline;
+  state.launch = {
     target_pid: state.child.pid,
     execution_started_at: new Date(startedAt).toISOString(),
-    hard_deadline_at: hardDeadline === null ? null : new Date(hardDeadline).toISOString(),
-  });
+  };
   signal.addEventListener('abort', abort, { once: true });
-  if (signal.aborted) abort();
   if (hardDeadline !== null) {
     state.deadline = setTimeout(() => stop('hard_timeout'), Math.max(0, hardDeadline - Date.now()));
   }
-  return { ...lifecycle, parser, stampWriter };
+  if (signal.aborted) abort();
+  update({
+    ...state.launch,
+    target_identity: null,
+    hard_deadline_at: hardDeadline === null ? null : new Date(hardDeadline).toISOString(),
+    ...(state.child.pid ? { tree_cleanup: { confirmed: false, reason: 'cleanup_pending' } } : {}),
+  });
+  if (hardDeadline !== null && Date.now() >= hardDeadline) stop('hard_timeout');
+  if (state.stopping || !state.child.pid) return { parser, stampWriter };
+  if (stdinText !== null) state.child.stdin?.end(stdinText, 'utf8');
+  // 进度时钟始终运行。是否需要回退采样由追踪器决定。
+  state.progressTimer = setInterval(
+    () => {
+      ctx.safely(() => {
+        ctx.publish(true);
+        armPostCompletionGrace(ctx);
+        procTracker.onTick();
+      });
+    },
+    (opts.platform ?? process.platform) === 'win32' ? 5000 : 1000
+  );
+  procTracker.start();
+  return { parser, stampWriter };
 }
 
-async function finishChildExecution(opts, ctx, { exited, closed, parser, stampWriter }) {
+async function finishChildExecution(opts, ctx, { parser, stampWriter }) {
   const { driver, binary, job } = opts;
-  const { state, session, procTracker, publish, cleanup, safely } = ctx;
-  const outcome = await exited;
+  const { state, session, publish, stopped, safely } = ctx;
+  await stopped;
+  const outcome = state.outcome || { exit: null, killedSignal: null };
   state.exitCode = outcome.exit;
-  clearTimeout(state.deadline);
-  clearTimeout(state.postCompletionTimer);
-  clearInterval(state.trackingTimer);
-  if (!state.stopping) state.stopping = cleanup(procTracker.track());
-  await state.stopping;
-  await drainChildStreams(state.child, closed, session, driver.displayName);
   safely(() => {
     parser.end();
     stampWriter.end();
@@ -647,8 +783,26 @@ async function finishChildExecution(opts, ctx, { exited, closed, parser, stampWr
         'verify descendant cleanup from the original unsandboxed context.'
     );
   }
-  publish();
-  return evaluateFinalizedStream({ ...state, driver, binary, job, session, finalized, outcome });
+  let result;
+  try {
+    result = evaluateFinalizedStream({
+      ...state,
+      driver,
+      binary,
+      job,
+      session,
+      finalized,
+      outcome,
+      cleanupConfirmed: state.treeCleanup?.confirmed,
+    });
+  } finally {
+    // 完成宽限也会产生警告。最后一次进度写入失败不能遮住已收到的原生错误。
+    safely(publish);
+  }
+  if (state.streamError) throw state.streamError;
+  // 清理回执写入失败不能覆盖取消、协议错误或原始的流错误。
+  if (state.cleanupError) throw state.cleanupError;
+  return { ...result, tree_cleanup: state.treeCleanup };
 }
 
 /**
@@ -660,20 +814,33 @@ export async function runStreaming(opts) {
   const rawFd = fs.openSync(job.events_file, 'a');
   const session = driver.createStreamSession({ onConversation: conversation });
   const state = createStreamState();
+  state.cleanupTimeoutMs = Number.isFinite(opts.cleanupTimeoutMs)
+    ? Math.max(0, opts.cleanupTimeoutMs)
+    : DEFAULT_CANCEL_GRACE_MS;
   state.postCompletionGraceMs = resolvePostCompletionGraceMs(opts);
   state.stallTimeout = opts.stallTimeout ?? job.stall_timeout ?? null;
   state.effort = opts.effort || job.effort || null;
   state.job = job;
-  const procTracker = createDescendantTracker(() => state.child?.pid);
-  const life = createStreamLifecycle({ job, driver, session, procTracker, state });
+  const procTracker = createDescendantTracker(state, opts, session, (action) =>
+    life.safely(action)
+  );
+  const life = createStreamLifecycle({
+    job,
+    driver,
+    session,
+    procTracker,
+    state,
+    update: opts.update,
+  });
   const ctx = { state, session, procTracker, ...life };
 
   try {
     life.publish();
-    const { exited, closed, parser, stampWriter } = startChildTracking(opts, ctx, rawFd, budget);
-    return await finishChildExecution(opts, ctx, { exited, closed, parser, stampWriter });
+    const pipes = startChildTracking(opts, ctx, rawFd, budget);
+    return await finishChildExecution(opts, ctx, pipes);
   } catch (error) {
-    if (!state.stopping && state.child?.pid) await life.cleanup();
+    if (state.child?.pid) await life.stop();
+    if (state.treeCleanup) error.tree_cleanup = state.treeCleanup;
     if (!error.native) {
       try {
         error.native = session.finalize(state.exitCode).native;
@@ -681,7 +848,8 @@ export async function runStreaming(opts) {
     }
     throw error;
   } finally {
-    clearInterval(state.trackingTimer);
+    procTracker.dispose();
+    clearInterval(state.progressTimer);
     clearTimeout(state.deadline);
     clearTimeout(state.postCompletionTimer);
     clearTimeout(state.publishTimer);

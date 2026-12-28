@@ -298,3 +298,30 @@ test('replaying an approval after cancel cannot reclaim the parent worker', asyn
     assert.equal(saved.workflow.execution_seq, canceled.execution_seq);
   });
 });
+
+test('M03/M05: unknown Flow cancellation keeps the generation and report barrier', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { cancelStagedFlowRun } = await import('../../src/flow/staged-runner.mjs');
+    const { finishJob } = await import('../../src/job-store.mjs');
+    const job = saveFlowJob(repo, 'flow-unregistered', {
+      status: 'running',
+      pid: null,
+      finished_at: null,
+    });
+    const res = await cancelStagedFlowRun(job.id, repo, { graceMs: 0 });
+    assert.equal(res.ok, false);
+    assert.match(res.error, /unverified/);
+    const saved = readJob(repo, job.id);
+    assert.equal(saved.workflow.execution_seq, 1);
+    assert.equal(saved.workflow.phase, 'running');
+    assert.ok(saved.cancel_requested_at);
+    assert.equal(
+      finishJob(job.id, 'old', { status: 'done' }, repo, {
+        expectedWorker: { ...job, started_at: 'old' },
+      }),
+      null
+    );
+    assert.equal(fs.existsSync(job.result_file), false);
+    assert.equal(fs.existsSync(job.result_file + '.status.json'), false);
+  });
+});

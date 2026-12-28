@@ -38,10 +38,12 @@
 
 - **五端对称委派（`Model × Harness`）** — 直接驱动本机已认证的官方无头 CLI（`agy`、`codex`、`claude`、`dsh`、`grok`），不走 API 反代，完整保留各家原生工具链与现有订阅额度。
 - **无墙钟误杀的异步生命周期与看门狗** — 后台 `braid send` 默认 `timeouts.send: "none"`（不再用固定墙钟掐断活跃推进中的任务），配套 5 驱动 `isTurnCompleted()` + `15s` 终态后收尾宽限、与 `none` 解耦的 `20m` 组合 `--wait` / `braid wait --fail-fast`、传输活性 vs 有效进展分层，以及零依赖轻量 `StuckDetector`（仅告警循环、绝不自动硬杀写任务）。
-- **Windows 默认 Git Bash 与安全跨工作区同步** — Windows 委托任务、`--verify` 与本地回调自动探测并默认使用 Git Bash（`src/win-shell.mjs`）；支持按目标工作区隔离的 AGY/DSH 删除会话联动清理（离线磁盘保守跳过）与未归档任务 5 天自动清理（`maxRetainedDays`）。
+- **Windows 默认 Git Bash 与安全跨工作区同步** — Windows 委托任务、`--verify` 与本地回调自动探测 Git Bash（`src/win-shell.mjs`）。委派给 DSH 时保留相同的环境设置，默认提示不指定 Shell。支持按目标工作区隔离的 AGY/DSH 删除会话联动清理（离线磁盘保守跳过）与未归档任务 5 天自动清理（`maxRetainedDays`）。
+- **运行中纠偏（`braid steer`）与恢复中心** — 通过 CLI（`braid steer <id> --prompt "..." [--dry-run]`）或工作台详情页对运行中/已完成任务发起纠偏，支持幂等操作回执、PID 复用防护与安全取消后核验续接；工作台恢复中心集中呈现进程清理、验证过期、回调补投、Worktree 清理与分段审批依据。
 - **跨 Harness 结构化交接（`braid handoff`）** — 把当前任务的上下文、父会话归属、Diff 摘要与线程血缘直接交接给另一家 Agent（如 `codex` 审查完一键转给 `claude` 修复），支持 CLI、MCP（`braid_handoff`）与工作台按钮触发。
 - **Claude 风格工作台、会话右栏与三端共享轻量派发面板（`agy`、`dsh`、`codex`、`braid ui`）**：
   - 在 Antigravity、DeepSeek Harness 与 Codex MCP Apps（`global` / `thread` 双入口）之间统一视觉设计令牌、按钮层级、**6 套精选配色主题**与跨宿主明暗同步，并在忙碌态提供单行 **Live Telemetry Strip**。
+  - **设置与策略路由拖拽排序及总开关** — 支持拖拽与键盘调整 Agent 卡片、各 Agent 模型列表及路由候选链/方案/场景顺序并持久化，配套紧凑型策略路由总开关、草稿/生效状态区分与路由试运行验证。
   - 三端共用**轻量单任务派发面板**（「新建委派」/「派发任务」），按目标能力动态加载模型与推理强度、支持 Worktree 与高级选项、防重复提交、失败保留重试及按工作区/右栏隔离的草稿恢复。
   - **工作区 → 父会话 → 线程 → 轮次**层级会话树（自动聚合嵌套子仓），配备四分桶导航、缓存加速多字段搜索与一键清空、A→B→A 作用域阅读与草稿持久化、完成摘要条、选区/滚动保护流式时间线、离线/错误恢复横幅、全键盘导航（`/`、`j`/`k`、`Enter`、`Escape`、`a`）与浮层焦点还原，以及 `300–600px` 窄侧栏到宽屏工作台零横向溢出响应式布局。
   - **行级交互式 Diff 审查**（文件导航跳转、单文件 >600 行折叠按需展开、路径筛选、隐藏生成文件、草稿过期提示与一键追问/重试/转交），并支持在工作台直接通过 **`callback:retry`** 仅补投已确认失败的回调渠道而不重复投递已送达渠道。
@@ -104,7 +106,7 @@ git clone https://github.com/RicardoZengg/braid.git ~/.braid/repo
 node ~/.braid/repo/bin/braid.mjs install --host agy
 ```
 
-_（Windows PowerShell 可克隆到任意目录如 `D:\CodeApp\workSpace\braid`，再执行 `node bin/braid.mjs install --host agy` 与 `npm link`。）_
+_（Windows PowerShell 可克隆到任意目录如 `"$HOME\.braid\repo"`，再执行 `node bin/braid.mjs install --host agy` 与 `npm link`。）_
 
 ### OpenAI Codex (`codex`)
 
@@ -222,21 +224,24 @@ export default async ({ prompt }) => {
 
 ## CLI 与 MCP 速查
 
-| CLI 子命令                           | MCP 工具 (`braid_*`) | 用途                                                                                                      |
-| :----------------------------------- | :------------------- | :-------------------------------------------------------------------------------------------------------- |
-| `braid send`                         | `braid_send`         | 启动后台委派（默认 `--timeout none` 不硬杀，支持 `--readonly`、`--worktree`、`--verify`、`--wait`）       |
-| `braid ask`                          | `braid_ask`          | 秒级零工具前台问答（默认有限 `2m`）                                                                       |
-| `braid continue`                     | `braid_continue`     | 续接同一目标原生会话（`--id` 或 `--last`）                                                                |
-| `braid handoff`                      | `braid_handoff`      | 跨 Harness 结构化交接，保留父会话与线程血缘                                                               |
-| `braid wait`                         | `braid_wait`         | 事件驱动等待 / 批量 `WaitAll`（`--fail-fast`；`0` 完成 / `2` 运行中 / `3` 异常 / `4` 取消 / `5` 待处理）  |
-| `braid observe`                      | `braid_observe`      | 限长 `<= 8 KiB` 活动快照（`live_state`、`context_window`、`stuck_notice`、`touched_files`）               |
-| `braid result`                       | `braid_result`       | 读取已完成输出（`--redact` 敏感脱敏、`--markdown` 脱敏复盘报告导出）                                      |
-| `braid cancel` / `restart`           | `braid_cancel`       | 递归终止子进程树或重启任务                                                                                |
-| `braid flow`                         | —                    | 初始化模板（`pr-review`/`bugfix-tdd`）、运行、列出、追踪、审批或恢复跨端工作流（CLI 与 `braid/flow` SDK） |
-| `braid worktree`                     | —                    | 列出或安全清理受管 Git worktree                                                                           |
-| `braid usage` / `prune`              | —                    | 30 天用量与费用账本、归档保护旧轨迹清理与安全空工作区清理                                                 |
-| `braid doctor` / `config` / `models` | `braid_models`       | 零 Token `--help` 校验、窄范围 `--fix [--dry-run]`、DSH 配置漂移检测、分层配置与模型发现                  |
-| `braid install` / `uninstall` / `ui` | —                    | 五端宿主安装（含 `--dry-run`）、安全卸载与独立浏览器工作台                                                |
+| CLI 子命令                           | MCP 工具 (`braid_*`)            | 用途                                                                                                                                   |
+| :----------------------------------- | :------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------- |
+| `braid send`                         | `braid_send`                    | 启动后台委派（默认 `--timeout none` 不硬杀，支持 `--readonly`、`--worktree`、`--verify`、`--wait`）                                    |
+| `braid ask`                          | `braid_ask`                     | 秒级零工具前台问答（默认有限 `2m`）                                                                                                    |
+| `braid continue`                     | `braid_continue`                | 续接同一目标原生会话（`--id` 或 `--last`）                                                                                             |
+| `braid steer`                        | —                               | 以幂等回执对运行中或已完成任务发起纠偏（原生注入、核验取消并续接或直接续接，`--dry-run` 预检）                                         |
+| `braid handoff`                      | `braid_handoff`                 | 跨 Harness 结构化交接，保留父会话与线程血缘                                                                                            |
+| `braid wait`                         | `braid_wait`                    | 事件驱动等待 / 批量 `WaitAll`（`--fail-fast`；`0` 完成 / `2` 运行中 / `3` 异常 / `4` 取消 / `5` 待处理）                               |
+| `braid observe`                      | `braid_observe`                 | 限长 `<= 8 KiB` 活动快照（`live_state`、`context_window`、`stuck_notice`、`touched_files`）                                            |
+| `braid status`                       | `braid_status`                  | 列出工作区任务或查看单条任务记录（`verbose: true` 查看完整记录）                                                                       |
+| `braid result`                       | `braid_result`                  | 读取已完成输出（`--redact` 敏感脱敏、`--markdown` 脱敏复盘报告导出）                                                                   |
+| `braid cancel` / `restart`           | `braid_cancel`, `braid_restart` | 递归终止子进程树，或作为新任务重启                                                                                                     |
+| `braid route`                        | `braid_route`                   | 策略路由推荐与试运行（MCP `braid_route` 仅只读评估；CLI `--execute` 仅在 `auto_safe` 时派发）                                          |
+| `braid flow`                         | `braid_flow`                    | 初始化模板（`pr-review`/`bugfix-tdd`）、运行、列出、追踪、审批、取消、重跑或恢复工作流（MCP 支持 `status`/`approve`/`cancel`/`rerun`） |
+| `braid worktree`                     | `braid_worktree`                | 列出、预检或安全清理受管 Git worktree                                                                                                  |
+| `braid usage` / `prune`              | —                               | 30 天用量与费用账本、归档保护旧轨迹清理与安全空工作区清理                                                                              |
+| `braid doctor` / `config` / `models` | `braid_models`                  | 零 Token `--help` 校验、窄范围 `--fix [--dry-run]`、DSH 配置漂移检测、分层配置与模型发现                                               |
+| `braid install` / `uninstall` / `ui` | —                               | 五端宿主安装（含 `--dry-run`）、安全卸载与独立浏览器工作台                                                                             |
 
 ---
 

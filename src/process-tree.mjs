@@ -1,9 +1,121 @@
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
+import { createProbeQueue, probeDeadline, probeResult, runProbeCommand } from './process-probe.mjs';
+
+export { runProbeCommand };
 
 // Windows OS probes must not inherit the caller's cwd: a lingering handle on the workspace
 // directory makes the job/test teardown fail with EBUSY.
 const probeCwd = () => ({ cwd: os.tmpdir() });
+const DEFAULT_IDENTITY_PROBE_TIMEOUT_MS = 2_000;
+
+function normalizeProbeOptions(options, limit) {
+  const opts = typeof options === 'function' ? { runner: options } : options || {};
+  return { ...opts, deadlineAt: probeDeadline(opts, limit) };
+}
+
+function parseWindowsProcessTableDetailed(stdout, source) {
+  const rows = [];
+  let malformed = 0;
+  let dataLines = 0;
+  let wmic = source === 'wmic';
+  for (const raw of typeof stdout === 'string' ? stdout.split(/\r?\n/) : []) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^CreationDate\b/i.test(line)) wmic = true;
+    if (/^(ProcessId|ParentProcessId|CreationDate|--+)/i.test(line)) continue;
+    dataLines++;
+    const match = wmic
+      ? /^(?:(\S+)\s+)?(\d+)\s+(\d+)$/.exec(line)
+      : /^(\d+)\s+(\d+)(?:\s+(.+))?$/.exec(line);
+    if (!match) {
+      malformed++;
+      continue;
+    }
+    const pid = Number(wmic ? match[3] : match[1]);
+    const parent = Number(match[2]);
+    const born = (wmic ? match[1] : match[3]) || 'unknown';
+    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(parent)) {
+      malformed++;
+      continue;
+    }
+    rows.push({ pid, parent, group: pid, born });
+  }
+  return { rows, malformed, dataLines };
+}
+
+// 同一 PID 有多行时不能任选一行作为身份，也不能沿它的父子关系扩展。
+function indexProcessRows(rows) {
+  const current = new Map();
+  for (const row of rows || []) {
+    current.set(row.pid, current.has(row.pid) ? null : row);
+  }
+  return current;
+}
+
+// 子进程关闭、解析完成和调用方取证之间都有可能收到取消或越过截止时间。
+function checkDelivery(result, options) {
+  const { signal, now = Date.now, deadlineAt } = options || {};
+  const expired = Number.isFinite(deadlineAt) && now() >= deadlineAt;
+  if (!signal?.aborted && !expired) return result;
+  const status = signal?.aborted ? 'canceled' : 'timeout';
+  return {
+    ...result,
+    status,
+    state: status,
+    reason: signal?.aborted ? 'canceled' : 'deadline_expired',
+    checked_at: new Date(now()).toISOString(),
+    rows: [],
+  };
+}
+
+function finalizeTableProbe(raw, options) {
+  const command = checkDelivery(raw, options);
+  const { stdout, ...details } = command;
+  if (command.status !== 'success' && command.reason !== 'command_failed') {
+    return { ...details, rows: [] };
+  }
+  const { rows, malformed, dataLines } = parseWindowsProcessTableDetailed(stdout, command.source);
+  if (command.status !== 'success' && !rows.length) return { ...details, rows: [] };
+  // 清理只允许忽略无关行的创建时间缺失，不能让它掩盖命令失败或读取错误。
+  let reason = 'completed';
+  if (command.status !== 'success') reason = command.reason;
+  else if (!dataLines) reason = 'empty_output';
+  else if (malformed) reason = 'malformed_rows';
+  else if (indexProcessRows(rows).size < rows.length) reason = 'duplicate_pid';
+  else if (command.stderr?.trim()) reason = 'stderr_output';
+  else if (rows.some((row) => row.pid > 1 && identityTicks(row.born) === null)) {
+    reason = 'creation_time_unavailable';
+  }
+  const status = reason === 'completed' ? 'success' : 'partial';
+  return {
+    ...details,
+    ...probeResult(status, options, { source: command.source, reason }),
+    rows,
+    malformed_rows: malformed,
+    data_lines: dataLines,
+  };
+}
+
+function readableRows(result) {
+  if (Array.isArray(result)) return result;
+  return result?.status === 'success' || result?.status === 'partial' ? result.rows : null;
+}
+
+const windowsTableScript =
+  'Get-CimInstance Win32_Process -ErrorAction Stop ' +
+  '-Property ProcessId,ParentProcessId,CreationDate | ' +
+  'Select-Object ProcessId,ParentProcessId,' +
+  "@{Name='CreationDate';Expression={if ($_.CreationDate) " +
+  "{ $_.CreationDate.ToString('o') } else { '' }}}";
+
+const windowsIdentityScript = (pid) =>
+  'foreach ($p in ' +
+  (pid
+    ? '[Diagnostics.Process]::GetProcessById(' + pid + ')'
+    : '[Diagnostics.Process]::GetProcesses()') +
+  ') { $t=$p.StartTime; if ($t) { ' +
+  "[Console]::WriteLine(('{0} 0 {1}' -f $p.Id,$t.ToString('yyyy-MM-ddTHH:mm:ss.ffffffK'))) } }";
 
 export function signalGroup(pid, signal, runner = spawnSync, platform = process.platform) {
   if (!Number.isInteger(pid) || pid <= 1) return;
@@ -32,48 +144,12 @@ export function signalGroup(pid, signal, runner = spawnSync, platform = process.
 }
 
 export function parseWindowsProcessTable(stdout) {
-  if (!stdout || typeof stdout !== 'string') return [];
-  const lines = stdout
-    .trim()
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return [];
-  const format = /^CreationDate/i.test(lines[0]) ? 'wmic' : 'powershell';
-  const rows = [];
-  for (const line of lines) {
-    if (/^(ProcessId|ParentProcessId|CreationDate|--+)/i.test(line)) continue;
-    if (format === 'wmic') {
-      const match = /^(\S+)\s+(\d+)\s+(\d+)$/.exec(line);
-      if (match)
-        rows.push({
-          pid: Number(match[3]),
-          parent: Number(match[2]),
-          group: Number(match[3]),
-          born: match[1],
-        });
-    } else {
-      const match = /^(\d+)\s+(\d+)\s*(.*)$/.exec(line);
-      if (match) {
-        rows.push({
-          pid: Number(match[1]),
-          parent: Number(match[2]),
-          group: Number(match[1]),
-          born: match[3].trim() || 'unknown',
-        });
-      }
-    }
-  }
-  return rows;
+  return parseWindowsProcessTableDetailed(stdout).rows;
 }
 
 export function windowsProcessTable(runner = spawnSync) {
   let res;
-  const psScript =
-    'Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | ' +
-    'Select-Object ProcessId,ParentProcessId,' +
-    "@{Name='CreationDate';Expression={if ($_.CreationDate) " +
-    "{ $_.CreationDate.ToString('o') } else { '' }}}";
+  const psScript = windowsTableScript;
   try {
     res = runner('powershell', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', psScript], {
       ...probeCwd(),
@@ -98,6 +174,75 @@ export function windowsProcessTable(runner = spawnSync) {
   }
   if (res?.error || res?.status !== 0 || !res?.stdout) return null;
   return parseWindowsProcessTable(res.stdout);
+}
+
+/**
+ * Read the Windows process tree without blocking the event loop. CIM is attempted once, then WMIC
+ * is used only for a command failure while the shared deadline still has time remaining.
+ */
+export async function probeWindowsProcessTable(options = {}) {
+  const opts = normalizeProbeOptions(options);
+  const common = { ...opts, purpose: opts.purpose || 'tree' };
+  if ((opts.platform || process.platform) !== 'win32') {
+    const rows = processTable();
+    return probeResult(rows ? 'success' : 'failure', common, {
+      rows: rows || [],
+      source: 'ps',
+      reason: rows ? 'completed' : 'probe_failed',
+    });
+  }
+  const run = async (source, command, args) =>
+    finalizeTableProbe(await runProbeCommand(command, args, { ...common, source }), common);
+  const cim = checkDelivery(
+    await run('cim', 'powershell', [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      windowsTableScript,
+    ]),
+    common
+  );
+  if (
+    (cim.status !== 'failure' && cim.reason !== 'command_failed') ||
+    cim.reason === 'output_limit' ||
+    cim.exit_confirmed === false
+  )
+    return cim;
+
+  const wmic = checkDelivery(
+    await run('wmic', 'wmic', ['process', 'get', 'ProcessId,ParentProcessId,CreationDate']),
+    common
+  );
+  const diagnostic = ({ source, reason, exit_code, error_code }) => ({
+    source,
+    reason,
+    exit_code,
+    error_code,
+  });
+  // 回退无法取表时保留同轮可读的 CIM 行，不能拼接两次采样的父子链。
+  if (
+    cim.rows.length &&
+    !wmic.rows.length &&
+    (wmic.status === 'failure' || wmic.status === 'partial') &&
+    wmic.exit_confirmed &&
+    wmic.reason !== 'output_limit'
+  ) {
+    return { ...cim, fallback_error: diagnostic(wmic) };
+  }
+  return { ...wmic, fallback_from: diagnostic(cim) };
+}
+
+export async function processTableAsync(options = {}) {
+  const opts = normalizeProbeOptions(options);
+  const result = checkDelivery(await probeWindowsProcessTable(opts), opts);
+  return opts.detailed ? result : readableRows(result);
+}
+
+export const windowsProcessTableAsync = processTableAsync;
+
+export function createProcessProbeScheduler({ probe = probeWindowsProcessTable, onResult } = {}) {
+  return createProbeQueue(probe, onResult);
 }
 
 let inspectionUnavailable = false;
@@ -199,53 +344,367 @@ export function tree(pid, rows = processTable()) {
   return rows.filter((row) => row.pid !== pid && found.has(row.pid));
 }
 
+// The identity-only path does not need CIM parentage. StartTime is truncated to CIM's
+// microsecond precision so a switch between providers cannot manufacture a reused PID.
+function identityTable(pid) {
+  if (process.platform !== 'win32') return processTable();
+  const script = windowsIdentityScript(pid);
+  const res = spawnSync(
+    'powershell',
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+    {
+      ...probeCwd(),
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 2000,
+    }
+  );
+  if (res.error || res.status !== 0) return null;
+  return parseWindowsProcessTable(res.stdout);
+}
+
+// A missing PID explicitly requests one batch snapshot for a single read pass.
+export async function probeIdentityTable(pid, options = {}) {
+  const opts = normalizeProbeOptions(options, DEFAULT_IDENTITY_PROBE_TIMEOUT_MS);
+  const common = {
+    ...opts,
+    purpose: opts.purpose || (pid == null ? 'identity_batch' : 'identity'),
+  };
+  if (pid != null && (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0xffffffff)) {
+    return probeResult('failure', common, { rows: [], reason: 'invalid_pid' });
+  }
+  if ((opts.platform || process.platform) !== 'win32') {
+    const rows = processTable()?.filter((row) => !pid || row.pid === pid);
+    return probeResult(!rows ? 'failure' : rows.length ? 'success' : 'partial', common, {
+      rows: rows || [],
+      source: 'ps',
+      reason: rows?.length ? 'completed' : 'identity_unavailable',
+    });
+  }
+  const command = await runProbeCommand(
+    'powershell',
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', windowsIdentityScript(pid)],
+    { ...common, source: 'powershell' }
+  );
+  const result = finalizeTableProbe(command, common);
+  if (pid != null && readableRows(result)) {
+    result.rows = result.rows.filter((row) => row.pid === pid);
+    if (!result.rows.length && result.status === 'success') {
+      return { ...result, status: 'partial', state: 'partial', reason: 'identity_unavailable' };
+    }
+  }
+  return result;
+}
+
+export async function identityTableAsync(pid, options = {}) {
+  const opts = normalizeProbeOptions(options, DEFAULT_IDENTITY_PROBE_TIMEOUT_MS);
+  const result = checkDelivery(await probeIdentityTable(pid, opts), opts);
+  return opts.detailed ? result : readableRows(result);
+}
+
+function workerStamp(row) {
+  return row && identityTicks(row.born) !== null ? { pid: row.pid, born: row.born } : null;
+}
+
+export function workerIdentity(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  return workerStamp(indexProcessRows(identityTable(pid)).get(pid));
+}
+
+export async function workerIdentityAsync(pid, options = {}) {
+  if (pid == null) return null;
+  const opts = normalizeProbeOptions(options, DEFAULT_IDENTITY_PROBE_TIMEOUT_MS);
+  const result = checkDelivery(await probeIdentityTable(pid, opts), opts);
+  const identity = workerStamp(indexProcessRows(readableRows(result)).get(pid));
+  return opts.detailed ? { ...result, identity } : identity;
+}
+
 export function processIdentity(pid) {
   if (!Number.isInteger(pid) || pid <= 1) return null;
-  return processTable()?.find((row) => row.pid === pid) || null;
+  return indexProcessRows(processTable()).get(pid) || null;
+}
+
+export async function processIdentityAsync(pid, options = {}) {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  const opts = normalizeProbeOptions(options);
+  const result = checkDelivery(await probeWindowsProcessTable(opts), opts);
+  const row = indexProcessRows(readableRows(result)).get(pid) || null;
+  return opts.detailed ? { ...result, row } : row;
+}
+
+// ps is run with LC_ALL=C, TZ=UTC. Locale-dependent Windows dates have no usable zone.
+function identityTicks(value) {
+  if (typeof value !== 'string') return null;
+  if (/^[A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/.test(value)) {
+    return parseBorn(value + ' UTC');
+  }
+  const wmic = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.(\d{6})([+-]\d{3})$/.exec(value);
+  const iso =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?(Z|[+-]\d{2}:\d{2})$/.exec(
+      value
+    );
+  const m = iso || wmic;
+  if (
+    !m ||
+    +m[2] < 1 ||
+    +m[2] > 12 ||
+    +m[3] < 1 ||
+    +m[3] > new Date(Date.UTC(+m[1], +m[2], 0)).getUTCDate() ||
+    +m[4] > 23 ||
+    +m[5] > 59 ||
+    +m[6] > 59
+  )
+    return null;
+  if (iso && !Number.isFinite(Date.parse(value))) return null;
+  return parseBorn(value);
 }
 
 export function sameBorn(a, b) {
-  if (a === b) return true;
-  const pa = parseBorn(a);
-  const pb = parseBorn(b);
+  const pa = identityTicks(a);
+  const pb = identityTicks(b);
   return pa !== null && pb !== null && pa === pb;
+}
+
+function checkWorkerPid({ pid, worker_identity: saved, worker_started_at: started }, kill) {
+  if (!Number.isInteger(pid) || pid <= 1) return { state: 'unknown', reason: 'startup_pending' };
+  try {
+    kill(pid, 0);
+  } catch (err) {
+    if (err?.code === 'ESRCH') return { state: 'exited', reason: 'pid_absent' };
+    return {
+      state: 'unknown',
+      reason: err?.code === 'EPERM' ? 'permission_denied' : 'probe_failed',
+    };
+  }
+  if (!saved && !started) return { state: 'unknown', reason: 'startup_pending' };
+  if (saved && saved.pid !== pid) return { state: 'unknown', reason: 'inconsistent_pid' };
+  return null;
+}
+
+function compareWorker({ pid, worker_identity: saved, worker_started_at: started }, current) {
+  const unknown = (reason) => ({ state: 'unknown', reason });
+  if (!current || current.pid !== pid) return unknown('identity_unavailable');
+  const actual = identityTicks(current.born);
+  if (actual === null) return unknown('creation_time_unavailable');
+  const expected = identityTicks(saved?.born);
+  if (expected === null) {
+    const confirmed = identityTicks(started);
+    // A confirmed start is an upper bound, never positive identity evidence.
+    if (confirmed !== null && actual > confirmed + 10_000_000n)
+      return { state: 'reused', reason: 'created_after_start' };
+    return unknown('missing_identity');
+  }
+  if (actual === expected) return { state: 'matched', reason: 'creation_time_matches' };
+  // Different timestamp resolutions may describe the very same process.
+  const precision = (value) => 10n ** BigInt(7 - (/[.]([0-9]+)/.exec(value)?.[1].length || 0));
+  if (actual < expected + precision(saved.born) && expected < actual + precision(current.born))
+    return unknown('ambiguous_precision');
+  return { state: 'reused', reason: 'creation_time_changed' };
+}
+
+// One lazy snapshot per read pass. A missing row alone never proves exit: tables can be partial.
+export function createWorkerProbe({
+  table = identityTable,
+  getProcessIdentity,
+  kill = process.kill,
+  now = Date.now,
+} = {}) {
+  let rows;
+  return (job) => {
+    const check = checkWorkerPid(job, kill);
+    let current;
+    if (!check) {
+      try {
+        if (getProcessIdentity) current = getProcessIdentity(job.pid);
+        else {
+          if (rows === undefined) rows = indexProcessRows(table());
+          current = rows?.get(job.pid);
+        }
+      } catch {
+        rows = null;
+      }
+    }
+    return { ...(check || compareWorker(job, current)), checked_at: new Date(now()).toISOString() };
+  };
+}
+
+export const DEFAULT_EXIT_WAIT_RECHECK_MS = 1000;
+
+function needsIdentityLookup(job, kill) {
+  if (!job) return false;
+  if (checkWorkerPid(job, kill) === null) return true;
+  if (
+    job.target_pid &&
+    checkWorkerPid(
+      {
+        pid: job.target_pid,
+        worker_identity: job.target_identity,
+        worker_started_at: job.execution_started_at,
+      },
+      kill
+    ) === null
+  )
+    return true;
+  return false;
+}
+
+// 供异步取消/纠偏等待循环按节流窗口非阻塞刷新进程表，同时保持每次 kill(pid, 0) 即时感知退出。
+export function createAsyncExitProbe(opts = {}) {
+  const {
+    probe,
+    table,
+    getProcessIdentity,
+    kill = process.kill,
+    now = Date.now,
+    recheckMs = DEFAULT_EXIT_WAIT_RECHECK_MS,
+    tableAsync = identityTableAsync,
+  } = opts || {};
+  const custom = Boolean(probe || table || getProcessIdentity);
+  const interval = Number.isFinite(recheckMs)
+    ? Math.max(0, recheckMs)
+    : DEFAULT_EXIT_WAIT_RECHECK_MS;
+  let cachedRows;
+  let fetchedAt = -Infinity;
+
+  return {
+    async next({ jobs = null, fresh = false, deadlineAt } = {}) {
+      if (probe) return probe;
+      if (custom) return createWorkerProbe({ table, getProcessIdentity, kill, now });
+      if (Array.isArray(jobs) && !jobs.some((job) => needsIdentityLookup(job, kill))) {
+        return createWorkerProbe({ table: () => null, kill, now });
+      }
+      const ts = now();
+      if (fresh || cachedRows === undefined || ts - fetchedAt >= interval) {
+        try {
+          const rows = await tableAsync(undefined, {
+            now,
+            ...(Number.isFinite(deadlineAt) ? { deadlineAt } : {}),
+          });
+          cachedRows = Array.isArray(rows) ? rows : null;
+        } catch {
+          cachedRows = null;
+        }
+        fetchedAt = now();
+      }
+      const snapshot = cachedRows;
+      return createWorkerProbe({ table: () => snapshot, kill, now });
+    },
+  };
+}
+
+export function createWorkerProbeAsync({
+  table = identityTableAsync,
+  getProcessIdentity,
+  isPidAlive,
+  kill = process.kill,
+  now = Date.now,
+  ...options
+} = {}) {
+  let snapshot;
+  const invalidated = () =>
+    options.signal?.aborted || (Number.isFinite(options.deadlineAt) && now() >= options.deadlineAt);
+  const checkPid = isPidAlive
+    ? (pid) => {
+        if (!isPidAlive(pid)) throw Object.assign(new Error('pid absent'), { code: 'ESRCH' });
+      }
+    : kill;
+  return async (job) => {
+    const check = invalidated()
+      ? { state: 'unknown', reason: 'identity_unavailable' }
+      : checkWorkerPid(job, checkPid);
+    let current;
+    if (!check) {
+      try {
+        if (getProcessIdentity) current = await getProcessIdentity(job.pid, { ...options, now });
+        else {
+          snapshot ??= Promise.resolve()
+            .then(() => table(undefined, { ...options, now }))
+            .then((result) => indexProcessRows(readableRows(result)));
+          current = (await snapshot).get(job.pid);
+        }
+        if (invalidated()) current = null;
+      } catch {
+        current = null;
+      }
+    }
+    return { ...(check || compareWorker(job, current)), checked_at: new Date(now()).toISOString() };
+  };
 }
 
 export function isProcessIdentityAlive(
   pid,
   identity = null,
-  { isPidAlive = pidAliveFast, getProcessIdentity = processIdentity, checkIdentity = true } = {}
+  { isPidAlive = pidAliveFast, getProcessIdentity = workerIdentity, checkIdentity = true } = {}
 ) {
   if (!Number.isInteger(pid) || pid <= 1) return false;
   if (!isPidAlive(pid)) return false;
-  if (checkIdentity && identity?.born) {
-    const current = getProcessIdentity(pid);
-    if (current && (current.pid !== identity.pid || !sameBorn(current.born, identity.born))) {
-      return false;
-    }
-  }
-  return true;
+  if (!checkIdentity || !identity?.born) return true;
+  const check = createWorkerProbe({ getProcessIdentity, kill: () => {} });
+  return check({ pid, worker_identity: identity }).state !== 'reused';
+}
+
+export async function isProcessIdentityAliveAsync(
+  pid,
+  identity = null,
+  {
+    isPidAlive = pidAliveFast,
+    getProcessIdentity = workerIdentityAsync,
+    checkIdentity = true,
+    signal,
+    deadlineAt,
+    now = Date.now,
+  } = {}
+) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  if (!isPidAlive(pid)) return false;
+  if (!checkIdentity || !identity?.born) return true;
+  const check = createWorkerProbeAsync({
+    getProcessIdentity,
+    isPidAlive: () => true,
+    signal,
+    deadlineAt,
+    now,
+  });
+  return (await check({ pid, worker_identity: identity })).state !== 'reused';
 }
 
 export function matchesProcessIdentity(rows, identity) {
   return Boolean(
-    identity && rows?.some((row) => row.pid === identity.pid && sameBorn(row.born, identity.born))
+    identity && sameBorn(indexProcessRows(rows).get(identity.pid)?.born, identity.born)
   );
 }
 
-function adoptDescendants(children, rows) {
+function adoptDescendants(children, rows, excluded) {
   if (!rows) return;
   for (let changed = true; changed;) {
     changed = false;
     for (const row of rows) {
-      if (children.has(row.pid) || row.pid === process.pid) continue;
-      const parent = children.get(row.parent);
-      if (!parent || !matchesProcessIdentity(rows, parent) || !bornAfterParent(row, parent))
+      if (
+        !Number.isSafeInteger(row.pid) ||
+        row.pid <= 1 ||
+        row.pid === process.pid ||
+        children.has(row.pid) ||
+        excluded?.has(row.pid)
+      )
         continue;
+      const parent = children.get(row.parent);
+      if (!parent) continue;
+      // children 中只有本轮复核通过的行，父子创建时间统一按 UTC 比较。
+      const born = identityTicks(row.born);
+      if (born === null || born < identityTicks(parent.born)) continue;
       children.set(row.pid, row);
       changed = true;
     }
   }
+}
+
+export function verifiedDescendants(root, rows) {
+  const current = indexProcessRows(rows);
+  if (!root || !sameBorn(current.get(root.pid)?.born, root.born)) return [];
+  const children = new Map([[root.pid, root]]);
+  adoptDescendants(children, [...current.values()].filter(Boolean));
+  children.delete(root.pid);
+  return [...children.values()];
 }
 
 function pidAliveFast(pid) {
@@ -257,45 +716,230 @@ function pidAliveFast(pid) {
   }
 }
 
-export async function stopExecution(root, known = [], table = processTable, graceMs = 500) {
-  if (!root) return;
-  const current = table();
-  if (!current) return;
-  const children = new Map(
-    known.filter((old) => matchesProcessIdentity(current, old)).map((row) => [row.pid, row])
-  );
-  if (matchesProcessIdentity(current, root)) {
-    children.set(root.pid, root);
-    for (const row of tree(root.pid, current)) children.set(row.pid, row);
-  }
-  children.delete(process.pid);
-  if (children.size === 0) return;
+function startedHere(row, startedAt, spawnedAt) {
+  if (row?.parent !== process.pid) return false;
+  const born = identityTicks(row.born);
+  if (born === null) return false;
+  // ps lstart 只有秒精度，Windows 的系统时钟也可能落后一个时钟周期。
+  const slack = /^[A-Z]/.test(row.born) ? 1000 : 16;
+  const ms = Number(born / 10_000n);
+  return ms >= startedAt - slack && ms <= spawnedAt + slack;
+}
 
-  const sendSignal = (rows, kind) => {
-    adoptDescendants(children, rows);
-    const reusedLeader = rows?.some((row) => row.pid === root.pid && row.born !== root.born);
-    const ownedMember = rows?.some(
-      (row) => row.group === root.pid && children.get(row.pid)?.born === row.born
-    );
-    if (!reusedLeader && ownedMember) signalGroup(root.pid, kind);
-    for (const child of [...children.values()].reverse()) {
-      if (matchesProcessIdentity(rows, child)) {
-        try {
-          process.kill(child.pid, kind);
-        } catch {}
+function absent(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return err?.code === 'ESRCH';
+  }
+  return false;
+}
+
+// 每个执行独占一份归属记录。历史记录只能用于比对，每次发信号都要重新生成 verified。
+export function createExecutionTree({ child, startedAt, spawnedAt, root = null, known = [] }) {
+  const members = new Map();
+  const retired = new Set();
+  const candidates = new Set();
+  const rootPid = child?.pid ?? root?.pid;
+  const childRunning = () =>
+    Number.isSafeInteger(rootPid) &&
+    rootPid > 1 &&
+    rootPid !== process.pid &&
+    child?.pid === rootPid &&
+    child.exitCode === null &&
+    child.signalCode === null;
+  const remember = (row) => {
+    if (Number.isSafeInteger(row?.pid) && row.pid > 1 && row.pid !== process.pid)
+      members.set(row.pid, { ...row });
+  };
+  for (const row of known) remember(row);
+  if (root) remember(root);
+
+  function retire(pid) {
+    members.delete(pid);
+    retired.add(pid);
+  }
+
+  function sample(rows) {
+    const current = indexProcessRows(rows);
+    if (!root && childRunning()) {
+      const row = current.get(rootPid);
+      if (startedHere(row, startedAt, spawnedAt)) {
+        root = { ...row };
+        remember(root);
       }
     }
-  };
-  sendSignal(current, 'SIGTERM');
-  const deadline = Date.now() + Math.max(0, graceMs);
-  const stepMs = Math.min(30, Math.max(10, graceMs));
-  while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, stepMs));
-    if ([...children.keys()].some(pidAliveFast)) continue;
-    const probe = table();
-    if (!probe) break;
-    adoptDescendants(children, probe);
-    if (![...children.values()].some((child) => matchesProcessIdentity(probe, child))) return;
+
+    const verified = new Map();
+    for (const [pid, saved] of members) {
+      const row = current.get(pid);
+      const { state } = compareWorker({ pid, worker_identity: saved }, row);
+      if (state === 'reused') retire(pid);
+      if (child && pid === rootPid && (!childRunning() || row?.parent !== process.pid)) continue;
+      if (state === 'matched') verified.set(pid, saved);
+    }
+    // 不让已复用、精度有歧义或本轮缺行的 PID 经父子关系重新加入。
+    const blocked = new Set([...retired, ...members.keys(), rootPid]);
+    const unique = [...current.values()].filter(Boolean);
+    adoptDescendants(verified, unique, blocked);
+    for (const row of verified.values()) {
+      if (!members.has(row.pid)) remember(row);
+    }
+    // 父 PID 只能产生待查候选。补查时缺行不等于退出，候选也不能成为扩展子树的依据。
+    for (const row of rows) {
+      if (
+        !Number.isSafeInteger(row.pid) ||
+        row.pid <= 1 ||
+        row.pid === process.pid ||
+        members.has(row.pid) ||
+        retired.has(row.pid) ||
+        retired.has(row.parent)
+      )
+        continue;
+      const parent = members.get(row.parent);
+      if (!parent && !(child && row.parent === rootPid)) continue;
+      const born = identityTicks(row.born);
+      const parentBorn = identityTicks(parent?.born);
+      if (current.get(row.pid) && born !== null && parentBorn !== null && born < parentBorn)
+        continue;
+      candidates.add(row.pid);
+    }
+    for (const pid of candidates) {
+      if (members.has(pid) || retired.has(pid) || (!current.has(pid) && absent(pid)))
+        candidates.delete(pid);
+    }
+    return { verified, uncertain: candidates.size > 0 };
   }
-  sendSignal(table(), 'SIGKILL');
+
+  function pending(verified) {
+    let waiting = childRunning();
+    let missing = false;
+    for (const pid of members.keys()) {
+      if (child && pid === rootPid) continue;
+      if (absent(pid)) retire(pid);
+      else if (verified.has(pid)) waiting = true;
+      else missing = true;
+    }
+    return { waiting, missing };
+  }
+
+  async function waitForExit(verified, until) {
+    for (;;) {
+      const { waiting, missing } = pending(verified);
+      if (!waiting && !missing) return true;
+      const left = until - Date.now();
+      if (left <= 0) return false;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(25, left)));
+      // 只剩待核验 PID 时直接取下一张新表，不能凭 kill(pid, 0) 等足整段宽限。
+      if (!waiting) return false;
+    }
+  }
+
+  async function cleanup(table, deadlineAt, { graceMs = 500, fallbackSignal = 'SIGKILL' } = {}) {
+    const sent = new Map();
+    const signal = (pid, kind) => {
+      if (sent.get(pid) === kind || sent.get(pid) === 'SIGKILL') return;
+      sent.set(pid, kind);
+      try {
+        if (child && pid === rootPid) {
+          if (childRunning()) child.kill(kind);
+        } else process.kill(pid, kind);
+      } catch {
+        // 发信号的返回值不是退出证据，下面统一复核。
+      }
+    };
+
+    let reason = null;
+    // 首轮、缺行补查和升级复核共用截止时间。每次只消费这一轮的新表。
+    for (let pass = 0; pass < 3 && Date.now() < deadlineAt; pass++) {
+      let result;
+      try {
+        result = await table({ priority: 'cleanup', purpose: 'cleanup', deadlineAt });
+      } catch {
+        reason = 'inspection_unavailable';
+        break;
+      }
+      if (Date.now() >= deadlineAt) break;
+      const rows = readableRows(result);
+      if (
+        !Array.isArray(rows) ||
+        result.exit_confirmed === false ||
+        (result.purpose && result.purpose !== 'cleanup')
+      ) {
+        reason = result?.reason || 'inspection_unavailable';
+        break;
+      }
+      // 短任务可能先于首次采样退出。退出事件和无遗留候选的新表可以确认已知范围，
+      // 此时仍然不登记目标身份，也不根据复用的 PID 收养后代。
+      const { verified, uncertain } = sample(rows);
+      // 父进程一旦退出，就无法再靠父 PID 核实新分支。先给缺行或缺创建时间的候选一次补查。
+      if (pass === 0 && uncertain && childRunning() && deadlineAt - Date.now() > graceMs) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(25, graceMs)));
+        continue;
+      }
+      const incomplete =
+        !rows.length ||
+        (result.status === 'partial' && result.reason !== 'creation_time_unavailable');
+      if (reason === 'target_identity_unknown' && verified.has(rootPid)) reason = null;
+      if (reason === 'descendant_identity_unknown' && !uncertain) reason = null;
+      if (incomplete && !reason) reason = 'incomplete_snapshot';
+      if (!incomplete && reason === 'incomplete_snapshot') reason = null;
+      if ((!child && !root) || (childRunning() && !verified.has(rootPid)))
+        reason = 'target_identity_unknown';
+      if (uncertain) reason ||= 'descendant_identity_unknown';
+      for (const pid of [...verified.keys()].reverse()) {
+        if (child && pid === rootPid) continue;
+        if (Date.now() >= deadlineAt) break;
+        signal(pid, sent.has(pid) ? 'SIGKILL' : 'SIGTERM');
+      }
+      if (childRunning()) signal(rootPid, sent.has(rootPid) ? 'SIGKILL' : 'SIGTERM');
+      const exited = await waitForExit(verified, Math.min(deadlineAt, Date.now() + graceMs));
+      if (Date.now() >= deadlineAt) break;
+      if (exited) {
+        return reason ? { confirmed: false, reason } : { confirmed: true };
+      }
+    }
+    // 取表失败或预算耗尽仍可操作本轮持有的直接子进程句柄，不能借此扩大信号范围。
+    if (childRunning() && sent.get(rootPid) !== 'SIGKILL') {
+      signal(rootPid, sent.has(rootPid) ? 'SIGKILL' : fallbackSignal);
+      await waitForExit(new Map(), Math.min(deadlineAt, Date.now() + graceMs));
+    }
+    return {
+      confirmed: false,
+      reason: Date.now() >= deadlineAt ? 'cleanup_timeout' : reason || 'exit_unconfirmed',
+    };
+  }
+
+  let stopping;
+  return {
+    sample(rows) {
+      if (!stopping) return sample(rows);
+    },
+    stop(table = probeWindowsProcessTable, deadlineAt = probeDeadline({}), options) {
+      if (stopping) return stopping;
+      // 流式任务沿用本轮队列。独立清理和前台 ask 的同步替身也要受同一个截止时间约束。
+      const owned = typeof table === 'function';
+      const scheduler = owned ? createProcessProbeScheduler({ probe: table }) : table;
+      stopping = Promise.resolve()
+        .then(() => cleanup(scheduler.request, deadlineAt, options))
+        .finally(() => {
+          if (owned) scheduler.dispose();
+        });
+      return stopping;
+    },
+    getRoot: () => root,
+    getKnown: () => [...members.values()].filter((row) => row.pid !== rootPid),
+  };
+}
+
+export async function stopExecution(
+  root,
+  known = [],
+  table = probeWindowsProcessTable,
+  graceMs = 500,
+  deadlineAt = probeDeadline({})
+) {
+  if (!root && !known.length) return false;
+  const tree = createExecutionTree({ root, known });
+  return (await tree.stop(table, deadlineAt, { graceMs })).confirmed;
 }

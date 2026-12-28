@@ -31,6 +31,7 @@ function runBraid(args, { cwd, env = {}, input } = {}) {
       ...process.env,
       AGY_BIN: FAKE_AGY,
       CODEX_BIN: FAKE_CODEX,
+      BRAID_HOME: cfgDir,
       BRAID_CONFIG_DIR: cfgDir,
       ...env,
     },

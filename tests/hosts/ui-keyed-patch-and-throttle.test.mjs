@@ -333,11 +333,14 @@ test('timeline-only SSE avoids board scans and a reconnect reconciles once', asy
     assert.equal(state.boardCalls, 2, 'unrecognized jobs need a full reconciliation');
     await emit({ jobId: job.id, file: job.id + '.events.jsonl' });
     assert.equal(state.boardCalls, 3, 'mixed changes can end with a timeline append');
+    const before = state.detailCalls.length;
     state.status(false);
     state.status(true);
     state.status(true);
     await flushMicrotasks();
     assert.equal(state.boardCalls, 4);
+    assert.equal(state.detailCalls.length, before + 1, 'catch up missed timeline-only appends');
+    assert.equal(state.detailCalls.at(-1).opts.sinceOffset, 100);
     wb.destroy();
   });
 });
@@ -424,6 +427,35 @@ test('healthy SSE suppresses the fallback live poll and a drop restores it', asy
 
 const LIVE_POLL_MS = 1500;
 
+test('M06: visible workbench rechecks silent jobs even with connected SSE', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container, timeouts }) => {
+    const jobs = [{ ...runningJob('quiet'), execution_seq: 1, live_state: 'initializing' }];
+    const { adapter, state } = makeWorkbenchAdapter(jobs, {
+      fetchDetail: () => ({ ok: true, job: jobs[0], timeline: { items: [] }, result_text: '' }),
+    });
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+    state.status(true);
+    const fallback = [...timeouts.values()].find((e) => e.ms === 10000);
+    assert.ok(fallback);
+    const before = state.boardCalls;
+    jobs[0] = {
+      ...jobs[0],
+      status: 'crashed',
+      live_state: 'error',
+      worker_check: { state: 'reused' },
+    };
+    fallback.cb();
+    await flushMicrotasks();
+    assert.equal(state.boardCalls, before + 1);
+    assert.equal(
+      [...timeouts.values()].some((e) => e.ms === 25000),
+      true
+    );
+    wb.destroy();
+  });
+});
+
 test('hiding the document clears every polling timer and the reveal catches up once', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, doc, container, timeouts }) => {
     const job = runningJob('hide-1');
@@ -432,10 +464,12 @@ test('hiding the document clears every polling timer and the reveal catches up o
     });
     const wb = BraidBoard.mountWorkbench(container, adapter);
     await flushMicrotasks();
+    state.status(true);
     assert.ok(timeouts.size > 0, 'a running task keeps timers armed while visible');
 
     doc.hidden = true;
     doc.emit('visibilitychange');
+    state.status(false);
     // Only the one-shot SSE release timer may survive: no polling wake-ups in the background.
     const polling = [...timeouts.values()].filter((entry) => entry.ms !== 2000);
     assert.deepEqual(
@@ -448,9 +482,13 @@ test('hiding the document clears every polling timer and the reveal catches up o
     await flushMicrotasks();
     assert.equal(state.boardCalls, boardCallsHidden, 'no background refresh runs while hidden');
 
+    const detailCallsHidden = state.detailCalls.length;
     doc.hidden = false;
     doc.emit('visibilitychange');
     await flushMicrotasks();
+    state.status(true);
+    await flushMicrotasks();
+    assert.equal(state.detailCalls.length, detailCallsHidden + 1);
     assert.equal(
       state.boardCalls,
       boardCallsHidden + 1,

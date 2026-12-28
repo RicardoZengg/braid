@@ -5,14 +5,19 @@ function createBoardDetail(ctx) {
   async function sendBoardFollowup(jobId) {
     if (!adapter || typeof adapter.continueJob !== 'function') return;
     const job = state.jobs.find((j) => j.id === jobId);
-    if (!job || isLiveRunning(job.status)) return;
+    if (
+      !job ||
+      isLiveRunning(job.status) ||
+      recoveryBlock(job, state.details.get(jobId), 'continue', state.boardStale)
+    )
+      return;
     const drafts = state.followupDrafts || new Map();
     const prompt = String(drafts.get(jobId) || '').trim();
     if (!prompt || state.sendingFollowup.has(jobId)) return;
     state.sendingFollowup.add(jobId);
     ctx.renderCardById(jobId);
     try {
-      const res = await adapter.continueJob({ id: jobId, prompt });
+      const res = await adapter.continueJob({ id: jobId, prompt, ...recoveryTarget(job) });
       if (res && res.ok) {
         drafts.set(jobId, '');
         showBraidToast(t().quickFollowupSentToast, 'ok');
@@ -184,7 +189,16 @@ function createBoardDetail(ctx) {
     followupSend.disabled = true;
     const syncFollowupButton = () => {
       followupSend.disabled =
-        state.sendingFollowup.has(jobId) || !String(followupInput.value || '').trim();
+        Boolean(
+          recoveryBlock(
+            state.jobs.find((j) => j.id === jobId),
+            state.details.get(jobId),
+            'continue',
+            state.boardStale
+          )
+        ) ||
+        state.sendingFollowup.has(jobId) ||
+        !String(followupInput.value || '').trim();
     };
     followupInput.addEventListener('input', (ev) => {
       const value = (ev && ev.target && ev.target.value) || '';
@@ -313,15 +327,15 @@ function createBoardDetail(ctx) {
     }
     const chips = el('div', 'braid-task-result-chips');
     if (verification) {
-      const stale = freshness === 'stale';
-      const tone = !verification.ok ? 'is-error' : stale ? 'is-attention' : 'is-done';
-      const label = !verification.ok
-        ? tr.verifyFailedBadge
-        : stale
-          ? tr.verifyStaleBadge
-          : tr.verifyPassedBadge;
-      const chip = el('span', `braid-status-chip ${tone}`, label);
-      chip.setAttribute('data-verify-state', !verification.ok ? 'fail' : stale ? 'stale' : 'pass');
+      const { state: verifyState } = verificationTone(verification, freshness);
+      const tone =
+        verifyState === 'fail' ? 'is-error' : verifyState === 'pass' ? 'is-done' : 'is-attention';
+      const chip = el(
+        'span',
+        `braid-status-chip ${tone}`,
+        verificationBadgeText(verification, freshness, tr)
+      );
+      chip.setAttribute('data-verify-state', verifyState);
       chips.appendChild(chip);
     }
     if (callbacks) {
@@ -378,11 +392,13 @@ function createBoardDetail(ctx) {
       }
       const sendLabel = tr.quickFollowupSendBtn;
       const sending = state.sendingFollowup.has(job.id);
-      const nextSig = `${sendLabel}:${placeholder}:${sending}:${Boolean(String(draft).trim())}`;
+      const blocked = recoveryBlock(job, detail, 'continue', state.boardStale);
+      const nextSig = `${blocked}:${sendLabel}:${placeholder}:${sending}:${Boolean(String(draft).trim())}`;
       if (detailRec.followupSig !== nextSig) {
         detailRec.followupSig = nextSig;
         detailRec.followupSend.textContent = sendLabel;
-        detailRec.followupSend.disabled = sending || !String(draft).trim();
+        detailRec.followupSend.disabled = Boolean(blocked) || sending || !String(draft).trim();
+        detailRec.followupSend.title = blocked ? recoveryMessage(blocked, tr) : '';
       }
     }
 
@@ -450,14 +466,17 @@ function createBoardDetail(ctx) {
       }
     }
 
-    detailRec.cancelBtn.hidden = !isRunning;
+    detailRec.inspectBtn.disabled = state.boardStale;
+    detailRec.cancelBtn.hidden = !isRunning || state.boardStale;
     if (isRunning) {
       const isCanceling = state.canceling.has(job.id);
       const cancelLabel = isCanceling ? tr.cancelingBtn : tr.cancelBtn;
-      const nextCancelSig = `${isCanceling}:${cancelLabel}`;
+      const blocked = recoveryBlock(job, detail, 'cancel', state.boardStale);
+      const nextCancelSig = `${blocked}:${isCanceling}:${cancelLabel}`;
       if (detailRec.cancelSig !== nextCancelSig) {
         detailRec.cancelSig = nextCancelSig;
-        detailRec.cancelBtn.disabled = isCanceling;
+        detailRec.cancelBtn.disabled = Boolean(blocked) || isCanceling;
+        detailRec.cancelBtn.title = blocked ? recoveryMessage(blocked, tr) : '';
         detailRec.cancelBtn.textContent = cancelLabel;
       }
     }
@@ -470,10 +489,10 @@ function createBoardDetail(ctx) {
         : isConfirm
           ? tr.deleteConfirmInline
           : tr.deleteBtn;
+      detailRec.delBtn.disabled = isDeleting || state.boardStale;
       const nextDelSig = `${isDeleting}:${isConfirm}:${delLabel}`;
       if (detailRec.delSig !== nextDelSig) {
         detailRec.delSig = nextDelSig;
-        detailRec.delBtn.disabled = isDeleting;
         detailRec.delBtn.textContent = delLabel;
       }
     }

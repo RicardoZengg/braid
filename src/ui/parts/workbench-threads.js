@@ -10,6 +10,8 @@ function createWorkbenchThreads(ctx) {
     onShowTasks,
     onSwitchWorkspace,
     clearSearch,
+    isWorkspacePinned,
+    toggleWorkspacePinned,
     onActivateThread,
   } = ctx;
 
@@ -131,9 +133,10 @@ function createWorkbenchThreads(ctx) {
     return jobsById.get(thread.head_job_id) || null;
   }
 
-  function buildWorkspaceHeader(tr, ws, isOpen) {
-    const hdr = el('button', 'braid-tree-ws-hdr');
-    hdr.type = 'button';
+  function buildWorkspaceHeader(tr, ws, isOpen, pinned) {
+    const hdr = el('div', 'braid-tree-ws-hdr');
+    hdr.setAttribute('role', 'button');
+    hdr.setAttribute('tabindex', '0');
     hdr.appendChild(el('span', 'braid-tree-chev', isOpen ? '▾' : '▸'));
     const name = el('span', 'braid-tree-ws-title', ws.projectName);
     name.title = ws.workspace || ws.projectName;
@@ -147,9 +150,30 @@ function createWorkbenchThreads(ctx) {
       pathHint.title = ws.workspace;
       hdr.appendChild(pathHint);
     }
+    const pin = el('button', 'braid-tree-pin', pinned ? '★' : '☆');
+    pin.type = 'button';
+    pin.setAttribute('data-action', 'toggle-workspace-pin');
+    pin.setAttribute('aria-pressed', String(Boolean(pinned)));
+    pin.setAttribute(
+      'aria-label',
+      pinned ? tr.wbUnpinWorkspace(ws.projectName) : tr.wbPinWorkspace(ws.projectName)
+    );
+    pin.title = pin.getAttribute('aria-label');
+    pin.addEventListener('click', (ev) => {
+      ev?.stopPropagation?.();
+      toggleWorkspacePinned?.(ws);
+    });
+    hdr.appendChild(pin);
     if (ws.isActive) hdr.appendChild(el('span', 'braid-tree-ws-active', tr.setSessionsActiveBadge));
     hdr.appendChild(el('span', 'braid-tree-ws-count', String(ws.totalThreads)));
     hdr.addEventListener('click', () => {
+      if (st.collapsedWorkspaces.has(ws.key)) st.collapsedWorkspaces.delete(ws.key);
+      else st.collapsedWorkspaces.add(ws.key);
+      onRerender();
+    });
+    hdr.addEventListener('keydown', (ev) => {
+      if (ev?.target !== hdr || (ev.key !== 'Enter' && ev.key !== ' ')) return;
+      ev.preventDefault?.();
       if (st.collapsedWorkspaces.has(ws.key)) st.collapsedWorkspaces.delete(ws.key);
       else st.collapsedWorkspaces.add(ws.key);
       onRerender();
@@ -159,6 +183,7 @@ function createWorkbenchThreads(ctx) {
 
   function paintWorkspaceGroup(box, ws, tr) {
     const isOpen = !st.collapsedWorkspaces.has(ws.key) || Boolean(st.searchQuery);
+    const pinned = Boolean(isWorkspacePinned?.(ws));
     const sig = [
       st.lang,
       ws.projectName,
@@ -166,10 +191,11 @@ function createWorkbenchThreads(ctx) {
       ws.isActive ? 1 : 0,
       ws.totalThreads,
       isOpen ? 1 : 0,
+      pinned ? 1 : 0,
     ].join('|');
     if (wsSigs.get(ws.key) !== sig) {
       wsSigs.set(ws.key, sig);
-      const next = buildWorkspaceHeader(tr, ws, isOpen);
+      const next = buildWorkspaceHeader(tr, ws, isOpen, pinned);
       const prev = box.children[0];
       if (prev) prev.replaceWith(next);
       else box.appendChild(next);
@@ -429,15 +455,20 @@ function createWorkbenchThreads(ctx) {
     const turnIds = Array.isArray(thread.turn_ids) ? thread.turn_ids : [];
     const turnStates = turnIds.map((id) => {
       const turn = jobsById.get(id);
-      return `${id}:${(turn && turn.status) || ''}`;
+      return JSON.stringify([
+        id,
+        turn?.status,
+        turn?.execution_id,
+        turn?.recovery,
+        turn?._board_stale,
+      ]);
     });
     return [
       st.lang,
       st.selectMode ? 1 : 0,
       st.selectedThreadIds.has(thread.head_job_id) ? 1 : 0,
       st.selectedId === thread.head_job_id ? 1 : 0,
-      turnIds.includes(st.selectedId) ? 1 : 0,
-      Array.isArray(thread.turn_ids) && thread.turn_ids.includes(st.selectedId) ? 1 : 0,
+      turnIds.includes(st.selectedId) ? st.selectedId : '',
       st.expandedTurns.has(thread.head_job_id) ? 1 : 0,
       thread.status || '',
       thread.waiting_approval ? 1 : 0,
@@ -498,9 +529,13 @@ function createWorkbenchThreads(ctx) {
         row.title = turn.prompt_preview || turnId;
         row.addEventListener('click', (ev) => {
           ev?.stopPropagation?.();
-          selectJob(turnId, true);
+          selectJob(turnId, true, null, turn);
         });
         list.appendChild(row);
+        if (turnId !== thread.head_job_id) {
+          const links = recoveryLinks(turn, tr, (reason) => selectJob(turnId, true, reason, turn));
+          if (links) list.appendChild(links);
+        }
       });
       wrap.appendChild(list);
     }
@@ -526,6 +561,18 @@ function createWorkbenchThreads(ctx) {
     for (const child of Array.prototype.slice.call(card.children || [])) card.removeChild(child);
     card.appendChild(buildCardTop(tr, thread));
     card.appendChild(buildCardMeta(tr, thread));
+    const job = headJobOf(thread);
+    const links = recoveryLinks(job, tr, (reason) =>
+      selectJob(thread.head_job_id, true, reason, job)
+    );
+    if (links) {
+      card.appendChild(links);
+      card.appendChild(
+        el('div', 'braid-ins-muted braid-recovery-state', recoveryStateText(job, tr))
+      );
+      const blocked = job._board_stale ? 'stale_snapshot' : job.recovery.blocked;
+      if (blocked) card.appendChild(el('div', 'braid-ins-muted', recoveryMessage(blocked, tr)));
+    }
     const turns = buildCardTurns(tr, thread);
     if (turns) card.appendChild(turns);
   }
@@ -580,7 +627,7 @@ function createWorkbenchThreads(ctx) {
   }
 
   function paintTree(host, tr, sessions, workspaces, emptyText) {
-    jobsById = new Map(st.jobs.map((job) => [job.id, job]));
+    jobsById = new Map(st.jobs.map((job) => [boardJobKey(job), job]));
     let items = [
       { id: `__braid_empty__:${st.nav}:${st.lang}:${emptyText}`, text: emptyText, empty: true },
     ];

@@ -18,7 +18,7 @@ import {
   preflightManagedWorktree,
 } from '../../src/worktree.mjs';
 import { BRAID_BIN } from '../helpers/paths.mjs';
-import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { recoveryTarget, runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 const SECRET = 'ghp_' + 'b'.repeat(24);
 
@@ -164,6 +164,7 @@ test('braid fork rejects a running source job via CLI and control action', async
     const running = makeFinishedJob(repo, 'codex-running-fork', {
       status: 'running',
       pid: process.pid,
+      worker_identity: (await import('../../src/process-tree.mjs')).workerIdentity(process.pid),
       target: 'codex',
       finished_at: null,
       started_at: new Date().toISOString(),
@@ -178,7 +179,7 @@ test('braid fork rejects a running source job via CLI and control action', async
     const ctl = await executeControlAction({
       action: 'fork',
       workspace: repo,
-      payload: { id: running.id },
+      payload: { id: running.id, ...recoveryTarget(listWorkspaceBoard(repo).jobs[0]) },
     });
     assert.equal(ctl.ok, false);
     assert.equal(ctl.status, 409);
@@ -403,6 +404,7 @@ test('worktree delivery summary is redacted with verify evidence', async () => {
     });
     writeState(repo, [job]);
 
+    const before = readState(repo);
     const res = buildWorktreeDeliverySummary(repo, wt.name);
     assert.equal(res.ok, true);
     assert.equal(res.preflight.status, 'clean');
@@ -428,6 +430,8 @@ test('worktree delivery summary is redacted with verify evidence', async () => {
     assert.equal(ctl.body.preflight.status, 'clean');
     assert.equal(ctl.body.preflight.dirty, true);
     assert.match(ctl.body.summary, /\[REDACTED:GITHUB_TOKEN\]/u);
+    assert.deepEqual(readState(repo), before);
+    assert.equal(fs.readFileSync(path.join(wt.path, 'untracked.txt'), 'utf8'), 'dirty\n');
 
     const inv = await executeControlAction({ action: 'worktree:list', workspace: repo });
     assert.equal(inv.status, 200);

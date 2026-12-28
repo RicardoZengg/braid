@@ -6,11 +6,14 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { settleFlowDescendants } from '../../src/commands/lifecycle.mjs';
 import { agent } from '../../src/flow/primitives.mjs';
+import { awaitDetachedJob, runWithFlowContext } from '../../src/flow/runtime.mjs';
+import { runStagedWorkflow } from '../../src/flow/staged-runner.mjs';
 import { validateJsonSchema } from '../../src/flow/schema.mjs';
 import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { callTool } from '../../src/mcp/tools.mjs';
 import { clearRepoFamilyCaches, gitCommonDir, repoIndexFilePath } from '../../src/repo-family.mjs';
 import { wireWorkerCancelSignal } from '../../src/worker-shared.mjs';
+import { mockWorkerTable, withTempWorkspace } from '../helpers/sidebar.mjs';
 import {
   BIN,
   FAKE_FLOW_CLI,
@@ -160,9 +163,9 @@ test('owner watchdog, corrupt sibling teardown error, and absolute --config', as
 
     const gReused = wireWorkerCancelSignal(specFile, null, {
       ownerPid: 4242,
-      ownerIdentity: { pid: 4242, born: 'orig-time' },
+      ownerIdentity: { pid: 4242, born: '2026-01-01T00:00:00Z' },
       isPidAlive: () => true,
-      getProcessIdentity: () => ({ pid: 4242, born: 'reused-time' }),
+      getProcessIdentity: () => ({ pid: 4242, born: '2026-01-01T00:00:05Z' }),
       platform: 'darwin',
     });
     gReused.checkCancel();
@@ -228,6 +231,103 @@ test('owner watchdog, corrupt sibling teardown error, and absolute --config', as
     rmFlowDir(repo);
     rmFlowDir(cfgDir);
   }
+});
+
+test('owner cancel probe lifecycle avoids repeated startup and late abort', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-owner-probe-'));
+  const specFile = path.join(tmp, 'owner.spec.json');
+  let now = 0;
+  let probes = 0;
+  let resolveProbe;
+  const identity = { pid: 4242, born: '2026-01-01T00:00:00Z' };
+  try {
+    const guard = wireWorkerCancelSignal(specFile, null, {
+      ownerPid: identity.pid,
+      ownerIdentity: identity,
+      isPidAlive: () => true,
+      getProcessIdentityAsync: () => {
+        probes += 1;
+        return new Promise((resolve) => {
+          resolveProbe = resolve;
+        });
+      },
+      now: () => now,
+      identityRecheckMs: 5_000,
+      pollMs: 60_000,
+    });
+
+    const first = guard.checkCancel();
+    assert.equal(probes, 1, 'the first owner check may start one identity probe');
+    guard.checkCancel();
+    assert.equal(probes, 1, 'an in-flight identity probe must be shared');
+
+    fs.writeFileSync(`${specFile}.cancel`, 'cancel\n');
+    guard.checkCancel();
+    assert.equal(
+      guard.controller.signal.aborted,
+      true,
+      'the cancel marker is independent of identity'
+    );
+    resolveProbe(identity);
+    await first;
+    guard.dispose();
+
+    fs.unlinkSync(`${specFile}.cancel`);
+    const cadenceStart = probes;
+    const cadence = wireWorkerCancelSignal(specFile, null, {
+      ownerPid: identity.pid,
+      ownerIdentity: identity,
+      isPidAlive: () => true,
+      getProcessIdentityAsync: async () => {
+        probes += 1;
+        return identity;
+      },
+      now: () => now,
+      identityRecheckMs: 5_000,
+      pollMs: 60_000,
+    });
+    await cadence.checkCancel();
+    now = 4_999;
+    await cadence.checkCancel();
+    assert.equal(
+      probes,
+      cadenceStart + 1,
+      'steady-state ticks must not restart identity probes every second'
+    );
+    now = 5_000;
+    await cadence.checkCancel();
+    assert.equal(
+      probes,
+      cadenceStart + 2,
+      'identity may be rechecked after the bounded reuse interval'
+    );
+    cadence.dispose();
+  } finally {
+    fs.rmSync(tmp, RM_OPTS);
+  }
+
+  let resolveLate;
+  const late = wireWorkerCancelSignal(specFile, null, {
+    ownerPid: identity.pid,
+    ownerIdentity: identity,
+    isPidAlive: () => true,
+    getProcessIdentityAsync: () =>
+      new Promise((resolve) => {
+        resolveLate = resolve;
+      }),
+    now: () => now,
+    pollMs: 60_000,
+  });
+  const pending = late.checkCancel();
+  await Promise.resolve();
+  late.dispose();
+  resolveLate({ ...identity, born: '2026-01-01T00:00:05Z' });
+  await pending;
+  assert.equal(
+    late.controller.signal.aborted,
+    false,
+    'a disposed probe cannot cancel a later lifecycle'
+  );
 });
 
 test('flow spawn checks cancel marker & live git common-dir (ignoring stale repo-index)', () => {
@@ -397,4 +497,332 @@ test('braid flow --wait, dirty-file turnDiff/touches, and flag rejection', () =>
     fs.rmSync(repo, RM_OPTS);
     fs.rmSync(cfgDir, RM_OPTS);
   }
+});
+
+test('07-6: parallel Flow waits share due checks across separate timer callbacks', async (t) => {
+  await withTempWorkspace(async ({ repo }) => {
+    const file = path.join(workspaceStateDir(repo), 'state.json');
+    const born = '2026-01-01T00:00:00Z';
+    const jobs = ['a', 'b', 'c'].map((id) => ({
+      id,
+      pid: process.pid,
+      status: 'running',
+      started_at: born,
+      worker_identity: null,
+    }));
+    const save = () => fs.writeFileSync(file, JSON.stringify({ workspace_root: repo, jobs }));
+    const wakes = [];
+    const timers = t.mock.method(globalThis, 'setTimeout', (cb) => wakes.push(cb));
+    let clock = Date.now();
+    t.mock.method(Date, 'now', () => clock);
+    let reads = 0;
+    mockWorkerTable(t, () => {
+      reads++;
+      return born;
+    });
+    const wait = (id) => awaitDetachedJob(id, repo, () => false);
+    const ctx = { root: repo };
+    // 三个子任务先发布 PID，随后同一份 state.json 补齐登记。每个心跳是独立回调。
+    save();
+    const children = runWithFlowContext(ctx, () => jobs.map((j) => wait(j.id)));
+    const tick = async (ms) => {
+      clock += ms;
+      for (const wake of wakes.splice(0)) {
+        await Promise.resolve();
+        wake();
+      }
+    };
+    try {
+      assert.equal(reads, 0);
+      for (const job of jobs) job.worker_identity = { pid: process.pid, born };
+      save();
+      await tick(200);
+      assert.equal(reads, 1);
+      await tick(5000);
+      assert.equal(reads, 2);
+      await tick(200);
+      assert.equal(reads, 2);
+      jobs[1].workflow = { execution_seq: 2 };
+      save();
+      await tick(200);
+      assert.equal(reads, 3, 'a replacement must not wait for peer expiry');
+      await tick(5000);
+      assert.equal(reads, 4);
+      jobs[0].status = 'done';
+      save();
+      await tick(200);
+      assert.equal((await children[0]).status, 'done');
+      jobs[0].status = 'running';
+      save();
+      children.push(runWithFlowContext(ctx, () => wait('a')));
+      assert.equal(reads, 5, 'a finished waiter must release its evidence');
+      children.push(runWithFlowContext({ root: repo }, () => wait('a')));
+      assert.equal(reads, 6, 'another Flow owns a separate snapshot');
+    } finally {
+      for (const job of jobs) job.status = 'done';
+      save();
+      await tick(200);
+      timers.mock.restore();
+      await Promise.all(children);
+    }
+    assert.equal(wakes.length, 0);
+  });
+});
+
+test('07-6: Flow cancellation rechecks a previously matched PID before signaling', async (t) => {
+  await withTempWorkspace(async ({ repo }) => {
+    const dir = workspaceStateDir(repo);
+    const born = '2026-01-01T00:00:00Z';
+    const job = {
+      id: 'child',
+      target: 'dsh',
+      pid: process.pid,
+      status: 'running',
+      started_at: born,
+      worker_started_at: born,
+      worker_identity: { pid: process.pid, born },
+      spec_file: path.join(dir, 'jobs', 'child.spec.json'),
+    };
+    fs.writeFileSync(
+      path.join(dir, 'state.json'),
+      JSON.stringify({ workspace_root: repo, jobs: [job] })
+    );
+    const signals = [];
+    t.mock.method(process, 'kill', (_pid, signal) => {
+      if (signal !== 0) signals.push(signal);
+    });
+    const controller = new AbortController();
+    let reads = 0;
+    mockWorkerTable(t, () => {
+      reads++;
+      return controller.signal.aborted ? '2026-01-01T00:01:00Z' : born;
+    });
+    const waiting = runWithFlowContext({ root: repo }, () =>
+      awaitDetachedJob(job.id, repo, () => controller.signal.aborted, [controller.signal])
+    );
+    assert.equal(reads, 1);
+    controller.abort();
+    await assert.rejects(waiting, { reason: 'canceled' });
+    assert.ok(reads > 1);
+    assert.deepEqual(signals, []);
+    assert.equal(fs.existsSync(job.spec_file + '.cancel'), false);
+    assert.equal(loadState(repo).jobs[0].status, 'crashed');
+  });
+});
+
+test('07-6: Flow awaitDetachedJob and runStagedWorkflow bound OS table reads', async (t) => {
+  await withTempWorkspace(async ({ repo }) => {
+    const dir = workspaceStateDir(repo);
+    const jobsDir = path.join(dir, 'jobs');
+    const stateFile = path.join(dir, 'state.json');
+    const born = '2026-01-01T00:00:00Z';
+
+    let reads = 0;
+    mockWorkerTable(t, () => {
+      reads += 1;
+      return born;
+    });
+
+    // 1. Ad-hoc Flow awaitDetachedJob: 650ms running child crosses 3+ 200ms fallbacks with 1 read.
+    const childSpec = path.join(jobsDir, 'child-1.spec.json');
+    const childResult = path.join(jobsDir, 'child-1.result.md');
+    fs.writeFileSync(childSpec, '{}\n');
+    const runningChild = {
+      id: 'child-1',
+      target: 'dsh',
+      status: 'running',
+      started_at: born,
+      pid: process.pid,
+      worker_started_at: born,
+      worker_identity: { pid: process.pid, born },
+      spec_file: childSpec,
+      result_file: childResult,
+    };
+    fs.writeFileSync(stateFile, JSON.stringify({ workspace_root: repo, jobs: [runningChild] }));
+
+    const finishTimer = setTimeout(() => {
+      fs.writeFileSync(childResult, 'DONE_OK\n');
+      const tmp = `${stateFile}.tmp-done`;
+      fs.writeFileSync(
+        tmp,
+        JSON.stringify({
+          workspace_root: repo,
+          jobs: [{ ...runningChild, status: 'done', finished_at: new Date().toISOString() }],
+        })
+      );
+      fs.renameSync(tmp, stateFile);
+    }, 650);
+    try {
+      const res = await awaitDetachedJob('child-1', repo, () => false, []);
+      assert.equal(res.status, 'done');
+      assert.equal(
+        reads,
+        1,
+        `expected 1 OS table read during 650ms awaitDetachedJob, got ${reads}`
+      );
+    } finally {
+      clearTimeout(finishTimer);
+    }
+
+    // 2. Staged workflow runner: 700ms running child crosses 2+ 250ms fallbacks with 1 read.
+    reads = 0;
+    const flowSpec = path.join(jobsDir, 'flow-staged-1.spec.json');
+    const stageChildSpec = path.join(jobsDir, 'stage-child-1.spec.json');
+    const stageChildResult = path.join(jobsDir, 'stage-child-1.result.md');
+    fs.writeFileSync(stageChildSpec, '{}\n');
+    const rawWorkflow = {
+      stages: [
+        {
+          key: 'plan',
+          title: 'Plan',
+          tasks: [{ key: 't1', target: 'dsh', prompt: 'p' }],
+        },
+      ],
+    };
+    fs.writeFileSync(flowSpec, JSON.stringify({ prompt: 'go', cwd: repo }) + '\n');
+    const stageChild = {
+      id: 'stage-child-1',
+      target: 'dsh',
+      flow_id: 'flow-staged-1',
+      parent_job_id: 'flow-staged-1',
+      status: 'running',
+      started_at: born,
+      pid: process.pid,
+      worker_started_at: born,
+      worker_identity: { pid: process.pid, born },
+      spec_file: stageChildSpec,
+      result_file: stageChildResult,
+    };
+    const flowJob = {
+      id: 'flow-staged-1',
+      target: 'flow',
+      status: 'running',
+      started_at: born,
+      pid: process.pid,
+      worker_started_at: born,
+      worker_identity: { pid: process.pid, born },
+      spec_file: flowSpec,
+      workflow: {
+        version: 1,
+        phase: 'running',
+        execution_seq: 1,
+        waiting_stage: null,
+        waiting_stages: [],
+        pools: {},
+        stages: [
+          {
+            key: 'plan',
+            title: 'Plan',
+            requires_approval: false,
+            verify_gate: null,
+            depends_on: [],
+            phase: 'running',
+            approved_at: null,
+            approved_via: null,
+            error: null,
+            started_at: born,
+            finished_at: null,
+            readonly: false,
+            worktrees: [],
+          },
+        ],
+        tasks: {
+          'plan/t1': {
+            stage_key: 'plan',
+            task_key: 't1',
+            target: 'dsh',
+            pool: null,
+            phase: 'running',
+            job_id: 'stage-child-1',
+            result_ref: null,
+            error: null,
+          },
+        },
+        error: null,
+      },
+    };
+    // Let ensureWorkflowCheckpoint hash match rawWorkflow cleanly by validating first.
+    const { validateStagedWorkflowDefinition } = await import('../../src/flow/staged.mjs');
+    flowJob.workflow.definition_hash = validateStagedWorkflowDefinition(rawWorkflow).definitionHash;
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({ workspace_root: repo, jobs: [flowJob, stageChild] })
+    );
+
+    const stagedTimer = setTimeout(() => {
+      fs.writeFileSync(stageChildResult, 'STAGED_CHILD_OK\n');
+      const current = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      for (const j of current.jobs) {
+        if (j.id === 'stage-child-1') {
+          j.status = 'done';
+          j.finished_at = new Date().toISOString();
+        }
+      }
+      const tmp = `${stateFile}.tmp-staged`;
+      fs.writeFileSync(tmp, JSON.stringify(current));
+      fs.renameSync(tmp, stateFile);
+    }, 700);
+    try {
+      const outcome = await runStagedWorkflow({
+        flowJobId: 'flow-staged-1',
+        job: flowJob,
+        spec: { prompt: 'go', cwd: repo },
+        rawWorkflow,
+        root: repo,
+        signal: new AbortController().signal,
+        trace: null,
+        ctx: null,
+      });
+      assert.equal(outcome.kind, 'staged_done');
+      assert.equal(
+        reads,
+        1,
+        `expected 1 OS table read during 700ms runStagedWorkflow, got ${reads}`
+      );
+    } finally {
+      clearTimeout(stagedTimer);
+    }
+  });
+});
+
+test('settleFlowDescendants exits immediately on terminal :tree unconfirmed cleanup', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const dir = workspaceStateDir(repo);
+    const stateFile = path.join(dir, 'state.json');
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        workspace_root: repo,
+        jobs: [
+          {
+            id: 'child-tree-fail',
+            flow_id: 'flow-tree-1',
+            parent_job_id: 'flow-tree-1',
+            target: 'codex',
+            status: 'done',
+            pid: 999999,
+            tree_cleanup: { confirmed: false, reason: 'incomplete_snapshot' },
+          },
+        ],
+      })
+    );
+    let sleepCalls = 0;
+    let tableAsyncCalls = 0;
+    const settled = await settleFlowDescendants('flow-tree-1', repo, 5000, {
+      kill() {
+        throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      },
+      tableAsync: async () => {
+        tableAsyncCalls++;
+        return [];
+      },
+      sleep: async () => {
+        sleepCalls++;
+      },
+    });
+    assert.equal(settled.ok, false);
+    assert.deepEqual(settled.remaining, ['child-tree-fail:tree']);
+    assert.equal(sleepCalls, 0);
+    assert.equal(tableAsyncCalls, 0);
+  });
 });

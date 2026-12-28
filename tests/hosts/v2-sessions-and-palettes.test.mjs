@@ -306,6 +306,13 @@ test('archiveWorkspaceJobs soft-archives and protects archived jobs from prune',
       }, repo);
       const archRes = archiveWorkspaceJobs(repo, { ids: ['old-archived'], archived: true });
       assert.equal(archRes.ok, true);
+      assert.deepEqual(archRes.updated, ['old-archived']);
+      const repeatArchive = archiveWorkspaceJobs(repo, { ids: ['old-archived'], archived: true });
+      assert.equal(repeatArchive.ok, true);
+      assert.deepEqual(repeatArchive.updated, []);
+      assert.deepEqual(repeatArchive.skipped, [
+        { id: 'old-archived', reason: 'already_at_target' },
+      ]);
       updateState((st) => {
         st.jobs.push(
           {

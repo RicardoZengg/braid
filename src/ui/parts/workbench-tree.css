@@ -115,6 +115,97 @@
   opacity: 0.6;
 }
 
+.braid-wb-batch-result {
+  margin: 2px 8px 4px;
+  padding: var(--braid-space-2) var(--braid-space-3);
+  border: 1px solid var(--braid-border);
+  border-radius: var(--braid-radius-md);
+  background: var(--braid-surface-subtle);
+  flex: none;
+}
+
+.braid-wb-batch-result-head,
+.braid-wb-batch-result-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.braid-wb-batch-result-head {
+  justify-content: space-between;
+}
+
+.braid-wb-batch-result-summary {
+  color: var(--braid-secondary);
+  font-size: var(--braid-text-xs);
+  margin-top: 2px;
+}
+
+.braid-wb-batch-result-list {
+  list-style: none;
+  margin: 4px 0;
+  padding: 0;
+  max-height: 160px;
+  overflow: auto;
+}
+
+.braid-wb-batch-result-row {
+  min-width: 0;
+  font-size: var(--braid-text-xs);
+  line-height: var(--braid-leading-normal);
+}
+
+.braid-wb-batch-result-id {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.braid-wb-batch-result-state {
+  font-weight: 600;
+}
+
+.braid-wb-batch-result-row.is-success .braid-wb-batch-result-state {
+  color: var(--braid-status-done-ink);
+}
+
+.braid-wb-batch-result-row.is-failed .braid-wb-batch-result-state {
+  color: var(--braid-status-error-ink);
+}
+
+.braid-wb-batch-result-row.is-pending .braid-wb-batch-result-state {
+  color: var(--braid-status-attention-ink);
+}
+
+.braid-wb-batch-result-meta,
+.braid-wb-batch-result-next {
+  color: var(--braid-muted);
+  flex: none;
+  max-width: 34%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.braid-wb-batch-result-next {
+  max-width: 24%;
+}
+
+.braid-wb-batch-result-row.is-failed .braid-wb-batch-result-next,
+.braid-wb-batch-result-row.is-pending .braid-wb-batch-result-next {
+  color: var(--braid-status-attention-ink);
+}
+
+.braid-wb-batch-result-reason {
+  color: var(--braid-muted);
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .braid-wb-batch-btn:focus-visible,
 .braid-tree-ws-hdr:focus-visible,
 .braid-tree-sess-hdr:focus-visible {

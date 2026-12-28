@@ -9,6 +9,7 @@ import {
 } from '../targets.mjs';
 import {
   DEFAULT_ASK_TIMEOUT,
+  DEFAULT_CANCEL_GRACE_MS,
   die,
   durationToMs,
   parseFiniteTimeout,
@@ -26,7 +27,7 @@ import {
   dispatchSend,
   formatSendJsonPayload,
 } from '../dispatch-service.mjs';
-import { processTable, stopExecution } from '../process-tree.mjs';
+import { createExecutionTree } from '../process-tree.mjs';
 import { consumeCachedUpdateNotice, triggerBackgroundUpdateCheck } from '../update-check.mjs';
 import { waitForSingleJob } from './lifecycle.mjs';
 import { resolveEffectiveRoutingDepth } from '../routing-state.mjs';
@@ -183,21 +184,15 @@ function scheduleDeadline(delayMs, onExpire) {
   };
 }
 
-async function stopForegroundTree(child, killSignal, initialRows = null) {
-  let rows = initialRows;
-  const root = rows?.find((row) => row.pid === child.pid) || null;
-  if (root) {
-    await stopExecution(root, [], () => {
-      const first = rows;
-      rows = null;
-      return first || processTable();
-    });
-  }
-  if (child.exitCode === null && child.signalCode === null) {
-    try {
-      child.kill(killSignal);
-    } catch {}
-    child.unref();
+async function stopForegroundTree(child, startedAt, spawnedAt, killSignal) {
+  try {
+    const tree = createExecutionTree({ child, startedAt, spawnedAt });
+    const deadlineAt = Date.now() + DEFAULT_CANCEL_GRACE_MS;
+    const result = await tree.stop(undefined, deadlineAt, { fallbackSignal: killSignal });
+    if (!result.confirmed)
+      process.stderr.write(`braid warning: process-tree cleanup unconfirmed (${result.reason}).\n`);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.unref();
   }
 }
 
@@ -208,6 +203,7 @@ function runForegroundChild(
   return new Promise((resolve) => {
     const hasStdin = stdinText !== null && stdinText !== undefined;
     let child;
+    const startedAt = Date.now();
     try {
       child = spawn(spawnCmd.cmd, spawnCmd.args, {
         cwd,
@@ -221,6 +217,7 @@ function runForegroundChild(
       return;
     }
 
+    const spawnedAt = Date.now();
     const stdoutChunks = [];
     const stderrChunks = [];
     let totalBytes = 0;
@@ -231,29 +228,34 @@ function runForegroundChild(
     let cancelExecTimer = () => {};
     let drainTimer = null;
 
-    const cleanup = () => {
+    const clearTimers = () => {
       cancelExecTimer();
       clearTimeout(drainTimer);
-      process.removeListener('SIGTERM', onSigterm);
     };
 
     const fail = async (message, code = 1, { killSignal = 'SIGKILL' } = {}) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      clearTimers();
       const alive = Boolean(
         killSignal && child.pid && child.exitCode === null && child.signalCode === null
       );
-      const initialRows = alive ? processTable() : null;
-      destroyChildPipes(child);
-      if (alive) await stopForegroundTree(child, killSignal, initialRows);
-      resolve({ failure: { message, code } });
+      try {
+        if (alive) await stopForegroundTree(child, startedAt, spawnedAt, killSignal);
+      } catch {
+        process.stderr.write('braid warning: process-tree cleanup failed.\n');
+      } finally {
+        process.removeListener('SIGTERM', onSigterm);
+        destroyChildPipes(child);
+        resolve({ failure: { message, code } });
+      }
     };
 
     const complete = (code) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      clearTimers();
+      process.removeListener('SIGTERM', onSigterm);
       resolve({
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
         stderr: Buffer.concat(stderrChunks).toString('utf8'),
@@ -317,19 +319,21 @@ function runForegroundChild(
 }
 
 async function executeForegroundAsk(driver, binary, inv, workspace, timeout, timeoutMs) {
-  const spawnCmd = buildSpawnCommand(binary, inv.args);
+  const cwd = inv.cwd || workspace;
+  const env = {
+    ...buildDelegationShellEnv(process.env),
+    BRAID_ROUTING_DEPTH: String(
+      Math.min(Number.MAX_SAFE_INTEGER, resolveEffectiveRoutingDepth(0, process.env) + 1)
+    ),
+  };
+  const spawnCmd = buildSpawnCommand(binary, inv.args, process.platform, env, cwd);
   const res = await runForegroundChild(spawnCmd, {
-    cwd: inv.cwd || workspace,
+    cwd,
     stdinText: inv.stdinText,
     driverId: driver.id,
     timeout,
     timeoutMs,
-    env: {
-      ...buildDelegationShellEnv(process.env),
-      BRAID_ROUTING_DEPTH: String(
-        Math.min(Number.MAX_SAFE_INTEGER, resolveEffectiveRoutingDepth(0, process.env) + 1)
-      ),
-    },
+    env,
   });
   if (res.failure) die(res.failure.message, res.failure.code);
   let parsed;

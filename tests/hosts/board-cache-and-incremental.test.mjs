@@ -14,6 +14,7 @@ import {
 import { workspaceTrajectoryDir } from '../../src/config.mjs';
 import { executeControlAction } from '../../src/control-actions.mjs';
 import { updateState } from '../../src/job-store.mjs';
+import { createWorkerProbe } from '../../src/process-tree.mjs';
 import {
   clearRepoFamilyCaches,
   gitCommonDir,
@@ -263,6 +264,176 @@ test('sidecar /api/board emits ETag and answers a matching If-None-Match with 30
       assert.equal(stale.status, 200);
     } finally {
       await sidecar.close();
+    }
+  });
+});
+
+test('W02: unchanged files and ETag never hide an exited worker', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    writeJobFixture(repo, {
+      id: 'agy-probe',
+      status: 'running',
+      pid: 12345,
+      startedAt: new Date().toISOString(),
+    });
+    const state = path.join(workspaceTrajectoryDir(repo), 'state.json');
+    const before = fs.readFileSync(state, 'utf8');
+    const first = listWorkspaceBoard(repo, {
+      ifNoneMatch: null,
+      probe: () => ({ state: 'alive', reason: 'matched' }),
+    });
+    assert.equal(first.jobs[0].status, 'running');
+    const next = listWorkspaceBoard(repo, {
+      ifNoneMatch: first.etag,
+      probe: () => ({ state: 'exited', reason: 'pid_absent' }),
+    });
+    assert.notEqual(next.etag, first.etag);
+    assert.equal(next.jobs[0].status, 'crashed');
+    assert.equal(next.jobs[0].worker_check.reason, 'pid_absent');
+    assert.equal(fs.readFileSync(state, 'utf8'), before);
+  });
+});
+
+test('07-6 detail reuses one identity snapshot across thread and lineage reads', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const startedAt = new Date(Date.now() - 60_000).toISOString();
+    const sourceFiles = writeJobFixture(repo, {
+      id: 'agy-lineage-source',
+      status: 'running',
+      pid: 42,
+      startedAt,
+    });
+    const childFiles = writeJobFixture(repo, {
+      id: 'agy-lineage-child',
+      status: 'done',
+      pid: null,
+      startedAt,
+    });
+    updateState((state) => {
+      const source = state.jobs.find((job) => job.id === 'agy-lineage-source');
+      const child = state.jobs.find((job) => job.id === 'agy-lineage-child');
+      source.worker_started_at = startedAt;
+      source.worker_identity = { pid: 42, born: startedAt };
+      child.handed_off_from = source.id;
+    }, repo);
+    let queries = 0;
+    const probe = createWorkerProbe({
+      kill: () => {},
+      table: () => {
+        queries++;
+        return [{ pid: 42, born: startedAt }];
+      },
+    });
+    const detail = readBoardJobDetail(repo, 'agy-lineage-child', {
+      probe,
+    });
+    assert.equal(detail.ok, true);
+    assert.equal(detail.handed_off_from_meta.status, 'running');
+    assert.equal(
+      detail.thread_turns.find((turn) => turn.id === 'agy-lineage-source').status,
+      'running'
+    );
+    assert.equal(queries, 1);
+    assert.ok(sourceFiles.progress && childFiles.progress);
+  });
+});
+
+test('W04: conditional GET skips stable rows and observes input changes', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const files = writeJobFixture(repo, {
+      id: 'agy-stable',
+      status: 'done',
+      pid: null,
+      startedAt: '2026-01-01T00:00:00Z',
+    });
+    const server = await startSidecarServer({
+      port: 0,
+      token: 'fixture',
+      workspaceFallback: repo,
+      quiet: true,
+    });
+    const url = server.url + '/api/board?conversationId=';
+    const stat = fs.statSync;
+    let reads = 0;
+    fs.statSync = (file, ...args) => {
+      if (file === files.result) reads++;
+      return stat(file, ...args);
+    };
+    try {
+      const first = await fetch(url + 'A');
+      const headers = { 'If-None-Match': first.headers.get('etag') };
+      const body = await first.text();
+      assert.match(body, /RESULT BODY/u);
+      const initialReads = reads;
+      reads = 0;
+      const same = await fetch(url + 'A', { headers });
+      assert.equal(same.status, 304);
+      assert.equal(await same.text(), '');
+      assert.ok(
+        reads < initialReads,
+        `result stat: cold=${initialReads} warm=${reads}, bytes=${Buffer.byteLength(body)}`
+      );
+      // 无法核验文件版本时仍可对完整构造的结果做条件匹配。
+      reads = 0;
+      fs.statSync = (file, ...args) => {
+        if (file === files.progress && args[0]?.throwIfNoEntry === false)
+          throw new Error('unavailable');
+        if (file === files.result) reads++;
+        return stat(file, ...args);
+      };
+      const fallback = await fetch(url + 'A', { headers });
+      assert.equal(fallback.status, 304);
+      assert.ok(reads >= 2, 'unknown version must rebuild the row');
+      fs.statSync = stat;
+      assert.equal((await fetch(url + 'B', { headers })).status, 200);
+      fs.writeFileSync(files.result, 'updated result body');
+      const changed = await fetch(url + 'A', { headers });
+      assert.equal(changed.status, 200);
+      assert.match(await changed.text(), /updated result body/u);
+      headers['If-None-Match'] = changed.headers.get('etag');
+      fs.writeFileSync(
+        files.progress,
+        JSON.stringify({
+          phase: 'edit',
+          total_tool_calls: 9,
+          last_event_at: '2026-01-01T00:00:00Z',
+        })
+      );
+      const progress = await fetch(url + 'A', { headers });
+      assert.equal(progress.status, 200);
+      assert.equal((await progress.json()).jobs[0].total_tool_calls, 9);
+      headers['If-None-Match'] = progress.headers.get('etag');
+      fs.writeFileSync(files.spec, JSON.stringify({ prompt: 'revised prompt' }));
+      const spec = await fetch(url + 'A', { headers });
+      assert.equal(spec.status, 200);
+      const specBody = await spec.json();
+      assert.equal(specBody.jobs[0].prompt_preview, 'revised prompt');
+      headers['If-None-Match'] = spec.headers.get('etag');
+      const notify = !specBody.ui.notifyOnFinish;
+      fs.writeFileSync(
+        path.join(repo, 'braid.config.json'),
+        JSON.stringify({ ui: { notifyOnFinish: notify } })
+      );
+      const prefs = await fetch(url + 'A', { headers });
+      assert.equal(prefs.status, 200);
+      assert.equal((await prefs.json()).ui.notifyOnFinish, notify);
+      headers['If-None-Match'] = prefs.headers.get('etag');
+      updateState((state) => {
+        state.jobs[0].archived_at = '2026-01-02T00:00:00Z';
+      }, repo);
+      const archived = await fetch(url + 'A', { headers });
+      assert.equal(archived.status, 200);
+      assert.ok((await archived.json()).jobs[0].archived_at);
+      headers['If-None-Match'] = archived.headers.get('etag');
+      updateState((state) => {
+        state.jobs = [];
+      }, repo);
+      const removed = await fetch(url + 'A', { headers });
+      assert.equal(removed.status, 200);
+      assert.deepEqual((await removed.json()).jobs, []);
+    } finally {
+      fs.statSync = stat;
+      await server.close();
     }
   });
 });
