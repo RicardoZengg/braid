@@ -18,6 +18,7 @@ import {
   lookupJob,
   refreshJobs,
   repoRoot,
+  workerGone,
   workspaceStateDir,
   resolveJob,
 } from '../job-store.mjs';
@@ -145,7 +146,11 @@ async function awaitJobSettlement({
     if (!job) die('job record disappeared from state.json');
     view = inspectJob(job, probe);
   };
-  while (view.status === 'running') {
+  // finishJob 先写 .status.json 再原子替换 state.json；worker 尚在提交时等 state.json 落盘。
+  const settledInState = () =>
+    job.status !== 'running' || workerGone(view.worker_check) || !job.pid;
+  const isSettled = () => view.status !== 'running' && settledInState();
+  while (!isSettled()) {
     const limit = sig?.state.deadline ?? deadline;
     if (limit - Date.now() <= 0) break;
     await watchWait({
@@ -159,7 +164,8 @@ async function awaitJobSettlement({
         refresh();
         // A staged approval settles by itself into `attention`, whose deliverable already names
         // the approval command: early-exiting here would replace it with a thinner snapshot.
-        if (view.status !== 'running' || pausedForApproval()) return true;
+        if (pausedForApproval()) return true;
+        if (view.status !== 'running') return settledInState();
         // Progress files live under `jobs/`, which the trajectory watcher never sees, so this
         // rides the poll heartbeat instead of a filesystem event.
         const snapshot = readProgressSnapshot(job);
@@ -170,7 +176,7 @@ async function awaitJobSettlement({
     });
     terminateSignaledWorker(sig, job, view.status);
     if (earlyExit) break;
-    if (view.status !== 'running' || !pausedForApproval()) continue;
+    if (isSettled() || !pausedForApproval()) continue;
     // 等审批报告落盘，首次身份检查已经由上面的唤醒完成。
     const grace = Date.now() + APPROVAL_SETTLE_GRACE_MS;
     while (view.status === 'running' && pausedForApproval() && Date.now() < grace) {

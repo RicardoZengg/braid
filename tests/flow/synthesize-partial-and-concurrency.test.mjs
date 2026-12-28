@@ -94,7 +94,7 @@ test('synthesize defaults to a 4-wide fan-out even with fewer or more agents', (
       cwd: repo,
       env: { ...DEFAULT_CAP_DELAY_ENV, FAKE_FLOW_TRACE_DIR: traceDir },
     });
-    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
     assert.match(res.stdout, /KIND=synthesize N=6/u);
     const { turns, maxOverlap } = readTurns(traceDir);
     assert.equal(turns, 7);
@@ -120,7 +120,7 @@ test('synthesize clamps an explicit larger maxConcurrency to agents.length', () 
       cwd: repo,
       env: { ...DELAY_ENV, FAKE_FLOW_TRACE_DIR: traceDir },
     });
-    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
     assert.match(res.stdout, /KIND=synthesize N=4/u);
     const { turns, maxOverlap } = readTurns(traceDir);
     assert.equal(turns, 5);
@@ -142,7 +142,7 @@ test('synthesize maxConcurrency caps observed child overlap', () => {
       cwd: repo,
       env: { ...DELAY_ENV, FAKE_FLOW_TRACE_DIR: traceDir },
     });
-    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
     assert.match(res.stdout, /KIND=synthesize N=4/u);
     const { turns, maxOverlap } = readTurns(traceDir);
     assert.equal(turns, 5);
@@ -180,7 +180,7 @@ test('synthesize allowPartial returns a partial envelope instead of aborting', (
       cwd: repo,
       env: { FAKE_FLOW_DELAY_MS: '50' },
     });
-    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
     assert.match(res.stdout, /STRICT=aborted/u);
     assert.match(res.stdout, /PARTIAL=true N=1 MISSING=broken/u);
     assert.match(res.stdout, /DEFAULT_PARTIAL=false/u);

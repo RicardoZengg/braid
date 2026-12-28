@@ -20,10 +20,11 @@ import {
 } from '../../src/cli-args.mjs';
 import { applyConfigPatch } from '../../src/config-patch.mjs';
 import { BUILTIN_CONFIG } from '../../src/config-defaults.mjs';
+import { waitForSingleJob } from '../../src/commands/lifecycle.mjs';
 import { agyDriver } from '../../src/drivers/agy.mjs';
 import { dshDriver } from '../../src/drivers/dsh.mjs';
 import { timeoutRecovery } from '../../src/job-diagnostics.mjs';
-import { loadState } from '../../src/job-store.mjs';
+import { loadState, updateJob, updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { runStreaming } from '../../src/stream-worker.mjs';
 import { runProbeCommand } from '../../src/process-tree.mjs';
 import { FAKE_FILES } from '../helpers/paths.mjs';
@@ -1129,3 +1130,54 @@ for (const mode of ['unavailable', 'denied', 'notification', 'tool']) {
     assert.deepEqual(samples, [...times.map((ms) => ['normal', ms]), ['cleanup', 13_600]]);
   });
 }
+
+test('waitForSingleJob waits for state.json commit while worker is alive', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const dir = workspaceStateDir(repo);
+    const jobsDir = path.join(dir, 'jobs');
+    fs.mkdirSync(jobsDir, { recursive: true });
+    const id = 'wait-commit-race-1';
+    const resultFile = path.join(jobsDir, `${id}.result.md`);
+    const specFile = path.join(jobsDir, `${id}.spec.json`);
+    fs.writeFileSync(specFile, JSON.stringify({ id, target: 'dsh' }));
+    fs.writeFileSync(resultFile, 'Status: DONE\ncommitted\n');
+    fs.writeFileSync(`${resultFile}.status.json`, JSON.stringify({ status: 'done' }));
+    updateState((state) => {
+      state.jobs.push({
+        id,
+        target: 'dsh',
+        status: 'running',
+        pid: process.pid,
+        started_at: new Date().toISOString(),
+        spec_file: specFile,
+        result_file: resultFile,
+        log_file: path.join(jobsDir, `${id}.log`),
+        progress_file: path.join(jobsDir, `${id}.progress.json`),
+      });
+    }, repo);
+
+    let committed = false;
+    const origWrite = process.stdout.write;
+    const prevCode = process.exitCode;
+    let out = '';
+    process.stdout.write = (chunk) => {
+      out += String(chunk);
+      return true;
+    };
+    const commitTimer = setTimeout(() => {
+      committed = true;
+      updateJob(id, { status: 'done', finished_at: new Date().toISOString() }, repo);
+    }, 120);
+    try {
+      await waitForSingleJob(id, { root: repo, budget: 5000, pollMs: 40 });
+      assert.equal(committed, true, 'wait must not settle before live worker commits state.json');
+      assert.equal(readJob(repo, id)?.status, 'done');
+      assert.equal(process.exitCode, 0);
+      assert.match(out, /committed/u);
+    } finally {
+      clearTimeout(commitTimer);
+      process.stdout.write = origWrite;
+      process.exitCode = prevCode;
+    }
+  });
+});

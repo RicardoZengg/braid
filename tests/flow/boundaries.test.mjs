@@ -60,7 +60,7 @@ test('access preservation: .continue() readonly, --readonly, --restricted, --con
       ],
       { cwd: repo }
     );
-    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.code, 0, `${res.stdout}\n${res.stderr}`);
     assert.match(res.stdout, /ACCESS_OK model=gemini-9-test-high/);
 
     process.env.BRAID_HOME = cfgDir;

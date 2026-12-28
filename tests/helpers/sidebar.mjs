@@ -44,7 +44,11 @@ export async function cancelTarget(readJob) {
     if (job?.worker_state === 'matched' && job.execution_started_at) {
       // 两次相同版本可能都早于首次异步取证，等假驱动的身份落盘再读列表。
       const target = loadState(job.workspace_root).jobs.find((item) => item.id === job.id);
-      if (target?.target_identity?.born && target.target_identity.pid === target.target_pid) {
+      if (
+        target?.target_identity?.born &&
+        target.target_identity.pid === target.target_pid &&
+        (!['codex', 'agy'].includes(target.target) || Boolean(target.conversation_id))
+      ) {
         const fresh = await readJob();
         if (fresh?.worker_state === 'matched' && fresh.execution_id === job.execution_id)
           return recoveryTarget(fresh);

@@ -67,7 +67,14 @@ function inspectAndReapStaleLock(lock) {
     if (!READDIR_SAFE.includes(error.code)) throw error;
     if (error.code !== 'ENOENT') readErr = error;
   }
-  if (entries.length === 1) {
+  if (!readErr && entries.length === 0) {
+    // Windows 并发释放时 unlink 后 rmdir 若遇 EBUSY 会遗留空锁目录，活锁总是先建标记再 rename，清理空目录安全。
+    try {
+      fs.rmdirSync(lock);
+    } catch (error) {
+      if (!REAP_SAFE.includes(error.code)) throw error;
+    }
+  } else if (entries.length === 1) {
     const match = /^owner-(\d+)-[a-f0-9-]+$/.exec(entries[0]);
     const holderPid = match ? Number(match[1]) : 0;
     if (holderPid > 1 && !alive(holderPid)) {
@@ -98,10 +105,19 @@ function releaseAcquiredLock(lock, owner) {
       throw error;
     }
   }
-  try {
-    fs.rmdirSync(lock);
-  } catch (error) {
-    if (!REAP_SAFE.includes(error.code)) throw error;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.rmdirSync(lock);
+      return;
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ENOTEMPTY') return;
+      if (TRANSIENT.includes(error.code) && attempt < 4) {
+        pause();
+        continue;
+      }
+      if (!REAP_SAFE.includes(error.code)) throw error;
+      return;
+    }
   }
 }
 

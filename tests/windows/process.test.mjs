@@ -311,15 +311,20 @@ test('07-2: cancellation releases probe and keeps timers alive', async () => {
   const controller = new AbortController();
   const child = makeChild();
   let ticks = 0;
+  let reached;
+  const twoTicks = new Promise((resolve) => {
+    reached = resolve;
+  });
   const timer = setInterval(() => {
     ticks += 1;
+    if (ticks >= 2) reached();
   }, 5);
   const probe = runProbeCommand('powershell', [], {
     runner: () => child,
     signal: controller.signal,
-    timeoutMs: 100,
+    timeoutMs: 500,
   });
-  await pause(25);
+  await Promise.race([twoTicks, pause(200)]);
   controller.abort();
   const result = await probe;
   clearInterval(timer);

@@ -208,6 +208,41 @@ test('replaceFile, readTextRetry, and withStateLock recover from transient EBUSY
   }
 });
 
+test('withStateLock retries transient rmdir EBUSY and reaps orphaned empty lock dirs', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-empty-lock-'));
+  const origRmdir = fs.rmdirSync;
+  try {
+    const lockDir = path.join(root, 'state.lock');
+    let rmdirFails = 2;
+    fs.rmdirSync = (target, ...rest) => {
+      if (target === lockDir && rmdirFails-- > 0) {
+        throw Object.assign(new Error('simulated rmdir EBUSY'), { code: 'EBUSY' });
+      }
+      return origRmdir(target, ...rest);
+    };
+    assert.equal(
+      withStateLock(lockDir, () => 'released'),
+      'released'
+    );
+    assert.equal(rmdirFails, -1);
+    assert.equal(fs.existsSync(lockDir), false);
+
+    // Simulate a prior release that unlinked owner-* then died/hit EBUSY before rmdirSync(lock).
+    fs.rmdirSync = origRmdir;
+    fs.mkdirSync(lockDir);
+    const t0 = Date.now();
+    assert.equal(
+      withStateLock(lockDir, () => 'reaped-empty'),
+      'reaped-empty'
+    );
+    assert.ok(Date.now() - t0 < 2000, 'empty lock dir must be reaped immediately');
+    assert.equal(fs.existsSync(lockDir), false);
+  } finally {
+    fs.rmdirSync = origRmdir;
+    rmTree(root);
+  }
+});
+
 test('loadState/updateState fails on persistent EBUSY instead of wiping state.json', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-state-ebusy-'));
   const home = path.join(root, 'home');
