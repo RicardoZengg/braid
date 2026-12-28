@@ -36,13 +36,12 @@ export function recoveryTarget(job, evidence) {
   };
 }
 
-// Windows 的 worker 身份由子进程异步发布；等目标启动后再取取消快照。
+// worker 与目标身份由子进程异步发布；等目标启动后再取取消快照，避免跨平台竞态。
 export async function cancelTarget(readJob) {
   const deadline = Date.now() + 15000;
   do {
     const job = await readJob();
     if (job?.worker_state === 'matched' && job.execution_started_at) {
-      if (process.platform !== 'win32') return recoveryTarget(job);
       // 两次相同版本可能都早于首次异步取证，等假驱动的身份落盘再读列表。
       const target = loadState(job.workspace_root).jobs.find((item) => item.id === job.id);
       if (target?.target_identity?.born && target.target_identity.pid === target.target_pid) {

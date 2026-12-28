@@ -1409,3 +1409,86 @@ test('07-1 baseline: real root-first exit reclaims a saved leaf', { timeout: 900
   await stopExecution(rootIdentity, known, processTable, 1000);
   assert.equal(await waitFor(() => !alive(leafPid)), true, 'saved leaf must be reclaimed');
 });
+
+function formatPsLstart(ms) {
+  const d = new Date(ms);
+  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const dayNum = String(d.getUTCDate()).padStart(2, ' ');
+  return (
+    `${days[d.getUTCDay()]} ${months[d.getUTCMonth()]} ${dayNum} ` +
+    `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} ` +
+    `${d.getUTCFullYear()}`
+  );
+}
+
+test('createExecutionTree calibrates POSIX ps lstart truncation and VM btime skew', () => {
+  const selfStartedAt = Date.now() - Math.round(process.uptime() * 1000);
+  const startedAt = selfStartedAt + 10_000;
+  const spawnedAt = startedAt + 20;
+  const makeChild = (pid) => ({ pid, exitCode: null, signalCode: null });
+
+  // 无 selfRow 的合成快照容忍 2s 截断。
+  const noSelfChild = makeChild(90201);
+  const noSelfTree = createExecutionTree({ child: noSelfChild, startedAt, spawnedAt });
+  noSelfTree.sample([
+    { pid: noSelfChild.pid, parent: process.pid, born: formatPsLstart(startedAt - 2000) },
+  ]);
+  assert.equal(noSelfTree.getRoot()?.pid, noSelfChild.pid);
+
+  // 含 selfRow 时，-2s 截断和 -30s VM btime 偏移均经父进程行校准通过。
+  for (const [pid, skew] of [
+    [90202, 0],
+    [90203, -30_000],
+  ]) {
+    const child = makeChild(pid);
+    const execTree = createExecutionTree({ child, startedAt, spawnedAt });
+    const selfRow = { pid: process.pid, parent: 1, born: formatPsLstart(selfStartedAt + skew) };
+    const childRow = {
+      pid: child.pid,
+      parent: process.pid,
+      born: formatPsLstart(startedAt + skew - 2000),
+    };
+    execTree.sample([selfRow, childRow]);
+    assert.equal(execTree.getRoot()?.pid, child.pid, `skew=${skew}`);
+  }
+
+  // 早于父进程自身启动时间的子进程行必须被拒绝（即便在校准窗口内）。
+  const preParentStart = selfStartedAt + 500;
+  const preChild = makeChild(90204);
+  const preTree = createExecutionTree({
+    child: preChild,
+    startedAt: preParentStart,
+    spawnedAt: preParentStart + 20,
+  });
+  preTree.sample([
+    { pid: process.pid, parent: 1, born: formatPsLstart(selfStartedAt - 30_000) },
+    { pid: preChild.pid, parent: process.pid, born: formatPsLstart(selfStartedAt - 31_000) },
+  ]);
+  assert.equal(preTree.getRoot(), null);
+
+  // 超出校准窗口 >3s 的子进程行仍被拒绝。
+  for (const delta of [-5000, 5000]) {
+    const outChild = makeChild(90205);
+    const outTree = createExecutionTree({ child: outChild, startedAt, spawnedAt });
+    outTree.sample([
+      { pid: process.pid, parent: 1, born: formatPsLstart(selfStartedAt - 30_000) },
+      { pid: outChild.pid, parent: process.pid, born: formatPsLstart(startedAt - 30_000 + delta) },
+    ]);
+    assert.equal(outTree.getRoot(), null, `delta=${delta}`);
+  }
+});

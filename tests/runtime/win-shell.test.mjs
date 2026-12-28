@@ -102,12 +102,17 @@ test('probe priority: env vars, bash SHELL, PATH git.exe, where.exe, common path
   assert.equal(win(noEnvBash, existsOnly(all)), shellBash);
   // A non-bash SHELL is ignored; the PATH scan derives bash from git.exe.
   assert.equal(win({ ...noEnvBash, SHELL: 'C:\\Windows\\pwsh.exe' }, existsOnly(all)), pathBash);
-  // PATH miss falls back to `where.exe`, and its git.exe is used the same way.
-  const whereGit = () => ({ status: 0, stdout: `${path.join(whereRoot, 'cmd', 'git.exe')}\r\n` });
-  assert.equal(
-    win({ ...noEnvBash, SHELL: '', PATH: path.join('C:', 'Windows') }, existsOnly(all), whereGit),
-    whereBash
-  );
+  // PATH miss falls back to `where.exe` with the caller env so process.env.PATH never leaks.
+  let whereCall = null;
+  const whereEnv = { ...noEnvBash, SHELL: '', PATH: path.join('C:', 'Windows') };
+  const whereGit = (cmd, args, opts) => {
+    whereCall = { cmd, args, opts };
+    return { status: 0, stdout: `${path.join(whereRoot, 'cmd', 'git.exe')}\r\n` };
+  };
+  assert.equal(win(whereEnv, existsOnly(all), whereGit), whereBash);
+  assert.equal(whereCall?.cmd, 'where.exe');
+  assert.deepEqual(whereCall?.args, ['git']);
+  assert.equal(whereCall?.opts?.env, whereEnv);
   // Neither PATH nor where.exe: the common install locations are last.
   assert.equal(
     win({ ...noEnvBash, SHELL: '', PATH: '' }, existsOnly([programFilesBash])),
@@ -281,6 +286,7 @@ test('07-7: shell hints follow the target, independently of the DSH child env', 
       BRAID_GIT_BASH: '',
       ProgramFiles: home,
       'ProgramFiles(x86)': home,
+      ProgramW6432: home,
       LOCALAPPDATA: home,
     });
     const noBash = readCapture();

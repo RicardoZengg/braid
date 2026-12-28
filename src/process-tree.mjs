@@ -716,14 +716,26 @@ function pidAliveFast(pid) {
   }
 }
 
-function startedHere(row, startedAt, spawnedAt) {
+function startedHere(row, startedAt, spawnedAt, selfRow = null) {
   if (row?.parent !== process.pid) return false;
   const born = identityTicks(row.born);
   if (born === null) return false;
-  // ps lstart 只有秒精度，Windows 的系统时钟也可能落后一个时钟周期。
-  const slack = /^[A-Z]/.test(row.born) ? 1000 : 16;
+  const isPsLstart = /^[A-Z]/.test(row.born);
   const ms = Number(born / 10_000n);
-  return ms >= startedAt - slack && ms <= spawnedAt + slack;
+  if (!isPsLstart) {
+    // Windows 的系统时钟可能落后一个时钟周期，保持 16ms 精确窗口。
+    return ms >= startedAt - 16 && ms <= spawnedAt + 16;
+  }
+  const selfBorn = selfRow ? identityTicks(selfRow.born) : null;
+  if (selfBorn !== null) {
+    // 同核 ps 时钟下，直接子进程不可能早于当前父进程启动。
+    if (born < selfBorn) return false;
+    const selfStartedAt = Date.now() - Math.round(process.uptime() * 1000);
+    const vmOffset = Number(selfBorn / 10_000n) - selfStartedAt;
+    const adjustedMs = ms - vmOffset;
+    return adjustedMs >= startedAt - 3000 && adjustedMs <= spawnedAt + 3000;
+  }
+  return ms >= startedAt - 5000 && ms <= spawnedAt + 5000;
 }
 
 function absent(pid) {
@@ -764,7 +776,7 @@ export function createExecutionTree({ child, startedAt, spawnedAt, root = null, 
     const current = indexProcessRows(rows);
     if (!root && childRunning()) {
       const row = current.get(rootPid);
-      if (startedHere(row, startedAt, spawnedAt)) {
+      if (startedHere(row, startedAt, spawnedAt, current.get(process.pid))) {
         root = { ...row };
         remember(root);
       }

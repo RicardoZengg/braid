@@ -656,9 +656,9 @@ test('mid-turn narration never arms the post-completion grace', { timeout: 30_00
         'process.stdout.write(JSON.stringify({type:"text",sessionId:"s-narr",' +
           'text:"Working..."})+"\\n");' +
           ' setTimeout(()=>process.stdout.write(JSON.stringify({type:"final",' +
-          'sessionId:"s-narr",text:"late final"})+"\\n"), 400);',
+          'sessionId:"s-narr",text:"late final"})+"\\n"), 1200);',
       ],
-      postCompletionGraceMs: 150,
+      postCompletionGraceMs: 600,
     });
     const result = await runStreaming(options);
     assert.equal(result.payload.response, 'late final');

@@ -60,10 +60,11 @@ function resolveFromPathScan(env, existsSync) {
 }
 
 // Only a PATH miss pays for spawning `where.exe`; its answer is the same shape as a PATH hit.
-function resolveFromWhere(spawnSync, existsSync) {
+function resolveFromWhere(env, spawnSync, existsSync) {
   let res;
   try {
     res = spawnSync('where.exe', ['git'], {
+      env,
       encoding: 'utf8',
       windowsHide: true,
       timeout: WHERE_TIMEOUT_MS,
@@ -116,7 +117,7 @@ function detect({
   if (explicit) return explicit;
   const fromPath = resolveFromPathScan(env, existsSync);
   if (fromPath) return fromPath;
-  const fromWhere = resolveFromWhere(spawnSync, existsSync);
+  const fromWhere = resolveFromWhere(env, spawnSync, existsSync);
   if (fromWhere) return fromWhere;
   return firstExisting(commonGitBashPaths(env), existsSync);
 }

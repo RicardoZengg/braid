@@ -824,68 +824,76 @@ test('Codex board routes handoff summary and scoped session notes', async () => 
 
 test('P7: steer:receipt stays readable in Codex thread after workspace deletion', async () => {
   await withTempWorkspace(async ({ repo }) => {
+    const prevCodexBin = process.env.CODEX_BIN;
+    process.env.CODEX_BIN = FAKE_FILES.codex;
     const deletedDir = path.join(path.dirname(repo), `codex-deleted-${Date.now()}`);
-    fs.mkdirSync(deletedDir, { recursive: true });
-    const trajDir = workspaceTrajectoryDir(deletedDir);
-    const trajectoryId = path.basename(trajDir);
-    const now = new Date().toISOString();
-    const specFile = path.join(trajDir, 'jobs', 'codex-del-1.spec.json');
-    fs.mkdirSync(path.dirname(specFile), { recursive: true });
-    fs.writeFileSync(specFile, '{}');
-    const job = {
-      id: 'codex-del-1',
-      target: 'codex',
-      status: 'done',
-      readonly: true,
-      permissions: 'unrestricted',
-      cwd: deletedDir,
-      started_at: now,
-      finished_at: now,
-      spec_file: specFile,
-      conversation_id: 'conv-del-1',
-      caller_host: 'codex',
-      caller_session_id: 'thr-del-1',
-      root_caller: { host: 'codex', session_id: 'thr-del-1' },
-    };
-    const { steerExecutionId, registerSteer } = await import('../../src/steer.mjs');
-    const executionId = steerExecutionId(job);
-    updateState((state) => state.jobs.push(job), deletedDir);
-    const reg = registerSteer(
-      {
-        entry: 'workbench',
-        host: 'codex',
-        sessionId: 'thr-del-1',
-        canSteer: true,
-        roots: [deletedDir],
-      },
-      {
-        jobId: job.id,
-        trajectoryId,
-        executionId,
-        operationId: 'op-deleted-cwd',
-        prompt: 'follow up',
-      },
-      { probe: () => ({ state: 'exited' }) }
-    );
-    assert.equal(reg.ok, true, JSON.stringify(reg));
-    fs.rmSync(deletedDir, { recursive: true, force: true });
-
-    const receipt = await boardAction(
-      {
-        surface: 'thread',
-        action: 'steer:receipt',
-        payload: {
+    try {
+      fs.mkdirSync(deletedDir, { recursive: true });
+      const trajDir = workspaceTrajectoryDir(deletedDir);
+      const trajectoryId = path.basename(trajDir);
+      const now = new Date().toISOString();
+      const specFile = path.join(trajDir, 'jobs', 'codex-del-1.spec.json');
+      fs.mkdirSync(path.dirname(specFile), { recursive: true });
+      fs.writeFileSync(specFile, '{}');
+      const job = {
+        id: 'codex-del-1',
+        target: 'codex',
+        status: 'done',
+        readonly: true,
+        permissions: 'unrestricted',
+        cwd: deletedDir,
+        started_at: now,
+        finished_at: now,
+        spec_file: specFile,
+        conversation_id: 'conv-del-1',
+        caller_host: 'codex',
+        caller_session_id: 'thr-del-1',
+        root_caller: { host: 'codex', session_id: 'thr-del-1' },
+      };
+      const { steerExecutionId, registerSteer } = await import('../../src/steer.mjs');
+      const executionId = steerExecutionId(job);
+      updateState((state) => state.jobs.push(job), deletedDir);
+      const reg = registerSteer(
+        {
+          entry: 'workbench',
+          host: 'codex',
           sessionId: 'thr-del-1',
-          workspace: deletedDir,
+          canSteer: true,
+          roots: [deletedDir],
+        },
+        {
+          jobId: job.id,
           trajectoryId,
-          id: job.id,
           executionId,
           operationId: 'op-deleted-cwd',
+          prompt: 'follow up',
         },
-      },
-      'thr-del-1'
-    );
-    assert.equal(receipt.ok, true, JSON.stringify(receipt));
-    assert.equal(receipt.receipt.operation_id, 'op-deleted-cwd');
+        { probe: () => ({ state: 'exited' }) }
+      );
+      assert.equal(reg.ok, true, JSON.stringify(reg));
+      fs.rmSync(deletedDir, { recursive: true, force: true });
+
+      const receipt = await boardAction(
+        {
+          surface: 'thread',
+          action: 'steer:receipt',
+          payload: {
+            sessionId: 'thr-del-1',
+            workspace: deletedDir,
+            trajectoryId,
+            id: job.id,
+            executionId,
+            operationId: 'op-deleted-cwd',
+          },
+        },
+        'thr-del-1'
+      );
+      assert.equal(receipt.ok, true, JSON.stringify(receipt));
+      assert.equal(receipt.receipt.operation_id, 'op-deleted-cwd');
+    } finally {
+      if (prevCodexBin === undefined) delete process.env.CODEX_BIN;
+      else process.env.CODEX_BIN = prevCodexBin;
+      fs.rmSync(deletedDir, { recursive: true, force: true });
+    }
   });
 });
