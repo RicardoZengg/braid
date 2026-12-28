@@ -14,7 +14,13 @@ import {
 import { loadEffectiveConfig, workspaceTrajectoryDir } from './config.mjs';
 import { retryableCallbackKinds } from './job-callbacks.mjs';
 import { resolveJobRootCaller } from './session-tree.mjs';
-import { executionExited, planFor, steerDescendants, steerExecutionId } from './steer.mjs';
+import {
+  executionExited,
+  planFor,
+  recoveryJobExited,
+  steerDescendants,
+  steerExecutionId,
+} from './steer.mjs';
 
 export function currentReport(job) {
   const report = job.report_reinject;
@@ -273,7 +279,7 @@ export function recoveryEvidence(job, item, spec, family, probe, approvals, scop
       !state.jobs?.some((j) => j.id === job.id && recoveryRevision(j) === summary.revision)
     )
       return denyLaunch('workspace_mismatch');
-    if (job.status !== item.status || !executionExited(job, probe))
+    if (job.status !== item.status || !recoveryJobExited(job, probe))
       return denyLaunch('exit_unverified');
     if (descendants.some((child) => !executionExited(child, probe)))
       return denyLaunch('descendant_pending');

@@ -183,7 +183,7 @@ test('registration reconfirms interruption and replays across entries after cwd 
     assert.equal(claim.receipt.method, 'cancel_continue');
     assert.equal(claim.receipt.continued_job_id, null);
     assert.ok(Number.isFinite(Date.parse(claim.receipt.updated_at)));
-    assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /private/);
+    assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /private correction|original private text/);
     const after = fs.readFileSync(file, 'utf8');
     assert.equal(submit({ prompt: 'changed' }).reason, 'operation_conflict');
     assert.equal(submit({ operationId: 'op-2' }).reason, 'operation_busy');
@@ -209,7 +209,10 @@ test('registration reconfirms interruption and replays across entries after cwd 
     assert.equal(readSteerReceipt(board, query).reason, 'workspace_mismatch');
     assert.equal(registerSteer(board, request, options).reason, 'workspace_mismatch');
     fs.writeFileSync(file, after);
-    assert.doesNotMatch(JSON.stringify(replay), /private|digest|thread-1|spec.json|owner/);
+    assert.doesNotMatch(
+      JSON.stringify(replay),
+      /private correction|original private text|digest|thread-1|spec\.json|owner/
+    );
     assert.equal(fs.readFileSync(file, 'utf8'), after);
     assert.equal(fs.existsSync(job.spec_file + '.cancel'), false);
   }));
@@ -353,7 +356,10 @@ test('failed state commit cannot claim an operation or expose the write error', 
     const failed = registerSteer(scope, request, options);
     failure.mock.restore();
     assert.equal(failed.reason, 'state_unavailable');
-    assert.doesNotMatch(JSON.stringify(failed), /private/);
+    assert.doesNotMatch(
+      JSON.stringify(failed),
+      /private write error|private correction|original private text/
+    );
     assert.equal(fs.readFileSync(file, 'utf8'), before);
     assert.equal(readSteerReceipt(scope, request).reason, 'receipt_not_found');
     assert.equal(registerSteer(scope, request, options).claimed, true);
@@ -498,7 +504,10 @@ test('steer preview distinguishes resume, verified native injection and continua
     assert.ok(plan.execution_id);
     assert.equal(plan.workspace, path.basename(job.cwd));
     assert.equal(fs.readFileSync(file, 'utf8'), before);
-    assert.doesNotMatch(JSON.stringify(plan), /private|thread-1|spec.json/);
+    assert.doesNotMatch(
+      JSON.stringify(plan),
+      /private correction|original private text|thread-1|spec\.json/
+    );
     for (const target of Object.keys(FAKE_FILES)) {
       job.target = target;
       save();

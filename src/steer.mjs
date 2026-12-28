@@ -852,6 +852,24 @@ export function executionExited(job, probe) {
   return workerGone(check) && !unresolvedJobProcesses(job, check, probe).length;
 }
 
+// 干净完成且已确认进程树清理的 done 任务允许 worker 仍在收尾退出，但仍须核验目标进程已退出。
+export function recoveryJobExited(job, probe) {
+  if (
+    job.status === 'done' &&
+    !job.cancel_requested_at &&
+    job.reason !== 'incomplete_teardown' &&
+    job.tree_cleanup?.confirmed === true
+  ) {
+    if (
+      targetUnverifiable(job) ||
+      (job.worker_identity != null && job.worker_identity.pid !== job.pid)
+    )
+      return false;
+    return !unresolvedJobProcesses(job, { state: 'exited' }, probe).length;
+  }
+  return executionExited(job, probe);
+}
+
 export function steerDescendants(found) {
   return selectDescendants(
     found.job.id,

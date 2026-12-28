@@ -583,3 +583,83 @@ test('reconciled terminal jobs with reused worker_check skip pid_reused block', 
     }
   });
 });
+
+test('recoveryEvidence allows clean done worker teardown, blocks live target/cancel', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const prevBin = process.env.CODEX_BIN;
+    process.env.CODEX_BIN = FAKE_FILES.codex;
+    try {
+      const now = new Date().toISOString();
+      const trajId = path.basename(workspaceTrajectoryDir(repo));
+      const specFile = path.join(
+        workspaceTrajectoryDir(repo),
+        'jobs',
+        'done-exiting-001.spec.json'
+      );
+      fs.mkdirSync(path.dirname(specFile), { recursive: true });
+      const base = {
+        ...BASE_JOB,
+        id: 'done-exiting-001',
+        target: 'codex',
+        cwd: repo,
+        status: 'done',
+        started_at: now,
+        execution_started_at: now,
+        finished_at: now,
+        readonly: true,
+        permissions: 'restricted',
+        conversation_id: 'conv-done-exiting',
+        pid: 44101,
+        worker_started_at: now,
+        worker_identity: { pid: 44101, born: now },
+        target_pid: 44102,
+        target_identity: { pid: 44102, born: now },
+        tree_cleanup: { confirmed: true },
+        spec_file: specFile,
+      };
+      const spec = {
+        id: base.id,
+        target: base.target,
+        permissions: base.permissions,
+        readonly: base.readonly,
+        cwd: base.cwd,
+        prompt: 'hi',
+      };
+      fs.writeFileSync(specFile, JSON.stringify(spec));
+      const check = (job, probe) => {
+        updateState((state) => {
+          state.jobs = [job];
+        }, repo);
+        const summary = recoverySummary(job, { ...job, worker_state: 'matched' });
+        const item = {
+          ...job,
+          trajectory_id: trajId,
+          execution_id: 'exec-1',
+          worker_state: 'matched',
+          recovery: summary,
+        };
+        return recoveryEvidence(job, item, spec, [job], probe, null, null);
+      };
+
+      // done + tree_cleanup.confirmed + target 已退出，worker 仍在收尾退出 -> 不阻断 continue。
+      const cleanDone = check(base, ({ pid }) => ({
+        state: pid === base.pid ? 'matched' : 'exited',
+      }));
+      assert.equal(cleanDone.actions.continue, undefined);
+      assert.equal(cleanDone.actions.restart, undefined);
+
+      // done 但 target_pid 仍存活 -> 仍阻断为 exit_unverified。
+      const liveTarget = check(base, () => ({ state: 'matched' }));
+      assert.equal(liveTarget.actions.continue, 'exit_unverified');
+
+      // canceled 且 worker 仍存活 -> 仍阻断为 exit_unverified。
+      const liveCanceled = check({ ...base, status: 'canceled' }, ({ pid }) => ({
+        state: pid === base.pid ? 'matched' : 'exited',
+      }));
+      assert.equal(liveCanceled.actions.continue, 'exit_unverified');
+    } finally {
+      if (prevBin === undefined) delete process.env.CODEX_BIN;
+      else process.env.CODEX_BIN = prevBin;
+    }
+  });
+});
