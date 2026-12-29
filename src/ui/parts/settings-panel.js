@@ -342,32 +342,22 @@ function openSettingsModal(adapter, opts) {
   dialog.tabIndex = -1;
   dialog.setAttribute('role', 'dialog');
   dialog.setAttribute('aria-modal', 'true');
+  dialog.setAttribute('aria-label', (I18N[readSavedLang()] || I18N.en).setTitle);
   overlay.appendChild(dialog);
   let inst = null;
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
-    if (typeof document.removeEventListener === 'function') {
-      document.removeEventListener('keydown', onKey);
-    }
+    unbindKeys();
     if (inst) inst.destroy();
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
     trigger?.focus?.();
   };
-  const onKey = (ev) => {
-    if (ev && ev.key === 'Escape') {
-      if (typeof ev.preventDefault === 'function') ev.preventDefault();
-      if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
-      close();
-    }
-  };
+  const unbindKeys = bindModalKeys(dialog, close);
   overlay.addEventListener('click', (ev) => {
     if (ev && ev.target === overlay) close();
   });
-  if (typeof document.addEventListener === 'function') {
-    document.addEventListener('keydown', onKey);
-  }
   document.body.appendChild(overlay);
   inst = mountSettings(dialog, adapter, Object.assign({}, opts, { onClose: close }));
   dialog.focus?.();

@@ -9,6 +9,13 @@ import { waitForBatchJobs } from '../../src/batch-wait.mjs';
 import { workspaceStateDir } from '../../src/job-store.mjs';
 import { mockWorkerTable, withTempWorkspace } from '../helpers/sidebar.mjs';
 
+test('watchWait rejects malformed deadlines before creating a timer', async () => {
+  for (const deadline of ['20m60000', NaN, -Infinity]) {
+    await assert.rejects(watchWait({ deadline, check: () => false }), /deadline/);
+  }
+  assert.equal(await watchWait({ deadline: Infinity, check: () => true }), true);
+});
+
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'braid-watch-'));
 }

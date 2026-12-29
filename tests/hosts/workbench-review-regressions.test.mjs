@@ -162,13 +162,8 @@ test('B6 a dirty worktree 409 asks for confirmation and retries with force', asy
         return { ok: true, name: 'wt-1' };
       },
     });
-    const confirms = [];
-    globalThis.confirm = (msg) => {
-      confirms.push(msg);
-      return true;
-    };
+    const ctrl = BraidBoard.mountWorkbench(container, adapter);
     try {
-      const ctrl = BraidBoard.mountWorkbench(container, adapter);
       await flushMicrotasks();
       container.querySelector('[data-wb-nav="completed"]').click();
       await flushMicrotasks();
@@ -179,14 +174,19 @@ test('B6 a dirty worktree 409 asks for confirmation and retries with force', asy
       const btn = container.querySelector('[data-action="cleanup-worktree"]');
       assert.ok(btn, 'worktree cleanup button must render in the aside');
       btn.click();
+      btn.click();
       await flushMicrotasks();
-      assert.equal(confirms.length, 1);
-      assert.match(confirms[0], /2/u, 'confirm prompt must carry the dirty count');
+      assert.deepEqual(calls, [false]);
+      const strip = container.querySelector('.braid-set-wt-confirm');
+      assert.match(collectText(strip), /2/u, 'confirm prompt must carry the dirty count');
+      const force = strip.querySelector('[data-action="force-cleanup-worktree"]');
+      force.click();
+      force.click();
+      await flushMicrotasks();
       assert.deepEqual(calls, [false, true]);
       assert.ok(doc.body.querySelector('.braid-toast-ok'), 'cleanup success toast');
-      ctrl.destroy();
     } finally {
-      delete globalThis.confirm;
+      ctrl.destroy();
     }
   });
 });

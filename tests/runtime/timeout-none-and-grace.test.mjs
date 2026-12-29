@@ -525,6 +525,8 @@ test('07-3: retry identity after a failed sample, exit and abort share cleanup',
   const { options, child, controller, updates, signals, row, final } = lifecycleFixture(t);
   options.platform = 'win32';
   const samples = [];
+  const observed = [];
+  options.observeOwner = (rows) => observed.push(rows);
   options.processProbe = ({ priority }) => {
     samples.push(priority);
     if (samples.length === 1) throw new Error('transient');
@@ -540,6 +542,7 @@ test('07-3: retry identity after a failed sample, exit and abort share cleanup',
   });
   await assert.rejects(run, { reason: 'canceled' });
   assert.deepEqual(samples, ['normal', 'normal', 'cleanup']);
+  assert.deepEqual(observed, [[row()]], 'only successful tracking samples reach the owner guard');
   assert.deepEqual(signals, []);
   assert.deepEqual(
     updates.filter((u) => u.target_identity).map((u) => u.target_identity),

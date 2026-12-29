@@ -1,6 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { literalMatchesVersion, verifyVersionLiterals } from '../../scripts/verify-release.mjs';
+import {
+  literalMatchesVersion,
+  verifyRoadmap,
+  verifyVersionLiterals,
+} from '../../scripts/verify-release.mjs';
+
+test('release gate limits unchecked items and waivers to the target version', () => {
+  const roadmap = [
+    '## Plans',
+    '### v1.8.0 Workbench',
+    '- [x] offline',
+    '#### Host checks',
+    '- [ ] desktop',
+    '- [ ] CI <!-- release-waiver: v1.8.0 -->',
+    '```md',
+    '- [ ] example',
+    '### v1.9.0 example',
+    '```',
+    '### v1.8.01',
+    '- [ ] another release',
+    '### v1.9.0',
+    '- [ ] pending <!-- release-waiver: v1.8.0 -->',
+  ].join('\r\n');
+  assert.deepEqual(verifyRoadmap(roadmap, '1.8.0'), [
+    'docs/ROADMAP.md:5 v1.8.0 unchecked: desktop',
+  ]);
+  assert.deepEqual(verifyRoadmap(roadmap.replace('- [ ] desktop', '- [x] desktop'), '1.8.0'), []);
+  assert.equal(verifyRoadmap(roadmap, '1.9.0').length, 1);
+  assert.equal(verifyRoadmap(roadmap, '1.8.0-rc.1').length, 2);
+});
 
 test('stable version accepts the exact fallback literal', () => {
   const errors = verifyVersionLiterals(

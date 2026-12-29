@@ -3,6 +3,7 @@ function createInspectorSteer(ctx) {
   const { st, adapter, activeTrajectoryId } = ctx;
   let draftKey, review, operation, receipt, reason, timer, reading, paint;
   let edits = 0;
+  let submission;
   const available = ['previewSteer', 'steerJob', 'readSteerReceipt'].every(
     (name) => typeof adapter?.[name] === 'function'
   );
@@ -67,7 +68,7 @@ function createInspectorSteer(ctx) {
       row.execution_id === p.executionId
     );
   }
-  function accept(p, result, draft) {
+  function accept(p, result) {
     if (operation !== p || !current(draftKey) || settled()) return false;
     const row = result?.receipt;
     if (!matches(p, row) || row.operation_id !== p.operationId) return false;
@@ -75,6 +76,7 @@ function createInspectorSteer(ctx) {
       schedule();
       return true;
     }
+    const draft = submission?.edits === edits ? submission.draft : null;
     if (draft && st.followupDraft === draft && ['continued', 'injected'].includes(row.progress)) {
       st.followupDraft = st.followupDraftStamp = '';
       saveJobDraft(draftKey, { followupDraft: '', followupDraftStamp: '' }, true);
@@ -83,6 +85,7 @@ function createInspectorSteer(ctx) {
     }
     reason = '';
     receipt = row;
+    if (settled()) submission = null;
     schedule();
     paint?.();
     if (row.progress === 'continued' && ctx.isDocVisible()) ctx.onChanged?.();
@@ -109,7 +112,7 @@ function createInspectorSteer(ctx) {
   function reset(key, saved) {
     pause();
     draftKey = key;
-    paint = review = receipt = operation = null;
+    paint = review = receipt = operation = submission = null;
     reading = false;
     reason = '';
     const p = saved?.steerKey;
@@ -182,7 +185,7 @@ function createInspectorSteer(ctx) {
       return;
     }
     const { p, plan, draft } = ticket;
-    const submittedAt = edits;
+    submission = { draft, edits };
     operation = p;
     saveJobDraft(draftKey, { steerKey: p, followupDraft: draft }, true);
     paint();
@@ -200,7 +203,7 @@ function createInspectorSteer(ctx) {
     }
     if (operation !== p || !current(draftKey) || settled()) return;
     if (ticket.selection !== selection() || ctx.detailBlocked()) return check();
-    if (accept(p, result, submittedAt === edits ? draft : null)) return;
+    if (accept(p, result)) return;
     if (
       !receipt &&
       result?.ok === false &&

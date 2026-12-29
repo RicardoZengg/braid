@@ -50,11 +50,13 @@ const CANONICAL_ADAPTER_METHODS = [
   'applyUpdate',
 ];
 
-function assertCanonicalAdapter(adapter, expectedHost, label) {
+function assertCanonicalAdapter(adapter, expectedHost, label, unsupported = []) {
   assert.ok(adapter, `${label}: adapter must be created`);
   assert.equal(adapter.host, expectedHost, `${label}: unexpected host`);
   for (const name of CANONICAL_ADAPTER_METHODS) {
-    assert.equal(typeof adapter[name], 'function', `${label}: missing canonical method ${name}`);
+    if (unsupported.includes(name)) assert.equal(adapter[name], undefined, `${label}: ${name}`);
+    else
+      assert.equal(typeof adapter[name], 'function', `${label}: missing canonical method ${name}`);
   }
 }
 
@@ -293,11 +295,25 @@ test('BraidBoard.createSseSubscriber handles ready, events, eviction & revive', 
       unsub.revive();
       assert.equal(sources.length, 4);
 
-      // Two consecutive errors disable SSE; ready timeout timer is cleared on close.
+      // 瞬时错误和就绪超时应退避重连，显式驱逐才需要 revive。
       sources[3].emit('error');
       assert.equal(sources[3].closed, false);
       sources[3].emit('error');
       assert.equal(sources[3].closed, true);
+      const tick = (ms) => {
+        const [id, timer] = [...timeouts].find(([, value]) => value.ms === ms);
+        timeouts.delete(id);
+        timer.cb();
+      };
+      tick(2000);
+      assert.equal(sources.length, 5);
+      tick(4000);
+      assert.equal(sources[4].closed, true);
+      tick(4000);
+      sources[5].emit('ready');
+      assert.equal(statuses.at(-1), true);
+      sources[5].emit('error');
+      sources[5].emit('error');
 
       // Unsubscribe cleans up watchers and timers.
       unsub();
@@ -660,7 +676,11 @@ test('Codex view exposes canonical adapter methods via createControlAdapter', as
   await flushMicrotasks();
   await flushMicrotasks();
 
-  assertCanonicalAdapter(captured, 'codex', 'codex-view');
+  assertCanonicalAdapter(captured, 'codex', 'codex-view', [
+    'fetchUsage',
+    'openConfig',
+    'deleteTrajectory',
+  ]);
   await captured.sendJob({ to: 'codex', prompt: 'run check' });
   await captured.listModels({ target: 'codex', fast: true });
   await captured.getSettings({ includeTargets: false });
@@ -1253,7 +1273,7 @@ test('steer: SSE gap checks original ID; ignore wrong receipts and late writes',
       await flushMicrotasks();
       assert.ok(action('successor'));
       assert.deepEqual(reads, [sent.operationId, sent.operationId]);
-      assert.equal(input().value, 'draft');
+      assert.equal(input().value, '');
     } finally {
       ctrl.destroy();
     }

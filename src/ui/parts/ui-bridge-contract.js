@@ -70,7 +70,8 @@ function createControlAdapter(config) {
       });
     },
     openConfig: (o) => gr('open-config', o || {}),
-    cancelJob: (id, o) => wr('cancel', withTraj({ id }, o)),
+    cancelJob: (id, o) =>
+      wr('cancel', withTraj({ id, ...(o?.reconcileOnly === true && { reconcileOnly: true }) }, o)),
     deleteJobs(o) {
       const p = o || {};
       return wr(
@@ -268,6 +269,13 @@ function createControlAdapter(config) {
   return adapter;
 }
 
+function controlTimeoutMs(action, payload, fallback = 30000) {
+  return ['doctor', 'update:apply', 'steer', 'cancel'].includes(action) ||
+    (action === 'models' && (payload?.refresh || !payload?.fast))
+    ? 90000
+    : fallback;
+}
+
 function createSseSubscriber(config) {
   const cfg = config || {};
   const { onChange, onStatus } = cfg;
@@ -293,6 +301,12 @@ function createSseSubscriber(config) {
     } catch {}
     es = null;
   };
+  const retry = () => {
+    close();
+    if (st.closed || st.disabled) return;
+    const delay = Math.min(30000, 1000 * 2 ** Math.min(5, st.errorStreak++));
+    rt = setTimeout(open, delay);
+  };
   const open = () => {
     close();
     if (st.closed || st.disabled) return;
@@ -315,8 +329,7 @@ function createSseSubscriber(config) {
       };
       rt = setTimeout(() => {
         if (!cur()) return;
-        st.disabled = true;
-        close();
+        retry();
       }, ms);
       next.addEventListener('ready', ready);
       next.addEventListener('board_changed', (ev) => {
@@ -338,15 +351,14 @@ function createSseSubscriber(config) {
       }
       next.addEventListener('error', () => {
         if (!cur()) return;
-        st.errorStreak += 1;
-        if (typeof onStatus === 'function') onStatus(false);
-        if (st.errorStreak >= 2) {
-          st.disabled = true;
-          close();
+        if (st.errorStreak || next.readyState === 2) retry();
+        else {
+          st.errorStreak++;
+          onStatus?.(false);
         }
       });
     } catch {
-      close();
+      retry();
     }
   };
   const onVis = () => {

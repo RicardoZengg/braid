@@ -208,8 +208,7 @@ async function loadAgyBoard({ wsParam, trajParam, workspaceFallback, conv, paylo
 }
 
 async function serveBoardGet(req, res, url, wsParam, trajParam, workspaceFallback, sseHub) {
-  const conv =
-    url.searchParams.get('conversationId') || process.env.ANTIGRAVITY_CONVERSATION_ID || null;
+  const conv = resolveConvId(null, url);
   const out = await loadAgyBoard({
     wsParam,
     trajParam,
@@ -251,7 +250,7 @@ async function serveJobOrDiffGet(res, url, wsParam, trajParam, workspaceFallback
     action,
     workspace: resolved.workspace,
     trajectoryDir: resolved.trajectoryDir,
-    sessionId: process.env.ANTIGRAVITY_CONVERSATION_ID || url.searchParams.get('conversationId'),
+    sessionId: resolveConvId(null, url),
     payload: {
       id: url.searchParams.get('id') || '',
       trajectoryId: trajParam,
@@ -270,10 +269,10 @@ async function serveJobOrDiffGet(res, url, wsParam, trajParam, workspaceFallback
 
 function resolveConvId(body, url) {
   return (
+    process.env.ANTIGRAVITY_CONVERSATION_ID ||
     body?.conversationId ||
     body?.sessionId ||
     url.searchParams.get('conversationId') ||
-    process.env.ANTIGRAVITY_CONVERSATION_ID ||
     null
   );
 }
@@ -437,6 +436,10 @@ const MUTATING_CTL_ACTIONS = new Set([
 ]);
 
 function notifySidecarMutation(sseHub, action, workspace, trajectoryDir) {
+  if (sseHub && ['config', 'settings:patch', 'routing:reset'].includes(action)) {
+    sseHub.notifyTrajectoriesChanged(action);
+    return;
+  }
   if (!sseHub || !MUTATING_CTL_ACTIONS.has(action)) return;
   if (workspace) sseHub.notifyWorkspace(workspace, action);
   else if (trajectoryDir) sseHub.notifyTrajectoriesChanged(action, { dirKeys: [trajectoryDir] });
@@ -465,7 +468,7 @@ async function executeScopedPostAction(res, url, action, body, workspaceFallback
       sendJson(res, 409, { ok: false, reason: 'workspace_mismatch' });
       return true;
     }
-    const sessionId = process.env.ANTIGRAVITY_CONVERSATION_ID || resolveConvId(body, url);
+    const sessionId = resolveConvId(body, url);
     const out = await executeControlAction({
       action,
       workspace: workspaceFallback || pinned.workspace,
@@ -485,7 +488,7 @@ async function executeScopedPostAction(res, url, action, body, workspaceFallback
       action,
       workspace: workspaceFallback,
       trajectoryDir: null,
-      sessionId: process.env.ANTIGRAVITY_CONVERSATION_ID || resolveConvId(body, url),
+      sessionId: resolveConvId(body, url),
       payload: merged,
       currentHost: 'agy',
     });

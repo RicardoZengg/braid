@@ -63,7 +63,7 @@ function colorLiteralLines(name) {
 // base file always loads first.
 function i18nPartNames() {
   const extras = partNames('.js')
-    .filter((name) => /^i18n-.+\.js$/u.test(name))
+    .filter((name) => /^i18n-.+\.js$/u.test(name) || name === 'recovery.js')
     .sort();
   return ['i18n.js', ...extras];
 }

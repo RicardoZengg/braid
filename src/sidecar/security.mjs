@@ -47,7 +47,7 @@ function isAllowedOriginUrl(origin, reqHost, extraAllowedHosts) {
   if (reqHost && parsed.host.toLowerCase() === reqHost) return true;
   const originHost = extractHostname(parsed.host);
   const reqHostname = extractHostname(reqHost);
-  const reqPort = reqHost.includes(':') ? reqHost.slice(reqHost.lastIndexOf(':') + 1) : '';
+  const reqPort = /^(?:\[[^\]]+\]|[^:]+):(\d+)$/u.exec(reqHost)?.[1] || '';
   const origPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
   const bothLoopback = LOOPBACK_HOSTS.has(originHost) && LOOPBACK_HOSTS.has(reqHostname);
   if (bothLoopback && (!reqPort || origPort === reqPort)) return true;

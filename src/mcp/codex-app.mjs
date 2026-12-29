@@ -205,16 +205,13 @@ export async function callAppTool(braidBin, params, env) {
     // 本地市场包通过安装时记录的 CLI 路径加载同一套状态与操作逻辑。
     const modulePath = path.resolve(path.dirname(braidBin), '../src/codex-board.mjs');
     const { boardAction } = await import(pathToFileURL(modulePath).href);
-    const data = await boardAction(args, env.BRAID_CALLER_SESSION_ID, async (input) => {
-      const result = await callTool(braidBin, 'braid_send', input, {
-        env,
-        authoritativeCaller: true,
-      });
-      if (result.isError) throw new Error(result.content[0].text);
-      return { ok: true, ...JSON.parse(result.content[0].text) };
-    });
+    const data = await boardAction(args, env.BRAID_CALLER_SESSION_ID);
     return { content: [], structuredContent: data };
   } catch (error) {
-    return { isError: true, content: [{ type: 'text', text: error.message }] };
+    return {
+      isError: true,
+      content: [{ type: 'text', text: error.message }],
+      _meta: { status: error.status, code: error.code },
+    };
   }
 }

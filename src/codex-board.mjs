@@ -20,6 +20,7 @@ import {
   resolveHostSessions,
 } from './host-sessions.mjs';
 import { listAllTrajectories } from './job-manage.mjs';
+import { readWithWorkerProbe } from './process-tree.mjs';
 import { loadTrajectoryJobs, repoRoot } from './job-store.mjs';
 import { validateToolCwd } from './mcp/exec.mjs';
 import { listWorkspaceBoard, readBoardJobDetail } from './sidebar-state.mjs';
@@ -141,16 +142,19 @@ function belongsToThread(job, sessionId) {
   );
 }
 
-function readGlobalPrimaryBoard(trajectoryId) {
+async function readGlobalPrimaryBoard(trajectoryId) {
   if (!trajectoryId) return null;
   try {
     const scope = resolveGlobal({ trajectoryId });
-    const board = listWorkspaceBoard(scope.workspace, {
-      currentHost: 'codex',
-      callerSessionId: null,
-      trajectoryDir: scope.trajectoryDir,
-      jobFilter: scope.jobFilter,
-    });
+    const board = await readWithWorkerProbe((probe) =>
+      listWorkspaceBoard(scope.workspace, {
+        probe,
+        currentHost: 'codex',
+        callerSessionId: null,
+        trajectoryDir: scope.trajectoryDir,
+        jobFilter: scope.jobFilter,
+      })
+    );
     board.ui = readBoardPreferences(null).ui;
     return { ok: true, ...board };
   } catch {
@@ -185,14 +189,17 @@ function scheduleCodexDeletedReconcile({
   timer.unref?.();
 }
 
-function contextFor(surface, sessionId) {
+const codexTrajectories = () =>
+  readWithWorkerProbe((probe) => listAllTrajectories({ currentHost: 'codex', probe }));
+
+async function contextFor(surface, sessionId) {
   const thread = surface === 'thread';
   if (thread && !sessionId) return { identified: false };
-  const trajectories = listAllTrajectories({ currentHost: 'codex' });
+  const trajectories = await codexTrajectories();
   if (!thread) {
     scheduleCodexDeletedReconcile({ allWorkspaces: true });
     const primary = trajectories.find((row) => row.total)?.id;
-    return { trajectories, primary, primaryBoard: readGlobalPrimaryBoard(primary) };
+    return { trajectories, primary, primaryBoard: await readGlobalPrimaryBoard(primary) };
   }
   // 入口参数为空。优先按当前会话归属匹配；新会话读取 Codex 本地线程 cwd，缺失时再回退到已有工作区候选。
   const existing = trajectories.filter((row) => row.workspace_exists && row.workspace_root);
@@ -255,12 +262,25 @@ function resolveGlobal(payload) {
   return { ...scope, jobFilter: (job) => isJobVisibleToHost(job, 'codex') };
 }
 
-function checkTargets({ trajectoryDir, jobFilter }, payload) {
-  const jobs = loadTrajectoryJobs(trajectoryDir).filter(jobFilter);
+function checkTargets({ trajectoryDir, jobFilter }, payload, allowMissing = false) {
+  const jobs = new Map(loadTrajectoryJobs(trajectoryDir).map((job) => [job.id, job]));
   const ids = payload.ids || [payload.id];
-  if (!Array.isArray(ids) || !ids.length || !ids.every((id) => jobs.some((job) => job.id === id))) {
-    throw new Error('Task unavailable in this view.');
+  // 已删除的行交给批处理返回 not_found。仍存在却不属于当前会话的任务必须拒绝。
+  const visible = (id) => {
+    if (typeof id !== 'string' || !id.trim() || id !== id.trim()) return false;
+    const job = jobs.get(id);
+    return job ? jobFilter(job) : allowMissing;
+  };
+  if (!Array.isArray(ids) || !ids.length || !ids.every(visible)) {
+    throw Object.assign(new Error('Task unavailable in this view.'), {
+      status: 403,
+      code: 'task_unavailable',
+    });
   }
+}
+
+function controlBody({ ok, status, body }) {
+  return ok ? body : { ...body, status, code: body.code || body.reason };
 }
 
 const SETTINGS_ACTIONS = new Set([
@@ -346,8 +366,7 @@ async function handleThreadSend(threadScope, sessionId, payload) {
     currentHost: 'codex',
     payload: dispatchInput(payload, threadScope.workspace),
   });
-  if (!response.ok) throw new Error(response.body?.error || 'Send failed.');
-  return response.body;
+  return controlBody(response);
 }
 
 async function handleGlobalSend(payload) {
@@ -358,8 +377,7 @@ async function handleGlobalSend(payload) {
     currentHost: 'codex',
     payload: dispatchInput(payload, workspace),
   });
-  if (!response.ok) throw new Error(response.body?.error || 'Send failed.');
-  return response.body;
+  return controlBody(response);
 }
 
 async function handleWorktreeAction({ surface, action, payload, sessionId, threadScope }) {
@@ -370,7 +388,7 @@ async function handleWorktreeAction({ surface, action, payload, sessionId, threa
       currentHost: 'codex',
       payload: p,
     });
-    return response.body;
+    return controlBody(response);
   }
   // Worktree cleanup/preflight never goes through `checkTargets`: it has no job id, and the
   // control action itself enforces repo-family scoping, managed bucket bounds, and running-job
@@ -384,7 +402,7 @@ async function handleWorktreeAction({ surface, action, payload, sessionId, threa
     sessionId,
     payload: p,
   });
-  return response.body;
+  return controlBody(response);
 }
 
 async function handleFlowAction({ action, payload, sessionId, threadScope }) {
@@ -401,7 +419,7 @@ async function handleFlowAction({ action, payload, sessionId, threadScope }) {
     sessionId,
     payload: p,
   });
-  return response.body;
+  return controlBody(response);
 }
 
 export async function boardAction({ surface, action, payload = {} }, sessionId) {
@@ -409,7 +427,7 @@ export async function boardAction({ surface, action, payload = {} }, sessionId) 
   if (!thread && surface !== 'global') throw new Error('Unknown Braid surface.');
   if (action === 'context') return contextFor(surface, sessionId);
   if (action === 'trajectories:list') {
-    return { ok: true, trajectories: listAllTrajectories({ currentHost: 'codex' }) };
+    return { ok: true, trajectories: await codexTrajectories() };
   }
   if (!thread && action === 'list' && !payload.trajectoryId) {
     return { ok: true, jobs: [], ...readBoardPreferences(null) };
@@ -424,7 +442,7 @@ export async function boardAction({ surface, action, payload = {} }, sessionId) 
       currentHost: 'codex',
       workspace: threadScope?.workspace ?? null,
     });
-    return result.body;
+    return controlBody(result);
   }
   if (thread && action === 'send') return handleThreadSend(threadScope, sessionId, payload);
   if (!thread && action === 'send') return handleGlobalSend(payload);
@@ -459,7 +477,7 @@ export async function boardAction({ surface, action, payload = {} }, sessionId) 
       sessionId,
       payload,
     });
-    return response.body;
+    return controlBody(response);
   }
   return workspaceAction(
     threadScope || resolveGlobal(payload),
@@ -477,27 +495,33 @@ async function workspaceAction(scope, action, payload, sessionId) {
         ? { workspace, trajectoryDir, liveSessionIds: new Set([sessionId]) }
         : { workspace, trajectoryDir }
     );
-    const board = listWorkspaceBoard(workspace, {
-      currentHost: 'codex',
-      callerSessionId: sessionId,
-      trajectoryDir,
-      jobFilter,
-    });
+    const board = await readWithWorkerProbe((probe) =>
+      listWorkspaceBoard(workspace, {
+        probe,
+        currentHost: 'codex',
+        callerSessionId: sessionId,
+        trajectoryDir,
+        jobFilter,
+      })
+    );
     if (!sessionId) board.ui = readBoardPreferences(null).ui;
     return { ok: true, ...board };
   }
   if (action === 'detail') {
-    return readBoardJobDetail(workspace, payload.id, {
-      trajectoryDir,
-      jobFilter,
-      trajectoryId: payload.trajectoryId,
-      executionId: payload.executionId,
-      currentHost: 'codex',
-      sessionId,
-      full: payload.full,
-      sinceOffset: payload.sinceOffset,
-      timelineOnly: payload.timelineOnly,
-    });
+    return readWithWorkerProbe((probe) =>
+      readBoardJobDetail(workspace, payload.id, {
+        probe,
+        trajectoryDir,
+        jobFilter,
+        trajectoryId: payload.trajectoryId,
+        executionId: payload.executionId,
+        currentHost: 'codex',
+        sessionId,
+        full: payload.full,
+        sinceOffset: payload.sinceOffset,
+        timelineOnly: payload.timelineOnly,
+      })
+    );
   }
   if (isSteerAction(action)) {
     const { id, trajectoryId, executionId, operationId, prompt, confirmedWorkerId, previewId } =
@@ -519,7 +543,7 @@ async function workspaceAction(scope, action, payload, sessionId) {
       steerAccess: { canSteer: true, global: !sessionId },
       payload: { id, trajectoryId, executionId, operationId, prompt, confirmedWorkerId, previewId },
     });
-    return response.body;
+    return controlBody(response);
   }
   const allowed = [
     'diff',
@@ -556,7 +580,7 @@ async function workspaceAction(scope, action, payload, sessionId) {
           mirrorEnv: payload.mirrorEnv ?? payload.mirror_env,
           readonly: payload.readonly,
         };
-  checkTargets(scope, args);
+  checkTargets(scope, args, action === 'delete' || action === 'archive');
   const response = await executeControlAction({
     action,
     workspace,
@@ -565,5 +589,5 @@ async function workspaceAction(scope, action, payload, sessionId) {
     sessionId,
     payload: args,
   });
-  return response.body;
+  return controlBody(response);
 }

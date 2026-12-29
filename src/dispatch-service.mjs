@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { MAX_INLINE_BYTES, parseValidSendTimeout } from './cli-args.mjs';
-import { dshSessionStoreStatus } from './drivers/dsh-protocol.mjs';
+import { resolveDshSessionIsolation } from './drivers/dsh-protocol.mjs';
 import { getDriver } from './drivers/index.mjs';
 import {
   jobLaunchContinuity,
@@ -268,16 +268,12 @@ export function dispatchContinue(options = {}) {
     );
   }
   // 未持久化 dsh_session_isolated 的旧版 DSH 任务若在隔离库与旧库同时命中，拒绝猜测续接目标。
-  if (
-    prev.target === 'dsh' &&
-    typeof prev.dsh_session_isolated !== 'boolean' &&
-    dshSessionStoreStatus(prev.conversation_id) === 'ambiguous'
-  ) {
-    throw new Error(
-      `job ${prev.id} has an ambiguous legacy DSH session "${prev.conversation_id}" in both ` +
-        'isolated and legacy DSH session stores; refusing to guess which store to continue'
-    );
-  }
+  if (prev.target === 'dsh')
+    resolveDshSessionIsolation({
+      workspace: jobRoot,
+      conversationId: prev.conversation_id,
+      isolateSessions: prev.dsh_session_isolated,
+    });
   const targetCwd = resolveExistingJobCwd(prev, jobRoot);
   const prompt = typeof options.readPrompt === 'function' ? options.readPrompt() : options.prompt;
   const timeout = parseValidSendTimeout(options.timeout || prev.timeout);

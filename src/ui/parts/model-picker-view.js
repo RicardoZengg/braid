@@ -227,9 +227,11 @@ function createModelPickerView(ctx) {
     if (!available) return;
 
     const visibleOrder = visibleAgentIds(state.uiPrefs, MODEL_ORDER);
-    const enabledSig = visibleOrder
-      .map((id) => (ctx.isTargetEnabled ? (ctx.isTargetEnabled(id) ? '1' : '0') : '1'))
-      .join('');
+    const enabledSig =
+      JSON.stringify([visibleOrder, state.uiPrefs?.modelOrder]) +
+      visibleOrder
+        .map((id) => (ctx.isTargetEnabled ? (ctx.isTargetEnabled(id) ? '1' : '0') : '1'))
+        .join('');
     const sig = `${state.lang}|${state.modelsExpanded}|${state.modelsLoading}|${Boolean(state.modelsRefreshing)}|${state.modelsError}|${state.modelsNotice}|${state.modelsNoticeTone}|${state.openMenuKey || ''}|${state.modelsRenderRev}|${showSecondaryAgentsEnabled(state.uiPrefs)}|${enabledSig}`;
     if (!force && sig === ctx.lastModelsSig) return;
     ctx.lastModelsSig = sig;

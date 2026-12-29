@@ -22,7 +22,7 @@ import { resolveTargetBinary } from './targets.mjs';
 
 export { resolveEffectiveRouting, resolveEffectiveRoutingDepth };
 
-const SECONDARY_AGENT_IDS = new Set(['claude', 'grok']);
+export const SECONDARY_AGENT_IDS = new Set(['claude', 'grok']);
 const ISOLATION_MODES = new Set(['none', 'readonly', 'worktree', 'any']);
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:\//u;
 // PATH-resolution dominates Windows route cost (dozens of statSync per target), so keep a

@@ -216,19 +216,24 @@ function mergeFlatGroup(targetObj, incomingObj, prefix, allowedKeys, ctx) {
     if (k === 'scenarioOrder') {
       if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
       for (const [group, ids] of Object.entries(value)) {
-        if (!isSafeMapKey(group)) continue;
-        const order = normalizeDisplayOrder(ids);
+        if (!isSafeMapKey(group.trim())) continue;
+        const order = normalizeDisplayOrder(ids, false, true);
         if (!order) continue;
         targetObj.scenarioOrder ??= {};
-        targetObj.scenarioOrder[group] = order;
-        const key = `${prefix}.scenarioOrder.${group}`;
+        targetObj.scenarioOrder[group.trim()] = order;
+        const key = `${prefix}.scenarioOrder.${group.trim()}`;
         ctx.overrides[key] = { value: order, source: ctx.filePath, scope: ctx.scope };
         ctx.keys.push(key);
       }
       continue;
     }
-    const v = k === 'agentOrder' ? normalizeDisplayOrder(value, true) : value;
-    if (k === 'agentOrder' && !v) continue;
+    const v =
+      k === 'agentOrder'
+        ? normalizeDisplayOrder(value, true)
+        : k === 'profileOrder'
+          ? normalizeDisplayOrder(value, false, true)
+          : value;
+    if ((k === 'agentOrder' || k === 'profileOrder') && !v) continue;
     targetObj[k] = v;
     const dotted = `${prefix}.${k}`;
     ctx.overrides[dotted] = { value: v, source: ctx.filePath, scope: ctx.scope };
@@ -365,6 +370,13 @@ function mergeRoutingLayer(out, layer, common) {
     denyPaths: [...(current.denyPaths || [])],
     denyPatterns: [...(current.denyPatterns || [])],
   };
+  // 高层顶级策略先覆盖继承的方案字段，同层方案随后生效。拒绝列表仍由最终解析统一求并集。
+  if (common.scope !== 'global') {
+    const fields = { ...incoming, label: undefined, denyPaths: undefined, denyPatterns: undefined };
+    for (const [id, profile] of Object.entries(merged.profiles)) {
+      merged.profiles[id] = mergeRoutingProfileEntry(profile, fields, common, id);
+    }
+  }
   if (
     incoming.activeProfile === null ||
     (typeof incoming.activeProfile === 'string' && !incoming.activeProfile.trim())
@@ -755,14 +767,12 @@ export function setGlobalConfigValue(assignment) {
 }
 
 function routingUiPreferences(ui) {
-  return {
-    ...(Array.isArray(ui?.profileOrder) && { profileOrder: ui.profileOrder }),
-    ...(ui?.scenarioOrder &&
-      typeof ui.scenarioOrder === 'object' &&
-      !Array.isArray(ui.scenarioOrder) && {
-        scenarioOrder: ui.scenarioOrder,
-      }),
-  };
+  const result = {};
+  mergeFlatGroup(result, ui, 'ui', new Set(['profileOrder', 'scenarioOrder']), {
+    keys: [],
+    overrides: {},
+  });
+  return result;
 }
 
 export function routingRevision(routing, ui) {

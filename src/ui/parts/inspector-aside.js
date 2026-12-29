@@ -591,34 +591,32 @@ function createInspectorAside(ctx) {
         addCopy(tr.wtCopyMerge, `git merge --no-ff ${wtBranch}`, 'merge');
       }
       if (adapter && typeof adapter.cleanupWorktree === 'function') {
-        const wtBtn = el('button', 'braid-ins-btn', tr.wtCleanupBtn);
-        wtBtn.type = 'button';
-        wtBtn.setAttribute('data-action', 'cleanup-worktree');
-        wtBtn.addEventListener('click', async () => {
-          const cleanup = (force) =>
-            adapter.cleanupWorktree({
-              path: st.job.worktree_path,
-              trajectoryId: activeTrajectoryId(),
-              force: Boolean(force),
-            });
+        const epoch = st.selectionEpoch;
+        const path = st.job.worktree_path;
+        const confirmation = st.cleanupConfirm;
+        const blocked = () =>
+          st.destroyed ||
+          epoch !== st.selectionEpoch ||
+          st.job?.worktree_path !== path ||
+          st.job.status === 'running' ||
+          st.cleaningWorktree ||
+          ctx.recoveryBlocked('cleanup-worktree');
+        const cleanup = async (force) => {
+          if (
+            blocked() ||
+            (force && (confirmation !== st.cleanupConfirm || confirmation.path !== path))
+          )
+            return;
+          st.cleaningWorktree = true;
+          st.cleanupConfirm = null;
+          render();
           try {
-            let res = await cleanup(false);
-            if (res && !res.ok && Array.isArray(res.active_jobs) && res.active_jobs.length > 0) {
-              showBraidToast(
-                `${tr.wtCleanupBlockedRunning}: ${res.active_jobs.join(', ')}`,
-                'error'
-              );
-              return;
-            }
-            if (res && !res.ok && res.dirty) {
-              const count = res.dirty_count || 0;
-              const confirmFn =
-                typeof globalThis.confirm === 'function'
-                  ? globalThis.confirm.bind(globalThis)
-                  : null;
-              if (!confirmFn || !confirmFn(tr.wtForceConfirm(count))) return;
-              res = await cleanup(true);
-            }
+            const res = await adapter.cleanupWorktree({
+              path,
+              trajectoryId: activeTrajectoryId(),
+              force,
+            });
+            if (st.destroyed || epoch !== st.selectionEpoch) return;
             if (res && res.ok) {
               showBraidToast(tr.wtCleanedToast, 'ok');
               if (typeof onChanged === 'function') onChanged();
@@ -627,14 +625,49 @@ function createInspectorAside(ctx) {
                 `${tr.wtCleanupBlockedRunning}: ${res.active_jobs.join(', ')}`,
                 'error'
               );
+            } else if (!force && res?.dirty) {
+              st.cleanupConfirm = { path, count: Number(res.dirty_count) || 0 };
             } else {
               showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
             }
           } catch (err) {
             showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
+          } finally {
+            if (epoch === st.selectionEpoch) {
+              st.cleaningWorktree = false;
+              if (!st.destroyed) render();
+            }
           }
-        });
-        wtActions.appendChild(wtBtn);
+        };
+        if (confirmation?.path === path) {
+          const strip = el('div', 'braid-set-wt-confirm');
+          strip.setAttribute('role', 'alert');
+          const force = el('button', 'braid-mini-btn is-danger', tr.wtForceConfirmBtn);
+          force.type = 'button';
+          force.disabled = Boolean(blocked());
+          force.setAttribute('data-action', 'force-cleanup-worktree');
+          force.addEventListener('click', () => void cleanup(true));
+          const cancel = el('button', 'braid-mini-btn', tr.wtCancelBtn);
+          cancel.type = 'button';
+          cancel.addEventListener('click', () => {
+            if (confirmation !== st.cleanupConfirm) return;
+            st.cleanupConfirm = null;
+            render();
+          });
+          strip.append(
+            el('span', 'braid-set-wt-confirm-text', tr.wtForceWarning(confirmation.count)),
+            force,
+            cancel
+          );
+          wtActions.appendChild(strip);
+        } else {
+          const wtBtn = el('button', 'braid-ins-btn', tr.wtCleanupBtn);
+          wtBtn.type = 'button';
+          wtBtn.disabled = Boolean(blocked());
+          wtBtn.setAttribute('data-action', 'cleanup-worktree');
+          wtBtn.addEventListener('click', () => void cleanup(false));
+          wtActions.appendChild(wtBtn);
+        }
       }
       if (wtActions.children.length > 0) card.appendChild(wtActions);
     }

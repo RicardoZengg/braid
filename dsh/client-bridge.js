@@ -180,6 +180,9 @@ window.__ModuleLoader__.load({
       const body = sid ? Object.assign({ sessionId: sid }, payload) : Object.assign({}, payload);
       const res = await fetch('api/braid/ctl', {
         method: 'POST',
+        signal: globalThis.AbortSignal?.timeout?.(
+          BraidBoard.controlTimeoutMs(payload.action, payload)
+        ),
         credentials: 'same-origin',
         cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },

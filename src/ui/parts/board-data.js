@@ -50,15 +50,18 @@ function createBoardData(ctx) {
     if (!adapter || typeof adapter.archiveJobs !== 'function') return;
     if (state.archivingIds.has(job.id)) return;
     const nextArchived = !job.archived_at;
+    const trajectoryId = job.trajectory_id || state.trajectoryId;
+    const rev = state.scopeRev;
     state.archivingIds.add(job.id);
     ctx.renderCardById(job.id);
     try {
       const res = await adapter.archiveJobs({
         ids: [job.id],
+        ...(trajectoryId && { trajectoryId }),
         includeThread: true,
         archived: nextArchived,
       });
-      if (state.destroyed) return;
+      if (state.destroyed || rev !== state.scopeRev) return;
       if (!res || res.ok === false) {
         throw new Error((res && (res.error || res.message)) || 'Failed to update archive state.');
       }
@@ -91,16 +94,17 @@ function createBoardData(ctx) {
       state.error = '';
       patchSharedUi({
         lastArchiveAt: Date.now(),
+        archiveTrajectoryId: trajectoryId,
         archivedIds: nextArchived ? [...updated] : [],
         restoredIds: nextArchived ? [] : [...updated],
         archiveOrigin: 'sidebar',
       });
     } catch (err) {
-      if (!state.destroyed) {
+      if (!state.destroyed && rev === state.scopeRev) {
         state.error = (err && err.message) || 'Failed to update archive state.';
       }
     } finally {
-      state.archivingIds.delete(job.id);
+      if (rev === state.scopeRev) state.archivingIds.delete(job.id);
     }
     if (!state.destroyed) ctx.renderAll();
   }
@@ -412,7 +416,11 @@ function createBoardData(ctx) {
   }
 
   async function executeDelete(jobId, opts) {
-    if (state.boardStale) return;
+    const job = state.jobs.find((j) => j.id === jobId);
+    const action = opts?.cancelRunning ? 'cancel' : 'delete';
+    if (!job || recoveryBlock(job, state.details.get(jobId), action, state.boardStale)) return;
+    const trajectoryId = job.trajectory_id || state.trajectoryId;
+    const rev = state.scopeRev;
     if (state.destroyed || !adapter || typeof adapter.deleteJobs !== 'function') return;
     if (state.deletingIds.has(jobId)) return;
     clearInlineDeleteConfirm();
@@ -420,24 +428,24 @@ function createBoardData(ctx) {
     state.deletingIds.add(jobId);
     ctx.renderCardById(jobId);
     try {
-      const res = await adapter.deleteJobs(Object.assign({ ids: [jobId] }, opts || {}));
-      if (state.destroyed) return;
+      const res = await adapter.deleteJobs({ ids: [jobId], ...opts, trajectoryId });
+      if (res?.deleted?.length && Array.isArray(res.deleted))
+        patchSharedUi({ jobsRemoved: { trajectoryId, ids: new Set(res.deleted) } });
+      if (state.destroyed || rev !== state.scopeRev) return;
       if (!res || res.ok === false) {
         state.error = (res && (res.error || res.message)) || 'Failed to delete task.';
       } else if (Array.isArray(res.deleted) && res.deleted.length > 0) {
-        const gone = new Set(res.deleted);
-        removeJobs(gone);
         state.error = '';
       } else if (Array.isArray(res.skipped_running) && res.skipped_running.length > 0) {
         state.cascadeDeleteId = jobId;
       }
     } catch (err) {
-      if (!state.destroyed) {
+      if (!state.destroyed && rev === state.scopeRev) {
         state.error = (err && err.message) || 'Failed to delete task.';
       }
     } finally {
-      state.deletingIds.delete(jobId);
-      if (!state.destroyed) {
+      if (!state.destroyed && rev === state.scopeRev) {
+        state.deletingIds.delete(jobId);
         ctx.renderAll();
         void ctx.refresh({ force: true });
       }

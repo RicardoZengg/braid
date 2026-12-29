@@ -703,7 +703,14 @@ function openDispatchPanel(options) {
       },
     };
     try {
-      pickerDestroy = mountDispatchPicker(modelHost, pickerAdapter, targetId, draftProxy, lang);
+      pickerDestroy = mountDispatchPicker(
+        modelHost,
+        pickerAdapter,
+        targetId,
+        draftProxy,
+        lang,
+        uiPrefs
+      );
     } catch {
       pickerDestroy = null;
       modelHost.textContent = '';
@@ -1089,7 +1096,7 @@ function openDispatchPanel(options) {
         if (res.targets && typeof res.targets === 'object') settingsTargets = res.targets;
         const config = res.config || {};
         if (config.ui && typeof config.ui === 'object') {
-          uiPrefs = Object.assign({}, uiPrefs, config.ui);
+          Object.assign(uiPrefs, config.ui);
         }
         if (
           !restoredFromDraft &&

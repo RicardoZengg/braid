@@ -337,7 +337,10 @@ function mount(container, adapter) {
         ctx.renderAll();
       }
     }
-    if (next.lastArchiveAt && next.lastArchiveAt !== prev.lastArchiveAt) {
+    if (
+      next.lastArchiveAt &&
+      (next.archivedIds !== prev.archivedIds || next.restoredIds !== prev.restoredIds)
+    ) {
       const archivedIds = Array.isArray(next.archivedIds) ? next.archivedIds : [];
       const restoredIds = Array.isArray(next.restoredIds) ? next.restoredIds : [];
       if (archivedIds.length || restoredIds.length) {
@@ -346,7 +349,16 @@ function mount(container, adapter) {
         const stamp = new Date().toISOString();
         let changed = false;
         state.jobs = state.jobs.map((job) => {
+          const owner = job.trajectory_id || state.trajectoryId;
+          if (next.archiveTrajectoryId && owner && owner !== next.archiveTrajectoryId) return job;
           if (archivedSet.has(job.id)) {
+            state.expanded.delete(job.id);
+            state.details.delete(job.id);
+            state.expandedBlocks.delete(`${job.id}:q`);
+            state.expandedBlocks.delete(`${job.id}:r`);
+            state.expandedEnvelopes.delete(job.id);
+            state.expandedTraces.delete(job.id);
+            state.rawReplyMode.delete(job.id);
             changed = true;
             return job.archived_at ? job : { ...job, archived_at: stamp };
           }
@@ -356,15 +368,6 @@ function mount(container, adapter) {
           }
           return job;
         });
-        for (const id of archivedIds) {
-          state.expanded.delete(id);
-          state.details.delete(id);
-          state.expandedBlocks.delete(`${id}:q`);
-          state.expandedBlocks.delete(`${id}:r`);
-          state.expandedEnvelopes.delete(id);
-          state.expandedTraces.delete(id);
-          state.rawReplyMode.delete(id);
-        }
         if (changed) ctx.renderAll();
       }
     }

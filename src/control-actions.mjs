@@ -49,6 +49,7 @@ import { collectUsageLedger } from './usage-ledger.mjs';
 import { discoverAllTargetsAsync } from './targets.mjs';
 import { recoveryRevision } from './recovery.mjs';
 import { previewSteer, readSteerReceipt } from './steer.mjs';
+import { readWithWorkerProbe } from './process-tree.mjs';
 import { executeSteer, steerRoots } from './steer-runtime.mjs';
 import {
   continueJobFromControl,
@@ -69,7 +70,7 @@ import {
 import { isInSameRepoFamily, resolveFamilyTrajectories } from './repo-family.mjs';
 import { resolveEffectiveRouting } from './config-patch.mjs';
 import { getActiveCooldowns, readRoutingState, resetRoutingState } from './routing-state.mjs';
-import { evaluateRoute } from './routing.mjs';
+import { evaluateRoute, SECONDARY_AGENT_IDS } from './routing.mjs';
 import { saveSessionNote } from './session-tree.mjs';
 import {
   applyBraidUpdate,
@@ -293,7 +294,7 @@ function handleConfigSet(workspace, payload) {
 }
 
 async function handleModels(workspace, payload) {
-  const target = typeof payload?.target === 'string' ? payload.target.trim() : '';
+  const target = typeof payload?.target === 'string' ? payload.target.trim().toLowerCase() : '';
   const effective = readEffectiveModelConfig(workspace);
   const refresh = Boolean(payload?.refresh);
   let deferTargets;
@@ -301,10 +302,13 @@ async function handleModels(workspace, payload) {
     const loaded = loadEffectiveConfig({
       workspaceRoot: workspace ? resolveBoardWorkspace(workspace) : null,
     });
-    const disabled = MODEL_TARGETS.filter((id) => !isAgentEnabled(loaded.config, id));
-    if (disabled.length > 0 && disabled.length < MODEL_TARGETS.length) {
-      deferTargets = new Set(disabled);
-    }
+    deferTargets = new Set(
+      MODEL_TARGETS.filter(
+        (id) =>
+          !isAgentEnabled(loaded.config, id) ||
+          (SECONDARY_AGENT_IDS.has(id) && !loaded.config.ui.showSecondaryAgents)
+      )
+    );
   }
   const result = await discoverAllModelsAsync({
     targets: target ? [target] : undefined,
@@ -354,7 +358,7 @@ function handleArchive(workspace, payload, trajectoryDir) {
   return { ok: res.ok, status: res.ok ? 200 : 400, body: res };
 }
 
-function handleListAction({
+async function handleListAction({
   workspace,
   trajectoryDir,
   sessionId,
@@ -365,13 +369,16 @@ function handleListAction({
   const singleDir =
     trajectoryDir ||
     (payload?.trajectoryId ? resolveTrajectoryDirById(payload.trajectoryId) : null);
-  const board = listWorkspaceBoard(workspace, {
-    callerSessionId: sessionId,
-    currentHost,
-    trajectoryDir: singleDir,
-    ifNoneMatch: payload?.etag,
-    liveTitles,
-  });
+  const board = await readWithWorkerProbe((probe) =>
+    listWorkspaceBoard(workspace, {
+      probe,
+      callerSessionId: sessionId,
+      currentHost,
+      trajectoryDir: singleDir,
+      ifNoneMatch: payload?.etag,
+      liveTitles,
+    })
+  );
   if (etagMatches(payload?.etag, board.etag)) {
     return { ok: true, status: 200, body: { ok: true, not_modified: true, etag: board.etag } };
   }
@@ -390,6 +397,7 @@ async function handleCancelAction({ workspace, trajectoryDir, payload, currentHo
   if (!id) return { ok: false, status: 400, body: { ok: false, error: 'Missing job id' } };
   const res = await cancelBoardJob(workspace, id, {
     trajectoryDir,
+    reconcileOnly: payload.reconcileOnly === true,
     ...(expected && {
       expected,
       authorize: (current) => recoveryRevision(current) === payload.recoveryRevision,
@@ -647,7 +655,7 @@ async function handleCallbackRetry({ workspace, trajectoryDir, payload, expected
 
 // The worktree bucket is keyed by the main repo, so one inventory read per repo root is enough.
 // Jobs from every trajectory in the repo family are correlated by path or managed name.
-function buildWorktreeInventory(workspaceRoot) {
+function buildWorktreeInventory(workspaceRoot, probe) {
   const res = listManagedWorktrees(workspaceRoot);
   if (!res.ok) return res;
   const family = resolveFamilyTrajectories(res.repo_root).map((entry) => ({
@@ -677,7 +685,7 @@ function buildWorktreeInventory(workspaceRoot) {
       const at = item.job.finished_at || item.job.started_at || '';
       if (!latest || String(at) > String(latest.at)) latest = { ...item, at };
     }
-    const running = matched.filter(({ job }) => liveJobStatus(job) === 'running');
+    const running = matched.filter(({ job }) => liveJobStatus(job, probe) === 'running');
     const ownerId = owner?.trajectoryId || null;
     return {
       ...wt,
@@ -688,7 +696,7 @@ function buildWorktreeInventory(workspaceRoot) {
       running_count: running.length,
       running_job_ids: running.map(({ job }) => job.id),
       latest_job_id: latest?.job.id || null,
-      latest_job_status: latest ? liveJobStatus(latest.job) : null,
+      latest_job_status: latest ? liveJobStatus(latest.job, probe) : null,
       latest_job_at: latest?.at || null,
       merge_diff_cmd: `git diff HEAD...${wt.branch}`,
       merge_cmd: `git merge --no-ff ${wt.branch}`,
@@ -697,11 +705,11 @@ function buildWorktreeInventory(workspaceRoot) {
   return { ...res, worktrees };
 }
 
-function handleWorktreeList({ workspace, payload }) {
+function handleWorktreeList({ workspace, payload }, probe) {
   if (payload?.allWorkspaces === true) {
     const roots = [];
     const worktrees = [];
-    for (const traj of listAllTrajectories()) {
+    for (const traj of listAllTrajectories({ probe })) {
       if (!traj?.workspace_root || traj.workspace_exists === false) continue;
       let root;
       try {
@@ -710,7 +718,7 @@ function handleWorktreeList({ workspace, payload }) {
         continue;
       }
       if (roots.some((known) => isSameDirPath(known, root))) continue;
-      const inventory = buildWorktreeInventory(root);
+      const inventory = buildWorktreeInventory(root, probe);
       if (!inventory.ok) continue;
       // A linked worktree has its own `repoRoot()` but shares the main repo's managed bucket.
       if (roots.some((known) => isSameDirPath(known, inventory.repo_root))) continue;
@@ -730,7 +738,7 @@ function handleWorktreeList({ workspace, payload }) {
   if (!ws) {
     return { ok: false, status: 400, body: { ok: false, error: 'Missing workspace.' } };
   }
-  const inventory = buildWorktreeInventory(resolveBoardWorkspace(ws));
+  const inventory = buildWorktreeInventory(resolveBoardWorkspace(ws), probe);
   if (!inventory.ok) {
     return { ok: false, status: 400, body: inventory };
   }
@@ -992,11 +1000,14 @@ function handleFlowRerun({ workspace, payload, expected }) {
   return { ok: true, status: 200, body: { ok: true, ...res } };
 }
 
-function handleTrajectoriesList({ workspace, liveTitles, currentHost }) {
-  const trajectories = listAllTrajectories({
-    activeWorkspace: workspace || null,
-    currentHost,
-  });
+async function handleTrajectoriesList({ workspace, liveTitles, currentHost }) {
+  const trajectories = await readWithWorkerProbe((probe) =>
+    listAllTrajectories({
+      probe,
+      activeWorkspace: workspace || null,
+      currentHost,
+    })
+  );
   const hasTitles = Object.keys(liveTitles).length > 0;
   return {
     ok: true,
@@ -1090,13 +1101,13 @@ function handleSessionNoteAction({ workspace, trajectoryDir, payload }) {
 }
 
 // Running/queued jobs across every trajectory must block an in-place auto-update.
-function collectRunningJobs() {
+function collectRunningJobs(probe) {
   const running = [];
-  for (const traj of listAllTrajectories()) {
+  for (const traj of listAllTrajectories({ probe })) {
     const dir = traj?.trajectory_dir;
     if (!dir) continue;
     for (const job of loadTrajectoryJobs(dir)) {
-      const status = liveJobStatus(job);
+      const status = liveJobStatus(job, probe);
       if (status === 'running' || job.status === 'queued') {
         running.push({ id: job.id, status, trajectory_dir: dir });
       }
@@ -1278,7 +1289,7 @@ async function handleUpdateApply({ payload, currentHost }) {
   const res = await applyBraidUpdate({
     targetVersion,
     currentHost,
-    listRunningJobs: collectRunningJobs,
+    listRunningJobs: () => readWithWorkerProbe(collectRunningJobs),
   });
   return { ok: res.ok, status: res.ok ? 200 : res.downgraded ? 409 : 400, body: res };
 }
@@ -1322,9 +1333,9 @@ async function handleSteer({
   };
   const result =
     action === 'steer:preview'
-      ? previewSteer(scope, request)
+      ? await readWithWorkerProbe((probe) => previewSteer(scope, request, { probe }))
       : action === 'steer:receipt'
-        ? readSteerReceipt(scope, request)
+        ? await readWithWorkerProbe((probe) => readSteerReceipt(scope, request, probe))
         : await executeSteer(scope, request);
   return {
     ok: result.ok,
@@ -1340,17 +1351,20 @@ const CONTROL_ACTION_HANDLERS = {
   list: handleListAction,
   'trajectory:jobs': handleListAction,
   detail: ({ workspace, trajectoryDir, payload, currentHost, sessionId }) =>
-    handleJobLookupAction(workspace, payload, (ws, id, p) =>
-      readBoardJobDetail(ws, id, {
-        full: Boolean(p?.full),
-        trajectoryId: p.trajectoryId,
-        executionId: p.executionId,
-        currentHost,
-        sessionId,
-        trajectoryDir,
-        sinceOffset: p?.sinceOffset,
-        timelineOnly: p?.timelineOnly,
-      })
+    readWithWorkerProbe((probe) =>
+      handleJobLookupAction(workspace, payload, (ws, id, p) =>
+        readBoardJobDetail(ws, id, {
+          probe,
+          full: Boolean(p?.full),
+          trajectoryId: p.trajectoryId,
+          executionId: p.executionId,
+          currentHost,
+          sessionId,
+          trajectoryDir,
+          sinceOffset: p?.sinceOffset,
+          timelineOnly: p?.timelineOnly,
+        })
+      )
     ),
   diff: ({ workspace, trajectoryDir, payload }) =>
     handleJobLookupAction(workspace, payload, (ws, id) =>
@@ -1386,7 +1400,7 @@ const CONTROL_ACTION_HANDLERS = {
   handoff: handleHandoffAction,
   fork: handleForkAction,
   'callback:retry': handleCallbackRetry,
-  'worktree:list': handleWorktreeList,
+  'worktree:list': (input) => readWithWorkerProbe((probe) => handleWorktreeList(input, probe)),
   'worktree:cleanup': handleWorktreeCleanup,
   'worktree:preflight': handleWorktreePreflight,
   'flow:approve': handleFlowApprove,
@@ -1437,7 +1451,10 @@ const RECOVERY_ACTIONS = new Set([
   'flow:rerun',
 ]);
 
-function authorizeRecovery(act, { workspace, trajectoryDir, currentHost, sessionId, payload }) {
+async function authorizeRecovery(
+  act,
+  { workspace, trajectoryDir, currentHost, sessionId, payload }
+) {
   const reject = (reason = 'stale_snapshot') => ({
     ok: false,
     status: 409,
@@ -1461,16 +1478,23 @@ function authorizeRecovery(act, { workspace, trajectoryDir, currentHost, session
       (trajectoryDir && !isSameDirPath(dir, trajectoryDir))
     )
       return reject('workspace_mismatch');
-    const detail = readBoardJobDetail(bound.root, id, {
-      trajectoryId: payload.trajectoryId,
-      executionId: payload.executionId,
-      currentHost,
-      sessionId,
-    });
+    const detail = await readWithWorkerProbe((probe) =>
+      readBoardJobDetail(bound.root, id, {
+        probe,
+        trajectoryId: payload.trajectoryId,
+        executionId: payload.executionId,
+        currentHost,
+        sessionId,
+      })
+    );
     if (!detail.ok || detail.job.recovery.revision !== payload.recoveryRevision) return reject();
     const evidence = detail.recovery;
-    if (evidence.blocked) return reject(evidence.blocked);
-    if (evidence.actions[act]) return reject(evidence.actions[act]);
+    if (act === 'cancel' && payload.reconcileOnly === true) {
+      if (!evidence.can_reconcile) return reject(evidence.blocked || 'worker_unverified');
+    } else {
+      if (evidence.blocked) return reject(evidence.blocked);
+      if (evidence.actions[act]) return reject(evidence.actions[act]);
+    }
     if (act === 'callback:retry') {
       const kind = payload.kind || payload.callbackKind;
       const receipt = detail.callback_receipts.find((entry) => entry.kind === kind);
@@ -1547,7 +1571,7 @@ export async function executeControlAction({
   }
   let expected;
   if (RECOVERY_ACTIONS.has(act)) {
-    const scope = authorizeRecovery(act, {
+    const scope = await authorizeRecovery(act, {
       workspace,
       trajectoryDir,
       currentHost,

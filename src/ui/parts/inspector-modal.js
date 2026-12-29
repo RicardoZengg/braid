@@ -21,6 +21,34 @@ function trapBraidTab(ev, panel) {
   }
 }
 
+const braidModalStack = [];
+
+function bindModalKeys(dialog, close) {
+  braidModalStack.push(dialog);
+  const onKey = (ev) => {
+    if (
+      ev?.isComposing ||
+      ev?.keyCode === 229 ||
+      ev?.defaultPrevented ||
+      braidModalStack.at(-1) !== dialog
+    )
+      return;
+    if (ev?.key === 'Tab') trapBraidTab(ev, dialog);
+    if (ev?.key === 'Escape') {
+      ev.preventDefault?.();
+      ev.stopImmediatePropagation?.();
+      ev.stopPropagation?.();
+      close();
+    }
+  };
+  document.addEventListener?.('keydown', onKey);
+  return () => {
+    document.removeEventListener?.('keydown', onKey);
+    const index = braidModalStack.indexOf(dialog);
+    if (index >= 0) braidModalStack.splice(index, 1);
+  };
+}
+
 function openInspector(opts) {
   if (typeof document === 'undefined' || !document.body) return null;
   const host = opts?.adapter?.host || 'agy';
@@ -76,9 +104,7 @@ function openInspector(opts) {
   const close = () => {
     if (closed) return;
     closed = true;
-    if (typeof document.removeEventListener === 'function') {
-      document.removeEventListener('keydown', onKey);
-    }
+    unbindKeys();
     unsubscribe();
     if (ctrl) ctrl.destroy();
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
@@ -91,20 +117,10 @@ function openInspector(opts) {
     const change = next.jobsRemoved;
     if (change !== prev.jobsRemoved && isRemovedJob(currentJob, change, opts.trajectoryId)) close();
   });
-  const onKey = (ev) => {
-    if (ev?.key === 'Tab') trapBraidTab(ev, dialog);
-    if (ev && ev.key === 'Escape') {
-      if (typeof ev.preventDefault === 'function') ev.preventDefault();
-      if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
-      close();
-    }
-  };
+  const unbindKeys = bindModalKeys(dialog, close);
   overlay.addEventListener('click', (ev) => {
     if (ev && ev.target === overlay) close();
   });
-  if (typeof document.addEventListener === 'function') {
-    document.addEventListener('keydown', onKey);
-  }
   document.body.appendChild(overlay);
   ctrl = createInspectorController(dialog, {
     adapter: opts.adapter,

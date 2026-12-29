@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildRedactedMarkdownExport } from '../../src/export-markdown.mjs';
 import { buildWorkflowApprovalEvidence } from '../../src/flow/approval-evidence.mjs';
+import { recoveryEvidence } from '../../src/recovery.mjs';
 import { ensureWorkflowCheckpoint } from '../../src/flow/checkpoint.mjs';
 import { validateStagedWorkflowDefinition } from '../../src/flow/staged.mjs';
 import { runStagedWorkflow } from '../../src/flow/staged-runner.mjs';
@@ -13,6 +14,43 @@ import { archiveWorkspaceJobs, deleteWorkspaceJobs } from '../../src/job-manage.
 import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { buildSessionTree, buildThreadSizeIndex } from '../../src/session-tree.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+
+test('approval evidence follows hard gates through skipped stages', () => {
+  const stage = { key: 'ship', phase: 'waiting_approval', verify_gate: 'required' };
+  const source = { phase: 'done', stage_key: 'fix', job_id: 'child', verify: 'npm test' };
+  const flow = {
+    id: 'flow',
+    target: 'flow',
+    workflow: {
+      phase: 'waiting_approval',
+      waiting_stage: 'ship',
+      stages: [{ key: 'fix', phase: 'done' }, { key: 'optional', phase: 'skipped' }, stage],
+      tasks: { 'fix/code': source },
+    },
+  };
+  const child = {
+    id: 'child',
+    flow_id: flow.id,
+    status: 'done',
+    verification: { ok: false, command: 'npm test' },
+  };
+  function evidence() {
+    const approvals = buildWorkflowApprovalEvidence(flow, [{ job: child }]);
+    const item = { recovery: { reasons: [] }, status: 'attention' };
+    const { blocked_stages } = recoveryEvidence(flow, item, null, [flow], null, approvals);
+    return { blocked_stages, dependencies: approvals.approvals[0].dependencies };
+  }
+  const required = evidence();
+  assert.deepEqual(required.blocked_stages, ['ship']);
+  assert.ok(required.dependencies.some((dep) => dep.key === 'fix' && dep.tasks[0].issue));
+  source.phase = 'skipped';
+  assert.deepEqual(evidence().blocked_stages, []);
+  source.phase = 'done';
+  delete stage.verify_gate;
+  flow.workflow.stages.splice(1, 1);
+  assert.ok(evidence().dependencies[0].tasks[0].issue);
+  assert.deepEqual(evidence().blocked_stages, []);
+});
 
 function git(repo, args) {
   const res = spawnSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true });

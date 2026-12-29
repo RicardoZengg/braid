@@ -9,6 +9,12 @@ function createModelPickerLine(ctx) {
     const line = el('div', 'braid-model-line');
     line.appendChild(el('span', 'braid-model-kind', kindLabel));
 
+    const catalog = new Map(models.map((model) => [model.id, model]));
+    const ordered = ctx.order
+      ? ctx.order.models(targetId, models)
+      : mergeDisplayOrder(state.uiPrefs?.modelOrder?.[targetId], catalog.keys())
+          .filter((id) => id !== 'inherit')
+          .map((id) => catalog.get(id));
     const choices = [
       {
         value: 'inherit',
@@ -19,7 +25,7 @@ function createModelPickerLine(ctx) {
         fullTitle: `${tr.effortDefaultChip} · ${tr.inheritSub}`,
         efforts: [],
       },
-      ...(ctx.order ? ctx.order.models(targetId, models) : models).map((model) => {
+      ...ordered.map((model) => {
         const shortLabel = formatPickerModelLabel(model);
         const secondaryLabel =
           model.label && model.label !== model.id && model.label !== shortLabel

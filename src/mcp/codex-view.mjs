@@ -28,7 +28,7 @@ function request(method, params) {
           )
         );
       },
-      params?.arguments?.action === 'doctor' ? 90000 : 30000
+      BraidBoard.controlTimeoutMs?.(params?.arguments?.action, params?.arguments?.payload) ?? 30000
     );
     pending.set(id, { resolve, reject, timer });
     post({ id, method, params });
@@ -63,7 +63,13 @@ function receive({ source, data }) {
   if (!call) return;
   clearTimeout(call.timer);
   pending.delete(data.id);
-  if (data.error) call.reject(new Error(data.error.message));
+  if (data.error)
+    call.reject(
+      Object.assign(new Error(data.error.message), {
+        status: data.error.data?.status,
+        code: data.error.data?.code ?? data.error.code,
+      })
+    );
   else call.resolve(data.result);
 }
 
@@ -83,8 +89,17 @@ async function invoke(action, payload = {}) {
     name: 'braid_board',
     arguments: { surface, action, payload },
   });
-  if (result.isError) throw new Error(result.content?.[0]?.text || 'Braid error');
-  return result.structuredContent;
+  const data = result.structuredContent;
+  if (result.isError || (data?.ok === false && data.status >= 400)) {
+    if (Array.isArray(data?.not_found)) return data;
+    if (action.startsWith('steer') && data?.reason && [403, 409].includes(data.status)) return data;
+    const message = data?.error || data?.message || result.content?.[0]?.text || 'Braid error';
+    throw Object.assign(new Error(message), data, {
+      status: data?.status ?? result._meta?.status,
+      code: data?.code ?? data?.reason ?? result._meta?.code,
+    });
+  }
+  return data;
 }
 
 function button(label, type = 'button') {
@@ -96,6 +111,10 @@ function button(label, type = 'button') {
 
 function adapterFor(run, overrides) {
   const base = {
+    deleteTrajectory: undefined,
+    fetchUsage: undefined,
+    openConfig: undefined,
+    fetchTrajectoryJobs: undefined,
     deleteJobs: (payload) => run('delete', payload),
     listWorktrees: (o) =>
       run('worktree:list', {

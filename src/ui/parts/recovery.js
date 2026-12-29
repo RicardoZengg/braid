@@ -23,10 +23,11 @@ Object.assign(I18N.zh, {
       delivery: '按通道核对本轮回执。结果未知时请先向接收方确认，不要重跑任务。',
       approval: '在执行脉络中逐阶段查看全部实际依赖，再决定是否审批。',
       worktree: '任务结束时记录了改动。请预检当前分支与未提交文件；不会合并或清理。',
-    })[key],
+    })[key] || key,
   recoveryState: (status, result, verify, delivery) =>
     `执行：${status} · 结果：${result ? '已生成' : '未见'} · 验证：${verify} · 投递：${delivery}`,
   recoveryCheck: '复查证据',
+  recoveryReconcile: '核实退出并更新状态（不发信号）',
   recoveryUnknown: '待核验',
   recoveryNone: '无记录',
   recoveryStale: '原执行或访问权限已变化，请刷新后重新定位。',
@@ -84,10 +85,11 @@ Object.assign(I18N.en, {
       approval: 'Review all actual dependencies of each waiting stage in Trace before approving.',
       worktree:
         'Changes were recorded at completion. Check the current branch and uncommitted files. No merge or cleanup is performed.',
-    })[key],
+    })[key] || key,
   recoveryState: (status, result, verify, delivery) =>
     `Execution: ${status} · Result: ${result ? 'generated' : 'not found'} · Verification: ${verify} · Delivery: ${delivery}`,
   recoveryCheck: 'Recheck evidence',
+  recoveryReconcile: 'Verify exit and update status without signaling',
   recoveryUnknown: 'Unverified',
   recoveryNone: 'No record',
   recoveryStale: 'Execution or access changed. Refresh and locate the original task again.',
@@ -250,6 +252,34 @@ function renderRecoveryCenter(ctx, tr) {
     return box;
   }
   const reason = ctx.recoveryBlocked();
+  if (key === 'worker' && evidence.can_reconcile && adapter?.cancelJob) {
+    action(
+      tr.recoveryReconcile,
+      async () => {
+        if (st.canceling || ctx.detailBlocked() || !matchesRecoveryDetail(st.job, st.detail))
+          return;
+        const epoch = st.selectionEpoch;
+        st.canceling = true;
+        render({ force: true });
+        try {
+          const res = await adapter.cancelJob(job.id, {
+            ...recoveryTarget(job, d),
+            reconcileOnly: true,
+          });
+          if (!res?.ok) throw new Error(res?.error || tr.recoveryStale);
+          ctx.onChanged?.();
+        } catch (err) {
+          showBraidToast(err.message || tr.recoveryStale, 'error');
+        } finally {
+          if (!st.destroyed && epoch === st.selectionEpoch) {
+            st.canceling = false;
+            ctx.retryDetail();
+          }
+        }
+      },
+      st.canceling
+    );
+  }
   const actionBlock =
     key === 'launch'
       ? ctx.recoveryBlocked('restart')

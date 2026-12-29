@@ -247,12 +247,10 @@ export function launchDetachedJob(opts) {
   const dir = path.dirname(path.dirname(paths.spec_file));
   if (followupSource) reserveFollowup(dir, followupSource, id, steer);
   let spawned = false;
+  let specCreated = false;
   try {
-    fs.writeFileSync(
-      paths.spec_file,
-      JSON.stringify(spec, null, 2) + '\n',
-      followupSource ? { flag: 'wx' } : undefined
-    );
+    fs.writeFileSync(paths.spec_file, JSON.stringify(spec, null, 2) + '\n', { flag: 'wx' });
+    specCreated = true;
 
     const child = spawnDetachedWorkerProcess(id, cwd, paths.log_file);
     if (!child.pid) throw new Error('Worker did not start');
@@ -279,8 +277,12 @@ export function launchDetachedJob(opts) {
     else updateState(commit, root);
     return record;
   } catch (error) {
-    if (followupSource && !steer && !spawned)
-      updateTrajectoryState(dir, (state) => settleFollowup(state, id));
+    if (specCreated && !spawned) {
+      try {
+        fs.unlinkSync(paths.spec_file);
+      } catch {}
+    }
+    if (followupSource && !steer) updateTrajectoryState(dir, (state) => settleFollowup(state, id));
     throw error;
   }
 }
@@ -514,7 +516,7 @@ export async function cmdWorker(jobId) {
         cooldownConfig
       );
     },
-    async run({ job, spec, root, signal }) {
+    async run({ job, spec, root, signal, observeOwner }) {
       const driver = getDriver(spec.target);
       const beforePorcelain = gitPorcelain(spec.cwd);
       const gitBaseline = captureGitBaseline(spec.cwd);
@@ -585,6 +587,7 @@ export async function cmdWorker(jobId) {
         stallTimeout: job.stall_timeout,
         effort: spec.effort || job.effort,
         signal,
+        observeOwner,
         update(fields) {
           if (!updateWorkerExecution(job, fields, root) && !fields.target_identity) {
             throw new Error(

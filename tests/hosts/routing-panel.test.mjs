@@ -321,6 +321,44 @@ test('routing:status and routing:reset work across control plane, Sidecar, Codex
   });
 });
 
+test('routing reloads in the new workspace and discards reverted edits', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    let changeScope;
+    let workspace = 'a';
+    const seen = [];
+    const wb = BraidBoard.mountWorkbench(container, {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: workspace }),
+      subscribe(fn) {
+        changeScope = fn;
+        return () => {};
+      },
+      fetchBoard: async () => ({ workspace, trajectory_id: workspace, jobs: [] }),
+      getRoutingStatus: async ({ trajectoryId }) => {
+        seen.push(trajectoryId);
+        return { ok: true, routing: { mode: 'suggest' } };
+      },
+    });
+    try {
+      await flushMicrotasks();
+      container.querySelector('[data-wb-nav="routing"]').click();
+      await flushMicrotasks();
+      assert.deepEqual(seen, ['a']);
+      const discard = () => container.querySelector('[data-action="routing-discard"]');
+      container.querySelector('[data-routing-mode="auto_safe"]').click();
+      assert.equal(discard().hidden, false);
+      container.querySelector('[data-routing-mode="suggest"]').click();
+      assert.equal(discard().hidden, true);
+      workspace = 'b';
+      changeScope({ workspaceLabel: workspace });
+      await flushMicrotasks();
+      assert.deepEqual(seen, ['a', 'b']);
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
 test('Workbench System nav mounts routing panel lazily and emits valid patches', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const calls = { status: 0, settings: 0, patches: [], resets: [] };

@@ -144,7 +144,9 @@ function createListReorder(onRelease) {
         handle.removeEventListener('blur', abort);
         window.removeEventListener('blur', abort);
         window.removeEventListener('keydown', escape, true);
-        if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+        try {
+          if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+        } catch {}
         delete row.dataset.orderDragging;
         if (marked) delete marked.dataset.orderInsert;
         if (drop && handle.isConnected && drop.item.row.isConnected) {
@@ -172,7 +174,11 @@ function createListReorder(onRelease) {
         abort();
       }
 
-      handle.setPointerCapture?.(pointerId);
+      try {
+        handle.setPointerCapture?.(pointerId);
+      } catch {
+        // WebView 可能已释放指针，仍可由 document 接收后续事件。
+      }
       cancel = abort;
       document.addEventListener('pointermove', update, true);
       document.addEventListener('pointerup', release, true);

@@ -25,6 +25,7 @@ import { BRAID_BIN, FAKE_FILES } from '../helpers/paths.mjs';
 import { executeSteer } from '../../src/steer-runtime.mjs';
 import { executeControlAction } from '../../src/control-actions.mjs';
 import { dispatchContinue, dispatchRestart } from '../../src/dispatch-service.mjs';
+import { continueJobFromControl } from '../../src/sidecar/exec-actions.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runBraidInHome, withTempWorkspaces } from '../helpers/sidebar.mjs';
 
@@ -746,7 +747,7 @@ test('exit barrier checks workers, targets, sibling descendants and source drift
         conversation_id: 'other',
         pid: 34567,
         worker_identity: { pid: 34567, born: job.started_at },
-        status: 'done',
+        status: 'canceled',
       };
       if (mode === 'cleanup_unconfirmed') child.tree_cleanup = { confirmed: false };
       if (mode === 'target_missing') {
@@ -756,9 +757,11 @@ test('exit barrier checks workers, targets, sibling descendants and source drift
       if (mode === 'target_mismatch') child.target_identity = { pid: 45678, born: job.started_at };
       const otherFile = path.join(sibling, 'state.json');
       fs.writeFileSync(otherFile, JSON.stringify({ jobs: [child] }));
-      job.status = 'done';
+      // 已完成的历史轮次不再探测 PID。用取消后的轮次验证登记后退出屏障。
+      job.status = 'canceled';
       save();
       options.probe = ({ pid }) => {
+        if (!JSON.parse(fs.readFileSync(file)).steer_receipts) return { state: 'exited' };
         if (pid === job.pid && ['matched', 'unknown'].includes(mode)) return { state: mode };
         if (
           (pid === child.pid && mode === 'descendant') ||
@@ -806,7 +809,8 @@ test('exit barrier checks workers, targets, sibling descendants and source drift
 test('a sibling descendant appearing during the final exit probe blocks dispatch', () =>
   fixture(async (f) => {
     const { scope, request, options, job, file, save, repos, home } = f;
-    job.status = 'done';
+    job.status = 'canceled';
+    options.probe = () => ({ state: 'exited' });
     save();
     scope.roots = repos;
     const sibling = workspaceTrajectoryDir(repos[1]);
@@ -1328,6 +1332,15 @@ test('P3: DSH session isolation is pinned to the original job across config drif
       job.conversation_id = 'legacy-both';
       save();
       assert.equal(dshSessionStoreStatus('legacy-both'), 'ambiguous');
+      assert.throws(
+        () => resolveDshSessionIsolation({ conversationId: 'legacy-both' }),
+        /ambiguous/
+      );
+      for (const isolateSessions of [true, false])
+        assert.equal(
+          resolveDshSessionIsolation({ conversationId: 'legacy-both', isolateSessions }),
+          isolateSessions
+        );
       assert.equal(previewSteer(scope, request, options).reason, 'missing_session');
 
       job.conversation_id = 'legacy-iso-only';
@@ -1495,6 +1508,12 @@ test('dispatchContinue fails closed on ambiguous legacy DSH session and honors p
         () => dispatchContinue({ id: job.id, cwd: job.cwd, prompt: 'continue' }),
         /ambiguous legacy DSH session/i
       );
+      const result = continueJobFromControl({
+        workspace: job.cwd,
+        payload: { id: job.id, prompt: 'continue' },
+      });
+      assert.equal(result.ok, false);
+      assert.match(result.body.error, /ambiguous legacy DSH session/i);
       assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).jobs.length, 1);
 
       // 显式固定 dsh_session_isolated 后不再被旧版歧义检查阻断。

@@ -518,8 +518,8 @@ function showSecondaryAgentsEnabled(uiPrefs) {
   return Boolean(uiPrefs && uiPrefs.showSecondaryAgents === true);
 }
 
-function visibleAgentIds(uiPrefs, order) {
-  const ids = order || AGENT_IDS;
+function visibleAgentIds(uiPrefs, order = AGENT_IDS, preferred = uiPrefs?.agentOrder) {
+  const ids = mergeDisplayOrder(preferred, order);
   return showSecondaryAgentsEnabled(uiPrefs)
     ? ids.slice()
     : ids.filter((id) => PRIMARY_AGENT_IDS.includes(id));

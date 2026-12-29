@@ -1,7 +1,7 @@
-import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
+import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout, resolveWaitBudgetMs } from '../cli-args.mjs';
 import { loadEffectiveConfig } from '../config.mjs';
 import { redactSensitiveText } from '../guardrails.mjs';
-import { liveJobStatus, lookupJob } from '../job-store.mjs';
+import { inspectJob, lookupJob, settledInState } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { buildCompactHandoffSummary } from '../handoff.mjs';
 import {
@@ -56,7 +56,8 @@ async function waitForJob(jobId, root, signal, timeoutMs) {
   const readCurrent = () => {
     const found = lookupJob(jobId, root);
     const job = found?.job || null;
-    const status = job ? liveJobStatus(job, probe) : 'crashed';
+    const view = job && inspectJob(job, probe);
+    const status = !job ? 'crashed' : settledInState(job, view) ? view.status : 'running';
     return { job, status };
   };
   let current = readCurrent();
@@ -116,9 +117,12 @@ async function repairSchemaOnce(flowId, stageKey, taskDef, o, failedCheck, root,
   tState.schema_repair_attempted = true;
   const repairJob = launchRepairJob(flowId, stageKey, taskDef, o, failedCheck, context);
   const spec = context.spec || {};
-  const timeoutMs =
-    parseValidSendTimeout(o.job.timeout || spec.timeout || resolveConfiguredSendTimeout(root)) +
-    REPAIR_OVERHEAD_MS;
+  const timeoutMs = resolveWaitBudgetMs(
+    parseValidSendTimeout(
+      o.job.timeout || spec.timeout || resolveConfiguredSendTimeout(root, spec.explicit_config_path)
+    ),
+    REPAIR_OVERHEAD_MS
+  );
   const { status, job } = await waitForJob(repairJob.id, root, context.signal, timeoutMs);
   if (status !== 'done' || !job) {
     return { check: { ok: false, errors: [`self-repair job ${status}`] }, jobId: repairJob.id };

@@ -326,9 +326,17 @@ export async function cmdModels(opts) {
   const result = await discoverAllModelsAsync({
     targets: requested,
     refresh: Boolean(opts.refresh),
+    fast: Boolean(opts.fast && !opts.refresh),
   });
   if (opts.json) {
-    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    const { config } = loadEffectiveConfig({
+      workspaceRoot: repoRoot(),
+      explicitConfigPath: opts.config,
+    });
+    process.stdout.write(
+      JSON.stringify({ ...result, defaults: config.defaults, mappings: config.mappings }, null, 2) +
+        '\n'
+    );
     return;
   }
   for (const targetId of requested || MODEL_TARGETS) {

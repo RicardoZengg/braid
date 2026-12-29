@@ -124,7 +124,8 @@ const REGEX_KEYWORDS = new Set(
 // ASI treats these as restricted productions: the break after them is grammar, not noise.
 const RESTRICTED_KEYWORDS = new Set('break continue debugger return throw yield'.split(' '));
 // A line ending in one of these cannot end a statement, so its break is pure noise.
-const LINE_CONTINUES_ON = ';{,(=[:?+-*/%&|!~^<>.';
+// +、- 和 / 也能结束后缀自增、自减或正则字面量，保留其后的换行。
+const LINE_CONTINUES_ON = ';{,(=[:?*%&|!~^<>.';
 const REGEX_PUNCT = '([,;:?=!&|{+-*%~^<>/}';
 
 function readWhitespace(src, start) {
@@ -462,7 +463,7 @@ export function buildBoardJsBundle() {
     `const BraidBoard = (function () {\n${body}\n` +
     'return { mount, mountSettings, mountRoutingPanel, mountWorkbench, mountDispatchPicker, ' +
     'openDispatchPanel, openInspector, renderFormattedMarkdown, ' +
-    'createControlAdapter, createSseSubscriber, createUiStore, ' +
+    'createControlAdapter, createSseSubscriber, createUiStore, controlTimeoutMs, ' +
     'sharedUiListenerCount: () => sharedUiStore.listenerCount() };\n' +
     `})();\n\n${BOARD_FOOTER}`
   );
@@ -531,8 +532,9 @@ export function syncDshClient({ outputPath = DSH_CLIENT_PATH, write = true } = {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const res = syncDshClient();
-  process.stdout.write(
-    `${res.changed ? 'Synced' : 'Up-to-date'}: ${path.relative(REPO_ROOT, res.outputPath)}\n`
-  );
+  const check = process.argv.includes('--check');
+  const res = syncDshClient({ write: !check });
+  if (check && res.changed) process.exitCode = 1;
+  const status = res.changed ? (check ? 'Out of sync' : 'Synced') : 'Up-to-date';
+  process.stdout.write(`${status}: ${path.relative(REPO_ROOT, res.outputPath)}\n`);
 }

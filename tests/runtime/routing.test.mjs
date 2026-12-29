@@ -222,6 +222,78 @@ test('global + workspace config layering merges routing and unions deny boundari
   });
 });
 
+test('project and explicit routing fields override inherited active profile fields', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const write = (file, routing) => fs.writeFileSync(file, JSON.stringify({ routing }));
+    const daily = {
+      mode: 'auto_safe',
+      maxAutoDelegatesPerSession: 5,
+      scenarios: { review: { autoSafe: true, candidates: ['codex'] } },
+      cooldown: { durationMs: 9000, windowMs: 3000 },
+      denyPaths: ['private'],
+    };
+    write(path.join(home, 'config.json'), { activeProfile: 'daily', profiles: { daily } });
+    const trajectory = workspaceTrajectoryDir(repo);
+    fs.mkdirSync(trajectory, { recursive: true });
+    write(path.join(trajectory, 'config.json'), { maxAutoDelegatesPerSession: 2 });
+    write(path.join(repo, 'braid.config.json'), {
+      mode: 'suggest',
+      scenarios: { review: { mode: 'off' } },
+      cooldown: { durationMs: 4500 },
+      denyPaths: ['other'],
+    });
+    const opts = { workspaceRoot: repo };
+    const { config } = loadEffectiveConfig(opts);
+    const routing = resolveEffectiveRouting(config.routing);
+    assert.equal(routing.mode, 'suggest');
+    assert.equal(routing.maxAutoDelegatesPerSession, 2);
+    assert.equal(routing.cooldown.durationMs, 4500);
+    assert.equal(routing.cooldown.windowMs, 3000);
+    assert.equal(routing.scenarios.review.mode, 'off');
+    assert.deepEqual(routing.scenarios.review.candidates, ['codex']);
+    assert.deepEqual(routing.denyPaths, ['other', 'private']);
+    assert.equal(evaluate({ cwd: repo, scenario: 'review' }, { config }).decision, 'keep_local');
+    const explicitConfigPath = path.join(home, 'other.json');
+    write(explicitConfigPath, {
+      mode: 'off',
+      profiles: { daily: { mode: 'auto_safe' } },
+      maxAutoDelegatesPerSession: 1,
+      scenarios: { review: { autoSafe: false } },
+    });
+    const explicit = loadEffectiveConfig({ ...opts, explicitConfigPath });
+    const resolved = resolveEffectiveRouting(explicit.config.routing);
+    assert.equal(resolved.mode, 'off');
+    assert.equal(resolved.maxAutoDelegatesPerSession, 1);
+    assert.equal(resolved.scenarios.review.autoSafe, false);
+    assert.equal(resolved.scenarios.review.mode, 'off');
+  });
+});
+
+test('routing orders normalize on read and write without dropping inherit IDs', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const file = path.join(home, 'config.json');
+    const read = () => loadEffectiveConfig({ workspaceRoot: repo, includeRoutingLayers: true });
+    for (const ids of ['bad', [], ['__proto__'], ['constructor'], [' prototype ']]) {
+      const ui = { profileOrder: ids, scenarioOrder: { daily: ids } };
+      fs.writeFileSync(file, JSON.stringify({ ui }));
+      const loaded = read();
+      assert.equal(loaded.config.ui.profileOrder, undefined);
+      assert.deepEqual(loaded.globalRoutingUi, {});
+      for (const [k, value] of Object.entries(ui)) {
+        assert.throws(() => applyConfigPatch({}, { ui: { [k]: value } }), /invalid ui/);
+      }
+    }
+    const ui = { profileOrder: [' inherit ', 'inherit'], scenarioOrder: { inherit: ['inherit'] } };
+    fs.writeFileSync(file, JSON.stringify({ ui }));
+    const loaded = read();
+    const patched = {};
+    applyConfigPatch(patched, { ui });
+    assert.deepEqual(loaded.globalRoutingUi, patched.ui);
+    assert.deepEqual(loaded.config.ui.profileOrder, ['inherit']);
+    assert.deepEqual(loaded.config.ui.scenarioOrder, { inherit: ['inherit'] });
+  });
+});
+
 test('routing layers override autoSafe settings while deny boundaries stay unioned', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
     fs.writeFileSync(

@@ -606,6 +606,12 @@ test('delete rechecks reused workers, unconfirmed cancel and Flow children', asy
       if (cmd === 'powershell') return { status: 0, stdout: pid + ' 1 2026-01-01T00:01:00Z' };
       return spawn(cmd, ...args);
     });
+    const spawnAsync = childProcess.spawn;
+    const asyncTable = t.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+      if (cmd !== 'powershell') return spawnAsync(cmd, args, opts);
+      const row = pid + ' 1 2026-01-01T00:01:00Z';
+      return spawnAsync(process.execPath, ['-e', `console.log('${row}')`], opts);
+    });
     syncBuiltinESMExports();
     try {
       const job = {
@@ -665,12 +671,13 @@ test('delete rechecks reused workers, unconfirmed cancel and Flow children', asy
       );
       for (const id of pending) {
         const skip = receipt.skipped_running.find((item) => item.id === id);
-        assert.ok(skip.error.includes(`braid observe ${id}`));
+        assert.ok(skip.error.includes(`braid cancel ${id}`));
       }
       assert.match(receipt.skipped_running.find((item) => item.id === 'unknown').error, /cancel/i);
       assert.equal(fs.readFileSync(result, 'utf8'), 'original');
     } finally {
       table.mock.restore();
+      asyncTable.mock.restore();
       syncBuiltinESMExports();
     }
   });

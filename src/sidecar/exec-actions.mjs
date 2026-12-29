@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
 import { loadEffectiveConfig } from '../config.mjs';
+import { resolveDshSessionIsolation } from '../drivers/dsh-protocol.mjs';
 import {
   jobLaunchContinuity,
   liveJobStatus,
@@ -110,6 +111,13 @@ export function continueJobFromControl({ workspace, trajectoryDir = null, payloa
       model: payload.model || undefined,
       effort: payload.effort || undefined,
       prior: prev,
+      ...(prev.target === 'dsh' && {
+        dshSessionIsolated: resolveDshSessionIsolation({
+          workspace: found.root,
+          conversationId: prev.conversation_id,
+          isolateSessions: prev.dsh_session_isolated,
+        }),
+      }),
       timeout,
       conversationId: prev.conversation_id,
       continuedFrom: prev.id,

@@ -2,16 +2,18 @@ import fs from 'node:fs';
 import { workspaceTrajectoryDir } from '../config.mjs';
 import {
   applyWorkerExit,
+  completedExecution,
   inspectJob,
   loadTrajectoryJobs,
   repoRoot,
   sameExecution,
+  sameTargetExecution,
   sameWorker,
   treeCleanupReason,
   updateTrajectoryState,
   workerGone,
 } from '../job-store.mjs';
-import { createAsyncExitProbe, createWorkerProbe } from '../process-tree.mjs';
+import { createAsyncExitProbe, createWorkerProbe, processTableAsync } from '../process-tree.mjs';
 import { resolveFamilyTrajectories } from '../repo-family.mjs';
 import { DEFAULT_CANCEL_GRACE_MS } from '../cli-args.mjs';
 import { cancelStagedWorkflowCheckpoint } from '../flow/checkpoint.mjs';
@@ -64,6 +66,7 @@ export { unresolved as unresolvedJobProcesses };
 
 function unresolved(job, check, probe) {
   const remaining = [];
+  if (completedExecution(job)) return remaining;
   if (job.status === 'running' || (job.cancel_requested_at && job.pid && !workerGone(check))) {
     remaining.push({ id: job.id, state: check?.state, reason: check?.reason });
   }
@@ -124,7 +127,10 @@ export function requestSafeJobCancellation(id, root, opts = {}) {
           job.status !== 'running'
         )
           return null;
-        if (opts.authorize && (!opts.authorize(job, state) || check?.state !== 'matched')) {
+        if (
+          opts.authorize &&
+          (!opts.authorize(job, state) || (!workerGone(check) && check?.state !== 'matched'))
+        ) {
           error = 'Worker no longer verified';
           return null;
         }
@@ -360,6 +366,74 @@ export function cancelJobTree(id, root, opts = {}) {
 const DEFAULT_CANCEL_WAIT_MS =
   process.platform === 'win32' ? DEFAULT_CANCEL_GRACE_MS + 5_000 : DEFAULT_CANCEL_GRACE_MS;
 
+// 只复核原执行，不写取消标记、不发信号、不递归取消其他任务。锁外探测，锁内核对同一快照。
+export async function reconcileJobExit(dir, prior, probe, opts = {}) {
+  if (!prior || (opts.expected && !sameTargetExecution(prior, opts.expected))) return null;
+  const reason = treeCleanupReason(prior);
+  if (!reason && prior.status !== 'running') return null;
+  const check = probe(prior);
+  if (!workerGone(check)) return null;
+  if (reason) {
+    if (
+      prior.tree_cleanup.confirmed !== false ||
+      !Number.isSafeInteger(prior.target_pid) ||
+      prior.target_pid <= 1 ||
+      !prior.execution_started_at
+    )
+      return null;
+    const descendants = prior.tree_cleanup.descendants ?? [];
+    if (!Array.isArray(descendants)) return null;
+    const target = {
+      pid: prior.target_pid,
+      worker_identity: prior.target_identity,
+      worker_started_at: prior.execution_started_at,
+    };
+    if (
+      !workerGone(probe(target)) ||
+      descendants.some((row) => !row || !workerGone(probe({ pid: row.pid, worker_identity: row })))
+    )
+      return null;
+    const snapshot = await (opts.cleanupTable ?? processTableAsync)({
+      detailed: true,
+      purpose: 'cleanup',
+    });
+    if (
+      snapshot?.status !== 'success' ||
+      !snapshot.rows?.length ||
+      snapshot.exit_confirmed === false
+    )
+      return null;
+    const parents = new Set([prior.target_pid, ...descendants.map((row) => row.pid)]);
+    if (snapshot.rows.some((row) => parents.has(row.parent) || row.group === prior.target_pid))
+      return null;
+  }
+  return updateTrajectoryState(
+    dir,
+    (state) => {
+      const current = state.jobs.find((entry) => entry.id === prior.id);
+      if (
+        !sameTargetExecution(current, prior) ||
+        current.status !== prior.status ||
+        current.cancel_requested_at !== prior.cancel_requested_at ||
+        (opts.authorize && !opts.authorize(current, state))
+      )
+        return null;
+      applyWorkerExit(current, check);
+      if (reason) {
+        current.tree_cleanup = {
+          confirmed: true,
+          reason: 'rechecked',
+          previous_reason: reason,
+          checked_at: new Date().toISOString(),
+        };
+        if (current.reason === 'incomplete_teardown') current.reason = 'cleanup_rechecked';
+      }
+      return current;
+    },
+    { skipNull: true }
+  );
+}
+
 // CLI, sidebar and legacy trajectories share the same exit barrier and diagnostics.
 export async function cancelAndWait(id, root, opts = {}) {
   const {
@@ -379,6 +453,17 @@ export async function cancelAndWait(id, root, opts = {}) {
     jobs: initialJobs,
     fresh: true,
   });
+  const prior = initialJobs?.find((job) => job.id === id);
+  if (opts.reconcileOnly || treeCleanupReason(prior || {})) {
+    const reconciled = await reconcileJobExit(dir, prior, initialProbe, opts);
+    if (opts.reconcileOnly)
+      return {
+        ok: Boolean(reconciled),
+        job_id: id,
+        status: reconciled?.status ?? prior?.status,
+        ...(!reconciled && { error: 'Process exit unconfirmed or execution changed.' }),
+      };
+  }
   const deadline = now() + Math.max(0, waitMs);
   let res = cancelJobTree(id, root, { ...opts, probe: initialProbe });
   const initial = res;

@@ -17,6 +17,7 @@ import {
 } from './job-diagnostics.mjs';
 import { finishJob, loadState, pidAlive, repoRoot, sameWorker, updateJob } from './job-store.mjs';
 import {
+  createWorkerProbe,
   isProcessIdentityAlive,
   isProcessIdentityAliveAsync,
   workerIdentityAsync,
@@ -250,8 +251,21 @@ function watchWorkerDelivery(job, spec, root) {
     watcher.on('error', () => {});
     watcher.unref();
     watcher.channel?.unref();
-    return () => {
-      if (watcher.connected) watcher.send('finished', () => {});
+    return async () => {
+      if (!watcher.connected) return;
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 150);
+        const done = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        try {
+          watcher.send('finished', done);
+        } catch {
+          done();
+        }
+      });
+      if (watcher.connected) watcher.disconnect();
     };
   } catch {}
 }
@@ -364,6 +378,22 @@ export function wireWorkerCancelSignal(specFile, onAbort = null, opts = {}) {
     )
       triggerAbort();
   };
+  const observeOwner = (rows) => {
+    if (
+      disposed ||
+      controller.signal.aborted ||
+      !Number.isInteger(ownerPid) ||
+      !ownerIdentity?.born
+    )
+      return;
+    const matches = (Array.isArray(rows) ? rows : []).filter((row) => row?.pid === ownerPid);
+    if (matches.length !== 1) return;
+    // Reuse the normal identity rules without probing again. Unknown rows leave the timer intact.
+    const probe = createWorkerProbe({ getProcessIdentity: () => matches[0], kill: () => {} });
+    const { state } = probe({ pid: ownerPid, worker_identity: ownerIdentity });
+    if (state === 'reused') triggerAbort();
+    if (state === 'matched') lastIdentityCheckAt = now();
+  };
   process.on('SIGTERM', triggerAbort);
   process.on('SIGINT', triggerAbort);
   const cancelTimer = setInterval(() => {
@@ -372,6 +402,7 @@ export function wireWorkerCancelSignal(specFile, onAbort = null, opts = {}) {
   return {
     controller,
     checkCancel,
+    observeOwner,
     dispose() {
       disposed = true;
       generation += 1;
@@ -409,8 +440,13 @@ export async function runWorkerLifecycle(
     }
     if (!(await publishWorkerStartup(jobId, root, job))) return;
     finishWatch = watchWorkerDelivery(job, spec, root);
-    await run({ job, spec, root, signal: cancelGuard.controller.signal });
-    finishWatch?.();
+    await run({
+      job,
+      spec,
+      root,
+      signal: cancelGuard.controller.signal,
+      observeOwner: cancelGuard.observeOwner,
+    });
   } catch (error) {
     if (onError) await onError({ error, job, spec, root });
     const endHead = spec?.cwd ? gitHeadSha(spec.cwd) : null;
@@ -422,10 +458,13 @@ export async function runWorkerLifecycle(
       explicitConfigPath: spec?.explicit_config_path || null,
       resultText: error?.message || '',
     });
-    finishWatch?.();
   } finally {
-    if (onFinally) await onFinally({ job, spec, root });
-    cancelGuard.dispose();
-    releaseWorkerCwd();
+    try {
+      await finishWatch?.();
+      if (onFinally) await onFinally({ job, spec, root });
+    } finally {
+      cancelGuard.dispose();
+      releaseWorkerCwd();
+    }
   }
 }
