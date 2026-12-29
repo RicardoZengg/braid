@@ -357,14 +357,16 @@ export function cancelJobTree(id, root, opts = {}) {
   };
 }
 
+const DEFAULT_CANCEL_WAIT_MS =
+  process.platform === 'win32' ? DEFAULT_CANCEL_GRACE_MS + 5_000 : DEFAULT_CANCEL_GRACE_MS;
+
 // CLI, sidebar and legacy trajectories share the same exit barrier and diagnostics.
 export async function cancelAndWait(id, root, opts = {}) {
   const {
-    waitMs = DEFAULT_CANCEL_GRACE_MS,
+    waitMs = DEFAULT_CANCEL_WAIT_MS,
     now = Date.now,
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   } = opts;
-  const deadline = now() + Math.max(0, waitMs);
   const dir = opts.trajectoryDir || workspaceTrajectoryDir(root);
   const exitProbe = createAsyncExitProbe(opts);
   let initialJobs = null;
@@ -376,8 +378,8 @@ export async function cancelAndWait(id, root, opts = {}) {
   const initialProbe = await exitProbe.next({
     jobs: initialJobs,
     fresh: true,
-    deadlineAt: deadline,
   });
+  const deadline = now() + Math.max(0, waitMs);
   let res = cancelJobTree(id, root, { ...opts, probe: initialProbe });
   const initial = res;
   // 已写入终态的清理失败无法通过轮询 PID 修复。仍有 worker 或目标待核实时才继续等待。

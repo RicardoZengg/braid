@@ -393,7 +393,7 @@ export async function cmdCancel(opts) {
   if (!id) die('`cancel` requires a job id (see `braid status`)');
   const found = lookupJob(id, repoRoot());
   if (!found) die(`no job "${id}" in this repository`);
-  const res = await cancelAndWait(id, found.root, { waitMs: 10000, expected: found.job });
+  const res = await cancelAndWait(id, found.root, { expected: found.job });
   if (!res.ok) die(res.message);
   process.stdout.write(res.message + '\n');
 }

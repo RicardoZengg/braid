@@ -41,7 +41,6 @@ import {
   resolveBoardRoot,
   resolveBoardWorkspace,
 } from './sidebar-detail.mjs';
-import { DEFAULT_CANCEL_GRACE_MS } from './worker-shared.mjs';
 
 export {
   buildDetailThreadTurns,
@@ -245,7 +244,7 @@ const cancelFail = (id, status, message, extra) => ({
 export async function cancelBoardJob(
   workspaceInput,
   jobId,
-  { waitMs = DEFAULT_CANCEL_GRACE_MS, trajectoryDir = null, ...probeOptions } = {}
+  { waitMs, trajectoryDir = null, ...probeOptions } = {}
 ) {
   const targetId = typeof jobId === 'string' ? jobId.trim() : '';
   if (!targetId) return cancelFail(null, null, 'Job ID is required.');
@@ -254,7 +253,7 @@ export async function cancelBoardJob(
     const found = workspace ? findJobInFamily(workspace, targetId) : null;
     return await cancelAndWait(targetId, found?.entry.workspace_root || workspace, {
       ...probeOptions,
-      waitMs,
+      ...(waitMs !== undefined ? { waitMs } : {}),
       trajectoryDir,
       expected: probeOptions.expected ?? found?.job,
     });

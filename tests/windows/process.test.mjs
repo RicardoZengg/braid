@@ -1497,3 +1497,150 @@ test('createExecutionTree calibrates POSIX ps lstart truncation and VM btime ske
     assert.equal(outTree.getRoot(), null, `delta=${delta}`);
   }
 });
+
+test('createExecutionTree filters pre-launch dead-PPID orphans fail-closed', async () => {
+  const startedAt = Date.now() - 500;
+  const spawnedAt = startedAt + 20;
+  const rootPid = 90301;
+  const child = { pid: rootPid, exitCode: 0, signalCode: null };
+  const staleOrphan = {
+    pid: 90302,
+    parent: rootPid,
+    born: new Date(startedAt - 8_000).toISOString(),
+  };
+
+  const clean = await createExecutionTree({ child, startedAt, spawnedAt }).stop(
+    () => ({ status: 'success', purpose: 'cleanup', rows: [staleOrphan] }),
+    Date.now() + 2_000
+  );
+  assert.deepEqual(clean, { confirmed: true });
+
+  const posixStale = await createExecutionTree({ child, startedAt, spawnedAt }).stop(
+    () => ({
+      status: 'success',
+      purpose: 'cleanup',
+      rows: [{ pid: 90305, parent: rootPid, born: formatPsLstart(startedAt - 10_000) }],
+    }),
+    Date.now() + 2_000
+  );
+  assert.deepEqual(posixStale, { confirmed: true });
+
+  for (const [label, rows] of [
+    ['unknown born', [{ pid: 90303, parent: rootPid, born: 'unknown' }]],
+    ['duplicate pid', [staleOrphan, staleOrphan]],
+    [
+      'in-window child',
+      [{ pid: 90304, parent: rootPid, born: new Date(startedAt + 100).toISOString() }],
+    ],
+  ]) {
+    const res = await createExecutionTree({ child, startedAt, spawnedAt }).stop(
+      () => ({ status: 'success', purpose: 'cleanup', rows }),
+      Date.now() + 2_000
+    );
+    assert.deepEqual(res, { confirmed: false, reason: 'descendant_identity_unknown' }, label);
+  }
+});
+
+test('createExecutionTree filters post-exit rootPid reuse when root is null', async () => {
+  const startedAt = Date.now() - 5_000;
+  const spawnedAt = startedAt + 20;
+
+  // 1. Child born strictly after child exit event (`exitedAt`) is excluded.
+  const emittedChild = new EventEmitter();
+  emittedChild.pid = 90311;
+  emittedChild.exitCode = null;
+  emittedChild.signalCode = null;
+  const afterExitTree = createExecutionTree({ child: emittedChild, startedAt, spawnedAt });
+  emittedChild.exitCode = 0;
+  emittedChild.emit('exit', 0, null);
+  const postExitChild = {
+    pid: 90312,
+    parent: emittedChild.pid,
+    born: new Date(Date.now() + 500).toISOString(),
+  };
+  assert.deepEqual(
+    await afterExitTree.stop(
+      () => ({ status: 'success', purpose: 'cleanup', rows: [postExitChild] }),
+      Date.now() + 2_000
+    ),
+    { confirmed: true }
+  );
+
+  // 2. Child of a recycled rootPid row (`born >= rootRowBorn > spawnedAt + 16`) is excluded,
+  //    while an earlier lingering child (`born < rootRowBorn`) still fails closed.
+  const exitedChild = { pid: 90313, exitCode: 0, signalCode: null };
+  const recycledRoot = {
+    pid: exitedChild.pid,
+    parent: 4,
+    born: new Date(spawnedAt + 1_000).toISOString(),
+  };
+  const recycledDescendant = {
+    pid: 90314,
+    parent: exitedChild.pid,
+    born: new Date(spawnedAt + 1_050).toISOString(),
+  };
+  assert.deepEqual(
+    await createExecutionTree({ child: exitedChild, startedAt, spawnedAt }).stop(
+      () => ({ status: 'success', purpose: 'cleanup', rows: [recycledRoot, recycledDescendant] }),
+      Date.now() + 2_000
+    ),
+    { confirmed: true }
+  );
+
+  const lingeringDescendant = {
+    pid: 90315,
+    parent: exitedChild.pid,
+    born: new Date(spawnedAt + 100).toISOString(),
+  };
+  assert.deepEqual(
+    await createExecutionTree({ child: exitedChild, startedAt, spawnedAt }).stop(
+      () => ({ status: 'success', purpose: 'cleanup', rows: [recycledRoot, lingeringDescendant] }),
+      Date.now() + 2_000
+    ),
+    { confirmed: false, reason: 'descendant_identity_unknown' }
+  );
+});
+
+test('createExecutionTree cleanup retries pass-0 glitches and confirms on pass 1', async (t) => {
+  const startedAt = Date.now() - 200;
+  const spawnedAt = startedAt + 10;
+  const rootPid = 90321;
+  const conhostPid = 90322;
+  const child = { pid: rootPid, exitCode: 0, signalCode: null };
+  const fillerRow = { pid: 4, parent: 0, born: '2026-01-01T00:00:00Z' };
+
+  let conhostAlive = true;
+  t.mock.method(process, 'kill', (pid, signal) => {
+    assert.equal(signal, 0);
+    if (pid === conhostPid && !conhostAlive) {
+      throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+    }
+    return true;
+  });
+
+  let reads = 0;
+  const conhostRes = await createExecutionTree({ child, startedAt, spawnedAt }).stop(() => {
+    if (++reads === 1) {
+      return {
+        status: 'success',
+        purpose: 'cleanup',
+        rows: [{ pid: conhostPid, parent: rootPid, born: new Date(startedAt + 50).toISOString() }],
+      };
+    }
+    conhostAlive = false;
+    return { status: 'success', purpose: 'cleanup', rows: [fillerRow] };
+  }, Date.now() + 2_000);
+  assert.equal(reads, 2);
+  assert.deepEqual(conhostRes, { confirmed: true });
+
+  let partialReads = 0;
+  const partialRes = await createExecutionTree({ child, startedAt, spawnedAt }).stop(
+    () =>
+      ++partialReads === 1
+        ? { status: 'partial', reason: 'stderr_output', purpose: 'cleanup', rows: [fillerRow] }
+        : { status: 'success', purpose: 'cleanup', rows: [fillerRow] },
+    Date.now() + 2_000
+  );
+  assert.equal(partialReads, 2);
+  assert.deepEqual(partialRes, { confirmed: true });
+});

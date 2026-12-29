@@ -7,7 +7,7 @@ export { runProbeCommand };
 // Windows OS probes must not inherit the caller's cwd: a lingering handle on the workspace
 // directory makes the job/test teardown fail with EBUSY.
 const probeCwd = () => ({ cwd: os.tmpdir() });
-const DEFAULT_IDENTITY_PROBE_TIMEOUT_MS = 2_000;
+const DEFAULT_IDENTITY_PROBE_TIMEOUT_MS = 5_000;
 
 function normalizeProbeOptions(options, limit) {
   const opts = typeof options === 'function' ? { runner: options } : options || {};
@@ -356,7 +356,7 @@ function identityTable(pid) {
       ...probeCwd(),
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 2000,
+      timeout: DEFAULT_IDENTITY_PROBE_TIMEOUT_MS,
     }
   );
   if (res.error || res.status !== 0) return null;
@@ -528,7 +528,7 @@ export function createWorkerProbe({
   };
 }
 
-export const DEFAULT_EXIT_WAIT_RECHECK_MS = 1000;
+export const DEFAULT_EXIT_WAIT_RECHECK_MS = process.platform === 'win32' ? 5_000 : 1_000;
 
 function needsIdentityLookup(job, kill) {
   if (!job) return false;
@@ -716,26 +716,44 @@ function pidAliveFast(pid) {
   }
 }
 
-function startedHere(row, startedAt, spawnedAt, selfRow = null) {
-  if (row?.parent !== process.pid) return false;
-  const born = identityTicks(row.born);
-  if (born === null) return false;
-  const isPsLstart = /^[A-Z]/.test(row.born);
+function birthWindow(row, selfRow = null) {
+  const born = identityTicks(row?.born);
+  if (born === null) return null;
   const ms = Number(born / 10_000n);
-  if (!isPsLstart) {
+  if (!/^[A-Z]/.test(row.born)) {
     // Windows 的系统时钟可能落后一个时钟周期，保持 16ms 精确窗口。
-    return ms >= startedAt - 16 && ms <= spawnedAt + 16;
+    return { born, ms, tolerance: 16, selfBorn: null };
   }
   const selfBorn = selfRow ? identityTicks(selfRow.born) : null;
   if (selfBorn !== null) {
-    // 同核 ps 时钟下，直接子进程不可能早于当前父进程启动。
-    if (born < selfBorn) return false;
     const selfStartedAt = Date.now() - Math.round(process.uptime() * 1000);
     const vmOffset = Number(selfBorn / 10_000n) - selfStartedAt;
-    const adjustedMs = ms - vmOffset;
-    return adjustedMs >= startedAt - 3000 && adjustedMs <= spawnedAt + 3000;
+    return { born, ms: ms - vmOffset, tolerance: 3000, selfBorn };
   }
-  return ms >= startedAt - 5000 && ms <= spawnedAt + 5000;
+  return { born, ms, tolerance: 5000, selfBorn: null };
+}
+
+function startedHere(row, startedAt, spawnedAt, selfRow = null) {
+  if (row?.parent !== process.pid) return false;
+  const birth = birthWindow(row, selfRow);
+  if (!birth) return false;
+  // 同核 ps 时钟下，直接子进程不可能早于当前父进程启动。
+  if (birth.selfBorn !== null && birth.born < birth.selfBorn) return false;
+  return birth.ms >= startedAt - birth.tolerance && birth.ms <= spawnedAt + birth.tolerance;
+}
+
+function bornBeforeStart(row, startedAt, selfRow = null) {
+  if (!Number.isFinite(startedAt)) return false;
+  const birth = birthWindow(row, selfRow);
+  if (!birth) return false;
+  if (birth.selfBorn !== null && birth.born < birth.selfBorn) return true;
+  return birth.ms < startedAt - birth.tolerance;
+}
+
+function bornAfterWindow(row, limitAt, selfRow = null) {
+  if (!Number.isFinite(limitAt)) return false;
+  const birth = birthWindow(row, selfRow);
+  return birth ? birth.ms > limitAt + birth.tolerance : false;
 }
 
 function absent(pid) {
@@ -760,6 +778,17 @@ export function createExecutionTree({ child, startedAt, spawnedAt, root = null, 
     child?.pid === rootPid &&
     child.exitCode === null &&
     child.signalCode === null;
+  let exitedAt = null;
+  const noteExit = () => {
+    if (child && !childRunning()) exitedAt ??= Date.now();
+  };
+  if (childRunning()) {
+    child?.once?.('exit', () => {
+      exitedAt ??= Date.now();
+    });
+  } else {
+    noteExit();
+  }
   const remember = (row) => {
     if (Number.isSafeInteger(row?.pid) && row.pid > 1 && row.pid !== process.pid)
       members.set(row.pid, { ...row });
@@ -797,6 +826,12 @@ export function createExecutionTree({ child, startedAt, spawnedAt, root = null, 
     for (const row of verified.values()) {
       if (!members.has(row.pid)) remember(row);
     }
+    const selfRow = current.get(process.pid);
+    const live = childRunning();
+    if (child && !live) noteExit();
+    const rootRow = !live && child ? current.get(rootPid) : null;
+    const recycledRootBorn =
+      rootRow && bornAfterWindow(rootRow, spawnedAt, selfRow) ? identityTicks(rootRow.born) : null;
     // 父 PID 只能产生待查候选。补查时缺行不等于退出，候选也不能成为扩展子树的依据。
     for (const row of rows) {
       if (
@@ -811,9 +846,18 @@ export function createExecutionTree({ child, startedAt, spawnedAt, root = null, 
       const parent = members.get(row.parent);
       if (!parent && !(child && row.parent === rootPid)) continue;
       const born = identityTicks(row.born);
-      const parentBorn = identityTicks(parent?.born);
-      if (current.get(row.pid) && born !== null && parentBorn !== null && born < parentBorn)
-        continue;
+      const uniqueRow = current.get(row.pid);
+      if (parent) {
+        const parentBorn = identityTicks(parent.born);
+        if (uniqueRow && born !== null && parentBorn !== null && born < parentBorn) continue;
+      } else if (uniqueRow && born !== null) {
+        // 未捕获 root 时排除启动前残留死 PPID 孤儿与退出后复用 rootPid 的子进程。
+        if (bornBeforeStart(row, startedAt, selfRow)) continue;
+        if (!live) {
+          if (bornAfterWindow(row, exitedAt, selfRow)) continue;
+          if (recycledRootBorn !== null && born >= recycledRootBorn) continue;
+        }
+      }
       candidates.add(row.pid);
     }
     for (const pid of candidates) {
@@ -848,7 +892,12 @@ export function createExecutionTree({ child, startedAt, spawnedAt, root = null, 
   }
 
   async function cleanup(table, deadlineAt, { graceMs = 500, fallbackSignal = 'SIGKILL' } = {}) {
+    noteExit();
     const sent = new Map();
+    const retryWait = () =>
+      new Promise((resolve) =>
+        setTimeout(resolve, Math.min(50, Math.max(0, deadlineAt - Date.now())))
+      );
     const signal = (pid, kind) => {
       if (sent.get(pid) === kind || sent.get(pid) === 'SIGKILL') return;
       sent.set(pid, kind);
@@ -908,6 +957,14 @@ export function createExecutionTree({ child, startedAt, spawnedAt, root = null, 
       const exited = await waitForExit(verified, Math.min(deadlineAt, Date.now() + graceMs));
       if (Date.now() >= deadlineAt) break;
       if (exited) {
+        if (
+          (reason === 'descendant_identity_unknown' || reason === 'incomplete_snapshot') &&
+          pass < 2 &&
+          Date.now() < deadlineAt
+        ) {
+          await retryWait();
+          continue;
+        }
         return reason ? { confirmed: false, reason } : { confirmed: true };
       }
     }

@@ -704,3 +704,51 @@ test('createAsyncExitProbe uses async table for terminal live/reused PID', async
     { state: 'unknown', reason: 'identity_unavailable' }
   );
 });
+
+test('cancelAndWait starts wait deadline after initialProbe completes', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { cancelAndWait } = await import('../../src/commands/cancel-tree.mjs');
+    const dir = workspaceStateDir(repo);
+    const born = '2026-01-01T00:00:00Z';
+    const specFile = path.join(dir, 'jobs', 'wait-headroom.spec.json');
+    fs.mkdirSync(path.dirname(specFile), { recursive: true });
+    fs.writeFileSync(specFile, JSON.stringify({ id: 'wait-headroom', prompt: 'hi' }));
+    const job = {
+      id: 'wait-headroom',
+      target: 'codex',
+      status: 'running',
+      pid: 4243,
+      started_at: born,
+      worker_identity: { pid: 4243, born },
+      worker_started_at: born,
+      spec_file: specFile,
+    };
+    updateState((s) => s.jobs.push(job), repo);
+
+    let clock = 1000;
+    let calls = 0;
+    let alive = true;
+    const res = await cancelAndWait(job.id, repo, {
+      waitMs: 500,
+      recheckMs: 5000,
+      platform: 'win32',
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+        if (clock >= 3400) alive = false;
+      },
+      kill(pid, sig) {
+        assert.equal(sig, 0);
+        if (!alive) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      },
+      tableAsync: async () => {
+        calls++;
+        if (calls === 1) clock += 2000;
+        return [{ pid: 4243, born }];
+      },
+    });
+    assert.equal(res.ok, true, res.message);
+    assert.equal(res.status, 'canceled');
+    assert.equal(calls, 1);
+  });
+});

@@ -57,7 +57,7 @@ if (
   process.platform === 'win32' &&
   !flags.some((arg) => arg.split('=')[0] === '--test-concurrency')
 ) {
-  flags.push('--test-concurrency=4');
+  flags.push(`--test-concurrency=${process.env.CI ? 2 : 4}`);
 }
 const roots = targets.length > 0 ? targets : [TESTS_DIR];
 const files = [];

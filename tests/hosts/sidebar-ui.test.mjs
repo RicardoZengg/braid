@@ -245,7 +245,7 @@ test('dsh client bundle has zero drift, exposes ./client, and runs /braid-ctl', 
         )),
       }),
     });
-    assert.equal(cancelRes.kind, 'success');
+    assert.equal(cancelRes.kind, 'success', cancelRes.text);
     assert.equal(JSON.parse(cancelRes.text).status, 'canceled');
   });
 });
