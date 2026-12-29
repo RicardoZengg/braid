@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { braidHomeDir, realpathNative, workspaceTrajectoryDir } from './config.mjs';
-import { collectActiveFlowIds, liveJobStatus } from './job-store.mjs';
+import { collectActiveFlowIds, liveJobStatus, settleArtifacts } from './job-store.mjs';
 import { lookupWorkspaceRootInRepoIndex, removeTrajectoryFromRepoIndex } from './repo-family.mjs';
 import { readTextRetry, withStateLock } from './state-lock.mjs';
 
@@ -334,10 +334,20 @@ export function deleteTrajectoryById(
   let inspection;
   try {
     inspection = withStateLock(path.join(trajDir, 'state.lock'), () => {
+      const stateRes = readTrajectoryStateStrict(trajDir);
+      if (
+        !dryRun &&
+        stateRes.ok &&
+        !stateRes.state.jobs.length &&
+        Array.isArray(stateRes.state.pending_artifacts) &&
+        stateRes.state.pending_artifacts.length
+      ) {
+        settleArtifacts(path.join(trajDir, 'state.json'), stateRes.state);
+      }
       const check = evaluateDeletionSafety({
         id: safe.id,
         trajDir,
-        stateRes: readTrajectoryStateStrict(trajDir),
+        stateRes,
         extras: scanTrajectoryExtras(trajDir),
         activeWorkspace,
         includeExtras: Boolean(includeExtras),

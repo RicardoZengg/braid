@@ -4,7 +4,7 @@ import { requestAndSignal } from './commands/cancel-tree.mjs';
 import { isSameDirPath } from './config.mjs';
 import { dispatchContinue } from './dispatch-service.mjs';
 import { gitBranch } from './envelope.mjs';
-import { sameWorker, treeCleanupReason } from './job-store.mjs';
+import { completedExecution, sameWorker, treeCleanupReason } from './job-store.mjs';
 import { createAsyncExitProbe } from './process-tree.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import {
@@ -131,7 +131,7 @@ function steerProbeJobs(found) {
       }
     }
   }
-  return jobs;
+  return jobs.filter((job) => !completedExecution(job));
 }
 
 async function resume(ctx, options, branch, exitProbe = createAsyncExitProbe(options)) {

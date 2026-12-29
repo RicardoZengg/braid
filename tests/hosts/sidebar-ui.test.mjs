@@ -630,6 +630,7 @@ test('rowArchiveBtn disables on boardStale and refuses stale/ambiguous archive',
       assert.equal(archiveCalls.length, 1);
       assert.deepEqual(archiveCalls[0], {
         ids: ['done-arch-1'],
+        trajectoryId: 'traj-1',
         includeThread: true,
         archived: true,
       });

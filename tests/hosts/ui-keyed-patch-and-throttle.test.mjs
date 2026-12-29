@@ -203,6 +203,8 @@ test('minify-lite keeps regex, string and template literals while dropping comme
   assert.ok(incr.includes('a+ +b'), 'unary plus keeps its separating space');
   assert.doesNotThrow(() => new Function(incr));
   assert.doesNotThrow(() => new Function(slim));
+  const asi = 'let a = 2, b = 3\na++\nb--\nconst re = /ab/\nreturn [a, b, re.test("ab")]';
+  assert.deepEqual(new Function(mod.minifyJs(asi))(), [3, 2, true]);
 
   const css = [
     '/* dropped */',

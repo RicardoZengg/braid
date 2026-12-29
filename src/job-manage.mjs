@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { unresolvedJobProcesses } from './commands/cancel-tree.mjs';
+import { reconcileJobExit, unresolvedJobProcesses } from './commands/cancel-tree.mjs';
 import {
   braidHomeDir,
   globalConfigFilePath,
@@ -16,16 +16,18 @@ import {
   collectActiveFlowIds,
   inspectJob,
   sameExecution,
-  sameWorker,
   workerGone,
   refreshJobs,
   liveJobStatus,
   loadTrajectoryJobs,
   repoRoot,
+  sameTargetExecution,
+  treeCleanupReason,
+  workspaceStateDir,
   updateState,
   updateTrajectoryState,
 } from './job-store.mjs';
-import { createWorkerProbe } from './process-tree.mjs';
+import { createAsyncExitProbe, createWorkerProbe } from './process-tree.mjs';
 import { deriveProjectKey } from './session-tree.mjs';
 import {
   cancelBoardJob,
@@ -151,11 +153,20 @@ async function resolveDeletableByRoot(expandedIds, byId, cancelRunning, trajecto
   const byRoot = new Map();
   const skippedRunning = [];
   const exited = new Map();
-  const probe = createWorkerProbe();
+  const jobs = expandedIds.map((id) => byId.get(id)?.job).filter(Boolean);
+  const probe = await createAsyncExitProbe().next({ jobs });
   for (const id of expandedIds) {
     const hit = byId.get(id);
     if (!hit) continue;
     const root = hit.entry.workspace_root;
+    if (treeCleanupReason(hit.job)) {
+      const reconciled = await reconcileJobExit(
+        trajectoryDir || workspaceStateDir(root),
+        hit.job,
+        probe
+      );
+      if (reconciled) hit.job = reconciled;
+    }
     const { job } = hit;
     const view = inspectJob(job, probe);
     const { status } = view;
@@ -167,7 +178,7 @@ async function resolveDeletableByRoot(expandedIds, byId, cancelRunning, trajecto
           id,
           status,
           target: job.target,
-          error: `Process exit unconfirmed; recheck with braid observe ${id}`,
+          error: `Process exit unconfirmed; recheck with braid cancel ${id}`,
         });
         continue;
       }
@@ -243,11 +254,7 @@ export async function deleteWorkspaceJobs(
         const prior = byId.get(job.id).job;
         const check = exited.get(job.id);
         const unchanged =
-          sameWorker(job, prior) &&
-          job.target_pid === prior.target_pid &&
-          job.target_identity?.pid === prior.target_identity?.pid &&
-          job.target_identity?.born === prior.target_identity?.born &&
-          job.cancel_requested_at === prior.cancel_requested_at;
+          sameTargetExecution(job, prior) && job.cancel_requested_at === prior.cancel_requested_at;
         const status = liveJobStatus(job, check && unchanged ? () => check : undefined);
         if (
           !sameExecution(job, prior) ||
@@ -464,7 +471,11 @@ function summarizeTrajectoryDir(dirName, trajDir, activeWorkspace, currentHost, 
   };
 }
 
-export function listAllTrajectories({ activeWorkspace = null, currentHost = null } = {}) {
+export function listAllTrajectories({
+  activeWorkspace = null,
+  currentHost = null,
+  probe = createWorkerProbe(),
+} = {}) {
   const rootDir = path.join(braidHomeDir(), 'trajectories');
   if (!fs.existsSync(rootDir)) return [];
   let activeResolved = null;
@@ -476,7 +487,6 @@ export function listAllTrajectories({ activeWorkspace = null, currentHost = null
     }
   }
   const items = [];
-  const probe = createWorkerProbe();
   for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     if (entry.name.startsWith('.')) continue; // 删除隔离目录 `.trash-*`

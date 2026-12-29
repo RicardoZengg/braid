@@ -9,9 +9,14 @@ import { computeVerificationFreshness, verificationResult } from '../verify-runn
 import {
   collectChildObservations,
   isStaleTaskExecution,
+  missingVerification,
   readVerifiedStageResult,
 } from './checkpoint.mjs';
-import { effectiveStageDependencies, waitingStageKeys } from './staged.mjs';
+import {
+  effectiveStageDependencies,
+  verificationSourceStages,
+  waitingStageKeys,
+} from './staged.mjs';
 
 const MAX_EXCERPT_BYTES = 280;
 const MAX_TASK_FILES = 12;
@@ -137,14 +142,24 @@ export function buildWorkflowApprovalEvidence(
   for (const key of waiting) {
     const i = wf.stages.findIndex((stage) => stage.key === key);
     if (i < 0) continue;
-    const dependencies = effectiveStageDependencies(wf, i).map((dep) => {
+    const stage = wf.stages[i];
+    const sources = new Set(effectiveStageDependencies(wf, i));
+    if (stage.verify_gate === 'required') {
+      for (const source of verificationSourceStages(wf, key)) sources.add(source);
+    }
+    const dependencies = [...sources].map((dep) => {
       if (!evidenceByKey.has(dep)) {
         evidenceByKey.set(dep, stageEvidence(wf, dep, byId, freshnessMemo, sharedProbe));
       }
       return evidenceByKey.get(dep);
     });
     const title = redactSensitiveText(wf.stages[i].title || key);
-    approvals.push({ waiting_stage: { key, title }, dependencies });
+    const blocked = missingVerification(wf, stage, root, byId, freshnessMemo);
+    approvals.push({
+      waiting_stage: { key, title },
+      dependencies,
+      ...(blocked && { verify_gate_blocked: blocked }),
+    });
   }
   if (!approvals.length) return null;
   // 旧客户端只读取第一个待审阶段的单前驱字段。

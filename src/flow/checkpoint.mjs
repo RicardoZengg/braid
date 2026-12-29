@@ -472,11 +472,10 @@ export function isStaleTaskExecution(task, child) {
   return seq != null && task.execution_seq != null && seq !== task.execution_seq;
 }
 
-function missingVerification(wf, stage, root) {
+export function missingVerification(wf, stage, root, byId, memo = new Map()) {
   if (stage.verify_gate !== 'required') return null;
   const sources = verificationSourceStages(wf, stage.key);
-  const { byId } = collectFamilyJobs(root);
-  const memo = new Map();
+  byId ??= collectFamilyJobs(root).byId;
   for (const [slot, task] of Object.entries(wf.tasks || {})) {
     if (!task.verify || !sources.has(task.stage_key) || task.phase === 'skipped') continue;
     const child = byId.get(task.job_id);

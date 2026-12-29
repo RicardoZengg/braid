@@ -646,9 +646,10 @@ function renderInteractiveDiffTab({
     sendBtn.disabled = Boolean(st.sendingReview || blocked());
     if (blocked()) sendBtn.title = recoveryMessage(blocked(), tr);
     sendBtn.setAttribute('data-action', 'send-diff-review');
+    const epoch = st.selectionEpoch;
     sendBtn.addEventListener('click', async () => {
       const prompt = composeDiffReviewPrompt(st.diffComments);
-      if (!prompt || blocked()) return;
+      if (epoch !== st.selectionEpoch || st.sendingReview || !prompt || blocked()) return;
       const targetJobId = st.job.id;
       if (canDirectContinue) {
         st.sendingReview = true;
@@ -661,6 +662,7 @@ function renderInteractiveDiffTab({
             ...recoveryTarget(st.job, st.detail),
           });
           if (res && res.ok) {
+            if (st.destroyed || epoch !== st.selectionEpoch) return;
             if (draftKey) {
               saveJobDraft(draftKey, {
                 diffComments: [],
@@ -685,8 +687,10 @@ function renderInteractiveDiffTab({
         } catch (err) {
           showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
         } finally {
-          st.sendingReview = false;
-          if (!st.destroyed && st.job && st.job.id === targetJobId) render();
+          if (epoch === st.selectionEpoch) {
+            st.sendingReview = false;
+            if (!st.destroyed) render();
+          }
         }
       } else {
         emitCmd(`braid continue --id ${targetJobId} --prompt "${shellQuotePrompt(prompt)}"`);

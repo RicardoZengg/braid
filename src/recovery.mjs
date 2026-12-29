@@ -102,12 +102,13 @@ export function recoverySummary(job, item, freshness) {
     waitingStageKeys(job.workflow).length || item.workflow_phase === 'waiting_approval';
   const worker = item.worker_state;
   const pidReused = worker === 'reused' && job.status === 'running';
+  const needsReconcile = job.status === 'running' && worker === 'exited';
   const unsafe =
     worker === 'unknown' ||
     pidReused ||
     (!live && treeCleanupReason(job)) ||
     item.reason === 'incomplete_teardown';
-  if (unsafe) reasons.push('worker');
+  if (unsafe || needsReconcile) reasons.push('worker');
   if (failed && item.reason === 'launch_error') reasons.push('launch');
   const limited =
     job.routing_failure ||
@@ -193,6 +194,10 @@ export function recoveryEvidence(job, item, spec, family, probe, approvals, scop
   const evidence = {
     checked_at: new Date().toISOString(),
     spec_available: matchingLaunchSpec(job, spec),
+    can_reconcile:
+      !scope &&
+      ((job.status === 'running' && ['reused', 'exited'].includes(item.worker_state)) ||
+        (job.status !== 'running' && job.tree_cleanup?.confirmed === false)),
     worker_pid: job.pid,
     actions: {},
     retryable_channels: [],
@@ -204,21 +209,7 @@ export function recoveryEvidence(job, item, spec, family, probe, approvals, scop
     blocked: scope || summary.blocked,
     approval_revision: approvals ? boardDigest(approvals.approvals) : null,
     blocked_stages: (approvals?.approvals || [])
-      .filter(({ dependencies }) =>
-        dependencies.some((dep) => {
-          if (dep.phase === 'skipped' || (dep.phase === 'failed' && dep.fallback_routed)) {
-            return false;
-          }
-          return (
-            dep.phase !== 'done' ||
-            dep.tasks.some(
-              (task) =>
-                Boolean(task.issue) ||
-                (task.verification && task.verification.freshness !== 'current')
-            )
-          );
-        })
-      )
+      .filter(({ verify_gate_blocked }) => verify_gate_blocked)
       .map(({ waiting_stage }) => waiting_stage.key),
   };
   const { actions } = evidence;

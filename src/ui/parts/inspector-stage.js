@@ -170,6 +170,10 @@ function createInspectorStage(ctx) {
     const d = st.detail || {};
     return [
       deliveryStamp(st.detail || st.job),
+      st.cleaningWorktree,
+      st.cleanupConfirm?.count,
+      st.job.worktree_path,
+      ctx.recoveryBlocked('cleanup-worktree'),
       st.job.id,
       st.job.status,
       st.job.elapsed_ms,
@@ -221,6 +225,8 @@ function createInspectorStage(ctx) {
       st.detailError,
       st.job._board_stale,
       st.canceling ? 1 : 0,
+      st.archiving ? 1 : 0,
+      st.deletingId,
       st.deleteConfirm ? 1 : 0,
     ].join('\u0006');
   }

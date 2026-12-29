@@ -344,6 +344,7 @@ function modelsCliArgs(args) {
   const cliArgs = ['models', '--json'];
   if (args.target) cliArgs.push('--to', String(args.target));
   if (args.refresh) cliArgs.push('--refresh');
+  else if (args.fast !== false) cliArgs.push('--fast');
   return cliArgs;
 }
 

@@ -148,6 +148,7 @@ export function sameWorker(job, prior) {
     job.pid === prior.pid &&
     job.worker_started_at === prior.worker_started_at &&
     job.worker_identity?.pid === prior.worker_identity?.pid &&
+    job.worker_identity?.linux_start === prior.worker_identity?.linux_start &&
     job.worker_identity?.born === prior.worker_identity?.born
   );
 }
@@ -160,9 +161,12 @@ export function sameTargetExecution(job, prior) {
     job.execution_started_at === prior.execution_started_at &&
     job.hard_deadline_at === prior.hard_deadline_at &&
     job.target_identity?.pid === prior.target_identity?.pid &&
+    job.target_identity?.linux_start === prior.target_identity?.linux_start &&
     job.target_identity?.born === prior.target_identity?.born &&
     job.target_identity?.parent === prior.target_identity?.parent &&
     job.tree_cleanup?.confirmed === prior.tree_cleanup?.confirmed &&
+    JSON.stringify(job.tree_cleanup?.descendants) ===
+      JSON.stringify(prior.tree_cleanup?.descendants) &&
     job.tree_cleanup?.reason === prior.tree_cleanup?.reason
   );
 }
@@ -178,6 +182,21 @@ export function treeCleanupReason(job) {
 
 export function workerGone(check) {
   return check?.state === 'exited' || check?.state === 'reused';
+}
+
+// 正常交付时目标已经退出，worker 还可能在补投。旧记录没有清理字段。
+export function completedExecution(job) {
+  return (
+    job.status === 'done' &&
+    !job.cancel_requested_at &&
+    job.reason !== 'incomplete_teardown' &&
+    !treeCleanupReason(job)
+  );
+}
+
+// .status.json 先于 state.json 写入。仅在 worker 已退出时允许用它补全丢失的提交。
+export function settledInState(job, view) {
+  return job.status !== 'running' || workerGone(view?.worker_check) || !job.pid;
 }
 
 // Read-only projection. Never query the OS process table from a locked mutation or prune.
@@ -487,7 +506,7 @@ function commitState(file, state, before) {
   if (plan.length) settleArtifacts(file, state);
 }
 
-function settleArtifacts(file, state, dryRun = false) {
+export function settleArtifacts(file, state, dryRun = false) {
   const plan = state.pending_artifacts;
   const report = cleanJobArtifacts(path.dirname(file), state.jobs, plan, dryRun);
   if (!dryRun && report.failed.length !== plan.length) {

@@ -316,6 +316,7 @@ function parseGrokProbeResult(res, deps) {
       source: grokFileSource(fileInfo),
       models: mergeGrokEntries(fileInfo, builtinGrokModels()),
       warning: 'grok models failed',
+      retryable: true,
     };
   }
   const orderedIds = parsed.defaultModel
@@ -371,7 +372,12 @@ function readCodexConfiguredModel(codexHome, readFile) {
 function parseAgyProbeResult(res) {
   const live = res?.status === 0 ? parseAgyModels(res.stdout) : [];
   if (!live.length) {
-    return { source: 'agy aliases', models: builtinAgyModels(), warning: 'agy models failed' };
+    return {
+      source: 'agy aliases',
+      models: builtinAgyModels(),
+      warning: 'agy models failed',
+      retryable: true,
+    };
   }
   // The probe is authoritative: merging braid's alias families back in keeps
   // advertising families agy has already retired, which is exactly the drift the
@@ -499,6 +505,7 @@ function writeProbeCache(cachePath, cached, target, result, now) {
     withStateLock(`${cachePath}.lock`, () => {
       const latest = readCacheFile(cachePath, (p) => fs.readFileSync(p, 'utf8')) || cached;
       const prior = latest?.targets?.[target];
+      if (result.warning && !prior?.warning && isCacheHitFresh(prior, now)) return;
       // Never let a slower, older probe overwrite a fresher result already committed on disk.
       if (prior && Number(prior.fetched_at || 0) > Number(result.fetched_at || 0)) {
         return;

@@ -570,6 +570,48 @@ test('07-3: unconfirmed cleanup blocks cancellation success and steer', async ()
   });
 });
 
+test('reconcile cleanup only after worker, target and known descendants have exited', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { cancelAndWait } = await import('../../src/commands/cancel-tree.mjs');
+    const started = '2026-01-01T00:00:00Z';
+    const job = {
+      id: 'lost',
+      target: 'codex',
+      status: 'running',
+      pid: 42,
+      target_pid: 43,
+      started_at: started,
+      worker_started_at: started,
+      execution_started_at: started,
+      tree_cleanup: {
+        confirmed: false,
+        reason: 'cleanup_pending',
+        descendants: [{ pid: 44, born: started }],
+      },
+    };
+    updateState((state) => state.jobs.push(job), repo);
+    let live = 43;
+    const check = () =>
+      cancelAndWait(job.id, repo, {
+        waitMs: 0,
+        probe: ({ pid }) => ({
+          state: pid === live ? 'matched' : pid === 42 ? 'reused' : 'exited',
+        }),
+        cleanupTable: async () => ({ status: 'success', rows: [{ pid: 100, parent: 1 }] }),
+        kill: () => assert.fail('must not signal'),
+      });
+    assert.equal((await check()).ok, false);
+    live = 44;
+    assert.equal((await check()).ok, false);
+    live = 0;
+    assert.equal((await check()).ok, true);
+    const saved = loadState(repo).jobs[0];
+    assert.equal(saved.status, 'crashed');
+    assert.equal(saved.tree_cleanup.confirmed, true);
+    assert.equal(saved.tree_cleanup.previous_reason, 'cleanup_pending');
+  });
+});
+
 test('M01/M05: interrupted marker, target barrier and stale exit notification', async () => {
   await withTempWorkspace(async ({ repo }) => {
     const { cancelAndWait } = await import('../../src/commands/cancel-tree.mjs');

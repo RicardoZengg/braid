@@ -678,13 +678,23 @@ function createSettingsOrder(ctx, redraw, flushPicker) {
     const ui = key ? { modelOrder: { [key]: order } } : { agentOrder: order };
     // Serialize actual writes, even when the user has already moved the next item.
     const write = async () => {
-      let ok = false;
+      let result;
       try {
-        ok = (await adapter.patchSettings({ ui }))?.ok;
+        result = await adapter.patchSettings({ ui });
       } catch {
         // A transport failure follows the same rollback path as a rejected patch.
       }
-      if (ok) edit.confirmed = order;
+      const ok = result?.ok;
+      if (ok) {
+        edit.confirmed = order;
+        if (!st.destroyed && edits.get(key) === edit) {
+          const saved = key ? { modelOrder: { ...st.uiPrefs.modelOrder, [key]: order } } : ui;
+          st.uiPrefs = { ...st.uiPrefs, ...saved };
+          st.config = { ...st.config, ui: { ...st.config?.ui, ...saved } };
+          mpState.uiPrefs = st.uiPrefs;
+          ctx.onSettingsChanged?.({ ...result, config: st.config });
+        }
+      }
       if (edit.current !== order || st.destroyed || edits.get(key) !== edit) return;
       edit.pending = null;
       edit.revision = ++revision;
@@ -730,7 +740,7 @@ function createSettingsOrder(ctx, redraw, flushPicker) {
       const all = ids(key, available);
       const visible = key
         ? available
-        : visibleAgentIds(st.uiPrefs, all).filter(
+        : visibleAgentIds(st.uiPrefs, available, all).filter(
             (item) => (st.enabledAgents[item] !== false) === enabled
           );
       if (key && (st.enabledAgents[key] === false || !visibleAgentIds(st.uiPrefs).includes(key)))

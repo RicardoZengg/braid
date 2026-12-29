@@ -118,7 +118,7 @@
   const SSE_READY_TIMEOUT_MS = 4_000;
   const sseClientId = `agy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
-  async function fetchJson(url, options, retry = false, steer = false) {
+  async function fetchJson(url, options, retry = false, steer = false, timeout = FETCH_TIMEOUT_MS) {
     const board = url.startsWith('/api/board?');
     let slot;
     if (board) {
@@ -134,7 +134,7 @@
       typeof AbortSignal !== 'undefined' &&
       typeof AbortSignal.timeout === 'function'
     ) {
-      reqOpts.signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+      reqOpts.signal = AbortSignal.timeout(timeout);
     }
     const res = await fetch(url, reqOpts);
     if (board && res.status === 304) {
@@ -254,7 +254,8 @@
     // Keep reads on GET /api/* so ETag/304 works and read-only views (like the left sidebar)
     // never trip POST CSRF/token checks or 404 against a sidecar process predating /api/ctl.
     const readUrl = buildReadUrl(action, payload);
-    if (readUrl) return fetchJson(readUrl, { headers: buildHeaders() });
+    const timeout = window.BraidBoard.controlTimeoutMs?.(action, payload, FETCH_TIMEOUT_MS);
+    if (readUrl) return fetchJson(readUrl, { headers: buildHeaders() }, false, false, timeout);
     const steer = action === 'steer' || action.startsWith('steer:');
     const legacyPost = POST_ENDPOINTS[action] || null;
     const body = Object.assign(legacyPost ? {} : { action }, payload || {});
@@ -280,7 +281,8 @@
         body: JSON.stringify(body),
       },
       false,
-      steer
+      steer,
+      timeout
     ).finally(() => {
       if (!opts?.write) return;
       if (action !== 'steer') return boards.clear();

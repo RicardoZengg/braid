@@ -833,6 +833,33 @@ test('patchGlobalConfig and setGlobalConfigValue handle grok, agents, and limits
   });
 });
 
+test('transient models command failure preserves fresh agy and grok catalogs', async () =>
+  withTempDir(async (home, cachePath) => {
+    for (const target of ['agy', 'grok']) {
+      const deps = {
+        home,
+        resolveBinary: () => '/fake/' + target,
+        runAsync: async () => ({
+          status: 0,
+          stdout: target === 'agy' ? AGY_OUTPUT : 'Available models:\n  - grok-4.7\n',
+        }),
+      };
+      const opts = { cachePath, deps };
+      const valid = await discoverTargetModelsAsync(target, { ...opts, now: 1000 });
+      assert.equal(valid.warning, undefined);
+      deps.runAsync = async () => {
+        throw new Error('temporary outage');
+      };
+      const failed = await discoverTargetModelsAsync(target, { ...opts, refresh: true, now: 2000 });
+      assert.ok(failed.warning);
+      assert.equal(failed.retryable, true);
+      const cached = await discoverTargetModelsAsync(target, { ...opts, now: 3000 });
+      assert.equal(cached.cached, true);
+      assert.equal(cached.fetched_at, valid.fetched_at);
+      assert.equal(cached.source, valid.source);
+    }
+  }));
+
 test('08-A: concurrent probes keep order, isolate errors, guard cache and refresh', async () =>
   withTempDir(async (home, cachePath) => {
     const started = [];

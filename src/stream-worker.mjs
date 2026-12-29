@@ -72,6 +72,7 @@ function createDescendantTracker(state, opts, session, safely) {
     const tree = state.tree;
     const prior = tree.getRoot();
     tree.sample(rows);
+    opts.observeOwner?.(rows);
     if (!prior && tree.getRoot()) {
       update({ ...state.launch, target_identity: tree.getRoot() });
     }
@@ -382,6 +383,10 @@ function createStreamLifecycle({ job, driver, session, procTracker, state, updat
           'bounded.'
       );
       if (result.confirmed) result = { confirmed: false, reason: 'inherited_pipes' };
+    }
+    if (!result.confirmed) {
+      const descendants = procTracker.getKnown();
+      if (descendants.length) result = { ...result, descendants };
     }
     state.treeCleanup = result;
     if (!result.confirmed) session.warn(`Process-tree cleanup unconfirmed (${result.reason}).`);

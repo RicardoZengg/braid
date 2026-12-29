@@ -49,7 +49,7 @@ function renderSettingsAgentsTab(ctx, tr) {
   const enabledHandle = ctx.order.bind(enabledWrap, '', true);
   const disabledHandle = ctx.order.bind(disabledWrap, '', false);
   ctx.order.feedback(frag, '');
-  for (const id of visibleAgentIds(st.uiPrefs, ctx.order.ids('', cards.keys()))) {
+  for (const id of visibleAgentIds(st.uiPrefs, cards.keys(), ctx.order.ids('', cards.keys()))) {
     const meta = cards.get(id);
     if (!meta) continue;
     const enabled = st.enabledAgents[meta.id] !== false;

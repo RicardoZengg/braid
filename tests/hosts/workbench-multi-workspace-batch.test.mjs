@@ -851,7 +851,10 @@ test('the batch bar paints labels up front and deletes per trajectory', async ()
 
 test('batch results preserve successes and single-flight retry only failed items', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
-    const { adapter, state } = createFixture();
+    const { adapter, state, cloudJob, backendJob } = createFixture();
+    cloudJob.id = backendJob.id = 'shared-id';
+    cloudJob.trajectory_id = 'traj-cloud';
+    backendJob.trajectory_id = 'traj-backend';
     let backendAttempts = 0;
     adapter.deleteJobs = async (opts) => {
       state.deleteCalls.push(opts);

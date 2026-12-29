@@ -670,13 +670,14 @@ function validateTimeout(k, v) {
   }
 }
 
-export function normalizeDisplayOrder(ids, agents = false) {
+export function normalizeDisplayOrder(ids, agents = false, routing = false) {
   if (!Array.isArray(ids) || !ids.length) return null;
   const order = new Set();
   for (const id of ids) {
     if (typeof id !== 'string' || !id.trim() || FORBIDDEN_MAP_KEYS.has(id.trim())) return null;
     if (agents && !CONFIG_AGENT_TARGETS.has(id)) return null;
-    if (id !== 'inherit') order.add(id);
+    if (routing) order.add(id.trim());
+    else if (id !== 'inherit') order.add(id);
   }
   return order.size ? [...order] : null;
 }
@@ -707,30 +708,30 @@ function validateUiPref(k, v, previous) {
     return orders;
   }
   if (k === 'profileOrder') {
-    if (!Array.isArray(v) || v.some((id) => typeof id !== 'string' || !id.trim())) {
+    const order = normalizeDisplayOrder(v, false, true);
+    if (!order) {
       throw new Error('invalid ui.profileOrder (expected profile IDs)');
     }
-    return [...new Set(v.map((id) => id.trim()))];
+    return order;
   }
   if (k === 'scenarioOrder') {
     if (
       !v ||
       typeof v !== 'object' ||
       Array.isArray(v) ||
-      Object.getPrototypeOf(v) !== Object.prototype
+      Object.getPrototypeOf(v) !== Object.prototype ||
+      !Object.keys(v).length
     ) {
       throw new Error('invalid ui.scenarioOrder (expected grouped scenario IDs)');
     }
     const orders =
       previous && typeof previous === 'object' && !Array.isArray(previous) ? { ...previous } : {};
     for (const [group, ids] of Object.entries(v)) {
-      if (!group.trim() || FORBIDDEN_MAP_KEYS.has(group) || !Array.isArray(ids)) {
+      const order = normalizeDisplayOrder(ids, false, true);
+      if (!group.trim() || FORBIDDEN_MAP_KEYS.has(group.trim()) || !order) {
         throw new Error(`invalid ui.scenarioOrder.${group}`);
       }
-      if (ids.some((id) => typeof id !== 'string' || !id.trim())) {
-        throw new Error(`invalid ui.scenarioOrder.${group}`);
-      }
-      orders[group] = [...new Set(ids.map((id) => id.trim()))];
+      orders[group.trim()] = order;
     }
     return orders;
   }

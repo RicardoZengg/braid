@@ -130,14 +130,21 @@ async function checkCodexDeletion(board, trajectoryId, ownJobId, otherJobId, nex
   assert.equal((await board('alpha', 'list')).jobs.length, 0);
   assert.equal((await board('beta', 'list')).jobs.length, 1);
   assert.equal(
-    (await board('global', 'archive', { trajectoryId, id: ownJobId, archived: false })).ok,
-    true
+    (
+      await board('global', 'archive', {
+        trajectoryId,
+        ids: [ownJobId, 'removed'],
+        archived: false,
+      })
+    ).not_found[0],
+    'removed'
   );
   const deleted = await board('alpha', 'delete', {
-    ids: [ownJobId],
+    ids: [ownJobId, 'removed'],
     includeThread: true,
   });
   assert.equal(deleted.ok, true, JSON.stringify(deleted));
+  assert.deepEqual(deleted.not_found, ['removed']);
   assert.deepEqual(deleted.deleted.sort(), [ownJobId, nextJobId].sort());
   assert.equal((await board('alpha', 'list')).jobs.length, 0);
   assert.deepEqual(

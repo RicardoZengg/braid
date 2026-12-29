@@ -259,8 +259,6 @@ const PUSH_CONTROL_ACTIONS = new Set([
   'callback:retry',
   'worktree:cleanup',
   'session:note',
-  'settings:patch',
-  'config',
 ]);
 
 // Actions that change one workspace's jobs. `fallbackLatest` resolves a different workspace on
@@ -293,6 +291,10 @@ function pushControlChange(sseHub, cwd, action, res, { before = null, trajectory
         ? sseHub.resolveFamilyDirKeys(before.workspace)
         : [res.body?.trajectory_dir].filter(Boolean);
     sseHub.notifyTrajectoriesChanged('trajectory:delete', { dirKeys });
+    return;
+  }
+  if (['settings:patch', 'config', 'routing:reset'].includes(action)) {
+    sseHub.notifyTrajectoriesChanged(action);
     return;
   }
   if (!PUSH_CONTROL_ACTIONS.has(action)) return;
@@ -416,6 +418,10 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
     }
     return handleSessionlessCtl(connCtx, sseHub, action, payload, liveTitles);
   }
+  const cwd = await resolveRecordedSessionCwd(connCtx, sessionId);
+  if (!cwd) {
+    return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
+  }
   const workspaceRaw = typeof payload.workspace === 'string' ? payload.workspace.trim() : '';
   if (action === 'send' && workspaceRaw) {
     const explicitWorkspace = normalizeAbsoluteCwd(workspaceRaw);
@@ -432,10 +438,6 @@ async function handleBraidCtlFetch(connCtx, sseHub, req) {
     );
     pushControlChange(sseHub, explicitWorkspace, action, res);
     return ctlHttpJson(res.body, res.status);
-  }
-  const cwd = await resolveRecordedSessionCwd(connCtx, sessionId);
-  if (!cwd) {
-    return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
   }
   const res = await runCtlAction(cwd, sessionId, payload, liveTitles, null, connCtx);
   pushControlChange(sseHub, cwd, action, res);

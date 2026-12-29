@@ -281,6 +281,11 @@ function mountWorkbench(container, adapter) {
   let inspectorCtrl = null;
   let settingsCtrl = null;
   let routingCtrl = null;
+  let routingTrajectory;
+  const activeRoutingTrajectory = () =>
+    st.jobs.find((job) => boardJobKey(job) === st.selectedId)?._trajectory_id ||
+    st.navigationScope?.[1] ||
+    st.workspaceBoards[0]?.trajectoryId;
   let openDispatchHandle = null;
   let sseReleaseTimer = null;
   let missedEvents = false;
@@ -362,6 +367,7 @@ function mountWorkbench(container, adapter) {
 
   function handleDispatched(res) {
     if (st.destroyed || !res || !res.job_id) return;
+    st.pinnedRecovery = null;
     st.pendingSelectJobId = res.job_id;
     st.userPickedNav = true;
     if (st.nav !== 'tasks') switchNav('tasks');
@@ -820,11 +826,10 @@ function mountWorkbench(container, adapter) {
         if (ui.theme) st.themeMode = ui.theme;
         applyBraidAppearance(st.palette, st.themeMode, root);
       });
+      routingTrajectory = activeRoutingTrajectory();
       routingCtrl = mountRoutingPanel(stage, adapter, {
         embedded: true,
-        trajectoryId:
-          st.jobs.find((job) => boardJobKey(job) === st.selectedId)?._trajectory_id ||
-          st.workspaceBoards[0]?.trajectoryId,
+        trajectoryId: routingTrajectory,
         initialEnabledAgents: st.enabledAgents,
         initialUiPrefs: st.uiPrefs,
         onSettingsChanged: (res) => {
@@ -886,8 +891,15 @@ function mountWorkbench(container, adapter) {
           j._trajectory_id === previous._trajectory_id &&
           (!pin || draftKeyForJob(j) === draftKeyForJob(previous))
       );
-    const expired = pin && !retained;
+    const replaced =
+      pin &&
+      !retained &&
+      merged.jobs.some(
+        (job) => job.id === previous.id && job._trajectory_id === previous._trajectory_id
+      );
+    const expired = pin && !retained && (partial || replaced);
     const ambiguous = previous && !retained && merged.jobs.some((j) => j.id === previous.id);
+    if (pin && !retained && !expired) st.pinnedRecovery = null;
     if (retained) {
       st.selectedId = boardJobKey(retained);
       if (pin) {
@@ -929,9 +941,7 @@ function mountWorkbench(container, adapter) {
         showBraidToast(t().recoveryStale, 'info');
       }
       if (!partial) {
-        const replaced = st.jobs.some(
-          (job) => job.id === held.job.id && job._trajectory_id === held.job._trajectory_id
-        );
+        if (!replaced) st.pinnedRecovery = null;
         inspectorCtrl?.setJob(
           replaced && held.job.recovery?.reasons.length ? { ...held.job, _board_stale: true } : null
         );
@@ -959,6 +969,16 @@ function mountWorkbench(container, adapter) {
       const selectedJob = st.jobs.find((j) => boardJobKey(j) === st.selectedId);
       inspectorCtrl?.setJob(selectedJob);
     }
+    if (st.nav === 'routing' && !partial) {
+      // 切换工作区期间先卸载旧面板，等新主板确认轨迹后再请求策略。
+      if (!st.navigationScope) {
+        routingCtrl?.destroy();
+        routingCtrl = null;
+        stage.textContent = '';
+      } else if (!routingCtrl || routingTrajectory !== activeRoutingTrajectory()) {
+        switchNav('routing');
+      }
+    }
     if (pendingFocusJob && !partial && !st.queuedRefresh) {
       const req = pendingFocusJob;
       pendingFocusJob = null;
@@ -982,6 +1002,7 @@ function mountWorkbench(container, adapter) {
     pendingFocusJob = null;
     if (workspaces.accessLost(err)) {
       st.pinnedRecovery = st.batchResult = null;
+      st.navigationScope = null;
       workspaces.reset();
       applyBoard({
         jobs: [],

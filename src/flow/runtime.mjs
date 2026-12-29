@@ -8,7 +8,7 @@ import {
   hasRunningDescendants,
 } from '../commands/lifecycle.mjs';
 import { formatStandingInstructions, stripDeliverableFooter } from '../envelope.mjs';
-import { inspectJob, loadState, repoRoot, workerGone } from '../job-store.mjs';
+import { inspectJob, loadState, repoRoot, settledInState } from '../job-store.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
 import { boundSnapshot, createActivityTracker, excerpt } from '../observation.mjs';
 import { fileExistsRetry, readTextRetry } from '../state-lock.mjs';
@@ -190,12 +190,10 @@ export async function awaitDetachedJob(jobId, root, isAborted, signals = []) {
         return { job: found, status: view.status, view };
       };
       let { job, status, view } = readCurrent();
-      const settledInState = () =>
-        job.status !== 'running' || workerGone(view?.worker_check) || !job.pid;
       const checkDone = () => ({
         settled:
           status !== 'running' &&
-          (watch.deadline ? !hasRunningDescendants(jobId, root) : settledInState()),
+          (watch.deadline ? !hasRunningDescendants(jobId, root) : settledInState(job, view)),
         timedOut: Boolean(watch.deadline && Date.now() >= watch.deadline),
       });
       let state = checkDone();
@@ -213,7 +211,7 @@ export async function awaitDetachedJob(jobId, root, isAborted, signals = []) {
           check: () => {
             if (isAborted()) return true;
             ({ job, status, view } = readCurrent());
-            return status !== 'running' && settledInState();
+            return status !== 'running' && settledInState(job, view);
           },
         });
         if (isAborted() && !watch.deadline) continue;

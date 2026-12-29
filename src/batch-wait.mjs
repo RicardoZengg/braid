@@ -8,6 +8,7 @@ import {
   loadState,
   lookupJob,
   sameWorker,
+  settledInState,
 } from './job-store.mjs';
 import { bytes, excerpt } from './observation.mjs';
 import { boundPendingDecision, findWaitEarlyExit } from './pending-decision.mjs';
@@ -275,7 +276,7 @@ function readBatchEntries(ids, rootsById, defaultRoot, probe, missingMessage, pr
     const prior = previous?.[index];
     const cached = prior?.workerCheck && sameWorker(job, prior.job);
     const view = inspectJob(job, cached ? () => prior.workerCheck : probe);
-    Object.assign(job, view);
+    if (settledInState(job, view)) Object.assign(job, view);
     return { id, job, status: job.status, workerCheck: view.worker_check };
   });
 }

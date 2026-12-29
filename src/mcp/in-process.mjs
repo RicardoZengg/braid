@@ -7,7 +7,18 @@ import { pathToFileURL } from 'node:url';
 const DISCOVERY_ENV_KEYS = ['BRAID_HOME', 'BRAID_CONFIG', 'BRAID_CONFIG_DIR'];
 // `braid_models` probes harness binaries, so their overrides must reach the CLI too.
 const BINARY_ENV_KEYS = ['AGY_BIN', 'CODEX_BIN', 'CLAUDE_BIN', 'DSH_BIN', 'GROK_BIN'];
-const MODEL_ENV_KEYS = [...DISCOVERY_ENV_KEYS, ...BINARY_ENV_KEYS, 'BRAID_ROUTING_DEPTH'];
+const MODEL_ENV_KEYS = [
+  ...DISCOVERY_ENV_KEYS,
+  ...BINARY_ENV_KEYS,
+  'BRAID_ROUTING_DEPTH',
+  'DSH_HOME',
+  'GROK_HOME',
+  'CLAUDE_CONFIG_DIR',
+  'CODEX_HOME',
+  'ProgramData',
+  'HOME',
+  'USERPROFILE',
+];
 const coreCache = new Map();
 
 function cliFailure(message, exitCode = 1) {
@@ -98,7 +109,7 @@ async function modelsOutcome(core, args, cwd) {
   const { config } = core.config.loadEffectiveConfig({
     workspaceRoot: core.jobStore.repoRoot(cwd),
   });
-  const payload = { targets: result.targets, defaults: config.defaults, mappings: config.mappings };
+  const payload = { ...result, defaults: config.defaults, mappings: config.mappings };
   return { text: JSON.stringify(payload, null, 2), exitCode: 0 };
 }
 

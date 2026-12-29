@@ -619,6 +619,9 @@ function createInspectorController(container, opts) {
       st.job = job || null;
       const nextStamp = jobContentStamp(st.job);
       if (!sameJob) {
+        st.selectionEpoch = (st.selectionEpoch || 0) + 1;
+        st.canceling = st.archiving = st.sendingReview = st.cleaningWorktree = false;
+        st.deletingId = st.cleanupConfirm = null;
         clearDelTimer();
         stopLivePoll();
         st.detailSeq++;
@@ -666,7 +669,10 @@ function createInspectorController(container, opts) {
       // Board refreshes re-send the same job every few hundred ms; only rebuild when it changed.
       const changed = !sameJob || nextStamp !== prevStamp;
       if (sameJob && !changed) ctx.steer.refresh();
-      if (staleChanged) clearDelTimer();
+      if (staleChanged) {
+        st.cleanupConfirm = null;
+        clearDelTimer();
+      }
       if (changed || initialTab || staleChanged || reason)
         render({ deferIfTyping: sameJob, force: !sameJob || Boolean(reason) });
       if (st.job) {

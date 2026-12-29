@@ -34,6 +34,7 @@ function createBoardHeader(ctx) {
     const sig = JSON.stringify([
       state.lang,
       state.enabledAgents,
+      state.uiPrefs?.agentOrder,
       showSecondaryAgentsEnabled(state.uiPrefs),
     ]);
     if (state.agentTogglesSig === sig) return;

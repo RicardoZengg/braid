@@ -54,7 +54,8 @@ function createInspectorRender(ctx) {
   let stageRef = null;
 
   async function handleDeleteJob(tr) {
-    if (!st.job || ctx.recoveryBlocked('delete')) return;
+    if (!st.job || st.deletingId || ctx.recoveryBlocked('delete')) return;
+    const epoch = st.selectionEpoch;
     try {
       if (!st.deleteConfirm) {
         st.deleteConfirm = true;
@@ -68,15 +69,10 @@ function createInspectorRender(ctx) {
       }
       clearDelTimer();
       const id = st.job.id;
+      st.deletingId = id;
+      render();
       if (ctx.deleteSessionJob) {
-        st.deletingId = id;
-        render();
-        try {
-          await ctx.deleteSessionJob(id, st.job.status === 'running');
-        } finally {
-          st.deletingId = null;
-          if (!st.destroyed) render({ force: true });
-        }
+        await ctx.deleteSessionJob(id, st.job.status === 'running');
         return;
       }
       const trajectoryId = activeTrajectoryId();
@@ -86,10 +82,12 @@ function createInspectorRender(ctx) {
         cancelRunning: st.job.status === 'running',
       });
       if (res && res.ok && (!Array.isArray(res.deleted) || res.deleted.length > 0)) {
+        // 广播可能同步切换选中行。只在回执到达前已切换时跳过原任务的刷新。
+        const stillSelected = epoch === st.selectionEpoch;
         if (Array.isArray(res.deleted))
           patchSharedUi({ jobsRemoved: { trajectoryId, ids: new Set(res.deleted) } });
         showBraidToast(`${tr.deleteBtn} ✓`, 'ok');
-        if (typeof onDeleted === 'function') onDeleted(id);
+        if (stillSelected) onDeleted?.(id);
         return;
       }
       const skip = res && Array.isArray(res.skipped_running) ? res.skipped_running.length : 0;
@@ -101,8 +99,12 @@ function createInspectorRender(ctx) {
       );
     } catch (err) {
       showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
+    } finally {
+      if (st.deletingId && epoch === st.selectionEpoch) {
+        st.deletingId = null;
+        if (!st.destroyed) render();
+      }
     }
-    if (!st.destroyed) render();
   }
 
   function tabStampNow() {
@@ -182,7 +184,10 @@ function createInspectorRender(ctx) {
           'quick-followup',
           'steer-preview',
           'steer-confirm',
-          'continue-with-review',
+          'send-diff-review',
+          'archive-job',
+          'cleanup-worktree',
+          'force-cleanup-worktree',
         ]) {
           const button = root.querySelector(`[data-action="${action}"]`);
           if (button) button.disabled = true;
@@ -369,7 +374,8 @@ function createInspectorRender(ctx) {
       cancelBtn.disabled = st.canceling || Boolean(blocked);
       if (blocked) cancelBtn.title = recoveryMessage(blocked, tr);
       cancelBtn.addEventListener('click', async () => {
-        if (!st.job || ctx.recoveryBlocked('cancel')) return;
+        if (!st.job || st.canceling || ctx.recoveryBlocked('cancel')) return;
+        const epoch = st.selectionEpoch;
         st.canceling = true;
         render();
         try {
@@ -379,8 +385,10 @@ function createInspectorRender(ctx) {
         } catch (err) {
           showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
         } finally {
-          st.canceling = false;
-          if (!st.destroyed) render();
+          if (epoch === st.selectionEpoch) {
+            st.canceling = false;
+            if (!st.destroyed) render();
+          }
         }
       });
       tools.appendChild(cancelBtn);
@@ -389,7 +397,7 @@ function createInspectorRender(ctx) {
     if (adapter && adapter.archiveJobs && st.job.status !== 'running') {
       const archBtn = el('button', `braid-ins-icon-btn${st.job.archived_at ? ' is-active' : ''}`);
       archBtn.type = 'button';
-      archBtn.disabled = Boolean(ctx.recoveryBlocked('archive'));
+      archBtn.disabled = Boolean(st.archiving || ctx.recoveryBlocked('archive'));
       archBtn.title = st.job.archived_at ? tr.unarchiveBtn : tr.archiveBtn;
       archBtn.setAttribute('data-action', 'archive-job');
       archBtn.appendChild(svgNode(ARCHIVE_GLYPH_SVG));

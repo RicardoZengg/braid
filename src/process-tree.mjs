@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import { createProbeQueue, probeDeadline, probeResult, runProbeCommand } from './process-probe.mjs';
 
@@ -262,6 +263,20 @@ function markInspectionUnavailable() {
   return null;
 }
 
+// /proc 的 starttime 相对本次启动单调计时。boot_id 防止重启后复用同一 PID 和 tick。
+let bootId;
+function linuxStart(pid) {
+  try {
+    bootId ??= fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // comm 可以含空格和右括号，最后一个右括号后从第 3 字段开始。
+    const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+    if (bootId && /^\d+$/u.test(ticks)) return `${bootId}:${ticks}`;
+  } catch {
+    // 进程已退出或 procfs 不可读，回退到 ps 精度。
+  }
+}
+
 export function processTable() {
   if (process.platform === 'win32') {
     return windowsProcessTable() || markInspectionUnavailable();
@@ -287,6 +302,7 @@ export function processTable() {
               parent: Number(match[2]),
               group: Number(match[3]),
               born: match[4].trim(),
+              ...(process.platform === 'linux' && { linux_start: linuxStart(Number(match[1])) }),
             },
           ]
         : [];
@@ -403,7 +419,9 @@ export async function identityTableAsync(pid, options = {}) {
 }
 
 function workerStamp(row) {
-  return row && identityTicks(row.born) !== null ? { pid: row.pid, born: row.born } : null;
+  return row && identityTicks(row.born) !== null
+    ? { pid: row.pid, born: row.born, ...(row.linux_start && { linux_start: row.linux_start }) }
+    : null;
 }
 
 export function workerIdentity(pid) {
@@ -481,20 +499,37 @@ function checkWorkerPid({ pid, worker_identity: saved, worker_started_at: starte
   return null;
 }
 
-function compareWorker({ pid, worker_identity: saved, worker_started_at: started }, current) {
+function compareWorker(
+  { pid, worker_identity: saved, worker_started_at: started },
+  current,
+  selfRow
+) {
   const unknown = (reason) => ({ state: 'unknown', reason });
   if (!current || current.pid !== pid) return unknown('identity_unavailable');
+  if (saved?.linux_start && current.linux_start)
+    return saved.linux_start === current.linux_start
+      ? { state: 'matched', reason: 'creation_time_matches' }
+      : { state: 'reused', reason: 'creation_time_changed' };
   const actual = identityTicks(current.born);
   if (actual === null) return unknown('creation_time_unavailable');
   const expected = identityTicks(saved?.born);
   if (expected === null) {
     const confirmed = identityTicks(started);
     // A confirmed start is an upper bound, never positive identity evidence.
-    if (confirmed !== null && actual > confirmed + 10_000_000n)
+    const birth = birthWindow(current, selfRow);
+    if (
+      confirmed !== null &&
+      birth.ms > Number(confirmed / 10_000n) + Math.max(1000, birth.tolerance)
+    )
       return { state: 'reused', reason: 'created_after_start' };
     return unknown('missing_identity');
   }
   if (actual === expected) return { state: 'matched', reason: 'creation_time_matches' };
+  if (
+    /^[A-Z]/u.test(current.born) &&
+    (actual - expected === 10_000_000n || expected - actual === 10_000_000n)
+  )
+    return unknown('ambiguous_precision');
   // Different timestamp resolutions may describe the very same process.
   const precision = (value) => 10n ** BigInt(7 - (/[.]([0-9]+)/.exec(value)?.[1].length || 0));
   if (actual < expected + precision(saved.born) && expected < actual + precision(current.born))
@@ -524,11 +559,39 @@ export function createWorkerProbe({
         rows = null;
       }
     }
-    return { ...(check || compareWorker(job, current)), checked_at: new Date(now()).toISOString() };
+    return {
+      ...(check || compareWorker(job, current, rows?.get(process.pid))),
+      checked_at: new Date(now()).toISOString(),
+    };
   };
 }
 
 export const DEFAULT_EXIT_WAIT_RECHECK_MS = process.platform === 'win32' ? 5_000 : 1_000;
+
+let pendingReadTable;
+
+// 只用于可重读的同步查询。已结束的任务和本地 PID 检查都不需要启动 PowerShell。
+// 首次需要身份表时暂停查询，异步取表后重读状态。只合并并发读取，不缓存已完成的快照。
+export async function readWithWorkerProbe(read) {
+  if (process.platform !== 'win32') return read(createWorkerProbe());
+  const needTable = Symbol('identity table');
+  try {
+    return read((job) => {
+      const check = checkWorkerPid(job, process.kill);
+      if (!check) throw needTable;
+      return { ...check, checked_at: new Date().toISOString() };
+    });
+  } catch (error) {
+    if (error !== needTable) throw error;
+  }
+  pendingReadTable ??= identityTableAsync()
+    .catch(() => null)
+    .finally(() => {
+      pendingReadTable = null;
+    });
+  const rows = await pendingReadTable;
+  return read(createWorkerProbe({ table: () => rows }));
+}
 
 function needsIdentityLookup(job, kill) {
   if (!job) return false;
@@ -584,7 +647,7 @@ export function createAsyncExitProbe(opts = {}) {
         } catch {
           cachedRows = null;
         }
-        fetchedAt = now();
+        fetchedAt = cachedRows ? now() : -Infinity;
       }
       const snapshot = cachedRows;
       return createWorkerProbe({ table: () => snapshot, kill, now });
@@ -612,7 +675,7 @@ export function createWorkerProbeAsync({
     const check = invalidated()
       ? { state: 'unknown', reason: 'identity_unavailable' }
       : checkWorkerPid(job, checkPid);
-    let current;
+    let current, selfRow;
     if (!check) {
       try {
         if (getProcessIdentity) current = await getProcessIdentity(job.pid, { ...options, now });
@@ -620,14 +683,19 @@ export function createWorkerProbeAsync({
           snapshot ??= Promise.resolve()
             .then(() => table(undefined, { ...options, now }))
             .then((result) => indexProcessRows(readableRows(result)));
-          current = (await snapshot).get(job.pid);
+          const rows = await snapshot;
+          current = rows.get(job.pid);
+          selfRow = rows.get(process.pid);
         }
         if (invalidated()) current = null;
       } catch {
         current = null;
       }
     }
-    return { ...(check || compareWorker(job, current)), checked_at: new Date(now()).toISOString() };
+    return {
+      ...(check || compareWorker(job, current, selfRow)),
+      checked_at: new Date(now()).toISOString(),
+    };
   };
 }
 

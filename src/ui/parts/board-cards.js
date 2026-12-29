@@ -10,7 +10,20 @@ function createBoardCards(ctx) {
     const isRunning = job.status === 'running';
     const threadSize = job.thread_size || 1;
     const busy = state.deletingIds.has(job.id);
-    const sig = JSON.stringify([isRunning, threadSize, busy, state.lang]);
+    const blocked = recoveryBlock(
+      job,
+      state.details.get(job.id),
+      isRunning ? 'cancel' : 'delete',
+      state.boardStale
+    );
+    const sig = JSON.stringify([
+      isRunning,
+      threadSize,
+      busy,
+      state.lang,
+      blocked,
+      job.worker_state,
+    ]);
     if (rec.confirmSig === sig) return;
     rec.confirmSig = sig;
     rec.confirmBar.textContent = '';
@@ -29,8 +42,7 @@ function createBoardCards(ctx) {
         busy ? tr.deletingBtn : tr.deleteStopAndDel
       );
       stopDel.type = 'button';
-      stopDel.disabled =
-        busy || Boolean(recoveryBlock(job, state.details.get(job.id), 'cancel', state.boardStale));
+      stopDel.disabled = busy || Boolean(blocked);
       stopDel.addEventListener('click', (ev) => {
         ev.stopPropagation();
         void ctx.executeDelete(job.id, { cancelRunning: true });
@@ -39,7 +51,7 @@ function createBoardCards(ctx) {
     } else {
       const onlyBtn = el('button', 'braid-del-btn-secondary', tr.deleteOnlyThis);
       onlyBtn.type = 'button';
-      onlyBtn.disabled = busy;
+      onlyBtn.disabled = busy || Boolean(blocked);
       onlyBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         void ctx.executeDelete(job.id, {});
@@ -49,7 +61,7 @@ function createBoardCards(ctx) {
       if (threadSize > 1) {
         const allThreadBtn = el('button', 'braid-del-btn-danger', tr.deleteWholeThread(threadSize));
         allThreadBtn.type = 'button';
-        allThreadBtn.disabled = busy;
+        allThreadBtn.disabled = busy || Boolean(blocked);
         allThreadBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
           void ctx.executeDelete(job.id, { includeThread: true });

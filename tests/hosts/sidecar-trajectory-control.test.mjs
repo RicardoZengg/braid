@@ -110,6 +110,38 @@ function createSseReader(response) {
   };
 }
 
+test('Sidecar host session wins for GET and POST without a workspace fallback', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const { trajDir, job } = writeLegacyTrajectory(home, repo);
+    job.caller_host = 'agy';
+    job.caller_session_id = 'host-session';
+    fs.writeFileSync(path.join(trajDir, 'state.json'), JSON.stringify({ jobs: [job] }));
+    const prev = process.env.ANTIGRAVITY_CONVERSATION_ID;
+    try {
+      process.env.ANTIGRAVITY_CONVERSATION_ID = 'host-session';
+      await withSidecar(async ({ url }) => {
+        const trajectoryId = path.basename(trajDir);
+        const get = await fetch(
+          `${url}/api/board?trajectoryId=${trajectoryId}&conversationId=client`
+        );
+        const post = await postJson(`${url}/api/ctl`, {
+          action: 'list',
+          trajectoryId,
+          sessionId: 'client',
+          conversationId: 'client',
+        });
+        for (const reply of [get, post]) {
+          assert.equal(reply.status, 200);
+          assert.equal((await reply.json()).jobs[0].caller_match, true);
+        }
+      });
+    } finally {
+      if (prev === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+      else process.env.ANTIGRAVITY_CONVERSATION_ID = prev;
+    }
+  });
+});
+
 test('BUG-17 legacy trajectory serves detail/export/archive/delete', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
     const { trajDir } = writeLegacyTrajectory(home, repo);

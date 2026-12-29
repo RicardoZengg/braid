@@ -12,6 +12,7 @@ import { jobStatusOutcome } from '../../src/job-status.mjs';
 import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
 import { readBoardJobDetail } from '../../src/sidebar-detail.mjs';
 import { MODELS_CACHE_VERSION } from '../../src/model-catalog.mjs';
+import { executeControlAction } from '../../src/control-actions.mjs';
 import { apply as applyDshPlugin } from '../../dsh/index.mjs';
 import { BRAID_BIN } from '../helpers/paths.mjs';
 import { mockWorkerTable, withTempWorkspace } from '../helpers/sidebar.mjs';
@@ -391,6 +392,32 @@ test('braid_status slims single-job records unless verbose: true', async () => {
     assert.equal(slimJob.status, 'done');
     assert.equal(slimJob.thread_id, 'conv-codex-slim');
     assert.equal(slim.isError, false);
+  });
+});
+
+test('concurrent Windows board reads share one asynchronous identity scan', async (t) => {
+  if (process.platform !== 'win32') return;
+  await withTempWorkspace(async ({ repo }) => {
+    const file = path.join(workspaceStateDir(repo), 'state.json');
+    const job = {
+      id: 'live',
+      target: 'codex',
+      status: 'running',
+      cwd: repo,
+      started_at: STARTED_AT,
+      pid: process.pid,
+      worker_identity: { pid: process.pid, born: STARTED_AT },
+    };
+    fs.writeFileSync(file, JSON.stringify({ workspace_root: repo, jobs: [job] }));
+    let syncCalls = 0;
+    mockWorkerTable(t, () => {
+      syncCalls++;
+      return STARTED_AT;
+    });
+    const read = () => executeControlAction({ action: 'list', workspace: repo });
+    const results = await Promise.all([read(), read()]);
+    assert.equal(syncCalls, 0);
+    for (const result of results) assert.equal(result.body.jobs[0].worker_state, 'reused');
   });
 });
 

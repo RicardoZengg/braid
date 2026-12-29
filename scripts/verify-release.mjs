@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Release gate: every hardcoded version fallback must track package.json.
+// 发布前检查版本回退值以及目标版本的路线图验收项。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +30,38 @@ export function verifyVersionLiterals(files, version) {
   return errors;
 }
 
+export function verifyRoadmap(source, version) {
+  const errors = [];
+  const target = 'v' + version;
+  const stable = target.split('-')[0];
+  const waiver = `<!-- release-waiver: ${target} -->`;
+  let depth = 0;
+  let fence = '';
+  for (const [index, line] of source.split(/\r?\n/u).entries()) {
+    const delimiter = /^ {0,3}(`{3,}|~{3,})/u.exec(line)?.[1];
+    if (fence) {
+      if (delimiter?.startsWith(fence) && line.trim() === delimiter) fence = '';
+      continue;
+    }
+    if (delimiter) {
+      fence = delimiter;
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(\S+)/u.exec(line.trimStart());
+    if (heading) {
+      const level = heading[1].length;
+      if (level <= depth) depth = 0;
+      if (heading[2] === target || heading[2] === stable) depth = level;
+      continue;
+    }
+    const item = depth && /^\s*[-*+]\s+\[ \]\s*(.*)$/u.exec(line);
+    if (item && !item[1].endsWith(waiver)) {
+      errors.push(`docs/ROADMAP.md:${index + 1} ${target} unchecked: ${item[1]}`);
+    }
+  }
+  return errors;
+}
+
 const FILES = ['src/mcp/braid-mcp.mjs', 'src/update-check.mjs'];
 
 function main(
@@ -42,6 +74,8 @@ function main(
     source: fs.readFileSync(path.join(root, file), 'utf8'),
   }));
   const errors = verifyVersionLiterals(files, version);
+  const roadmap = fs.readFileSync(path.join(root, 'docs/ROADMAP.md'), 'utf8');
+  errors.push(...verifyRoadmap(roadmap, version));
   if (errors.length > 0) {
     for (const error of errors) process.stderr.write(`verify-release: ${error}\n`);
     return 1;

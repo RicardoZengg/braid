@@ -55,6 +55,7 @@ function createWorkbenchWorkspaces(ctx) {
 
   function removeJobs(change, apply) {
     if (st.inFlight) st.boardRemovals.push(change);
+    if (isRemovedJob(st.pinnedRecovery?.job, change)) st.pinnedRecovery = null;
     const primary = omitRemovedJobs(primarySnapshot, [change]);
     const cached = lastGoodBoards.get(change.trajectoryId);
     const before = cached?.board;
@@ -71,10 +72,14 @@ function createWorkbenchWorkspaces(ctx) {
     )
       return;
     primarySnapshot = primary;
+    for (const job of st.jobs) {
+      if (!isRemovedJob(job, change)) continue;
+      const key = boardJobKey(job);
+      st.selectedThreadIds.delete(key);
+      st.selectedTurns.delete(key);
+      st.expandedTurns.delete(key);
+    }
     for (const id of change.ids) {
-      st.selectedThreadIds.delete(id);
-      st.selectedTurns.delete(id);
-      st.expandedTurns.delete(id);
       for (const key of st.diffCache.keys()) {
         if (key.startsWith(change.trajectoryId + '::' + id + ':')) st.diffCache.delete(key);
       }
@@ -494,8 +499,9 @@ function createWorkbenchWorkspaces(ctx) {
   function freezeBatchSelection(ids) {
     const frozen = [];
     const seen = new Set();
+    const jobsByKey = new Map(st.jobs.map((job) => [boardJobKey(job), job]));
     for (const id of ids || []) {
-      const job = st.jobs.find((entry) => boardJobKey(entry) === id);
+      const job = jobsByKey.get(id);
       if (!job || job._board_stale) continue;
       const trajectoryId = job._trajectory_id || job.trajectory_id || '';
       const key = batchItemKey({ trajectoryId, id: job.id });
@@ -511,7 +517,7 @@ function createWorkbenchWorkspaces(ctx) {
         target: job.target || null,
         workspace: job._workspace_root || job.workspace_root || '',
         label: job.prompt_preview || job.id,
-        threadIds: [...(tree?.thread?.turn_ids || [job.id])],
+        threadIds: (tree?.thread?.turn_ids || [job.id]).map((key) => jobsByKey.get(key)?.id || key),
       });
     }
     return frozen;
@@ -693,19 +699,16 @@ function createWorkbenchWorkspaces(ctx) {
     st.batchDeleteArmed = false;
     st.batchDeleteArmedFor = '';
     if (operation === 'archive') {
-      const affectedIds = new Set(changedSelection.map((item) => item.id));
-      for (const sess of st.sessionTree.sessions) {
-        for (const thread of sess.threads || []) {
-          if (!changedSelection.some((item) => item.id === thread.head_job_id)) continue;
-          for (const id of thread.turn_ids || []) affectedIds.add(id);
-        }
+      for (const [trajectoryId, items] of bucketByTrajectory(changedSelection)) {
+        const affectedIds = [...new Set(items.flatMap((item) => item.threadIds || [item.id]))];
+        patchSharedUi({
+          lastArchiveAt: Date.now(),
+          archiveTrajectoryId: trajectoryId,
+          archivedIds: archived ? affectedIds : [],
+          restoredIds: archived ? [] : affectedIds,
+          archiveOrigin: 'workbench',
+        });
       }
-      patchSharedUi({
-        lastArchiveAt: Date.now(),
-        archivedIds: archived ? [...affectedIds] : [],
-        restoredIds: archived ? [] : [...affectedIds],
-        archiveOrigin: 'workbench',
-      });
     }
   }
 

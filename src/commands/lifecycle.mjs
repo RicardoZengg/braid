@@ -11,6 +11,7 @@ import { jobStatusOutcome } from '../job-status.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import {
   currentExecution,
+  currentCallbacks,
   hasCurrentResult,
   inspectJob,
   sameExecution,
@@ -18,7 +19,7 @@ import {
   lookupJob,
   refreshJobs,
   repoRoot,
-  workerGone,
+  settledInState,
   workspaceStateDir,
   resolveJob,
 } from '../job-store.mjs';
@@ -62,7 +63,7 @@ function attachSignalCancel(initial, getRoot) {
         state.requested = res.job;
         state.trajectoryDir = workspaceStateDir(getRoot());
       }
-      if (res.ok && res.changed && res.job?.worker_started_at) {
+      if (res.ok && res.changed && res.job?.worker_started_at && res.check?.state === 'matched') {
         state.signaledWorker = true;
       }
     } catch {}
@@ -147,9 +148,7 @@ async function awaitJobSettlement({
     view = inspectJob(job, probe);
   };
   // finishJob 先写 .status.json 再原子替换 state.json；worker 尚在提交时等 state.json 落盘。
-  const settledInState = () =>
-    job.status !== 'running' || workerGone(view.worker_check) || !job.pid;
-  const isSettled = () => view.status !== 'running' && settledInState();
+  const isSettled = () => view.status !== 'running' && settledInState(job, view);
   while (!isSettled()) {
     const limit = sig?.state.deadline ?? deadline;
     if (limit - Date.now() <= 0) break;
@@ -165,7 +164,7 @@ async function awaitJobSettlement({
         // A staged approval settles by itself into `attention`, whose deliverable already names
         // the approval command: early-exiting here would replace it with a thinner snapshot.
         if (pausedForApproval()) return true;
-        if (view.status !== 'running') return settledInState();
+        if (view.status !== 'running') return settledInState(job, view);
         // Progress files live under `jobs/`, which the trajectory watcher never sees, so this
         // rides the poll heartbeat instead of a filesystem event.
         const snapshot = readProgressSnapshot(job);
@@ -179,11 +178,11 @@ async function awaitJobSettlement({
     if (isSettled() || !pausedForApproval()) continue;
     // 等审批报告落盘，首次身份检查已经由上面的唤醒完成。
     const grace = Date.now() + APPROVAL_SETTLE_GRACE_MS;
-    while (view.status === 'running' && pausedForApproval() && Date.now() < grace) {
+    while (!isSettled() && pausedForApproval() && Date.now() < Math.min(grace, limit)) {
       await new Promise((resolve) => setTimeout(resolve, 25));
       refresh();
     }
-    break;
+    if (view.status === 'running' || isSettled()) break;
   }
   return { job, view, earlyExit };
 }
@@ -318,7 +317,7 @@ export async function cmdCallback(opts) {
     die('Usage: braid callback retry <job-id> <webhook|command> [--config <path>]');
   }
   const { job, root } = resolveJob(id);
-  const previous = job.callback_receipts?.find((item) => item.kind === kind);
+  const previous = currentCallbacks(job).find((item) => item.kind === kind);
   if (!previous) die('No delivery record for the selected channel.');
   if (previous.status === 'unknown' || previous.outcome_unknown) {
     die('Delivery outcome unknown. Verify with the receiver before taking further action.');
@@ -332,6 +331,7 @@ export async function cmdCallback(opts) {
     config,
     root,
     retryKind: kind,
+    expectedAttemptId: previous.attempt_id,
     resultText: job.callback_summary,
   });
   if (!receipt) die('Only a failed channel configured for the current execution can be retried.');

@@ -471,6 +471,17 @@ test('reused worker PID reports pid_reused across recovery and control actions',
     assert.equal(denied.ok, false);
     assert.equal(denied.status, 409);
     assert.equal(denied.body.reason, 'pid_reused');
+    assert.equal(detail.recovery.can_reconcile, true);
+    const reconcile = () =>
+      executeControlAction({
+        action: 'cancel',
+        workspace: repo,
+        payload: { jobId: reusedJob.id, ...recoveryTarget(board.jobs[0]), reconcileOnly: true },
+      });
+    assert.equal((await reconcile()).ok, true);
+    assert.equal(loadState(repo).jobs[0].status, 'crashed');
+    assert.equal(fs.existsSync(specFile + '.cancel'), false);
+    assert.equal((await reconcile()).status, 409);
   });
 });
 
@@ -648,9 +659,13 @@ test('recoveryEvidence allows clean done worker teardown, blocks live target/can
       assert.equal(cleanDone.actions.continue, undefined);
       assert.equal(cleanDone.actions.restart, undefined);
 
-      // done 但 target_pid 仍存活 -> 仍阻断为 exit_unverified。
-      const liveTarget = check(base, () => ({ state: 'matched' }));
-      assert.equal(liveTarget.actions.continue, 'exit_unverified');
+      // 清理完成后旧 PID 可能已经被其他进程复用，历史任务不再探测它。
+      for (const tree_cleanup of [undefined, { confirmed: true }]) {
+        const completed = check({ ...base, tree_cleanup }, () =>
+          assert.fail('probed completed PID')
+        );
+        assert.equal(completed.actions.continue, undefined);
+      }
 
       // canceled 且 worker 仍存活 -> 仍阻断为 exit_unverified。
       const liveCanceled = check({ ...base, status: 'canceled' }, ({ pid }) => ({

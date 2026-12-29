@@ -301,7 +301,25 @@ test('owner cancel probe lifecycle avoids repeated startup and late abort', asyn
       cadenceStart + 2,
       'identity may be rechecked after the bounded reuse interval'
     );
-    cadence.dispose();
+    try {
+      now = 9_900;
+      cadence.observeOwner([identity]);
+      now = 10_000;
+      await cadence.checkCancel();
+      assert.equal(probes, cadenceStart + 2, 'tree scan already confirmed the owner');
+      cadence.observeOwner([]);
+      cadence.observeOwner([identity, identity]);
+      cadence.observeOwner([{ pid: identity.pid }]);
+      cadence.observeOwner([{ ...identity, born: 'invalid' }]);
+      assert.equal(cadence.controller.signal.aborted, false, 'unknown identity is not reuse');
+      now = 14_900;
+      await cadence.checkCancel();
+      assert.equal(probes, cadenceStart + 3, 'missing row must not suppress rechecks');
+      cadence.observeOwner([{ ...identity, born: '2026-01-02T00:00:00Z' }]);
+      assert.equal(cadence.controller.signal.aborted, true);
+    } finally {
+      cadence.dispose();
+    }
   } finally {
     fs.rmSync(tmp, RM_OPTS);
   }

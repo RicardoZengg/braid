@@ -207,7 +207,7 @@ function createBoardDetail(ctx) {
       syncFollowupButton();
     });
     followupInput.addEventListener('keydown', (ev) => {
-      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+      if (!ev.isComposing && (ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
         ev.preventDefault?.();
         void sendBoardFollowup(jobId);
       }

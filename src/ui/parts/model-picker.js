@@ -1,6 +1,6 @@
 // 派发面板只持有本次的修改。关闭后销毁选择器，重新打开时再取有效配置。
-function mountDispatchPicker(root, adapter, target, draft, lang) {
-  const state = { lang, modelsRenderRev: 0, modelProbe: {}, lastSavedSeq: 0 };
+function mountDispatchPicker(root, adapter, target, draft, lang, uiPrefs) {
+  const state = { lang, uiPrefs, modelsRenderRev: 0, modelProbe: {}, lastSavedSeq: 0 };
   const picker = createModelPicker({
     state,
     draft,

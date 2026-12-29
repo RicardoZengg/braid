@@ -24,6 +24,7 @@ import {
   workspaceTrajectoryDir,
 } from './config.mjs';
 import {
+  completedExecution,
   inspectJob,
   pidAlive,
   loadState,
@@ -212,19 +213,16 @@ function targetUnverifiable(job) {
   );
 }
 
-function pendingExit(job, probe) {
-  const verifyWorker = needsExitCheck(job);
-  const check = verifyWorker ? probe(job) : null;
-  if (verifyWorker && !workerGone(check)) return true;
-  return unresolvedJobProcesses(job, check, probe).length > 0;
-}
-
 function conflict({ job, origin, state, family }, scope, probe, cleared) {
   if (state.pending_followups && !Array.isArray(state.pending_followups))
     return denied('state_unavailable', origin);
   if (
     state.pending_followups?.some(
-      (item) => !item || (item.job_id === job.id && item.execution_id === origin.execution_id)
+      (item) =>
+        !item ||
+        (item.job_id === job.id &&
+          item.execution_id === origin.execution_id &&
+          !abandonedFollowup(item))
     )
   )
     return denied('operation_busy', origin);
@@ -248,7 +246,7 @@ function conflict({ job, origin, state, family }, scope, probe, cleared) {
       continue;
     if (other.status === 'running' || targetUnverifiable(other) || treeCleanupReason(other))
       return denied('session_busy', origin);
-    if (!needsExitCheck(other) && !other.target_pid) continue;
+    if (completedExecution(other) || (!needsExitCheck(other) && !other.target_pid)) continue;
     // 锁内只接受锁外已经核实过的同一条退出记录。
     const key = digest([
       other.id,
@@ -347,7 +345,7 @@ export function planFor(
     if (view.worker_check?.state === 'exited') return denied('stale_execution', origin);
     if (view.worker_check?.state !== 'matched' || view.status !== 'running')
       return denied('worker_unverified', origin);
-  } else if (pendingExit(job, probe)) {
+  } else if (!executionExited(job, probe)) {
     return denied('cancel_pending', origin);
   }
   const capability = steerCapability(job, capabilities);
@@ -453,17 +451,17 @@ function currentDispatcherIdentity() {
   return cachedDispatcherIdentity;
 }
 
-function dispatcherGone(row) {
+function dispatcherGone(row, probe) {
   if (!row.dispatcher_pid) return false;
   if (!pidAlive(row.dispatcher_pid)) return true;
   if (!row.dispatcher_identity && !row.dispatcher_started_at) return false;
   if (
     row.dispatcher_pid === process.pid &&
     row.dispatcher_identity?.born &&
-    row.dispatcher_identity.born === currentDispatcherIdentity()?.born
+    row.dispatcher_identity.born === cachedDispatcherIdentity?.born
   )
     return false;
-  const check = createWorkerProbe()({
+  const check = probe({
     pid: row.dispatcher_pid,
     worker_identity: row.dispatcher_identity,
     worker_started_at: row.dispatcher_started_at,
@@ -472,7 +470,7 @@ function dispatcherGone(row) {
 }
 
 // 查证只投影事实。预留、spec 和派发者消失都不是创建成功的证据。
-function recoverReceipt(row, state, dir) {
+function recoverReceipt(row, state, dir, probe) {
   if (!['registered', 'waiting_exit', 'verifying', 'unknown'].includes(row.progress)) return row;
   if (validId(row.reserved_job_id)) {
     const matches = state.jobs.filter(
@@ -494,7 +492,7 @@ function recoverReceipt(row, state, dir) {
       return { ...row, progress: 'continued', continued_job_id: child.id, reason: null };
   }
   if (!dir) return row;
-  if (row.progress !== 'unknown' && dispatcherGone(row)) {
+  if (row.progress !== 'unknown' && dispatcherGone(row, probe)) {
     return {
       ...row,
       progress: 'unknown',
@@ -504,7 +502,12 @@ function recoverReceipt(row, state, dir) {
   return row;
 }
 
-function history({ state, origin, job, dir, family }, request, lookup = false) {
+function history(
+  { state, origin, job, dir, family },
+  request,
+  lookup = false,
+  probe = createWorkerProbe()
+) {
   const rows = state.steer_receipts ?? [];
   if (!Array.isArray(rows)) return denied('state_unavailable');
   // 缺少执行标识不能证明是旧轮次，也不能把未核实的字段投影到回执。
@@ -531,9 +534,9 @@ function history({ state, origin, job, dir, family }, request, lookup = false) {
     if (prior[0].owner_id !== ownerId(job)) return denied('forbidden');
     if (!lookup && prior[0].prompt_digest !== digest(request.prompt))
       return denied('operation_conflict', origin);
-    const row = recoverReceipt(prior[0], state, dir);
+    const row = recoverReceipt(prior[0], state, dir, probe);
     const result = receiptView(row);
-    return dir ? interruptedEvidence({ dir, job, origin, family }, row, result) : result;
+    return dir ? interruptedEvidence({ dir, job, origin, family }, row, result, probe) : result;
   }
   if (lookup) return denied('receipt_not_found');
   if (request.executionId && request.executionId !== origin.execution_id)
@@ -549,12 +552,12 @@ function history({ state, origin, job, dir, family }, request, lookup = false) {
   }
 }
 
-export function readSteerReceipt(scope, request) {
+export function readSteerReceipt(scope, request, probe) {
   const found = locateSteer(scope, request, true);
-  return found.job ? history(found, request, true) : found;
+  return found.job ? history(found, request, true, probe) : found;
 }
 
-function interruptedEvidence(found, row, result) {
+function interruptedEvidence(found, row, result, probe) {
   const receipt = result.receipt;
   if (receipt?.progress !== 'unknown') return result;
   // 不从旧轮次读取当前进程证据，也不将 spec 的存在推断为启动成功。
@@ -598,7 +601,6 @@ function interruptedEvidence(found, row, result) {
     receipt.cancel_requested = Boolean(found.job.cancel_requested_at || hasCancelMarker(found.job));
     if (typeof found.job.status === 'string' && Object.hasOwn(JOB_EXIT_CODES, found.job.status))
       receipt.original_status = found.job.status;
-    const probe = createWorkerProbe();
     receipt.exit_verified = [found.job, ...steerDescendants(found)].every((job) =>
       executionExited(job, probe)
     );
@@ -632,7 +634,7 @@ function previewId({ job, origin }, scope, request) {
 export function previewSteer(scope, request, options = {}) {
   const found = locateSteer(scope, request);
   if (!found.job) return found;
-  const prior = history(found, request);
+  const prior = history(found, request, false, options.probe);
   if (prior?.receipt)
     return { ...denied('operation_exists', found.origin), receipt: prior.receipt };
   const plan = prior || planFor(found, scope, options);
@@ -736,6 +738,12 @@ function register(found, scope, request, options) {
           found.cleared
         );
         if (result) return null;
+        if (state.pending_followups) {
+          state.pending_followups = state.pending_followups.filter(
+            (item) => !abandonedFollowup(item)
+          );
+          if (!state.pending_followups.length) delete state.pending_followups;
+        }
         (state.steer_receipts ??= []).push(row);
         result = receiptView(row, true);
         return result;
@@ -848,27 +856,18 @@ export function executionExited(job, probe) {
     !Object.hasOwn(JOB_EXIT_CODES, job.status)
   )
     return false;
+  if (
+    job.status !== 'running' &&
+    job.tree_cleanup?.confirmed === true &&
+    job.worker_check?.state === 'reused'
+  )
+    return true;
+  if (completedExecution(job)) return true;
   const check = probe(job);
   return workerGone(check) && !unresolvedJobProcesses(job, check, probe).length;
 }
 
-// 干净完成且已确认进程树清理的 done 任务允许 worker 仍在收尾退出，但仍须核验目标进程已退出。
-export function recoveryJobExited(job, probe) {
-  if (
-    job.status === 'done' &&
-    !job.cancel_requested_at &&
-    job.reason !== 'incomplete_teardown' &&
-    job.tree_cleanup?.confirmed === true
-  ) {
-    if (
-      targetUnverifiable(job) ||
-      (job.worker_identity != null && job.worker_identity.pid !== job.pid)
-    )
-      return false;
-    return !unresolvedJobProcesses(job, { state: 'exited' }, probe).length;
-  }
-  return executionExited(job, probe);
-}
+export { executionExited as recoveryJobExited };
 
 export function steerDescendants(found) {
   return selectDescendants(
@@ -886,6 +885,16 @@ export function recheckSteer(ctx, verified) {
   if (digest(steerDescendants(fresh)) !== digest(steerDescendants(verified)))
     return 'descendant_changed';
   return conflict(fresh, ctx.scope, null, verified.cleared)?.reason;
+}
+
+function abandonedFollowup(item) {
+  if (!Number.isSafeInteger(item?.dispatcher_pid) || item.dispatcher_pid <= 1) return false;
+  try {
+    process.kill(item.dispatcher_pid, 0);
+    return false;
+  } catch (err) {
+    return err.code === 'ESRCH';
+  }
 }
 
 // 普通续问和重启也须在派生前占位。只有同一轨迹的写入可与纠偏竞争。
@@ -945,6 +954,8 @@ export function reserveFollowup(dir, source, childId, steer) {
         job_id: source.id,
         execution_id: executionId,
         child_id: childId,
+        dispatcher_pid: process.pid,
+        created_at: new Date().toISOString(),
       });
       return childId;
     },

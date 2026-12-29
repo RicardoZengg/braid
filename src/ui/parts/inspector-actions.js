@@ -50,6 +50,7 @@ function createInspectorActions(ctx) {
     if (!st.job || Boolean(ctx.recoveryBlocked('continue')) || st.sendingReview) return;
     const key = currentDraftKey();
     const prompt = composeDiffReviewPrompt(st.diffComments);
+    const epoch = st.selectionEpoch;
     if (!prompt) {
       openDiffView();
       return;
@@ -74,7 +75,7 @@ function createInspectorActions(ctx) {
         ...recoveryTarget(st.job, st.detail),
       });
       if (res && res.ok) {
-        if (key !== currentDraftKey()) return;
+        if (epoch !== st.selectionEpoch || key !== currentDraftKey()) return;
         clearDiffReviewDraft();
         showBraidToast(tr.diffReviewSentToast, 'ok');
         if (typeof onChanged === 'function') onChanged(res.job_id);
@@ -84,8 +85,10 @@ function createInspectorActions(ctx) {
     } catch (err) {
       showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
     } finally {
-      st.sendingReview = false;
-      if (!st.destroyed && st.job && st.job.id === targetJobId) render();
+      if (epoch === st.selectionEpoch) {
+        st.sendingReview = false;
+        if (!st.destroyed) render();
+      }
     }
   }
 
@@ -178,7 +181,10 @@ function createInspectorActions(ctx) {
   }
 
   async function handleArchiveToggle() {
-    if (!st.job || !adapter || !adapter.archiveJobs || st.archiving) return;
+    if (!st.job || !adapter?.archiveJobs || st.archiving || ctx.recoveryBlocked('archive')) return;
+    const epoch = st.selectionEpoch;
+    const trajectoryId = activeTrajectoryId();
+    const threadIds = Array.isArray(st.detail?.thread_job_ids) ? st.detail.thread_job_ids : [];
     const tr = t();
     const targetJobId = st.job.id;
     const nextArchived = !st.job.archived_at;
@@ -187,21 +193,22 @@ function createInspectorActions(ctx) {
     try {
       const res = await adapter.archiveJobs({
         ids: [targetJobId],
-        trajectoryId: activeTrajectoryId(),
+        trajectoryId,
         includeThread: true,
         archived: nextArchived,
       });
       if (res && res.ok) {
-        const threadIds =
-          st.detail && Array.isArray(st.detail.thread_job_ids) ? st.detail.thread_job_ids : [];
-        const affectedIds = [...new Set([targetJobId, ...threadIds].filter(Boolean))];
-        if (!st.destroyed && st.job && st.job.id === targetJobId) {
+        const affectedIds = [
+          ...new Set([targetJobId, ...threadIds, ...(res.updated || [])].filter(Boolean)),
+        ];
+        if (!st.destroyed && epoch === st.selectionEpoch) {
           st.job = Object.assign({}, st.job, {
             archived_at: nextArchived ? new Date().toISOString() : null,
           });
         }
         patchSharedUi({
           lastArchiveAt: Date.now(),
+          archiveTrajectoryId: trajectoryId,
           archivedIds: nextArchived ? affectedIds : [],
           restoredIds: nextArchived ? [] : affectedIds,
           archiveOrigin: 'workbench',
@@ -212,8 +219,10 @@ function createInspectorActions(ctx) {
     } catch (err) {
       showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
     } finally {
-      st.archiving = false;
-      if (!st.destroyed && st.job && st.job.id === targetJobId) render();
+      if (epoch === st.selectionEpoch) {
+        st.archiving = false;
+        if (!st.destroyed) render();
+      }
     }
   }
 

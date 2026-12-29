@@ -335,6 +335,8 @@ export async function watchWait({
   repeat = false,
 } = {}) {
   const limit = Number.isFinite(timeoutMs) ? Date.now() + Math.max(0, timeoutMs) : deadline;
+  if (limit !== Infinity && !Number.isFinite(limit))
+    throw new TypeError('watchWait deadline must be a finite timestamp or Infinity');
   if (check()) return true;
   if (Date.now() >= limit) return false;
 

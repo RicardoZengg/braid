@@ -250,6 +250,11 @@ export function resolveDshSessionIsolation({ workspace, conversationId, isolateS
   if (typeof isolateSessions === 'boolean') return isolateSessions;
   if (conversationId) {
     const store = dshSessionStoreStatus(conversationId);
+    if (store === 'ambiguous')
+      throw new Error(
+        'ambiguous legacy DSH session in both isolated and legacy DSH session stores' +
+          ' — refusing to guess which store to continue'
+      );
     if (store === 'isolated') return true;
     if (store === 'legacy') return false;
   }
