@@ -128,6 +128,7 @@ test('P2-14 workbench recovers from fetch errors and clears unmatched search', a
     assert.ok(banner);
     assert.equal(banner.hidden, false);
     assert.match(collectText(banner), /Sidecar offline/u);
+    assert.equal(container.querySelector('.braid-wb-empty'), null);
     const retry = banner.querySelector('[data-action="retry-board"]');
     assert.ok(retry);
     fail = false;
@@ -148,6 +149,61 @@ test('P2-14 workbench recovers from fetch errors and clears unmatched search', a
     assert.equal(container.querySelector('.braid-wb-search').value, '');
     assert.ok(container.querySelector('.braid-wb-card'));
     wb.destroy();
+  });
+});
+
+test('expired workbench access shows recovery even when the sidebar is collapsed', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    let expired = true;
+    const wb = BraidBoard.mountWorkbench(
+      container,
+      makeAdapter({
+        fetchBoard: async () => {
+          if (expired) throw Object.assign(new Error('unauthorized'), { status: 401 });
+          return { ok: true, jobs: [] };
+        },
+      })
+    );
+    await flushMicrotasks();
+    assert.equal(container.querySelector('.braid-wb-empty'), null);
+    assert.match(collectText(container.querySelector('.braid-ins-empty')), /braid ui/u);
+    assert.match(collectText(container.querySelector('.braid-wb-error-text')), /启动链接/u);
+    expired = false;
+    container.querySelector('[data-action="retry-board"]').click();
+    await flushMicrotasks();
+    assert.ok(container.querySelector('.braid-wb-empty'));
+    assert.doesNotMatch(collectText(container.querySelector('.braid-ins-empty')), /braid ui/u);
+    wb.destroy();
+  });
+});
+
+test('settings redraw keeps tab focus, then preserves session search focus', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, doc, container }) => {
+    enableFocusTracking(doc);
+    const settings = BraidBoard.mountSettings(
+      container,
+      makeAdapter({
+        fetchUsage: async () => ({ ok: true }),
+        listTrajectories: async () => ({ ok: true, trajectories: [] }),
+        listWorktrees: async () => ({ ok: true, worktrees: [] }),
+      })
+    );
+    await flushMicrotasks();
+    for (const tab of ['runtime', 'sessions']) {
+      const selector = `[data-settings-tab="${tab}"]`;
+      container.querySelector(selector).click();
+      await flushMicrotasks();
+      assert.equal(doc.activeElement, container.querySelector(selector));
+      assert.equal(doc.activeElement.getAttribute('aria-pressed'), 'true');
+    }
+    const search = container.querySelector('.braid-set-search');
+    search.focus();
+    search.value = 'demo';
+    search.emit('input', { target: search });
+    await flushMicrotasks();
+    assert.equal(doc.activeElement, container.querySelector('.braid-set-search'));
+    assert.equal(doc.activeElement.value, 'demo');
+    settings.destroy();
   });
 });
 

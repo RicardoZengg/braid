@@ -164,7 +164,7 @@ function createInspectorRender(ctx) {
   }
 
   function detailState() {
-    if (!st.job) return 'empty';
+    if (!st.job) return ctx.getBoardError?.() ? 'failed' : 'empty';
     if (ctx.detailBlocked()) return st.detail ? 'stale' : 'failed';
     if (!st.detail && st.detailLoading) return 'loading';
     return st.detail?.result_text || ctx.hasLiveStream() ? 'success' : 'empty';
@@ -220,6 +220,13 @@ function createInspectorRender(ctx) {
     if (!st.job) {
       const empty = el('div', 'braid-ins-empty');
       empty.appendChild(svgNode(PIXEL_BRAID_SVG));
+      const error = ctx.getBoardError?.();
+      if (error) {
+        empty.appendChild(el('div', 'braid-ins-muted', error));
+        root.appendChild(empty);
+        stageApi.mark({ tr, jobId: null, tab: st.activeTab, tabStamp: '' });
+        return;
+      }
       empty.appendChild(el('div', 'braid-ins-muted', tr.wbSelectHint));
       const actions = el('div', 'braid-ins-empty-actions');
       if (typeof ctx.onNewDelegation === 'function') {

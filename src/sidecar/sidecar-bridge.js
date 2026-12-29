@@ -5,14 +5,21 @@
     ? `?${rawSearch.slice(1).replace(/\?/g, '&')}`
     : rawSearch;
   const params = new URLSearchParams(normalizedSearch);
-  const token = params.get('token') || '';
+  // Only a reload of the cleaned launch entry can reuse this tab's credential.
+  const authKey = 'braid.sidecarToken';
+  let token = params.get('token') || '';
   if (token && window.history && typeof window.history.replaceState === 'function') {
     try {
       const cleanParams = new URLSearchParams(normalizedSearch);
       cleanParams.delete('token');
       const qs = cleanParams.toString();
       const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash || ''}`;
-      window.history.replaceState(null, '', nextUrl);
+      window.history.replaceState({ ...window.history.state, braidSidecar: true }, '', nextUrl);
+      window.sessionStorage.setItem(authKey, token);
+    } catch {}
+  } else if (!params.has('token') && window.history?.state?.braidSidecar) {
+    try {
+      token = window.sessionStorage.getItem(authKey) || '';
     } catch {}
   }
   const initialConversationId = params.get('conversationId') || null;
@@ -151,6 +158,12 @@
       data = null;
     }
     if (!res.ok) {
+      if (res.status === 401 && token) {
+        try {
+          if (window.sessionStorage.getItem(authKey) === token)
+            window.sessionStorage.removeItem(authKey);
+        } catch {}
+      }
       const msg = (data && (data.error || data.message)) || `HTTP ${res.status}`;
       if (steer && [403, 409].includes(res.status) && data?.reason) return data;
       if (res.status === 404 && Array.isArray(data?.not_found)) return data;

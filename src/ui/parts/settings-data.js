@@ -133,34 +133,46 @@ function createSettingsData(ctx) {
     }
   }
 
-  async function applyPatch(patch, silent) {
+  async function applyPatch(patch, silent, field) {
     if (st.destroyed) return false;
     if (!adapter || !adapter.patchSettings) return false;
     st.saving = true;
     try {
       const res = await adapter.patchSettings(patch);
       if (st.destroyed) return false;
-      if (res && res.ok) {
-        if (res.config) st.config = res.config;
-        if (res.config && res.config.ui) {
-          st.uiPrefs = Object.assign({}, st.uiPrefs, res.config.ui);
-        }
-        if (res.enabled_agents) {
-          st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);
-        }
-        if (!silent) showBraidToast(t().setSavedToast, 'ok');
-        if (typeof onSettingsChanged === 'function') onSettingsChanged(res);
-        render();
-        return true;
+      if (!res?.ok) throw new Error(res?.error || t().setSaveErrToast);
+      if (res.config) st.config = res.config;
+      if (res.config && res.config.ui) {
+        st.uiPrefs = Object.assign({}, st.uiPrefs, res.config.ui);
       }
-      showBraidToast((res && res.error) || t().setSaveErrToast, 'error');
-      return false;
+      if (res.enabled_agents) {
+        st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);
+      }
+      if (!silent) showBraidToast(t().setSavedToast, 'ok');
+      if (typeof onSettingsChanged === 'function') onSettingsChanged(res);
+      if (!field) render();
+      return true;
     } catch (err) {
-      showBraidToast((err && err.message) || t().setSaveErrToast, 'error');
+      if (field) field.invalidTimeout = /invalid timeouts\.(send|ask)\b/u.test(err?.message);
+      else showBraidToast((err && err.message) || t().setSaveErrToast, 'error');
       return false;
     } finally {
       st.saving = false;
     }
+  }
+
+  // Each response contains a full config snapshot. Keep writes in edit order.
+  let runtimeWrite = Promise.resolve();
+  function saveRuntimeField(key, value, patch) {
+    const draft = { value, pending: true };
+    st.runtimeDrafts.set(key, draft);
+    runtimeWrite = runtimeWrite.then(async () => {
+      const saved = await applyPatch(patch, false, draft);
+      if (st.destroyed || st.runtimeDrafts.get(key) !== draft) return;
+      if (saved) st.runtimeDrafts.delete(key);
+      else draft.pending = false;
+      if (st.activeTab === 'runtime') render();
+    });
   }
 
   function storeUpdateInfo(info) {
@@ -582,6 +594,7 @@ function createSettingsData(ctx) {
     checkUpdate,
     applyUpdate,
     applyPatch,
+    saveRuntimeField,
     handleOpenConfig,
     loadTrajectories,
     loadTrajectoryJobs,

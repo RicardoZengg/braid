@@ -277,15 +277,74 @@ test('BraidBoard mountSettings renders 3 dense tabs, sessions delete, and palett
     sendToInp.value = '45m';
     sendToInp.emit('change');
     await flushMicrotasks();
-    assert.deepEqual(state.patches[3], {
-      maxRetainedDays: 5,
-      maxRetainedJobs: 50,
-      timeouts: { send: '45m', ask: '2m' },
-    });
+    assert.deepEqual(state.patches[3], { timeouts: { send: '45m' } });
     container.querySelector('[data-response-language="zh"]').click();
     await flushMicrotasks();
     assert.deepEqual(state.patches[4], { ui: { responseLanguage: 'zh' } });
     setInst.destroy();
+  });
+});
+
+test('runtime fields save independently and keep localized errors until corrected', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter } = createWorkbenchFixture();
+    const config = { timeouts: { send: 'none', ask: '2m' }, maxRetainedDays: 5 };
+    const patches = [];
+    adapter.getSettings = async () => ({ ok: true, config, targets: {} });
+    adapter.patchSettings = async (patch) => {
+      patches.push(patch);
+      if (patch.timeouts?.send === 'invalid-time') throw new Error('invalid timeouts.send');
+      if (patch.timeouts?.ask === 'none') return { ok: false, error: 'invalid timeouts.ask' };
+      if (patch.timeouts) Object.assign(config.timeouts, patch.timeouts);
+      else Object.assign(config, patch);
+      return { ok: true, config };
+    };
+    const settings = BraidBoard.mountSettings(container, adapter, { initialTab: 'runtime' });
+    await flushMicrotasks();
+    const field = (key) => container.querySelector(`[data-setting-input="${key}"]`);
+    const edit = (key, value) => {
+      const input = field(key);
+      input.value = value;
+      input.emit('change');
+      input.emit('blur');
+    };
+    edit('timeout-send', 'invalid-time');
+    edit('timeout-ask', '7m');
+    edit('max-retained-days', '0');
+    await flushMicrotasks();
+    assert.deepEqual(patches, [
+      { timeouts: { send: 'invalid-time' } },
+      { timeouts: { ask: '7m' } },
+      { maxRetainedDays: 0 },
+    ]);
+    container.querySelector('[data-settings-tab="agents"]').click();
+    container.querySelector('[data-settings-tab="runtime"]').click();
+    await flushMicrotasks();
+    assert.equal(field('timeout-ask').value, '7m');
+    assert.equal(field('max-retained-days').value, '0');
+    assert.equal(field('timeout-send').value, 'invalid-time');
+    assert.equal(field('timeout-send').getAttribute('aria-invalid'), 'true');
+    const error = container.querySelector('.braid-set-field-error');
+    assert.equal(field('timeout-send').getAttribute('aria-describedby'), error.id);
+    assert.match(collectText(error), /未保存/u);
+    const beforeRevert = field('timeout-send');
+    edit('timeout-send', 'none');
+    assert.equal(field('timeout-send'), beforeRevert);
+    assert.equal(container.querySelector('.braid-set-field-error'), null);
+    settings.destroy();
+
+    localStorage.setItem('braid-board-lang', 'en');
+    const reopened = BraidBoard.mountSettings(container, adapter, { initialTab: 'runtime' });
+    await flushMicrotasks();
+    assert.equal(field('timeout-ask').value, '7m');
+    edit('timeout-ask', 'none');
+    await flushMicrotasks();
+    assert.match(collectText(container.querySelector('.braid-set-field-error')), /Not saved/u);
+    edit('timeout-ask', '3m');
+    await flushMicrotasks();
+    assert.equal(container.querySelector('.braid-set-field-error'), null);
+    assert.deepEqual(config.timeouts, { send: 'none', ask: '3m' });
+    reopened.destroy();
   });
 });
 

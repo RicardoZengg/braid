@@ -145,6 +145,7 @@ function createInspectorController(container, opts) {
     onClose,
     onNewDelegation: opts.onNewDelegation || null,
     getNav: opts.getNav || (() => 'tasks'),
+    getBoardError: opts.getBoardError,
     onShowArchived: opts.onShowArchived || null,
     onShowTasks: opts.onShowTasks || null,
     onSwitchWorkspace: opts.onSwitchWorkspace || null,

@@ -565,6 +565,7 @@ Object.assign(I18N.zh, {
   boardSearchEmptyTitle: '没有匹配的任务',
   boardSearchEmptySub: (q) => `未找到包含“${q}”的委派任务，可换个关键词或清空筛选。`,
   wbBoardLoadFailed: '无法加载委派记录，请检查连接后重试。',
+  wbAuthExpired: '工作台授权已失效。请重新打开启动链接，或运行 braid ui 获取新链接。',
   wbRetry: '重试',
   wbClearSearchEmpty: '清空搜索',
 });
@@ -574,6 +575,7 @@ Object.assign(I18N.en, {
   boardSearchEmptySub: (q) =>
     `No delegated tasks match "${q}". Try another keyword or clear the filter.`,
   wbBoardLoadFailed: 'Unable to load delegations. Check your connection and retry.',
+  wbAuthExpired: 'Workbench access expired. Reopen the launch link or run braid ui for a new one.',
   wbRetry: 'Retry',
   wbClearSearchEmpty: 'Clear search',
 });

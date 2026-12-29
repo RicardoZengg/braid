@@ -4,6 +4,7 @@ Versioned release notes for **Braid** live here.
 
 ## Releases
 
+- **[v1.8.3](v1.8.3.md)** — UI reliability patch for Workbench recovery, independent settings saves, focus restoration, and narrow-layout behavior.
 - **[v1.8.2](v1.8.2.md)** — Four opt-in routing profiles, per-scenario model selection, and previews that explain why a backup agent was selected.
 - **[v1.8.1](v1.8.1.md)** — More reliable job recovery and steering, project routing overrides, Flow repair timeouts, and Workbench session handling. Adds `braid models --fast`.
 - **[v1.8.0](v1.8.0.md)** — Session PID-identity/reuse hardening, instant session deletion & stale-snapshot guards, drag-and-drop Settings & Policy Routing ordering with compact master switch and route dry-run, incremental ETag/SSE Workbench refresh & modal a11y, 8-reason Recovery Center & idempotent in-flight `braid steer` (with dispatcher identity recovery and DSH session-store pinning), async single-flight Windows process probes & DSH prompt cleanup, and parallel model discovery.

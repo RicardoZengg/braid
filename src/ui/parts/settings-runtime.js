@@ -224,9 +224,7 @@ function renderSettingsRuntimeTab(ctx, tr) {
 
   // Delegated reply language (progress + final report)
   const replyLangRow = el('div', 'braid-set-form-row');
-  const rlInfo = el('div', 'braid-set-agent-info');
-  rlInfo.appendChild(el('span', 'braid-set-form-label', tr.setResponseLang));
-  replyLangRow.appendChild(rlInfo);
+  replyLangRow.appendChild(el('span', 'braid-set-form-label', tr.setResponseLang));
   const curReplyLang = uiCfg.responseLanguage || 'auto';
   const replySeg = el('div', 'braid-set-seg');
   for (const opt of [
@@ -262,11 +260,14 @@ function renderSettingsRuntimeTab(ctx, tr) {
   const makeRow = (label, inputEl, hintText) => {
     const row = el('div', 'braid-set-form-row');
     const lCol = el('div', 'braid-set-form-label-col');
-    lCol.appendChild(el('label', 'braid-set-form-label', label));
+    const caption = el('label', 'braid-set-form-label', label);
+    if (inputEl.id) caption.htmlFor = inputEl.id;
+    lCol.appendChild(caption);
     if (hintText) lCol.appendChild(el('div', 'braid-set-form-hint', hintText));
     row.appendChild(lCol);
     row.appendChild(inputEl);
     formCard.appendChild(row);
+    return lCol;
   };
 
   const initSend = timeouts.send || 'none';
@@ -275,35 +276,89 @@ function renderSettingsRuntimeTab(ctx, tr) {
   const parsedDays = parseInt(cfg.maxRetainedDays, 10);
   // 0 is a legal "off" value, so it must not be swallowed by a fallback default.
   const initDays = Number.isInteger(parsedDays) ? Math.max(0, Math.min(365, parsedDays)) : 5;
-  const committed = { send: initSend, ask: initAsk, maxRet: initRet, maxDays: initDays };
+  function addField(key, label, hint, initial, normalize, patchFor, range) {
+    const input = el('input', 'braid-set-input braid-mono');
+    input.id = `${root.id}-${key}`;
+    input.type = range ? 'number' : 'text';
+    if (range) [input.min, input.max] = range;
+    input.setAttribute('data-setting-input', key);
+    const draft = st.runtimeDrafts.get(key);
+    input.value = String(draft?.value ?? initial);
+    const col = makeRow(label, input, hint);
+    if (draft && !draft.pending) {
+      const message = draft.invalidTimeout ? tr.setInvalidTimeout : tr.setFieldNotSaved;
+      const error = el('div', 'braid-set-field-error', message);
+      error.id = `${input.id}-error`;
+      error.setAttribute('role', 'alert');
+      input.setAttribute('aria-invalid', 'true');
+      input.setAttribute('aria-describedby', error.id);
+      col.appendChild(error);
+    }
 
-  const sendTo = el('input', 'braid-set-input braid-mono');
-  sendTo.type = 'text';
-  sendTo.value = initSend;
-  sendTo.setAttribute('data-setting-input', 'timeout-send');
-  makeRow(tr.setSendTimeout, sendTo, tr.setTimeoutHint);
+    const commit = () => {
+      if (ctx.replacingFields) return;
+      const value = normalize(input.value);
+      input.value = String(value);
+      const current = st.runtimeDrafts.get(key);
+      if (current?.pending && current.value === value) return;
+      if (!current?.pending && String(value) === String(initial)) {
+        if (current) {
+          st.runtimeDrafts.delete(key);
+          // Do not replace the focused input while Tab is moving to the next field.
+          col.querySelector('.braid-set-field-error')?.remove();
+          input.removeAttribute?.('aria-invalid');
+          input.removeAttribute?.('aria-describedby');
+        }
+        return;
+      }
+      ctx.saveRuntimeField(key, value, patchFor(value));
+    };
+    input.addEventListener('change', commit);
+    input.addEventListener('blur', commit);
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter') return;
+      commit();
+      input.blur?.();
+    });
+  }
 
-  const askTo = el('input', 'braid-set-input braid-mono');
-  askTo.type = 'text';
-  askTo.value = initAsk;
-  askTo.setAttribute('data-setting-input', 'timeout-ask');
-  makeRow(tr.setAskTimeout, askTo, tr.setTimeoutHint);
-
-  const retInp = el('input', 'braid-set-input braid-mono');
-  retInp.type = 'number';
-  retInp.min = '1';
-  retInp.max = '500';
-  retInp.value = String(initRet);
-  retInp.setAttribute('data-setting-input', 'max-retained');
-  makeRow(tr.setMaxRetained, retInp, tr.setRetainedHint);
-
-  const daysInp = el('input', 'braid-set-input braid-mono');
-  daysInp.type = 'number';
-  daysInp.min = '0';
-  daysInp.max = '365';
-  daysInp.value = String(initDays);
-  daysInp.setAttribute('data-setting-input', 'max-retained-days');
-  makeRow(tr.setMaxRetainedDays, daysInp);
+  addField(
+    'timeout-send',
+    tr.setSendTimeout,
+    tr.setTimeoutHint,
+    initSend,
+    (v) => v.trim() || 'none',
+    (send) => ({ timeouts: { send } })
+  );
+  addField(
+    'timeout-ask',
+    tr.setAskTimeout,
+    tr.setAskTimeoutHint,
+    initAsk,
+    (v) => v.trim() || '2m',
+    (ask) => ({ timeouts: { ask } })
+  );
+  addField(
+    'max-retained',
+    tr.setMaxRetained,
+    tr.setRetainedHint,
+    initRet,
+    (v) => Math.max(1, Math.min(500, parseInt(v, 10) || 50)),
+    (maxRetainedJobs) => ({ maxRetainedJobs }),
+    ['1', '500']
+  );
+  addField(
+    'max-retained-days',
+    tr.setMaxRetainedDays,
+    '',
+    initDays,
+    (v) => {
+      const days = parseInt(v, 10);
+      return Number.isInteger(days) ? Math.max(0, Math.min(365, days)) : initDays;
+    },
+    (maxRetainedDays) => ({ maxRetainedDays }),
+    ['0', '365']
+  );
 
   const pruneWrap = el('label', 'braid-toggle');
   const pruneCb = el('input', '');
@@ -316,50 +371,6 @@ function renderSettingsRuntimeTab(ctx, tr) {
   pruneWrap.appendChild(pruneCb);
   pruneWrap.appendChild(el('span', 'braid-toggle-track'));
   makeRow(tr.setPruneDeletedHost, pruneWrap, tr.setPruneDeletedHostHint);
-
-  const commitRuntimeFields = () => {
-    const nextSend = sendTo.value.trim() || 'none';
-    const nextAsk = askTo.value.trim() || '2m';
-    const nextRet = Math.max(1, Math.min(500, parseInt(retInp.value, 10) || 50));
-    retInp.value = String(nextRet);
-    const nextParsedDays = parseInt(daysInp.value, 10);
-    const nextDays = Number.isInteger(nextParsedDays)
-      ? Math.max(0, Math.min(365, nextParsedDays))
-      : committed.maxDays;
-    daysInp.value = String(nextDays);
-    if (
-      nextSend === committed.send &&
-      nextAsk === committed.ask &&
-      nextRet === committed.maxRet &&
-      nextDays === committed.maxDays
-    ) {
-      return;
-    }
-    const prev = { ...committed };
-    committed.send = nextSend;
-    committed.ask = nextAsk;
-    committed.maxRet = nextRet;
-    committed.maxDays = nextDays;
-    void ctx
-      .applyPatch({
-        maxRetainedDays: nextDays,
-        maxRetainedJobs: nextRet,
-        timeouts: { send: nextSend, ask: nextAsk },
-      })
-      .then((ok) => {
-        if (!ok) Object.assign(committed, prev);
-      });
-  };
-  for (const inp of [sendTo, askTo, retInp, daysInp]) {
-    inp.addEventListener('change', commitRuntimeFields);
-    inp.addEventListener('blur', commitRuntimeFields);
-    inp.addEventListener('keydown', (ev) => {
-      if (ev && ev.key === 'Enter') {
-        commitRuntimeFields();
-        if (typeof inp.blur === 'function') inp.blur();
-      }
-    });
-  }
 
   const hideCostWrap = el('label', 'braid-toggle');
   const hideCostCb = el('input', '');

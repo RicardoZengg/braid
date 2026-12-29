@@ -628,14 +628,14 @@ function createWorkbenchThreads(ctx) {
 
   function paintTree(host, tr, sessions, workspaces, emptyText) {
     jobsById = new Map(st.jobs.map((job) => [boardJobKey(job), job]));
-    let items = [
-      { id: `__braid_empty__:${st.nav}:${st.lang}:${emptyText}`, text: emptyText, empty: true },
-    ];
+    let items = [];
     if (sessions.length > 0) {
       items =
         workspaces.length > 1
           ? workspaces.map((ws) => ({ id: `ws:${ws.key}`, ws }))
           : sessions.map((group) => ({ id: `sess:${group.sess.key}`, group }));
+    } else if (!st.boardError && st.navigationScope) {
+      items.push({ id: `__braid_empty__:${st.nav}:${st.lang}:${emptyText}`, text: emptyText });
     }
     patchKeyedChildren(host, items, {
       getKey: (item) => item.id,
