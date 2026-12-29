@@ -49,6 +49,7 @@ export const ROUTING_SCENARIO_KEYS = new Set([
   'deny',
   'requireIsolation',
   'effort',
+  'useAskModel',
   'autoSafe',
 ]);
 export const ROUTING_KEYS = new Set([
@@ -412,9 +413,9 @@ function validateRoutingScenarioEntry(name, incoming) {
         throw new Error(`invalid routing.scenarios.${name}.effort (expected non-empty string)`);
       }
       out[key] = value.trim();
-    } else if (key === 'autoSafe') {
+    } else if (key === 'autoSafe' || key === 'useAskModel') {
       if (typeof value !== 'boolean') {
-        throw new Error(`invalid routing.scenarios.${name}.autoSafe (expected boolean)`);
+        throw new Error(`invalid routing.scenarios.${name}.${key} (expected boolean)`);
       }
       out[key] = value;
     } else {

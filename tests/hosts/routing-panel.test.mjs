@@ -7,6 +7,7 @@ import { boardAction } from '../../src/codex-board.mjs';
 import { applyConfigPatch } from '../../src/config-patch.mjs';
 import { executeControlAction } from '../../src/control-actions.mjs';
 import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
+import { ROUTING_PRESETS } from '../../src/routing-presets.mjs';
 import { recordChannelOutcome, reserveSessionAutoDelegate } from '../../src/routing-state.mjs';
 import { servePostRoute } from '../../src/sidecar/routes.mjs';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
@@ -387,6 +388,7 @@ test('Workbench System nav mounts routing panel lazily and emits valid patches',
             calls.status += 1;
             return {
               ok: true,
+              routing_presets: ROUTING_PRESETS,
               routing: {
                 mode: 'suggest',
                 candidates: ['dsh', 'codex'],
@@ -470,7 +472,8 @@ test('Workbench System nav mounts routing panel lazily and emits valid patches',
       assert.equal(patch.routing.scenarios.legacy, null);
       assert.equal(patch.routing.scenarios.review.requireIsolation, 'readonly');
       assert.equal(patch.routing.scenarios.review.autoSafe, true);
-      assert.deepEqual(patch.routing.scenarios.implement.candidates, ['claude', 'dsh']);
+      assert.deepEqual(patch.routing.scenarios.implement.candidates, ['dsh', 'codex']);
+      assert.deepEqual(patch.routing.scenarios.review.candidates, ['agy', 'codex']);
       assert.deepEqual(patch.routing.scenarios.search.candidates, ['grok', 'agy']);
       assert.ok(patch.routing.autoSafeScenarios.includes('review'));
       assert.ok(patch.routing.autoSafeScenarios.includes('implement'));
@@ -1004,6 +1007,67 @@ test('preview applies a first draft and retains inherited profile rules', async 
       );
       panel.destroy();
     });
+  });
+});
+
+test('speed template stays suggestion-only and previews fallback before saving', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    let routing = { mode: 'auto_safe', autoSafeScenarios: ['review'], denyPaths: ['private'] };
+    let draft;
+    const panel = BraidBoard.mountRoutingPanel(container, {
+      getRoutingStatus: async () => ({ global_routing: routing, routing_presets: ROUTING_PRESETS }),
+      patchSettings: async (patch) => {
+        routing = applyConfigPatch({ routing }, patch).routing;
+        return { ok: true };
+      },
+      previewRouting: async (payload) => {
+        draft = payload.routing;
+        return {
+          decision: 'suggest',
+          attempts: [{ target: 'agy', model: 'fast', effort: 'low' }, { target: 'dsh' }],
+          exclusions: [
+            { target: 'agy', reasons: ['channel_in_cooldown'], cooled_until: Date.now() + 60000 },
+          ],
+          evaluation: {
+            recommended: { target: 'dsh', reasons: ['scenario_candidate'] },
+            fallback: { skipped: [{ target: 'agy' }], selected: 'dsh' },
+          },
+        };
+      },
+    });
+    await flushMicrotasks();
+    container.querySelector('[data-routing-preset="speed"]').click();
+    const ask = () => container.querySelector('[data-scenario-ask-model="review"]');
+    assert.equal(ask().getAttribute('aria-checked'), 'true');
+    ask().click();
+    assert.equal(ask().getAttribute('aria-checked'), 'false');
+    const source = container.querySelector('[data-routing-preview-source]');
+    source.value = 'draft';
+    source.emit('change');
+    const prompt = container.querySelector('[data-routing-preview-prompt]');
+    prompt.value = 'review';
+    prompt.emit('input');
+    container.querySelector('[data-action="routing-preview"]').click();
+    await flushMicrotasks();
+    assert.equal(routing.activeProfile, undefined);
+    assert.equal(draft.profiles.speed.mode, 'suggest');
+    assert.deepEqual(draft.profiles.speed.autoSafeScenarios, []);
+    assert.deepEqual(draft.profiles.speed.denyPaths, ['private']);
+    assert.match(
+      collectText(container.querySelector('[data-routing-selected="dsh"]')),
+      /agy → dsh.*scenario_candidate/u
+    );
+    assert.match(
+      collectText(container.querySelector('[data-routing-preview-result]')),
+      /fast · low/u
+    );
+    container.querySelector('[data-action="routing-save"]').click();
+    await flushMicrotasks();
+    assert.equal(routing.activeProfile, 'speed');
+    assert.equal(routing.profiles.speed.scenarios.review.useAskModel, false);
+    assert.equal(routing.profiles.speed.scenarios.test.useAskModel, true);
+    assert.equal(container.querySelector('[data-routing-preset="speed"]'), null);
+    panel.destroy();
   });
 });
 

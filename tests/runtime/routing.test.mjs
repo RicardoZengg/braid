@@ -7,6 +7,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { AGENT_SPECS } from '../../src/agent-registry.mjs';
 import { applyConfigPatch } from '../../src/config-patch.mjs';
+import { ROUTING_PRESETS } from '../../src/routing-presets.mjs';
 import { loadEffectiveConfig, workspaceTrajectoryDir } from '../../src/config.mjs';
 import { callTool, TOOLS } from '../../src/mcp/tools.mjs';
 import { runInProcess } from '../../src/mcp/in-process.mjs';
@@ -395,6 +396,93 @@ test('config patch validates routing.mode, lists, scenarios and unknown keys', (
     () => applyConfigPatch({}, { routing: { mystery: 1 } }),
     /invalid routing key "mystery"/u
   );
+});
+
+test('all templates select both candidates in order without granting auto-safe', () => {
+  for (const [id, profile] of Object.entries(ROUTING_PRESETS)) {
+    const config = applyConfigPatch(makeConfig(), {
+      routing: { mode: 'auto_safe', activeProfile: id, profiles: { [id]: profile } },
+    });
+    for (const [scenario, rule] of Object.entries(profile.scenarios)) {
+      const [primary, backup] = rule.candidates;
+      const result = evaluate({ scenario }, { config });
+      assert.equal(result.decision, 'suggest');
+      assert.deepEqual(
+        result.candidates.map((item) => item.target),
+        rule.candidates
+      );
+      const fallback = evaluate({ scenario, callerHost: primary }, { config });
+      assert.equal(fallback.recommended.target, backup);
+      assert.deepEqual(fallback.fallback.skipped, [
+        { target: primary, reasons: ['caller_host_self'] },
+      ]);
+      const denied = evaluate(
+        { scenario, callerHost: primary },
+        { config, binaries: binaryMap({ [backup]: null }) }
+      );
+      assert.equal(denied.decision, 'keep_local');
+      assert.equal(denied.fallback, undefined);
+      if (rule.requireIsolation === 'worktree') {
+        assert.equal(evaluate({ scenario }, { config, git: false }).decision, 'keep_local');
+      }
+    }
+  }
+});
+
+test('scenario model selection matches effort-qualified AGY cooldowns and dispatch', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const review = {
+      candidates: ['agy', 'codex'],
+      effort: 'low',
+      useAskModel: true,
+      autoSafe: true,
+      requireIsolation: 'readonly',
+    };
+    assert.throws(
+      () => applyConfigPatch({}, { routing: { scenarios: { review: { useAskModel: 'yes' } } } }),
+      /useAskModel/u
+    );
+    fs.writeFileSync(
+      path.join(home, 'config.json'),
+      JSON.stringify({
+        defaults: { agy: { model: 'gemini-4-neon', askModel: 'gemini-4-hydrogen' } },
+        routing: { mode: 'auto_safe', scenarios: { review } },
+      })
+    );
+    const { config } = loadEffectiveConfig({ workspaceRoot: repo });
+    const request = { cwd: repo, scenario: 'review', prompt: 'check code', sessionId: 'review' };
+    const first = evaluate(request, { config });
+    assert.equal(first.recommended.model, 'gemini-4-hydrogen');
+    assert.ok(first.recommended.reasons.includes('scenario_ask_model'));
+    const now = Date.now();
+    recordChannelOutcome({
+      target: 'agy',
+      model: 'gemini-4-hydrogen-low',
+      status: 'timeout',
+      cooldownConfig: { failureThreshold: 1 },
+      now,
+    });
+    const deps = { config, resolveBinary: binaryMap(), now, env: {} };
+    const cooled = evaluateRoute(request, deps);
+    assert.equal(cooled.recommended.target, 'codex');
+    assert.equal(cooled.fallback.skipped[0].reasons[0], 'channel_in_cooldown');
+    config.defaults.agy.askModel = 'gemini-4-hydrogen-low';
+    assert.equal(evaluateRoute({ ...request, effort: 'high' }, deps).recommended.target, 'agy');
+    const calls = [];
+    const result = await dispatchAutoSafeRoute(request, {
+      ...deps,
+      dispatchSend: (opts) => {
+        calls.push(opts);
+        return { id: 'fake', readonly: opts.readonly };
+      },
+    });
+    assert.equal(result.dispatched, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].to, 'codex');
+    assert.equal(calls[0].model, config.defaults.codex.askModel);
+    assert.equal(calls[0].effort, 'low');
+    assert.equal(calls[0].readonly, true);
+  });
 });
 
 test('dynamic candidate filters record exact reasons and explicit secondary opt-in', () => {
@@ -864,6 +952,13 @@ test('cached binary lookup respects env overrides and UNC denyPaths preserve lea
     );
     assert.equal(after.decision, 'suggest');
     assert.equal(after.recommended.target, 'codex');
+    process.env.CODEX_BIN = path.join(process.env.BRAID_HOME, 'missing-codex');
+    const missing = evaluateRoute(
+      { sessionId: 'missing-binary' },
+      { config: makeConfig({ routing: { candidates: ['codex'] } }) }
+    );
+    assert.equal(missing.decision, 'keep_local');
+    assert.deepEqual(missing.excluded[0].reasons, ['binary_unavailable']);
   } finally {
     if (prevCodex === undefined) delete process.env.CODEX_BIN;
     else process.env.CODEX_BIN = prevCodex;

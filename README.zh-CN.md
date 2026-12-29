@@ -245,6 +245,12 @@ export default async ({ prompt }) => {
 
 ---
 
+### 策略路由试运行
+
+在工作台的「系统 → 策略路由」中选择均衡、经济、旗舰或速度优先预设。新建预设从 `suggest` 开始，保存后生效。按场景设置候选顺序、隔离方式和推理档位。打开「使用问答模型」后，路由会优先采用候选的 `defaults.<agent>.askModel`，未配置时沿用常规模型。该开关只改变模型选择。
+
+使用 `braid route review --json` 预览代码审查。其他场景包括 `architect`、`implement`、`debug`、`research`、`search`、`frontend`、`refactor` 和 `test`。首选被跳过时，`fallback.skipped` 列出原因。失败次数达到冷却阈值后，下次评估会跳过对应模型通道，不会重发已启动的任务。所有候选均被排除时返回 `keep_local`。
+
 ## 底层架构
 
 ![Braid 异步委派与渐进式披露生命周期](assets/integration.svg)
