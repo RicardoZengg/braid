@@ -9,6 +9,11 @@ import {
   resolveEffectiveRouting,
 } from './config-patch.mjs';
 import { isAgentEnabled, loadEffectiveConfig } from './config.mjs';
+import {
+  effortsForAgyModel,
+  extractAgyEffortSuffix,
+  resolveAgyModel,
+} from './drivers/agy-protocol.mjs';
 import { detectSensitiveMatches, redactSensitiveText } from './guardrails.mjs';
 import {
   readRoutingState,
@@ -18,7 +23,7 @@ import {
   resolveRoutingSession,
   routingChannelKey,
 } from './routing-state.mjs';
-import { resolveTargetBinary } from './targets.mjs';
+import { isExecutableFile, resolveTargetBinary } from './targets.mjs';
 
 export { resolveEffectiveRouting, resolveEffectiveRoutingDepth };
 
@@ -45,10 +50,19 @@ function binaryCacheKey(id) {
 
 function cachedResolveBinary(id) {
   const envVar = AGENT_SPECS[id]?.binary?.envVar;
-  if (envVar && process.env[envVar]) return resolveTargetBinary(id);
+  if (envVar && process.env[envVar]) {
+    const binary = resolveTargetBinary(id);
+    return path.isAbsolute(binary) && !isExecutableFile(binary) ? null : binary;
+  }
   const key = binaryCacheKey(id);
   const cached = binaryCache.get(key);
-  if (cached && Date.now() - cached.at < BINARY_CACHE_TTL_MS) return cached.value;
+  if (
+    cached &&
+    Date.now() - cached.at < BINARY_CACHE_TTL_MS &&
+    (!cached.value || isExecutableFile(cached.value))
+  ) {
+    return cached.value;
+  }
   const value = resolveTargetBinary(id);
   if (binaryCache.size >= BINARY_CACHE_MAX_ENTRIES) binaryCache.clear();
   binaryCache.set(key, { value, at: Date.now() });
@@ -205,6 +219,28 @@ function buildCandidateChain(rawList, agentSpecs) {
     chain.push({ target, known: Object.hasOwn(agentSpecs, target) });
   }
   return chain;
+}
+
+// Match the model persisted by the worker, retaining shortcut and legacy base-model keys.
+function resolveRouteChannel(id, model, effort, config, requiredEffort, reasons) {
+  const mappings = config?.mappings?.[id];
+  const mapped = mappings && Object.hasOwn(mappings, model) ? mappings[model] : model;
+  const aliases = [mapped, model];
+  if (id !== 'agy' || reasons.includes('unsupported_effort')) return aliases;
+  const supported = effortsForAgyModel(model, config);
+  if (requiredEffort && supported.length && !supported.includes(requiredEffort)) {
+    reasons.push('unsupported_effort');
+    return aliases;
+  }
+  try {
+    const resolved = resolveAgyModel({ model, effort, config });
+    // An override replaces the configured suffix. A different tier can still be healthy.
+    if (resolved !== mapped && extractAgyEffortSuffix(mapped)) return [resolved];
+    return [resolved, ...aliases];
+  } catch {
+    reasons.push('invalid_model_config');
+    return aliases;
+  }
 }
 
 function keepLocalResult({
@@ -448,20 +484,23 @@ function evaluatePolicy(req, deps, session) {
     const defaultEntry =
       config?.defaults?.[id] && typeof config.defaults[id] === 'object' ? config.defaults[id] : {};
     const specDefaults = spec.defaults && typeof spec.defaults === 'object' ? spec.defaults : {};
-    const rawModel = defaultEntry.model ?? specDefaults.model ?? null;
-    const mappedModel =
-      typeof rawModel === 'string' && config?.mappings?.[id]?.[rawModel]
-        ? config.mappings[id][rawModel]
-        : rawModel;
-    const model = rawModel;
-    deps.onCandidate?.({ target: id, model });
+    const askModel = scenarioCfg.useAskModel === true ? defaultEntry.askModel : null;
+    const rawModel = req.model || askModel || defaultEntry.model || specDefaults.model || null;
+    const defaultEffort = defaultEntry.effort ?? specDefaults.effort ?? null;
+    const effort = effectiveEffort || defaultEffort;
+    if (effectiveEffort) {
+      const efforts = Array.isArray(caps.efforts) ? caps.efforts : [];
+      if (!efforts.includes(effectiveEffort)) reasons.push('unsupported_effort');
+    }
+    const channels = resolveRouteChannel(id, rawModel, effort, config, effectiveEffort, reasons);
+    deps.onCandidate?.({ target: id, model: channels[0], effort });
     let cooledUntil = null;
     if (cooldownEnabled) {
       const cooldownMap = routingState().cooldowns || {};
-      const entry =
-        cooldownMap[routingChannelKey(id, mappedModel)] ||
-        cooldownMap[routingChannelKey(id, rawModel)];
-      if (entry && Number.isFinite(entry.cooled_until) && entry.cooled_until > now) {
+      const entry = channels
+        .map((model) => cooldownMap[routingChannelKey(id, model)])
+        .find((item) => Number.isFinite(item?.cooled_until) && item.cooled_until > now);
+      if (entry) {
         reasons.push('channel_in_cooldown');
         cooledUntil = entry.cooled_until;
         cooldownExcluded = true;
@@ -476,17 +515,11 @@ function evaluatePolicy(req, deps, session) {
     if (isolationReq.readonly && !caps.readonly) reasons.push('missing_readonly_capability');
     if (isolationReq.worktree && !gitRepo) reasons.push('worktree_requires_git_repo');
     if (isolationReq.any && !caps.readonly && !gitRepo) reasons.push('isolation_unavailable');
-    if (effectiveEffort) {
-      const efforts = Array.isArray(caps.efforts) ? caps.efforts : [];
-      if (!efforts.includes(effectiveEffort)) reasons.push('unsupported_effort');
-    }
     if (reasons.length > 0) {
       excluded.push({ target: id, reasons, ...(cooledUntil ? { cooled_until: cooledUntil } : {}) });
       continue;
     }
 
-    const defaultEffort = defaultEntry.effort ?? specDefaults.effort ?? null;
-    const effort = effectiveEffort || defaultEffort;
     const isolationOptions = [];
     if (caps.readonly) isolationOptions.push('readonly');
     if (gitRepo) isolationOptions.push('worktree');
@@ -501,9 +534,10 @@ function evaluatePolicy(req, deps, session) {
       positiveReasons.push(caps.readonly ? 'readonly_capable' : 'worktree_available');
     }
     if (effectiveEffort) positiveReasons.push('effort_supported');
+    if (askModel && !req.model) positiveReasons.push('scenario_ask_model');
     eligible.push({
       target: id,
-      model,
+      model: rawModel,
       effort,
       isolation_options: isolationOptions,
       reasons: [...new Set(positiveReasons)],
@@ -537,6 +571,14 @@ function evaluatePolicy(req, deps, session) {
   if (cooldownExcluded && effectiveMode === 'auto_safe' && decision !== 'auto_safe') {
     autoSafeRules.push('channel_in_cooldown');
   }
+  const rank = chain.findIndex(({ target }) => target === recommended?.target);
+  const skipped = chain.slice(0, Math.max(0, rank)).map(
+    ({ target }) =>
+      excluded.find((item) => item.target === target) ?? {
+        target,
+        reasons: ['auto_safe_requires_isolation'],
+      }
+  );
   const isolationPart = requiredIsolation === 'none' ? '' : ` with isolation ${requiredIsolation}`;
   let summary;
   if (decision === 'auto_safe') {
@@ -566,6 +608,7 @@ function evaluatePolicy(req, deps, session) {
     session_budget: sessionBudget,
     ...(autoSafeIsolation ? { auto_safe_isolation: autoSafeIsolation } : {}),
     recommended,
+    ...(skipped.length && { fallback: { skipped, selected: recommended.target } }),
     candidates: eligible,
     excluded,
     matched_rules: [

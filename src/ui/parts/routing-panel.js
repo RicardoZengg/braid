@@ -2,32 +2,6 @@
 const ROUTING_EFFORT_OPTIONS = ['', 'low', 'medium', 'high', 'xhigh', 'max'];
 const ROUTING_ISOLATION_OPTIONS = ['none', 'readonly', 'worktree', 'any'];
 const ROUTING_SCENARIO_MODE_OPTIONS = ['', 'suggest', 'auto_safe', 'off'];
-const ROUTING_SCENARIO_PRESETS = {
-  review: {
-    candidates: ['codex', 'agy'],
-    requireIsolation: 'readonly',
-    effort: 'high',
-    autoSafe: true,
-  },
-  architect: {
-    candidates: ['agy', 'codex'],
-    requireIsolation: 'readonly',
-    effort: 'high',
-    autoSafe: false,
-  },
-  implement: {
-    candidates: ['claude', 'dsh'],
-    requireIsolation: 'worktree',
-    effort: 'high',
-    autoSafe: true,
-  },
-  search: {
-    candidates: ['grok', 'agy'],
-    requireIsolation: 'readonly',
-    effort: 'medium',
-    autoSafe: true,
-  },
-};
 
 function parseRoutingLineList(text) {
   return String(text || '')
@@ -55,6 +29,7 @@ function cloneRoutingDraft(raw, fallback) {
         requireIsolation:
           typeof entry.requireIsolation === 'string' ? entry.requireIsolation : 'none',
         effort: typeof entry.effort === 'string' ? entry.effort : '',
+        useAskModel: entry.useAskModel === true,
         autoSafe: entry.autoSafe === true || autoSet.has(name),
       };
     }
@@ -112,6 +87,7 @@ function buildRoutingDraftFields(draft) {
       candidates: Array.isArray(entry.candidates) ? [...entry.candidates] : [],
       requireIsolation: entry.requireIsolation || 'none',
       effort: entry.effort ? String(entry.effort).trim() : null,
+      useAskModel: Boolean(entry.useAskModel),
       autoSafe: Boolean(entry.autoSafe),
     };
     scenarios[cleanName] = item;
@@ -232,6 +208,7 @@ function mountRoutingPanel(container, adapter, opts) {
     masterEnabled: true,
     activeProfile: null,
     profiles: {},
+    presets: {},
     baseline: null,
     revision: undefined,
     editSeq: 0,
@@ -408,6 +385,7 @@ function mountRoutingPanel(container, adapter, opts) {
 
   function applyLoadedPayload(res) {
     if (!res || typeof res !== 'object') return;
+    if (res.routing_presets) st.presets = res.routing_presets;
     if (res.enabled_agents && typeof res.enabled_agents === 'object') {
       st.enabledAgents = Object.assign(defaultEnabledAgents(), res.enabled_agents);
     }
@@ -699,7 +677,7 @@ function mountRoutingPanel(container, adapter, opts) {
     render();
   }
 
-  function addProfile(rawName) {
+  function addProfile(rawName, presetId) {
     const label = String(rawName || '').trim();
     if (!label) return;
     const slug = label
@@ -707,7 +685,7 @@ function mountRoutingPanel(container, adapter, opts) {
       .replace(/[^a-z0-9_-]+/gu, '-')
       .replace(/^-+|-+$/gu, '')
       .slice(0, 64);
-    let id = slug;
+    let id = presetId || slug;
     if (!id) {
       let n = Object.keys(st.profiles).length + 1;
       while (Object.hasOwn(st.profiles, `profile-${n}`)) n += 1;
@@ -716,7 +694,11 @@ function mountRoutingPanel(container, adapter, opts) {
       showBraidToast(t().rtProfileExists(id), 'error');
       return;
     }
-    const cloned = cloneRoutingDraft(buildRoutingDraftFields(currentDraft()));
+    const fields = buildRoutingDraftFields(currentDraft());
+    if (presetId) {
+      Object.assign(fields, st.presets[presetId], { mode: 'suggest', autoSafeScenarios: [] });
+    }
+    const cloned = cloneRoutingDraft(fields);
     if (cloned.mode === 'off') cloned.mode = 'suggest';
     st.profiles[id] = {
       label: label.slice(0, 64),
@@ -748,6 +730,7 @@ function mountRoutingPanel(container, adapter, opts) {
       candidates: [...(base.candidates || [])],
       requireIsolation: base.requireIsolation || 'none',
       effort: base.effort || '',
+      useAskModel: Boolean(base.useAskModel),
       autoSafe: Boolean(base.autoSafe),
     };
     draft.extraAutoSafe = draft.extraAutoSafe.filter((item) => item !== key);
@@ -917,6 +900,17 @@ function mountRoutingPanel(container, adapter, opts) {
     addBar.appendChild(pInput);
     addBar.appendChild(pAddBtn);
     card.appendChild(addBar);
+    const templates = el('div', 'braid-rt-add-bar');
+    for (const id of Object.keys(st.presets)) {
+      if (Object.hasOwn(st.profiles, id)) continue;
+      const label = tr.rtPresetName(id);
+      const button = el('button', 'braid-mini-btn', '+ ' + label);
+      button.type = 'button';
+      button.setAttribute('data-routing-preset', id);
+      button.addEventListener('click', () => addProfile(label, id));
+      templates.appendChild(button);
+    }
+    if (templates.children.length) card.appendChild(templates);
 
     sec.appendChild(card);
     return sec;
@@ -991,13 +985,19 @@ function mountRoutingPanel(container, adapter, opts) {
 
     const card = el('div', 'braid-set-card braid-set-form');
     const bar = el('div', 'braid-rt-add-bar');
-    for (const presetName of Object.keys(ROUTING_SCENARIO_PRESETS)) {
+    const presets = st.presets[st.activeProfile]?.scenarios || st.presets.balanced?.scenarios || {};
+    for (const presetName of Object.keys(presets)) {
       if (Object.hasOwn(draft.scenarios, presetName)) continue;
       const pBtn = el('button', 'braid-mini-btn', `+ ${presetName}`);
       pBtn.type = 'button';
       pBtn.setAttribute('data-add-preset', presetName);
       pBtn.addEventListener('click', () =>
-        addScenario(presetName, ROUTING_SCENARIO_PRESETS[presetName])
+        addScenario(presetName, {
+          ...presets[presetName],
+          autoSafe:
+            draft.extraAutoSafe.includes(presetName) ||
+            ['review', 'implement', 'search'].includes(presetName),
+        })
       );
       bar.appendChild(pBtn);
     }
@@ -1141,6 +1141,16 @@ function mountRoutingPanel(container, adapter, opts) {
       });
       effWrap.appendChild(effSel);
       fields.appendChild(effWrap);
+      const modelWrap = el('div', 'braid-rt-field');
+      modelWrap.appendChild(el('span', 'braid-rt-field-label', tr.rtAskModel));
+      const toggle = buildSettingsToggle(entry.useAskModel, tr.rtAskModel, (value) => {
+        entry.useAskModel = value;
+        markDirty();
+        render();
+      });
+      toggle.setAttribute('data-scenario-ask-model', name);
+      modelWrap.appendChild(toggle);
+      fields.appendChild(modelWrap);
       box.appendChild(fields);
 
       box.appendChild(el('span', 'braid-rt-field-label', tr.rtScenarioCandidatesLabel));
@@ -1387,23 +1397,43 @@ function mountRoutingPanel(container, adapter, opts) {
         el('div', 'braid-rt-hint', tr.rtPreviewRules + ' · ' + (rules.join(', ') || '-'))
       );
       const order =
-        result.attempts?.map(({ target, model }) =>
-          model ? target + ' (' + model + ')' : target
-        ) ??
+        result.attempts?.map(({ target, model, effort }) => {
+          const detail = [model, effort].filter(Boolean).join(' · ');
+          return detail ? target + ' (' + detail + ')' : target;
+        }) ??
         result.attempt_order ??
         [];
       resultBox.appendChild(
         el('div', 'braid-rt-preview-order', `${tr.rtPreviewOrder}: ${order.join(' → ') || '-'}`)
       );
       const exclusions = Array.isArray(result.exclusions) ? result.exclusions : [];
+      const chosen = result.evaluation?.recommended;
+      if (chosen) {
+        const fallback = result.evaluation.fallback;
+        const route = fallback
+          ? [...fallback.skipped.map((item) => item.target), chosen.target].join(' → ')
+          : chosen.target;
+        const label = fallback ? tr.rtFallback : tr.rtSelected;
+        const why = el(
+          'div',
+          'braid-rt-hint',
+          [label, route, ...(chosen.reasons || [])].join(' · ')
+        );
+        why.setAttribute('data-routing-selected', chosen.target);
+        resultBox.appendChild(why);
+      }
       if (exclusions.length) {
         const list = el('ul', 'braid-rt-preview-exclusions');
         for (const item of exclusions) {
+          const remaining = item.cooled_until - Date.now();
+          const cooldown =
+            remaining > 0 ? ' · ' + tr.rtCooldownLeft(Math.ceil(remaining / 60000)) : '';
           list.appendChild(
             el(
               'li',
               '',
-              `${item.target}: ${Array.isArray(item.reasons) ? item.reasons.join(', ') : '-'}`
+              `${item.target}: ${Array.isArray(item.reasons) ? item.reasons.join(', ') : '-'}` +
+                cooldown
             )
           );
         }

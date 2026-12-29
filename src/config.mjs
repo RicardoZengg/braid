@@ -278,7 +278,7 @@ function mergeRoutingScenarioFields(scenarioName, incoming, targetScenario, comm
     } else if (field === 'effort') {
       if (typeof rawValue !== 'string' || !rawValue.trim()) continue;
       value = rawValue.trim();
-    } else if (field === 'autoSafe') {
+    } else if (field === 'autoSafe' || field === 'useAskModel') {
       if (typeof rawValue !== 'boolean') continue;
       value = rawValue;
     } else {

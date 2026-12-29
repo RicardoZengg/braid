@@ -934,6 +934,11 @@ Object.assign(I18N.zh, {
   rtAutoSafeToggle: '允许 auto_safe',
   rtIsolationLabel: '隔离要求',
   rtEffortLabel: '推理档位',
+  rtAskModel: '使用问答模型',
+  rtPresetName: (id) =>
+    ({ balanced: '均衡', economy: '经济', flagship: '旗舰', speed: '速度优先' })[id] || id,
+  rtSelected: '选中',
+  rtFallback: '降级路径',
   rtScenarioCandidatesLabel: '候选 Agent',
   rtPreviewTitle: '只读试运行',
   rtPreviewDesc: '按当前生效配置或内存草稿评估路由，不派发任务、不写入策略和运行状态。',
@@ -1054,6 +1059,11 @@ Object.assign(I18N.en, {
   rtAutoSafeToggle: 'Allow auto_safe',
   rtIsolationLabel: 'Isolation',
   rtEffortLabel: 'Effort',
+  rtAskModel: 'Use ask model',
+  rtPresetName: (id) =>
+    ({ balanced: 'Balanced', economy: 'Economy', flagship: 'Flagship', speed: 'Speed' })[id] || id,
+  rtSelected: 'Selected',
+  rtFallback: 'Fallback path',
   rtScenarioCandidatesLabel: 'Candidates',
   rtPreviewTitle: 'Read-only route preview',
   rtPreviewDesc:

@@ -245,6 +245,12 @@ export default async ({ prompt }) => {
 
 ---
 
+### Preview a routing policy
+
+Under Workbench → System → Policy routing, add a Balanced, Economy, Flagship, or Speed profile. New presets start in `suggest` mode and take effect on save. Set candidate order, isolation, and effort per scenario. **Use ask model** (`useAskModel`) selects each candidate’s `defaults.<agent>.askModel` when available, falling back to its regular model. It leaves the dispatch method unchanged.
+
+Run `braid route review --json` to preview a review. Other preset scenarios are `architect`, `implement`, `debug`, `research`, `search`, `frontend`, `refactor`, and `test`. When the first choice is skipped, `fallback.skipped` lists the reasons. Once failures reach the cooldown threshold, subsequent evaluations skip that model channel. Running jobs are never resubmitted. If all candidates are excluded, the decision is `keep_local`.
+
 ## Architecture
 
 ![Braid async delegation lifecycle](assets/integration.svg)

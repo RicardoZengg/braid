@@ -71,6 +71,7 @@ import { isInSameRepoFamily, resolveFamilyTrajectories } from './repo-family.mjs
 import { resolveEffectiveRouting } from './config-patch.mjs';
 import { getActiveCooldowns, readRoutingState, resetRoutingState } from './routing-state.mjs';
 import { evaluateRoute, SECONDARY_AGENT_IDS } from './routing.mjs';
+import { ROUTING_PRESETS } from './routing-presets.mjs';
 import { saveSessionNote } from './session-tree.mjs';
 import {
   applyBraidUpdate,
@@ -1152,6 +1153,7 @@ function handleRoutingStatus({ workspace, payload }) {
       now,
       routing: loaded.config.routing,
       global_routing: globalRouting,
+      routing_presets: ROUTING_PRESETS,
       global_routing_ui: loaded.globalRoutingUi,
       routing_revision: routingRevision(globalRouting, loaded.globalRoutingUi),
       routing_overrides: loaded.routingLayers.filter((layer) => layer.scope !== 'global'),
