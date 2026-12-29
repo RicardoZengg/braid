@@ -1,4 +1,6 @@
 /* Settings panel: mounts the shell, owns ctx, and renders the active tab. */
+let settingsPanelId = 0;
+
 function mountSettings(container, adapter, opts) {
   if (!container) throw new Error('BraidBoard.mountSettings requires a container element');
   const host = adapter?.host || 'agy';
@@ -24,6 +26,7 @@ function mountSettings(container, adapter, opts) {
     saving: false,
     config: null,
     configPath: '',
+    runtimeDrafts: new Map(),
     enabledAgents: Object.assign(
       defaultEnabledAgents(),
       opts && opts.initialEnabledAgents && typeof opts.initialEnabledAgents === 'object'
@@ -94,6 +97,7 @@ function mountSettings(container, adapter, opts) {
   const t = () => I18N[st.lang] || I18N.en;
 
   const root = el('div', 'braid-settings-root');
+  root.id = `braid-settings-${++settingsPanelId}`;
   root.setAttribute('data-braid-host', host);
   container.textContent = '';
   container.appendChild(root);
@@ -119,6 +123,8 @@ function mountSettings(container, adapter, opts) {
     if (st.destroyed || ctx.order.deferRender()) return;
     ctx.order.rememberFocus();
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedTab = root.contains(activeEl) && activeEl?.dataset?.settingsTab;
+    const focusedInput = activeEl?.id?.startsWith(`${root.id}-`) && activeEl.dataset.settingInput;
     const restoreSessions = st.activeTab === 'sessions' && rememberSessionPosition(root, activeEl);
     const keepSearchFocus = Boolean(ctx.sessionSearchRef && activeEl === ctx.sessionSearchRef);
     const prevSelStart =
@@ -133,7 +139,10 @@ function mountSettings(container, adapter, opts) {
     ctx.refModelsBtnRef = null;
 
     const tr = t();
+    // Removing a focused input can fire change/blur before its replacement is mounted.
+    ctx.replacingFields = true;
     root.textContent = '';
+    ctx.replacingFields = false;
 
     const hdr = el('header', `braid-set-hdr${embedded ? ' is-embedded' : ''}`);
     const brand = el('div', 'braid-set-brand');
@@ -201,7 +210,9 @@ function mountSettings(container, adapter, opts) {
       );
       btn.type = 'button';
       btn.setAttribute('data-settings-tab', def.id);
+      btn.setAttribute('aria-pressed', String(st.activeTab === def.id));
       btn.addEventListener('click', () => {
+        focusSafe(btn);
         if (st.activeTab !== def.id && ctx.isModelMenuOpen()) {
           ctx.closeModelMenu();
         }
@@ -245,6 +256,17 @@ function mountSettings(container, adapter, opts) {
     root.appendChild(body);
     ctx.order.restoreFocus();
 
+    if (focusedTab) focusSafe(tabs.querySelector(`[data-settings-tab="${focusedTab}"]`));
+    if (focusedInput && st.activeTab === 'runtime') {
+      const next = body.querySelector(`[data-setting-input="${focusedInput}"]`);
+      if (next) {
+        next.value = activeEl.value;
+        next.focus?.({ preventScroll: true });
+        if (activeEl.selectionStart != null) {
+          next.setSelectionRange?.(activeEl.selectionStart, activeEl.selectionEnd);
+        }
+      }
+    }
     if (restoreSessions) restoreSessions(body);
     if (keepSearchFocus && ctx.sessionSearchRef) {
       focusSafe(ctx.sessionSearchRef);

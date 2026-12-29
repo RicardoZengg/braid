@@ -773,6 +773,7 @@ function mountWorkbench(container, adapter) {
         getParentTitle: (job) => findParentSessionTitleForJob(st.sessionTree, job, t()),
         onNewDelegation: openDispatchModal,
         getNav: () => st.nav,
+        getBoardError: () => st.boardError,
         onShowArchived: () => {
           st.userPickedNav = true;
           switchNav('ledger');
@@ -1000,6 +1001,8 @@ function mountWorkbench(container, adapter) {
   function boardFailed(err) {
     navigation.close();
     pendingFocusJob = null;
+    st.boardError =
+      err?.status === 401 ? t().wbAuthExpired : sanitizeBoardError(err) || t().wbBoardLoadFailed;
     if (workspaces.accessLost(err)) {
       st.pinnedRecovery = st.batchResult = null;
       st.navigationScope = null;
@@ -1010,7 +1013,6 @@ function mountWorkbench(container, adapter) {
         sessionTree: { sessions: [], stats: {}, byTurn: new Map() },
       });
     }
-    st.boardError = sanitizeBoardError(err) || t().wbBoardLoadFailed;
     st.jobs = st.jobs.map((job) => ({ ...job, _board_stale: true }));
     inspectorCtrl?.setJob(st.jobs.find((job) => boardJobKey(job) === st.selectedId));
     renderSidebar();

@@ -514,6 +514,89 @@ test('AGY sidecar-bridge routes GET reads, legacy POST writes, and /api/ctl send
   });
 });
 
+test('sidecar reload restores HTTP and SSE access with a clean URL', async () => {
+  const source = fs.readFileSync(path.join(ROOT_DIR, 'src/sidecar/sidecar-bridge.js'), 'utf8');
+  const { doc, container } = createFakeDom();
+  doc.getElementById = () => container;
+  const storage = new Map();
+  const location = {
+    pathname: '/',
+    search: '?view=sidebar&workspace=demo&token=fixture',
+    hash: '#job',
+  };
+  let adapter;
+  let status = 200;
+  let authorized;
+  const win = {
+    location,
+    addEventListener() {},
+    history: {
+      state: { existing: true },
+      replaceState(state, _, url) {
+        this.state = state;
+        location.search = new URL(url, 'http://localhost').search;
+        assert.equal(url, '/?view=sidebar&workspace=demo#job');
+      },
+    },
+    sessionStorage: {
+      setItem: (key, value) => storage.set(key, value),
+      getItem: (key) => storage.get(key),
+      removeItem: (key) => storage.delete(key),
+    },
+    BraidBoard: {
+      createControlAdapter: (options) => options,
+      createSseSubscriber: (options) =>
+        new URL(options.buildUrl(), 'http://localhost').searchParams,
+      mountWorkbench: (_, options) => {
+        adapter = options;
+      },
+    },
+  };
+  const boot = () =>
+    vm.runInNewContext(source, {
+      window: win,
+      document: doc,
+      URLSearchParams,
+      fetch: async (_, options) => {
+        authorized = options.headers['X-Sidecar-Token'] === 'fixture';
+        return { ok: status === 200, status, json: async () => ({ ok: status === 200 }) };
+      },
+    });
+  boot();
+  assert.equal(location.search, '?view=sidebar&workspace=demo');
+  assert.ok(win.history.state.existing);
+  assert.ok(!JSON.stringify(win.history.state).includes('fixture'));
+  boot();
+  await adapter.invoke('list', {});
+  assert.ok(authorized);
+  assert.ok(adapter.overrides.subscribeEvents().get('token') === 'fixture');
+  assert.equal(adapter.overrides.getInitialState().workspaceLabel, 'demo');
+  const entry = win.history.state;
+  win.history.state = null;
+  boot();
+  await adapter.invoke('list', {});
+  assert.equal(authorized, false, 'a fresh navigation does not inherit access');
+  win.history.state = entry;
+  boot();
+  status = 401;
+  await assert.rejects(adapter.invoke('list', {}), { status: 401 });
+  assert.equal(storage.size, 0);
+  status = 200;
+  location.search += '&token=fixture';
+  Object.defineProperty(win, 'sessionStorage', {
+    get() {
+      throw new Error('blocked');
+    },
+  });
+  boot();
+  assert.equal(location.search, '?view=sidebar&workspace=demo');
+  await adapter.invoke('list', {});
+  assert.ok(authorized);
+  boot();
+  await adapter.invoke('list', {});
+  assert.equal(authorized, false);
+});
+
 test('DSH client-bridge exposes canonical adapter methods including sendJob', async () => {
   const clientCode = fs.readFileSync(path.join(ROOT_DIR, 'dsh', 'client.js'), 'utf8');
   let captured = null;
