@@ -118,7 +118,7 @@ P2-04 可与 P2-02、P2-03 同时开发。W 未通过时保留现有 Windows 监
 
 ### P2 · Rust 只读时间线试点
 
-- [ ] **P2-01** · 集成线 · `p2/rust-workspace`（依赖 P1-03）：建立独立 Cargo Workspace 和构建检查；Rust 库可单独构建、测试，现有 npm 包不携带原型。
+- [x] **P2-01** · 集成线 · `p2/rust-workspace`（依赖 P1-03）：建立独立 Cargo Workspace 和构建检查；Rust 库可单独构建、测试，现有 npm 包不携带原型。（已合入 `migration/rust-core`，原分支提交 `e9d7f02`，详见 [p2-01-rust-workspace.md](migration/p2-01-rust-workspace.md)）
 - [ ] **P2-02** · A · `p2/rust-events`（依赖 P2-01、P1-01）：实现 NDJSON 解析与五驱动事件归一化，逐字段对照优化后的 JS。
 - [ ] **P2-03** · B · `p2/node-binding`（依赖 P2-01）：实现薄绑定、版本检测和加载失败回退；用固定输入独立验证，再与 P2-02 联测，确认实际调用 Rust。
 - [ ] **P2-04** · C · `p2/windows-prototype`（依赖 P2-01、P0-04）：独立验证 Rust Job Object 原型，按 W 提交采用或保留 JS 的结论，不切换 worker。
