@@ -97,7 +97,10 @@ test(
     assert.equal(typeof addon.getHandshakeJson, 'function');
     assert.equal(typeof addon.isCompatibleVersion, 'function');
     const handshake = JSON.parse(addon.getHandshakeJson());
-    assert.deepEqual(handshake, { version: CORE_CONTRACT_VERSION, operations: [] });
+    assert.deepEqual(handshake, {
+      version: CORE_CONTRACT_VERSION,
+      operations: ['readJobEventTimeline'],
+    });
     assert.equal(addon.isCompatibleVersion(CORE_CONTRACT_VERSION), true);
     assert.equal(addon.isCompatibleVersion(CORE_CONTRACT_VERSION + 1), false);
     assert.equal(addon.isCompatibleVersion(1.25), false);

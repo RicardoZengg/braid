@@ -165,10 +165,10 @@ function toolTimingFor(state, requested) {
  * Supports incremental reads via `byteOffset` (partial trailing lines are never consumed).
  */
 export function readJobEventTimeline(eventsFile, options = {}) {
+  if (!eventsFile) return emptyTimeline();
   const { maxItems = DEFAULT_MAX_ITEMS, byteOffset = 0 } = options;
   const native = tryReadNativeTimeline(eventsFile, maxItems, byteOffset, options);
   if (native !== null) return native;
-  if (!eventsFile) return emptyTimeline();
   const requested = Math.max(0, Math.floor(Number(byteOffset) || 0));
   const cap = Number.isFinite(maxItems) && maxItems >= 1 ? Math.floor(maxItems) : DEFAULT_MAX_ITEMS;
   const cacheKey = `${eventsFile}::${cap}`;

@@ -2,7 +2,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJobEventTimeline } from '../../src/job-events-stream.mjs';
@@ -10,7 +9,9 @@ import { readJobEventTimeline } from '../../src/job-events-stream.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const bench = process.argv.includes('--bench');
 const quick = process.argv.includes('--quick');
-const dir = fs.mkdtempSync(join(os.tmpdir(), 'braid-p2-events-'));
+const tmpBase = join(root, 'rust', 'target', 'tmp');
+fs.mkdirSync(tmpBase, { recursive: true });
+const dir = fs.mkdtempSync(join(tmpBase, 'braid-p2-events-'));
 const MiB = 1024 ** 2;
 const opts = { cwd: root, encoding: 'utf8', windowsHide: true, maxBuffer: 64 * MiB };
 
