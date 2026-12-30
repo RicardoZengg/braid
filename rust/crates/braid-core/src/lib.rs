@@ -10,6 +10,12 @@ pub mod events;
 pub mod lock;
 pub mod observation;
 pub mod reader;
+pub mod board;
+pub mod events;
+pub mod lock;
+pub mod observation;
+pub mod reader;
+pub mod retention;
 pub mod store;
 
 /// The cross-language contract version, independent of the package version.
