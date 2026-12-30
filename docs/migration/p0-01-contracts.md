@@ -62,7 +62,6 @@ Rust 列是拟议操作，不是已有绑定。`适配` 表示没有独立业务
 `src/cli.mjs` → `src/commands/*`、dispatch-service、job-store 和对应管理模块。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `send` | dispatch-service 校验+登记 | dispatch.send | stdin/参数 | 合法/禁用目标 | 只启动一次 |
@@ -99,7 +98,6 @@ Rust 列是拟议操作，不是已有绑定。`适配` 表示没有独立业务
 `cli-args.mjs` 和命令体中的额外入口。无子命令等价于 help；裸 Flow 路径走 `flow`。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `help` | main 打印帮助 | 适配 | 文案 | 无参/未知命令 | 不加载执行器 |
@@ -139,7 +137,6 @@ Rust 列是拟议操作，不是已有绑定。`适配` 表示没有独立业务
 recoveryRevision 和权限；宿主参数不是授权结论。下表的回执、审核与工作区检查也适用于转发入口。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `list` | sidebar-state 分组 | query.board | ETag | 首读/未变 | 版本失效一致 |
@@ -189,7 +186,6 @@ recoveryRevision 和权限；宿主参数不是授权结论。下表的回执、
 先校验 cwd，再按工具和动作选路径。`isError` 由各工具解释，不能统一按非零退出码推断。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `braid_send` | CLI 校验目标+登记任务 | dispatch.send | stdin、调用者、JSON | 有效/禁用目标 | 权限不扩大，只启动一次 |
@@ -213,7 +209,6 @@ recoveryRevision 和权限；宿主参数不是授权结论。下表的回执、
 不加载任务；`braid_board` 才按 `surface` 和 `action` 调用下方 `codex` 表中的动作。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `braid_global` | 返回 global 视图 | 适配 | 资源 URI、structuredContent | Apps/普通 MCP | 普通模式不注册，打开视图不派发 |
@@ -227,7 +222,6 @@ recoveryRevision 和权限；宿主参数不是授权结论。下表的回执、
 明确的业务失败再执行一次。以下是工具名，不表示其所有动作都支持进程内执行。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `braid_status` | jobStatusOutcome 读投影 | query.status | 视图选项、三路返回值 | 旧记录/坏状态 | 旧记录两路同投影，坏状态回退 |
@@ -244,7 +238,6 @@ recoveryRevision 和权限；宿主参数不是授权结论。下表的回执、
 下表中改变状态的动作由 `src/mcp/tools.mjs` 直接调用 CLI。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `braid_flow status` | 读指定工作流 | query.flow | id、JSON | 待审/缺 id | 不推进检查点 |
@@ -263,7 +256,6 @@ recoveryRevision 和权限；宿主参数不是授权结论。下表的回执、
 并保留这里列出的视图约束。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `context` | 匹配线程根或全局主轨迹 | query.context | 线程 cwd、标题 | 有线程/无会话 | 未识别时不臆选工作区 |
@@ -309,7 +301,6 @@ recoveryRevision 和权限；宿主参数不是授权结论。下表的回执、
 带连接上下文的路径会在读取时同步已删除会话或补投报告。工具注册使用标准 MCP 表，不含 Apps。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `skills` | 按配置列出并加载技能 | policy.effective | 注册、解析和填充模板 | 启用/禁用目标 | 注册不执行任务 |
@@ -327,7 +318,6 @@ recoveryRevision 和权限；宿主参数不是授权结论。下表的回执、
 不是每个动作都有独立 URL。列表刷新引起的同步和模型查询触发的缓存写入另见 `background` 和 `implicit`。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `GET /` | 返回内置 HTML | 适配 | HTML、ETag | 首读/未变 | 304 无正文 |
@@ -370,7 +360,6 @@ recoveryRevision 和权限；宿主参数不是授权结论。下表的回执、
 操作见 CLI、MCP 和控制动作表，不把这些操作当作额外的 SDK 原语。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `agent` | 校验预设，调用时执行回合 | flow.turn | 可调用对象、Session | 有效预设/非法 schema | 创建预设不派发，调用才启动 |
@@ -384,7 +373,6 @@ recoveryRevision 和权限；宿主参数不是授权结论。下表的回执、
 执行路径。宿主列表刷新可以触发维护；UI 的计时器、SSE 和回执变化只负责刷新显示，不授权重投。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `watchWorkerDelivery` | worker-shared 按通道启用 IPC 监视器 | runtime.watchDelivery | 断开和结束信号 | 有投递通道/全禁用 | 禁用不派生，正常结束不补投 |
@@ -409,7 +397,6 @@ recoveryRevision 和权限；宿主参数不是授权结论。下表的回执、
 比较两个实现时，分别从同一份初始快照恢复，不能让后执行的一方读取前一方写入的结果。
 
 <!-- prettier-ignore -->
-
 | 入口/动作 | 现有判定与写入点 | 规划 Rust 操作 | 保留的 JS 适配 | 正反例 | 退役检查 |
 | --- | --- | --- | --- | --- | --- |
 | `writeProbeCache` | model-catalog 探测后按策略写模型缓存 | policy.cacheModels | 探测结果、时点 | 强制刷新/有效命中 | 首次新增 models-cache.json，命中不写 |

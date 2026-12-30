@@ -40,17 +40,19 @@ function watchFs() {
     'watch',
   ]) {
     calls[name] = 0;
-    const wrap = (fn) => (...args) => {
-      if (nested) return fn(...args);
-      nested = true;
-      calls[name]++;
-      calls.total++;
-      try {
-        return fn(...args);
-      } finally {
-        nested = false;
-      }
-    };
+    const wrap =
+      (fn) =>
+      (...args) => {
+        if (nested) return fn(...args);
+        nested = true;
+        calls[name]++;
+        calls.total++;
+        try {
+          return fn(...args);
+        } finally {
+          nested = false;
+        }
+      };
     const original = fs[name];
     originals[name] = original;
     fs[name] = wrap(original);

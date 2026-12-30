@@ -19,7 +19,7 @@ const unique = (items) => [...new Set(items)];
 function keys(text, table) {
   const block = text.split(`const ${table} = {`)[1]?.split(/^\};/mu)[0];
   assert.ok(block, table);
-  return matches(block, /^  (?![})])(\S.*)/gmu).map((line) => {
+  return matches(block, /^ {2}(?![})])(\S.*)/gmu).map((line) => {
     const member = /^(?:'([^']+)'|(\w+)):/u.exec(line);
     assert.ok(member, `${table}: ${line}`);
     return member[1] || member[2];
@@ -35,7 +35,7 @@ function scanExtra(cli) {
   const admin = read('src/commands/admin.mjs');
   return [
     ...matches(cli, /subcmd === '(\w+)'/gu),
-    ...matches(args, /^  '(-[^']+)': '(?:version|help)'/gmu),
+    ...matches(args, /^ {2}'(-[^']+)': '(?:version|help)'/gmu),
     ...matches(flow, /first === '(\w+)'/gu).map((key) => `flow ${key}`),
     ...matches(worktree, /action === '(\w+)'/gu).map((key) => `worktree ${key}`),
     ...matches(lifecycle, /action !== '(\w+)'/gu).map((key) => `callback ${key}`),
@@ -141,7 +141,7 @@ export function scanInventory() {
     assert.equal(unique(names).length, names.length, `duplicate ${surface} entry`);
     names.sort();
   }
-  const handlers = matches(read('src/mcp/tools.mjs'), /^  async (braid_\w+)\(/gmu);
+  const handlers = matches(read('src/mcp/tools.mjs'), /^ {2}async (braid_\w+)\(/gmu);
   assert.deepEqual(handlers.sort(), inventory.mcp);
   return inventory;
 }
@@ -152,7 +152,10 @@ export function checkMapping(inventory) {
   for (const line of read('docs/migration/p0-01-contracts.md').split(/\r?\n/u)) {
     if (line.startsWith('### ')) surfaces = line.slice(4).split(' + ');
     if (!line.startsWith('| `')) continue;
-    const cells = line.slice(1, -1).split('|').map((cell) => cell.trim());
+    const cells = line
+      .slice(1, -1)
+      .split('|')
+      .map((cell) => cell.trim());
     assert.equal(cells.length, 6, line);
     assert.ok(cells.every(Boolean) && cells[4].includes('/'), line);
     for (const name of surfaces) {

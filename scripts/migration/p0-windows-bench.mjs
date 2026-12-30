@@ -83,10 +83,13 @@ function target() {
   if (role !== 'R') return;
   if (orphan) {
     setTimeout(() => start('M'), 2000);
-    setTimeout(() => {
-      mark('orphan', !alive(read('M')?.pid) && alive(read('L')?.pid));
-      leave(7);
-    }, scenario === 'short' ? 3000 : 7500);
+    setTimeout(
+      () => {
+        mark('orphan', !alive(read('M')?.pid) && alive(read('L')?.pid));
+        leave(7);
+      },
+      scenario === 'short' ? 3000 : 7500
+    );
   } else if (chain.includes(scenario)) {
     start('M');
     if (scenario === 'linger') setTimeout(() => final(), 800);
@@ -105,10 +108,13 @@ function target() {
     if (scenario === 'thinking' || scenario === 'text') {
       setInterval(() => console.log(JSON.stringify({ type: scenario, text: 'tick' })), 250);
     }
-    setTimeout(() => {
-      final();
-      setTimeout(() => leave(0), 10);
-    }, steady.includes(scenario) ? 30000 : 200);
+    setTimeout(
+      () => {
+        final();
+        setTimeout(() => leave(0), 10);
+      },
+      steady.includes(scenario) ? 30000 : 200
+    );
   }
 }
 
@@ -576,7 +582,10 @@ if (process.send && process.argv[2] === 'owner') {
   await owner(scenario, mode === 'force-tree', scenario === 'fault' && expected === 'tree');
 } else {
   const args = process.argv.slice(2);
-  assert.ok(args.every((a) => ['--quick', '--json'].includes(a)), 'Use --quick and/or --json');
+  assert.ok(
+    args.every((a) => ['--quick', '--json'].includes(a)),
+    'Use --quick and/or --json'
+  );
   const report = await bench(args.includes('--quick'));
   if (args.includes('--json')) console.log(JSON.stringify(report));
   else {

@@ -17,11 +17,10 @@ test('P0-01 scans distinct public, internal, host and maintenance entry points',
   const inventory = scanInventory();
   const { cli, control, mcp, apps, flow, extra, implicit, background } = inventory;
   assert.equal(cli.length, 28);
-  assert.deepEqual(cli.filter((name) => name.startsWith('_')), [
-    '_flow_worker',
-    '_update_check',
-    '_worker',
-  ]);
+  assert.deepEqual(
+    cli.filter((name) => name.startsWith('_')),
+    ['_flow_worker', '_update_check', '_worker']
+  );
   assert.equal(control.length, 39);
   for (const key of ['flow:approve', 'steer:receipt', 'callback:retry', 'trajectory:delete']) {
     assert.ok(control.includes(key), key);
