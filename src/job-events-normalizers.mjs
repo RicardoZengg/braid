@@ -80,14 +80,18 @@ function leaveToolState(state, nextState) {
   if (RESUMED_LIVE_STATES.has(nextState)) state.reconnectAttempt = 0;
 }
 
+function activeToolPreview(item) {
+  return {
+    name: capText(item.tool || 'tool', ACTIVE_TOOL_NAME_CAP),
+    summary: capText(item.input_preview || '', ACTIVE_TOOL_SUMMARY_CAP),
+  };
+}
+
 function syncToolLiveState(state, item) {
   if (item.status === 'running') {
     leaveToolState(state, 'tool_running');
     state.activeToolId = item.id;
-    state.activeTool = {
-      name: capText(item.tool || 'tool', ACTIVE_TOOL_NAME_CAP),
-      summary: capText(item.input_preview || '', ACTIVE_TOOL_SUMMARY_CAP),
-    };
+    state.activeTool = activeToolPreview(item);
     return;
   }
   if (state.activeToolId !== null && state.activeToolId === item.id) {
@@ -95,22 +99,47 @@ function syncToolLiveState(state, item) {
   }
 }
 
+function retireTool(state, item) {
+  // The timing ledger doubles as exact replay evidence, including for untimed calls.
+  const timing = state.toolTiming.get(item.id) ?? { start: null, end: null };
+  const { name, summary } = activeToolPreview(item);
+  // Detach clipped strings: a slice can otherwise pin a much larger input in V8.
+  timing.name = name.length < ACTIVE_TOOL_NAME_CAP ? name : copyText(name);
+  timing.summary = summary.length < ACTIVE_TOOL_SUMMARY_CAP ? summary : copyText(summary);
+  timing.ts = item.ts;
+  state.toolTiming.set(item.id, timing);
+  state.toolIndex.delete(item.id);
+}
+
+function copyText(text) {
+  return Buffer.from(text, 'utf16le').toString('utf16le');
+}
+
+function pushItem(state, item) {
+  state.items.push(item);
+  if (state.items.length > state.maxItems) {
+    state.truncated = true;
+    const oldest = state.items.shift();
+    if (oldest.kind === 'tool' && oldest.status !== 'running') retireTool(state, oldest);
+  }
+}
+
 function pushThinking(state, text, ts) {
-  state.items.push({ kind: 'thinking', text: capText(text, THINKING_CAP), ts });
+  pushItem(state, { kind: 'thinking', text: capText(text, THINKING_CAP), ts });
   state.totalThinking += 1;
   noteTs(state, ts);
   leaveToolState(state, 'thinking');
 }
 
 function pushText(state, text, ts) {
-  state.items.push({ kind: 'text', text: capText(text, TEXT_CAP), ts });
+  pushItem(state, { kind: 'text', text: capText(text, TEXT_CAP), ts });
   state.streamingText = capText(text, STREAM_TEXT_CAP, true);
   noteTs(state, ts);
   leaveToolState(state, 'responding');
 }
 
 function pushError(state, text, ts) {
-  state.items.push({ kind: 'error', text: capText(text, TEXT_CAP), ts });
+  pushItem(state, { kind: 'error', text: capText(text, TEXT_CAP), ts });
   noteTs(state, ts);
   leaveToolState(state, 'error');
 }
@@ -118,30 +147,38 @@ function pushError(state, text, ts) {
 function upsertTool(state, id, fields, statusTs) {
   let item = state.toolIndex.get(id);
   if (!item) {
+    const prior = state.toolTiming.get(id);
     item = {
       kind: 'tool',
       id,
-      tool: 'tool',
+      tool: prior?.name ?? 'tool',
       status: 'running',
-      input_preview: '',
+      input_preview: prior?.summary ?? '',
       output_preview: '',
-      ts: null,
+      ts: prior?.ts ?? null,
     };
-    state.items.push(item);
+    if (!prior) {
+      pushItem(state, item);
+      // Standalone normalizer callers can supply their own counted-ID set.
+      if (!state.countedToolIds?.has(id)) {
+        state.countedToolIds?.add(id);
+        state.totalToolCalls += 1;
+      }
+    }
     state.toolIndex.set(id, item);
   }
   for (const [key, value] of Object.entries(fields)) {
     if (value !== undefined && value !== null && value !== '') item[key] = value;
   }
-  noteToolTiming(state, id, item.status, statusTs ?? fields.ts ?? item.ts);
+  const ts = statusTs ?? fields.ts ?? item.ts;
+  if (ts !== null) {
+    noteToolTiming(state, id, item.status, ts);
+    state.timingSummary = null;
+  }
   syncToolLiveState(state, item);
-  return item;
-}
-
-function countToolCallOnce(state, id) {
-  if (state.countedToolIds.has(id)) return;
-  state.countedToolIds.add(id);
-  state.totalToolCalls += 1;
+  if (state.truncated && item.status !== 'running' && state.items.lastIndexOf(item) < 0) {
+    retireTool(state, item);
+  }
 }
 
 function appendTextDelta(state, chunk) {
@@ -176,7 +213,6 @@ function normalizeDshTool(event, state, ts) {
       ),
       ts,
     });
-    countToolCallOnce(state, id);
     return;
   }
   const isError = Boolean(event.isError || event.is_error || event.error);
@@ -191,7 +227,6 @@ function normalizeDshTool(event, state, ts) {
     },
     ts
   );
-  countToolCallOnce(state, id);
 }
 
 export function normalizeDshEvent(event, state) {
@@ -276,7 +311,6 @@ export function normalizeCodexEvent(event, state) {
     output_preview: previewValue(codexToolOutput(item)),
     ts,
   });
-  countToolCallOnce(state, id);
 }
 
 function normalizeClaudeAssistantBlock(block, state, ts) {
@@ -293,7 +327,6 @@ function normalizeClaudeAssistantBlock(block, state, ts) {
       input_preview: previewValue(block.input),
       ts,
     });
-    countToolCallOnce(state, id);
   }
 }
 
@@ -309,7 +342,6 @@ function normalizeClaudeToolResult(block, state, ts) {
     },
     ts
   );
-  countToolCallOnce(state, id);
 }
 
 export function normalizeClaudeEvent(event, state) {
@@ -360,7 +392,6 @@ function normalizeGenericTool(event, state, type, ts) {
       ts
     );
   }
-  countToolCallOnce(state, id);
 }
 
 export function normalizeGenericEvent(event, state) {
@@ -403,7 +434,6 @@ export function normalizeAgyStepUpdate(event, state) {
     const info = su.tool_info && typeof su.tool_info === 'object' ? su.tool_info : {};
     const id = `agy:${su.step_index ?? su.step_name ?? 'step'}`;
     upsertTool(state, id, { ...agyToolStep(su, info), ts });
-    countToolCallOnce(state, id);
     return;
   }
   const chunk = firstString(su.text_delta, su.text, su.content);

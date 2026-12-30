@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import {
   createEventTelemetryState,
   emptyEventTelemetry,
@@ -28,6 +29,7 @@ export {
 };
 
 const DEFAULT_MAX_ITEMS = 250;
+const CHUNK_BYTES = 64 * 1024;
 
 function emptyTimeline() {
   return {
@@ -46,11 +48,12 @@ function emptyTimeline() {
   };
 }
 
-function createState() {
+function createState(maxItems) {
   return {
     items: [],
+    maxItems,
+    truncated: false,
     toolIndex: new Map(),
-    countedToolIds: new Set(),
     countedThinkingIds: new Set(),
     totalToolCalls: 0,
     totalThinking: 0,
@@ -81,41 +84,44 @@ function normalizeEvent(event, state) {
   dispatchEvent(event, state);
 }
 
-function readSlice(eventsFile, start) {
-  let fd;
+function consumeLine(line, state) {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let event;
   try {
-    fd = fs.openSync(eventsFile, 'r');
-    const length = fs.fstatSync(fd).size - start;
-    if (length <= 0) return '';
-    const buf = Buffer.alloc(length);
-    const read = fs.readSync(fd, buf, 0, length, start);
-    return buf.toString('utf8', 0, read);
+    event = JSON.parse(trimmed);
   } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
+    return;
+  }
+  if (event && typeof event === 'object' && !Array.isArray(event)) {
+    ingestEventTelemetry(state.telemetry, event);
+    normalizeEvent(event, state);
   }
 }
 
-function consumeLines(consumed, state) {
-  for (const line of consumed.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let event;
-    try {
-      event = JSON.parse(trimmed);
-    } catch {
-      continue;
+function consumeLines(fd, start, size, state) {
+  if (start >= size) return start;
+  const buffer = Buffer.allocUnsafe(Math.min(size - start, CHUNK_BYTES));
+  const decoder = new StringDecoder('utf8');
+  let tail = '';
+  let offset = start;
+  for (let pos = start; pos < size; ) {
+    const read = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - pos), pos);
+    if (!read) break;
+    const chunk = read === buffer.length ? buffer : buffer.subarray(0, read);
+    const text = decoder.write(chunk);
+    let from = 0;
+    for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n', from)) {
+      consumeLine(tail + text.slice(from, end), state);
+      tail = '';
+      from = end + 1;
     }
-    if (event && typeof event === 'object' && !Array.isArray(event)) {
-      ingestEventTelemetry(state.telemetry, event);
-      normalizeEvent(event, state);
-    }
+    // Count raw bytes even for malformed UTF-8. The next call rereads the unfinished line.
+    if (from) offset = pos + chunk.lastIndexOf(10) + 1;
+    tail += text.slice(from);
+    pos += read;
   }
+  return offset;
 }
 
 // Incremental timeline state per events file + item cap: resuming from a byte offset would
@@ -136,9 +142,10 @@ function cachedTimeline(cacheKey, stat) {
   if (!cached) return null;
   // A truncated/rotated/rewritten file invalidates the state entirely.
   const rotated = Boolean(cached.ino && stat.ino && cached.ino !== stat.ino);
-  const shrunk = stat.size < cached.byteOffset;
+  const shrunk = stat.size < cached.size;
   const rewritten =
-    stat.size === cached.byteOffset && Number(stat.mtimeMs) !== Number(cached.mtimeMs);
+    stat.size === cached.size &&
+    (stat.mtimeMs !== cached.mtimeMs || stat.ctimeMs !== cached.ctimeMs);
   if (rotated || shrunk || rewritten) {
     timelineCache.delete(cacheKey);
     return null;
@@ -147,7 +154,9 @@ function cachedTimeline(cacheKey, stat) {
 }
 
 function toolTimingFor(state, requested) {
-  return requested === 0 ? summarizeToolTiming(state) : { tool_ms: 0, tool_samples: 0 };
+  if (requested) return { tool_ms: 0, tool_samples: 0 };
+  state.timingSummary ??= summarizeToolTiming(state);
+  return { ...state.timingSummary };
 }
 
 /**
@@ -159,38 +168,36 @@ export function readJobEventTimeline(
   { maxItems = DEFAULT_MAX_ITEMS, byteOffset = 0 } = {}
 ) {
   if (!eventsFile) return emptyTimeline();
-  let stat;
-  try {
-    stat = fs.statSync(eventsFile);
-  } catch {
-    return emptyTimeline();
-  }
   const requested = Math.max(0, Math.floor(Number(byteOffset) || 0));
-  const cap = Number.isFinite(maxItems) && maxItems > 0 ? Math.floor(maxItems) : DEFAULT_MAX_ITEMS;
+  const cap = Number.isFinite(maxItems) && maxItems >= 1 ? Math.floor(maxItems) : DEFAULT_MAX_ITEMS;
   const cacheKey = `${eventsFile}::${cap}`;
-  // Explicit offsets ask for the delta only: caching that suffix would poison later full reads.
-  const cached = requested === 0 ? cachedTimeline(cacheKey, stat) : null;
-  const start = cached ? cached.byteOffset : requested;
-  const state = cached ? cached.state : createState();
-  const text = readSlice(eventsFile, start);
-  if (text === null) return emptyTimeline();
-
-  // A partial trailing line stays unread so the next call can resume exactly at `byte_offset`.
-  const lastNewline = text.lastIndexOf('\n');
-  const consumed = lastNewline === -1 ? '' : text.slice(0, lastNewline + 1);
-  consumeLines(consumed, state);
-
-  const truncated = state.items.length > cap;
-  if (truncated) state.items = state.items.slice(-cap);
-  const nextOffset = start + Buffer.byteLength(consumed, 'utf8');
-  const wasTruncated = Boolean(cached && cached.truncated);
+  let fd, stat, state, nextOffset;
+  try {
+    fd = fs.openSync(eventsFile, 'r');
+    stat = fs.fstatSync(fd);
+    // Explicit offsets ask for the delta only: never reuse or cache that suffix.
+    const cached = requested === 0 ? cachedTimeline(cacheKey, stat) : null;
+    state = cached?.state ?? createState(cap);
+    nextOffset = consumeLines(fd, cached?.byteOffset ?? requested, stat.size, state);
+  } catch {
+    // A later read can fail after earlier chunks mutated the cached state.
+    if (requested === 0) timelineCache.delete(cacheKey);
+    return emptyTimeline();
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
   const toolTiming = toolTimingFor(state, requested);
   if (requested === 0) {
     rememberTimeline(cacheKey, {
       ino: stat.ino,
+      size: stat.size,
       mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
       byteOffset: nextOffset,
-      truncated: wasTruncated || truncated,
       state,
     });
   }
@@ -201,7 +208,7 @@ export function readJobEventTimeline(
     total_thinking: state.totalThinking,
     streaming_text: state.streamingText,
     byte_offset: nextOffset,
-    truncated: wasTruncated || truncated,
+    truncated: state.truncated,
     live_state: state.liveState,
     active_tool: state.activeTool ? { ...state.activeTool } : null,
     reconnect_attempt: state.reconnectAttempt,
