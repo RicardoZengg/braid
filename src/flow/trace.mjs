@@ -77,7 +77,7 @@ export function createStageGroupId(stage) {
   return `${stage}#${nextStageGroupSeq}`;
 }
 
-export function mergeSpawnedFlowJobs(flowId, steps, root) {
+export function mergeSpawnedFlowJobs(flowId, steps, root, probe) {
   if (!flowId || !root) return steps;
   let descendants;
   try {
@@ -93,7 +93,7 @@ export function mergeSpawnedFlowJobs(flowId, steps, root) {
   for (const { job } of descendants) {
     if (job.flow_id !== flowId || !job.parent_job_id || job.parent_job_id === flowId) continue;
     if (recordedIds.has(job.id)) continue;
-    const status = liveJobStatus(job);
+    const status = liveJobStatus(job, probe);
     const stageBase = job.flow_stage || 'orchestrate';
     const role = job.flow_role || job.target || 'worker';
     spawned.push(
@@ -272,7 +272,7 @@ function resolveFlowRecord(flowId, root) {
   return { job: latestFlow, root };
 }
 
-export function loadFlowTrace(flowId, root = repoRoot()) {
+export function loadFlowTrace(flowId, root = repoRoot(), probe) {
   const { job, root: jobRoot } = resolveFlowRecord(flowId, root);
   if (job.target !== 'flow') {
     die(`job "${job.id}" is a "${job.target}" job, not a flow (pass a flow-xxxx id)`);
@@ -282,13 +282,13 @@ export function loadFlowTrace(flowId, root = repoRoot()) {
   const savedPath = traceFilePath(job.id, jobRoot);
   if (fs.existsSync(savedPath)) {
     const parsed = JSON.parse(readTextRetry(savedPath));
-    const steps = mergeSpawnedFlowJobs(job.id, parsed.steps || [], jobRoot);
+    const steps = mergeSpawnedFlowJobs(job.id, parsed.steps || [], jobRoot, probe);
     const enriched = withGraph({ ...parsed, steps });
     return { ...enriched, summary: summarizeTrace(enriched) };
   }
   // Staged flows carry their DAG in `job.workflow`, so a graph is renderable before any step is
   // written and after every rerun/cancel/skip — never depend on a `.trace.json` step existing.
-  if (liveJobStatus(job) === 'running' || graph) {
+  if (liveJobStatus(job, probe) === 'running' || graph) {
     const base = withGraph({
       version: 1,
       flowId: job.id,

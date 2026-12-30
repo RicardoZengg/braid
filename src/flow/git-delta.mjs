@@ -16,7 +16,7 @@ export function gitHeadSha(cwd) {
   return r.code === 0 && r.out ? r.out.trim() : null;
 }
 
-function parsePorcelainZ(raw) {
+function parsePorcelainZ(root, raw) {
   const map = new Map();
   if (!raw) return map;
   const tokens = raw.split('\0');
@@ -25,10 +25,9 @@ function parsePorcelainZ(raw) {
     if (entry.length < 4) continue;
     const status = entry.slice(0, 2);
     const file = entry.slice(3);
-    if (file) map.set(file, status);
-    if (status[0] === 'R' || status[0] === 'C' || status[1] === 'R' || status[1] === 'C') {
-      i += 1;
-    }
+    // In -z mode a rename/copy emits the destination first, then the unprefixed source.
+    const from = /[RC]/u.test(status) ? tokens[++i] : null;
+    if (file) map.set(file, { status, sig: dirtyFileSignature(root, file), ...(from && { from }) });
   }
   return map;
 }
@@ -57,12 +56,7 @@ function gitStatusMap(root) {
     windowsHide: true,
   });
   if ((r.status ?? -1) !== 0) return null;
-  const rawMap = parsePorcelainZ(r.stdout || '');
-  const fingerprinted = new Map();
-  for (const [file, status] of rawMap) {
-    fingerprinted.set(file, { status, sig: dirtyFileSignature(root, file) });
-  }
-  return fingerprinted;
+  return parsePorcelainZ(root, r.stdout);
 }
 
 // Fingerprints only paths already dirty in `git status --porcelain` (0 reads in clean repos).
@@ -99,15 +93,15 @@ function collectCommittedNameStatus(root, baseHead, currentHead, statusByFile) {
   }
 }
 
-function collectChangedStatusMap(cwd, baseline) {
+function collectChangedStatusMap(cwd, baseline, current) {
   const root = baseline.root || repoRoot(cwd);
   const baseHead = baseline.head || null;
-  const currentHead = gitHeadSha(root);
+  const currentHead = current ? current.head : gitHeadSha(root);
   const statusByFile = new Map();
 
   collectCommittedNameStatus(root, baseHead, currentHead, statusByFile);
   const beforeMap = baseline.statusMap instanceof Map ? baseline.statusMap : null;
-  const afterMap = gitStatusMap(root);
+  const afterMap = current ? current.statusMap : gitStatusMap(root);
   if (beforeMap && afterMap) {
     for (const [file, after] of afterMap) {
       const before = beforeMap.get(file);
@@ -172,9 +166,9 @@ export function readGitDiff(cwd, baseHead, files, maxDiffBytes = DEFAULT_MAX_DIF
   return boundBlock(res.out, maxDiffBytes, '... [diff truncated]');
 }
 
-export function collectGitFiles(cwd, baseline) {
+export function collectGitFiles(cwd, baseline, current) {
   if (!baseline) return [];
-  return [...collectChangedStatusMap(cwd, baseline).statusByFile.keys()];
+  return [...collectChangedStatusMap(cwd, baseline, current).statusByFile.keys()];
 }
 
 export function collectGitDelta(cwd, baseline, maxDiffBytes = DEFAULT_MAX_DIFF_BYTES) {

@@ -404,9 +404,9 @@ export function writeSettledJobResponse(initialJob, status, { redact = false } =
   return formatted.trailingNewline;
 }
 
-export function readJobResponse(initial, root, workerCheck) {
+export function readJobResponse(initial, root, workerCheck, probe) {
   let job = initial;
-  let view = inspectJob(job, workerCheck && (() => workerCheck));
+  let view = inspectJob(job, workerCheck ? () => workerCheck : probe);
   if (view.status === 'running') {
     const snapshot = readObservation(job, view);
     const latest = findJob(job.id, root);
@@ -419,7 +419,7 @@ export function readJobResponse(initial, root, workerCheck) {
       return { job, snapshot };
     const check = sameWorker(latest, job) && view.worker_check;
     job = latest;
-    view = inspectJob(job, check && (() => check));
+    view = inspectJob(job, check ? () => check : probe);
     if (view.status === 'running') return { job, snapshot: readObservation(job, view) };
   }
   return { job: { ...job, ...view } };

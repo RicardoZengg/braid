@@ -65,9 +65,21 @@ export function sh(cmd, args, opts = {}) {
   return { code: r.status ?? -1, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() };
 }
 
+// A literal arrow or newline in a path must not turn into a rename or another report line.
+export function quoteGitPath(file) {
+  return /[\s"\\\p{Cc}]|^'|'$/u.test(file) ? JSON.stringify(file) : file;
+}
+
 // Uses -uall so nested untracked files appear; revisit if huge untracked dirs stall status.
 // `core.quotepath=false` keeps CJK paths literal so delta/porcelain consumers can match them.
-export function gitPorcelain(cwd) {
+export function gitPorcelain(cwd, statusMap) {
+  if (statusMap === null) return null;
+  if (statusMap) {
+    return Array.from(statusMap, ([file, { status, from }]) => {
+      const source = from ? `${quoteGitPath(from)} -> ` : '';
+      return `${status} ${source}${quoteGitPath(file)}`;
+    }).join('\n');
+  }
   const r = spawnSync(
     'git',
     ['--no-optional-locks', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall'],
@@ -89,6 +101,10 @@ export function gitBranch(cwd) {
 export function parsePorcelainPaths(porcelain) {
   if (!porcelain) return new Map();
   const map = new Map();
+  if (porcelain instanceof Map) {
+    for (const [file, { status }] of porcelain) map.set(file, status);
+    return map;
+  }
   for (const line of porcelain.split('\n')) {
     if (!line.trim()) continue;
     const status = line.slice(0, 2);
@@ -129,12 +145,13 @@ export function computePorcelainDelta(before, after) {
   if (before === null || after === null) return [];
   const prev = parsePorcelainPaths(before);
   const next = parsePorcelainPaths(after);
+  const render = before instanceof Map ? quoteGitPath : String;
   const changed = [];
   for (const [file, status] of next) {
-    if (prev.get(file) !== status) changed.push(`${status.trim() || 'M'} ${file}`);
+    if (prev.get(file) !== status) changed.push(`${status.trim() || 'M'} ${render(file)}`);
   }
   for (const [file] of prev) {
-    if (!next.has(file)) changed.push(`reverted/cleaned ${file}`);
+    if (!next.has(file)) changed.push(`reverted/cleaned ${render(file)}`);
   }
   return changed;
 }

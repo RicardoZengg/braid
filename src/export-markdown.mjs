@@ -41,10 +41,10 @@ function jobDuration(job) {
   return Number.isFinite(start) && Number.isFinite(end) ? formatDuration(end - start) : 'unknown';
 }
 
-function metadata(job) {
+function metadata(job, probe) {
   const lines = [
     `- Job: ${job.id}`,
-    `- Status: ${liveJobStatus(job)}`,
+    `- Status: ${liveJobStatus(job, probe)}`,
     `- Target/model: ${job.target}/${shortModelLabel(job.model, job.target, job.effort)}`,
     `- Duration: ${jobDuration(job)}`,
   ];
@@ -98,10 +98,10 @@ function threadDiagram(jobs) {
   return [...lines, '```'].join('\n');
 }
 
-function renderTurn(job, index, redact) {
+function renderTurn(job, index, redact, probe) {
   return [
     `## Turn ${index + 1}: ${redact(job.id)}`,
-    redact(metadata(job)),
+    redact(metadata(job, probe)),
     '',
     '### Verification',
     redact(verificationLine(job)),
@@ -126,12 +126,12 @@ function flowTraceFile(job, root) {
   return root ? traceFilePath(job.id, root) : '';
 }
 
-function renderFlow(job, root, allJobs, redact, { trajectoryDir = null } = {}) {
+function renderFlow(job, root, allJobs, redact, { trajectoryDir = null, probe } = {}) {
   const prompt = redact(jobPrompt(job));
   const lines = [
     `# Flow debrief: ${redact(job.flow_name || job.model || job.id)}`,
     '',
-    redact(metadata(job)),
+    redact(metadata(job, probe)),
     '',
     '## Prompt',
     prompt.length > 2000 ? prompt.slice(0, 2000) + '\n[Prompt excerpt truncated]' : prompt,
@@ -142,7 +142,9 @@ function renderFlow(job, root, allJobs, redact, { trajectoryDir = null } = {}) {
     // A legacy dir has no repo root to look the flow up in: read the saved trace directly.
     // `loadFlowTrace` would re-hash `job.cwd` and `die()` when the trajectory moved.
     const trace =
-      trajectoryDir || !root ? JSON.parse(readTextRetry(traceFile)) : loadFlowTrace(job.id, root);
+      trajectoryDir || !root
+        ? JSON.parse(readTextRetry(traceFile))
+        : loadFlowTrace(job.id, root, probe);
     // 在 trace renderer 截短单元格前脱敏，避免留下密钥片段。
     const redactedTrace = JSON.parse(
       JSON.stringify(trace, (_key, value) => (typeof value === 'string' ? redact(value) : value))
@@ -176,7 +178,7 @@ function renderFlow(job, root, allJobs, redact, { trajectoryDir = null } = {}) {
 export function buildRedactedMarkdownExport(
   workspaceInput,
   jobId,
-  { includeThread = true, trajectoryDir = null } = {}
+  { includeThread = true, trajectoryDir = null, probe } = {}
 ) {
   const records = new Map();
   // Legacy trajectories can have `workspace_root: null` and jobs without a cwd: never resolve
@@ -208,7 +210,7 @@ export function buildRedactedMarkdownExport(
   let markdown;
   let turnCount = 1;
   if (job.target === 'flow') {
-    markdown = renderFlow(job, root, allJobs, redact, { trajectoryDir });
+    markdown = renderFlow(job, root, allJobs, redact, { trajectoryDir, probe });
   } else {
     const ids = includeThread ? new Set(collectThreadJobIds(allJobs, job)) : new Set([job.id]);
     const turns = allJobs
@@ -217,7 +219,7 @@ export function buildRedactedMarkdownExport(
     turnCount = turns.length;
     const sections = [`# Delegation debrief: ${redact(job.id)}`, ''];
     if (turns.length > 1) sections.push(redact(threadDiagram(turns)), '');
-    sections.push(...turns.map((turn, index) => renderTurn(turn, index, redact)));
+    sections.push(...turns.map((turn, index) => renderTurn(turn, index, redact, probe)));
     markdown = sections.join('\n\n');
   }
   markdown = redact(markdown).trimEnd() + '\n';

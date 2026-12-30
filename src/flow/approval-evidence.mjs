@@ -47,8 +47,9 @@ function collectDeltaPaths(job) {
   return extractWorkspaceDeltaPaths(job);
 }
 
-function indexChildren(rawJob, familyEntries, root) {
-  const children = familyEntries || Object.values(collectChildObservations(rawJob.id, root));
+function indexChildren(rawJob, familyEntries, root, probe) {
+  const children =
+    familyEntries || Object.values(collectChildObservations(rawJob.id, root, { probe }));
   const byId = new Map();
   for (const { job } of children) {
     if (!job?.id || (job.flow_id && job.flow_id !== rawJob.id)) continue;
@@ -136,7 +137,7 @@ export function buildWorkflowApprovalEvidence(
   const waiting = waitingStageKeys(wf);
   if (!waiting.length || !Array.isArray(wf.stages)) return null;
   const sharedProbe = probe || createWorkerProbe();
-  const byId = indexChildren(rawJob, familyEntries, root);
+  const byId = indexChildren(rawJob, familyEntries, root, sharedProbe);
   const evidenceByKey = new Map();
   const approvals = [];
   for (const key of waiting) {

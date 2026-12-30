@@ -517,6 +517,14 @@ test('07-3: late registration and cleanup cannot overwrite a different launch', 
       updateState((state) => {
         state.jobs = [job];
       }, repo);
+    // A gated Windows target must not start after a cancellation won the registration lock.
+    const gated = { ...initial, ...identified };
+    save({ ...worker, cancel_requested_at: born });
+    assert.equal(updateWorkerExecution({ ...worker }, gated, repo), false);
+    assert.equal(loadState(repo).jobs[0].target_pid, undefined);
+    save(worker);
+    assert.equal(updateWorkerExecution({ ...worker }, gated, repo), true);
+    assert.deepEqual(loadState(repo).jobs[0].target_identity, identified.target_identity);
     save(worker);
     assert.equal(updateWorkerExecution(worker, initial, repo), true);
     for (const change of [
@@ -609,6 +617,13 @@ test('reconcile cleanup only after worker, target and known descendants have exi
     assert.equal(saved.status, 'crashed');
     assert.equal(saved.tree_cleanup.confirmed, true);
     assert.equal(saved.tree_cleanup.previous_reason, 'cleanup_pending');
+    // A detached leaf's direct parent may already be gone from the fallback table.
+    const lost = { confirmed: false, reason: 'job_exit_unconfirmed' };
+    updateState((state) => {
+      state.jobs[0].tree_cleanup = lost;
+    }, repo);
+    assert.equal((await check()).ok, false);
+    assert.deepEqual(loadState(repo).jobs[0].tree_cleanup, lost);
   });
 });
 

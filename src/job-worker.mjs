@@ -7,13 +7,14 @@ import {
   FOOTER_WARNING_HEADER,
   gitBranch,
   gitPorcelain,
+  quoteGitPath,
   resolveEnvelopeResponseLanguage,
 } from './envelope.mjs';
 import { reserveFollowup, settleFollowup } from './steer.mjs';
 import { isSameDirPath } from './config.mjs';
 import { resolveDshSessionIsolation } from './drivers/dsh-protocol.mjs';
 import { getDriver } from './drivers/index.mjs';
-import { captureGitBaseline, collectGitManifest, gitHeadSha } from './flow/git-delta.mjs';
+import { captureGitBaseline, collectGitFiles, gitHeadSha } from './flow/git-delta.mjs';
 import { isTimeoutReason } from './job-diagnostics.mjs';
 import { resolveEffectiveRouting } from './config-patch.mjs';
 import { recordChannelOutcome, resolveEffectiveRoutingDepth } from './routing-state.mjs';
@@ -321,7 +322,7 @@ export function mergeDeltaEntries(porcelainDelta, manifestFiles) {
   for (const file of manifestFiles || []) {
     if (!file || coveredPaths.has(file)) continue;
     coveredPaths.add(file);
-    out.push(`M  ${file}`);
+    out.push(`M  ${quoteGitPath(file)}`);
   }
   return out;
 }
@@ -365,16 +366,14 @@ async function finalizeCompletedWorkerJob({
   driver,
   started,
   branch,
-  beforePorcelain,
   gitBaseline,
   runResult,
   root,
   cooldownConfig,
 }) {
-  const afterPorcelain = gitPorcelain(spec.cwd);
-  const porcelainDelta = computePorcelainDelta(beforePorcelain, afterPorcelain);
-  const manifest = gitBaseline ? collectGitManifest(spec.cwd, gitBaseline) : null;
-  const delta = mergeDeltaEntries(porcelainDelta, manifest?.files);
+  const current = captureGitBaseline(spec.cwd);
+  const porcelainDelta = computePorcelainDelta(gitBaseline.statusMap, current.statusMap);
+  const delta = mergeDeltaEntries(porcelainDelta, collectGitFiles(spec.cwd, gitBaseline, current));
   const verification = spec.verify_cmd
     ? runWorkspaceVerification({ command: spec.verify_cmd, cwd: spec.cwd })
     : null;
@@ -390,7 +389,8 @@ async function finalizeCompletedWorkerJob({
   const hasWarnings = baseWarnings || Boolean(verification && !verification.ok);
   logWorkerCompletion(driver, spec, runResult, started);
 
-  const endHead = gitHeadSha(spec.cwd);
+  // Verification can commit or change branches after the target's delta was captured.
+  const endHead = verification ? (verification.git_head ?? gitHeadSha(spec.cwd)) : current.head;
   const patch = buildCompletionPatch({
     hasWarnings,
     runResult,
@@ -400,7 +400,7 @@ async function finalizeCompletedWorkerJob({
     verification,
     delta,
   });
-  if (spec.worktree_path && afterPorcelain !== null) patch.worktree_dirty = Boolean(afterPorcelain);
+  if (spec.worktree_path && current.statusMap) patch.worktree_dirty = current.statusMap.size > 0;
   // Workspace delta and --verify are done and every remaining path is absolute: release the
   // cwd directory handle before the terminal write so `braid wait` teardown is not EBUSY.
   releaseWorkerCwd();
@@ -431,6 +431,14 @@ export function updateWorkerExecution(worker, fields, root) {
     (state) => {
       const current = state.jobs.find((job) => job.id === worker.id);
       if (!sameTargetExecution(current, worker) || current.status !== 'running') return null;
+      // A Windows gate already has a verified identity at the first, pre-launch write.
+      if (
+        fields.target_identity &&
+        (current.cancel_requested_at ||
+          fields.target_identity.pid !== fields.target_pid ||
+          !fields.target_identity.born)
+      )
+        return null;
       if (Object.hasOwn(fields, 'hard_deadline_at')) {
         if (
           current.target_pid != null ||
@@ -448,13 +456,7 @@ export function updateWorkerExecution(worker, fields, root) {
         )
           return null;
         if (Object.hasOwn(fields, 'target_identity')) {
-          if (
-            current.cancel_requested_at ||
-            current.target_identity ||
-            fields.target_identity?.pid !== current.target_pid ||
-            !fields.target_identity?.born ||
-            fields.tree_cleanup
-          )
+          if (!fields.target_identity || current.target_identity || fields.tree_cleanup)
             return null;
         } else if (typeof fields.tree_cleanup?.confirmed !== 'boolean') return null;
       }
@@ -518,7 +520,6 @@ export async function cmdWorker(jobId) {
     },
     async run({ job, spec, root, signal, observeOwner }) {
       const driver = getDriver(spec.target);
-      const beforePorcelain = gitPorcelain(spec.cwd);
       const gitBaseline = captureGitBaseline(spec.cwd);
       const currentBranch = gitBranch(spec.cwd);
       if (gitBaseline?.head) {
@@ -539,7 +540,7 @@ export async function cmdWorker(jobId) {
         cwd: spec.cwd,
         branch: currentBranch,
         readonly: spec.readonly,
-        preExistingPorcelain: beforePorcelain,
+        preExistingPorcelain: gitPorcelain(spec.cwd, gitBaseline.statusMap),
         isContinuation: Boolean(spec.conversation_id),
         raw: spec.raw,
         responseLanguage: resolveEnvelopeResponseLanguage(effectiveConfig),
@@ -589,11 +590,13 @@ export async function cmdWorker(jobId) {
         signal,
         observeOwner,
         update(fields) {
-          if (!updateWorkerExecution(job, fields, root) && !fields.target_identity) {
+          const accepted = updateWorkerExecution(job, fields, root);
+          if (!accepted && !fields.target_identity) {
             throw new Error(
               'Worker execution changed while registering the target or its cleanup.'
             );
           }
+          return accepted;
         },
         conversation: rememberSession,
       });
@@ -610,7 +613,6 @@ export async function cmdWorker(jobId) {
         driver,
         started,
         branch: currentBranch,
-        beforePorcelain,
         gitBaseline,
         runResult,
         root,

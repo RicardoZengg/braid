@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import { callTool, TOOLS } from '../../src/mcp/tools.mjs';
 import { appTools } from '../../src/mcp/codex-app.mjs';
 import { runInProcess } from '../../src/mcp/in-process.mjs';
@@ -421,6 +423,73 @@ test('concurrent Windows board reads share one asynchronous identity scan', asyn
   });
 });
 
+function mockAsyncTable(t, readBorn) {
+  const native = childProcess.spawn;
+  const table = t.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+    if (cmd !== 'powershell' || !args.at(-1).includes('GetProcesses()'))
+      return native(cmd, args, opts);
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    setTimeout(() => {
+      const born = readBorn();
+      if (born) child.stdout.emit('data', `${process.pid} 0 ${born}\n`);
+      child.emit('close', 0);
+    }, 10);
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    table.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+test('MCP probes visible workers and shares only in-flight Windows reads', async (t) => {
+  await withTempWorkspace(async ({ repo }) => {
+    let sync = 0;
+    let asyncReads = 0;
+    let born = STARTED_AT;
+    mockWorkerTable(t, () => {
+      sync++;
+      return born;
+    });
+    mockAsyncTable(t, () => {
+      asyncReads++;
+      return born;
+    });
+    const live = seedJob(repo, 'live', {
+      status: 'running',
+      pid: process.pid,
+      worker_identity: { pid: process.pid, born },
+      finished_at: null,
+    });
+    for (let i = 0; i < 20; i++) seedJob(repo, `done-${i}`);
+    const read = (name, args = { id: live.id }) => runInProcess(BRAID_BIN, name, args, repo);
+    assert.doesNotMatch((await read('braid_status', {})).stdout, /live/);
+    assert.equal(sync + asyncReads, 0);
+    if (process.platform !== 'win32') return;
+    let ticked = false;
+    setTimeout(() => (ticked = true), 0);
+    const [status, observe, result] = await Promise.all([
+      read('braid_status'),
+      read('braid_observe'),
+      read('braid_result'),
+    ]);
+    assert.equal(sync, 0);
+    assert.equal(asyncReads, 1);
+    assert.ok(ticked);
+    assert.equal(JSON.parse(status.stdout).worker_check.state, 'matched');
+    assert.equal(observe.exitCode, 2);
+    assert.ok(Buffer.byteLength(observe.stdout) <= 8192);
+    assert.match(result.stdout, /still running/);
+    born = FINISHED_AT;
+    assert.equal(JSON.parse((await read('braid_status')).stdout).worker_check.state, 'reused');
+    assert.equal(asyncReads, 2);
+    assert.equal(sync, 0);
+  });
+});
+
 test('07-6: status and board share a table within each read only', async (t) => {
   await withTempWorkspace(async ({ repo }) => {
     const file = path.join(workspaceStateDir(repo), 'state.json');
@@ -441,10 +510,12 @@ test('07-6: status and board share a table within each read only', async (t) => 
     ];
     let reads = 0;
     let born = STARTED_AT;
-    mockWorkerTable(t, () => {
+    const readBorn = () => {
       reads++;
       return born;
-    });
+    };
+    mockWorkerTable(t, readBorn);
+    mockAsyncTable(t, readBorn);
     for (const size of [1, 50, 200, 500]) {
       const done = Array.from({ length: size }, (_, i) => ({
         ...live,

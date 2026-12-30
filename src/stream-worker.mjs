@@ -9,6 +9,7 @@ import {
   stallWarnThresholdMs,
 } from './pending-decision.mjs';
 import { replaceFile } from './state-lock.mjs';
+import { prepareWindowsJob } from './win-job.mjs';
 import {
   isInspectionUnavailable,
   createExecutionTree,
@@ -103,6 +104,7 @@ function createDescendantTracker(state, opts, session, safely) {
     subscription?.abort();
   };
   function start() {
+    if (state.windowsJob) return;
     // 通知只触发取表，不提供归属。订阅跟随 signal 释放，提前结束时恢复原调度。
     if (windows && watchProcessStarts) {
       subscription = new AbortController();
@@ -141,7 +143,7 @@ function createDescendantTracker(state, opts, session, safely) {
     start,
     onTick() {
       // P03：未订阅、尚未就绪或通知丢失时保留 07-3 的原频率。
-      if (!ready) track();
+      if (!ready && !state.windowsJob) track();
     },
     onActivity() {
       if (!ready || state.postCompletionTimer) return;
@@ -153,18 +155,25 @@ function createDescendantTracker(state, opts, session, safely) {
     onTerminal() {
       clearTimeout(delayed);
       delayed = null;
-      if (windows && (ready || !state.tree.getRoot())) track();
+      if (windows && !state.windowsJob && (ready || !state.tree.getRoot())) track();
     },
     getKnown: () => state.tree?.getKnown() || [],
     async cleanup() {
       stopTracking();
       const deadlineAt = state.cleanupDeadline;
+      if (state.windowsJob && (await state.windowsJob.stop(deadlineAt).catch(() => false)))
+        return { confirmed: true };
       await scheduler.cancelNormal({ deadlineAt });
-      return state.tree.stop(scheduler, deadlineAt);
+      const cleanup = state.tree.stop(scheduler, deadlineAt);
+      if (!state.windowsJob) return cleanup;
+      // A fallback scan can clean up known PIDs, not prove that every Job member exited.
+      await cleanup.catch(() => {});
+      return { confirmed: false, reason: 'job_exit_unconfirmed' };
     },
     dispose() {
       stopTracking();
       scheduler.dispose();
+      state.windowsJob?.dispose();
     },
   };
 }
@@ -654,9 +663,11 @@ function maybeProbeOs(state, procTracker) {
   }
   let descendantCount;
   try {
-    descendantCount = procTracker?.getKnown?.().length ?? 0;
+    descendantCount = state.windowsJob
+      ? state.windowsJob.descendantCount()
+      : (procTracker?.getKnown?.().length ?? 0);
   } catch {
-    descendantCount = 0;
+    descendantCount = undefined;
   }
   state.lastOsProbe = {
     alive,
@@ -718,16 +729,23 @@ function startChildTracking(opts, ctx, rawFd, budget) {
   const { state, procTracker, abort, stop } = ctx;
   const startedAt = Date.now();
   const launchChild = opts.spawnChild ?? spawnTargetChild;
-  state.child = launchChild(binary, args, {
-    cwd,
-    env,
-    stdinText,
-    windowsVerbatimArguments: opts.windowsVerbatimArguments,
-  });
+  state.child =
+    state.windowsJob?.child ??
+    launchChild(binary, args, {
+      cwd,
+      env,
+      stdinText,
+      windowsVerbatimArguments: opts.windowsVerbatimArguments,
+    });
   const spawnedAt = Date.now();
   observeChildLifecycle(state.child, state, stop);
   state.child.stdin?.on('error', () => {});
-  state.tree = createExecutionTree({ child: state.child, startedAt, spawnedAt });
+  state.tree = createExecutionTree({
+    child: state.child,
+    startedAt,
+    spawnedAt,
+    root: state.windowsJob?.identity,
+  });
   const { parser, stampWriter } = wireChildOutputPipes({ child: state.child, rawFd, ...ctx });
   state.startedAt = startedAt;
   // `none` (or any non-finite budget) means no wall clock: no deadline record, no timer.
@@ -743,14 +761,16 @@ function startChildTracking(opts, ctx, rawFd, budget) {
     state.deadline = setTimeout(() => stop('hard_timeout'), Math.max(0, hardDeadline - Date.now()));
   }
   if (signal.aborted) abort();
-  update({
+  const registered = update({
     ...state.launch,
-    target_identity: null,
+    target_identity: state.windowsJob?.identity ?? null,
     hard_deadline_at: hardDeadline === null ? null : new Date(hardDeadline).toISOString(),
     ...(state.child.pid ? { tree_cleanup: { confirmed: false, reason: 'cleanup_pending' } } : {}),
   });
+  if (state.windowsJob && registered === false) abort();
   if (hardDeadline !== null && Date.now() >= hardDeadline) stop('hard_timeout');
   if (state.stopping || !state.child.pid) return { parser, stampWriter };
+  state.windowsJob?.launch(opts);
   if (stdinText !== null) state.child.stdin?.end(stdinText, 'utf8');
   // 进度时钟始终运行。是否需要回退采样由追踪器决定。
   state.progressTimer = setInterval(
@@ -841,6 +861,16 @@ export async function runStreaming(opts) {
 
   try {
     life.publish();
+    if (
+      process.platform === 'win32' &&
+      !opts.spawnChild &&
+      !opts.processProbe &&
+      !opts.watchProcessStarts
+    ) {
+      state.windowsJob = await prepareWindowsJob(opts);
+      if (signal.aborted)
+        throw Object.assign(new Error('Execution canceled.'), { reason: 'canceled' });
+    }
     const pipes = startChildTracking(opts, ctx, rawFd, budget);
     return await finishChildExecution(opts, ctx, pipes);
   } catch (error) {

@@ -57,14 +57,14 @@ function formatStatusRow(job, verbose) {
 }
 
 // CLI 返回完整单条记录，MCP 的两种执行路径共用同一投影与脱敏逻辑。
-export function jobStatusOutcome(cwd, id, view = 'cli') {
+export function jobStatusOutcome(cwd, id, view = 'cli', probe) {
   const root = repoRoot(cwd);
   const verbose = view === 'verbose';
   const render = view === 'cli' ? (text) => text : redactSensitiveText;
   if (id) {
     const found = lookupJob(id, root);
     if (!found) return { error: render(`no job "${id}" in this repository`), exitCode: 1 };
-    const job = { ...found.job, ...inspectJob(found.job) };
+    const job = { ...found.job, ...inspectJob(found.job, probe) };
     Object.assign(job, jobMonitor(job));
     const data = view === 'compact' ? slimJob(job) : job;
     return {
@@ -73,9 +73,9 @@ export function jobStatusOutcome(cwd, id, view = 'cli') {
     };
   }
   const state = loadState(root);
-  refreshJobs(state);
   const jobs = (state.jobs || []).slice(-20);
   if (!jobs.length) return { text: 'No braid jobs recorded in this repository.', exitCode: 0 };
+  refreshJobs({ jobs }, probe);
   const header = verbose ? VERBOSE_HEADER : COMPACT_HEADER;
   const lines = jobs.map((job) => formatStatusRow(job, verbose));
   return { text: render([header, ...lines].join('\n')), exitCode: 0 };

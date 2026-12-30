@@ -51,13 +51,15 @@ async function loadCore(srcDir) {
     importModule(srcDir, 'job-diagnostics.mjs'),
     importModule(srcDir, 'config.mjs'),
     importModule(srcDir, 'flow/status.mjs'),
-  ]).then(([jobStore, cliArgs, diagnostics, config, flowStatus]) => ({
+    importModule(srcDir, 'process-tree.mjs'),
+  ]).then(([jobStore, cliArgs, diagnostics, config, flowStatus, processTree]) => ({
     srcDir,
     jobStore,
     cliArgs,
     diagnostics,
     config,
     flowStatus,
+    readWithWorkerProbe: processTree.readWithWorkerProbe,
   }));
   coreCache.set(srcDir, promise);
   try {
@@ -69,7 +71,7 @@ async function loadCore(srcDir) {
 }
 
 // Mirrors `renderJobResponse(job, { observeOnly: true })` without touching stdout/exitCode.
-function observeOutcome(core, args, cwd) {
+function observeOutcome(core, args, cwd, probe) {
   const { jobStore, diagnostics, cliArgs } = core;
   const root = jobStore.repoRoot(cwd);
   const id = args.id ? String(args.id) : null;
@@ -81,7 +83,7 @@ function observeOutcome(core, args, cwd) {
         : 'no braid jobs recorded in this repository'
     );
   }
-  const { job, snapshot } = diagnostics.readJobResponse(found.job, found.root);
+  const { job, snapshot } = diagnostics.readJobResponse(found.job, found.root, null, probe);
   if (snapshot) return { text: JSON.stringify(snapshot), exitCode: 2 };
   const status = job.status;
   const observation = diagnostics.readTerminalObservation(job, status);
@@ -91,7 +93,9 @@ function observeOutcome(core, args, cwd) {
 async function statusOutcome(core, args, cwd) {
   const { jobStatusOutcome } = await importModule(core.srcDir, 'job-status.mjs');
   const id = args.id ? String(args.id) : null;
-  const outcome = jobStatusOutcome(cwd, id, args.verbose ? 'verbose' : 'compact');
+  const outcome = await core.readWithWorkerProbe((probe) =>
+    jobStatusOutcome(cwd, id, args.verbose ? 'verbose' : 'compact', probe)
+  );
   return outcome.error ? cliFailure(outcome.error) : outcome;
 }
 
@@ -114,6 +118,12 @@ async function modelsOutcome(core, args, cwd) {
 }
 
 async function resultOutcome(core, args, cwd) {
+  const exporter =
+    args.markdown === true ? await importModule(core.srcDir, 'export-markdown.mjs') : null;
+  return core.readWithWorkerProbe((probe) => readResult(core, args, cwd, probe, exporter));
+}
+
+function readResult(core, args, cwd, probe, exporter) {
   const { jobStore } = core;
   const root = jobStore.repoRoot(cwd);
   const id = args.id ? String(args.id) : null;
@@ -122,20 +132,24 @@ async function resultOutcome(core, args, cwd) {
   if (id) {
     const found = jobStore.lookupJob(id, root);
     if (found) {
-      job = found.job;
+      job = { ...found.job, ...jobStore.inspectJob(found.job, probe) };
       jobRoot = found.root;
     }
   } else {
     const state = jobStore.loadState(root);
-    jobStore.refreshJobs(state);
-    job = [...(state.jobs || [])].reverse().find((item) => item.status !== 'running') || null;
+    for (const item of (state.jobs || []).reverse()) {
+      const view = jobStore.inspectJob(item, probe);
+      if (view.status !== 'running') {
+        job = { ...item, ...view };
+        break;
+      }
+    }
   }
   if (!job) {
     return cliFailure(
       id ? `no job "${id}" in this repository` : 'no finished braid jobs in this repository'
     );
   }
-  job = { ...job, ...jobStore.inspectJob(job) };
   const status = job.status;
   if (status === 'running') {
     return cliFailure(
@@ -143,9 +157,8 @@ async function resultOutcome(core, args, cwd) {
         `or peek with \`braid observe ${job.id}\``
     );
   }
-  if (args.markdown === true) {
-    const { buildRedactedMarkdownExport } = await importModule(core.srcDir, 'export-markdown.mjs');
-    const exported = buildRedactedMarkdownExport(jobRoot, job.id);
+  if (exporter) {
+    const exported = exporter.buildRedactedMarkdownExport(jobRoot, job.id, { probe });
     if (!exported.ok) {
       return cliFailure(exported.error || `failed to export markdown for ${job.id}`);
     }
@@ -207,7 +220,7 @@ async function routeOutcome(core, args, cwd, env) {
   return { text: JSON.stringify(result, null, 2), exitCode: 0 };
 }
 
-function flowOutcome(core, args, cwd) {
+function flowOutcome(core, args, cwd, probe) {
   if (String(args.action || '').trim() !== 'status') return null;
   const id = args.id ? String(args.id).trim() : '';
   if (!id) return cliFailure('`braid_flow status` requires `id`');
@@ -219,19 +232,22 @@ function flowOutcome(core, args, cwd) {
   }
   const snapshot = core.flowStatus.buildFlowStatusSnapshot(found.job, {
     root: found.root,
-    status: core.jobStore.liveJobStatus(found.job),
+    status: core.jobStore.liveJobStatus(found.job, probe),
+    probe,
   });
   return { text: JSON.stringify(snapshot, null, 2), exitCode: snapshot.ok ? 0 : 1 };
 }
 
 const FAST_RUNNERS = {
-  braid_observe: observeOutcome,
+  braid_observe: (core, args, cwd) =>
+    core.readWithWorkerProbe((probe) => observeOutcome(core, args, cwd, probe)),
   braid_status: statusOutcome,
   braid_models: modelsOutcome,
   braid_result: resultOutcome,
   braid_worktree: worktreeOutcome,
   braid_route: routeOutcome,
-  braid_flow: flowOutcome,
+  braid_flow: (core, args, cwd) =>
+    core.readWithWorkerProbe((probe) => flowOutcome(core, args, cwd, probe)),
 };
 
 /**

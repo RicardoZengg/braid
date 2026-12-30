@@ -654,6 +654,13 @@ export function stripWorkspaceDeltaPrefix(raw) {
     .replace(/[\r\n]+$/u, '')
     .replace(DELTA_STATUS_PREFIX, '')
     .trim();
+  if (s.startsWith('"') && s.endsWith('"')) {
+    try {
+      return JSON.parse(s);
+    } catch {
+      // Older records can contain two separately quoted paths around a rename arrow.
+    }
+  }
   const arrow = s.indexOf(' -> ');
   if (arrow >= 0) s = s.slice(arrow + 4).trim();
   return s.replace(/^["']|["']$/gu, '');

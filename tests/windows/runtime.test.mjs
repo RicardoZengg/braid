@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { isBuiltin } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { dshDriver } from '../../src/drivers/dsh.mjs';
+import { runStreaming } from '../../src/stream-worker.mjs';
 import {
   buildChildEnv,
   BRAID_BIN,
@@ -16,6 +20,195 @@ import {
   spawnTracked,
   WIN_ONLY,
 } from '../helpers/windows.mjs';
+
+const jobObjectTests = {
+  ...WIN_ONLY,
+  skip: WIN_ONLY.skip || !isBuiltin('node:ffi') || process.arch !== 'x64',
+};
+
+test(
+  'Windows worker owns a silent detached leaf before its parent exits',
+  jobObjectTests,
+  async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-owned-'));
+    const repo = makeTempGitRepo(root);
+    const home = path.join(root, 'home');
+    const log = path.join(root, 'scans');
+    const trace = path.join(root, 'trace.mjs');
+    const harness = path.join(root, 'target.mjs');
+    const leaf = path.join(root, 'leaf.mjs');
+    const ready = path.join(root, 'ready');
+    const release = path.join(root, 'release');
+    const sentinel = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 45000)'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    try {
+      fs.writeFileSync(
+        trace,
+        [
+          "import cp from 'node:child_process'; import fs from 'node:fs';",
+          "import {syncBuiltinESMExports} from 'node:module';",
+          "for (const method of ['spawn', 'spawnSync']) {",
+          '  const run = cp[method]; cp[method] = (cmd, args, opts) => {',
+          "    const tree = /powershell/i.test(cmd) && /Win32_Process/i.test(args.join(' '));",
+          '    if (/wmic/i.test(cmd) || tree)',
+          "      fs.appendFileSync(process.env.SCAN_LOG, 'tree\\n');",
+          '    return run(cmd, args, opts);',
+          '  };',
+          '}',
+          'syncBuiltinESMExports();',
+        ].join('\n')
+      );
+      fs.writeFileSync(
+        leaf,
+        [
+          "import fs from 'node:fs';",
+          'fs.writeFileSync(process.env.READY, String(process.pid));',
+          'setInterval(() => { if (fs.existsSync(process.env.RELEASE)) process.exit(); }, 50);',
+          'setTimeout(() => process.exit(), 30000);',
+        ].join('\n')
+      );
+      fs.writeFileSync(
+        harness,
+        [
+          "import { spawn } from 'node:child_process';",
+          "const opts = {detached:true,stdio:'ignore',windowsHide:true};",
+          'spawn(process.execPath, [process.env.LEAF], opts).unref();',
+          "const final = {type:'final',sessionId:'owned',text:'DONE'};",
+          'setTimeout(() => console.log(JSON.stringify(final)), 5500);',
+        ].join('\n')
+      );
+      const env = buildChildEnv({
+        BRAID_HOME: home,
+        BRAID_CONFIG_DIR: home,
+        BRAID_NO_UPDATE_CHECK: '1',
+        DSH_BIN: harness,
+        NODE_OPTIONS: `--import=${pathToFileURL(trace).href}`,
+        LEAF: leaf,
+        READY: ready,
+        RELEASE: release,
+        SCAN_LOG: log,
+      });
+      const done = runBraid(['send', '--to', 'dsh', '--wait', '--prompt', 'silent'], {
+        cwd: repo,
+        env,
+      });
+      assert.equal(done.code, 0, done.stderr);
+      assert.match(done.stdout, /DONE/);
+      const pid = Number(fs.readFileSync(ready, 'utf8'));
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+      assert.ok(process.kill(sentinel.pid, 0));
+      assert.equal(fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '', '');
+    } finally {
+      fs.writeFileSync(release, 'stop');
+      sentinel.kill();
+      await delay(100);
+      rmTree(root);
+    }
+  }
+);
+
+test(
+  'Windows gate refuses a stale registration before spawning the target',
+  jobObjectTests,
+  async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-job-stale-'));
+    try {
+      const updates = [];
+      const run = runStreaming({
+        cwd,
+        driver: dshDriver,
+        binary: process.execPath,
+        args: ['-e', "require('node:fs').writeFileSync('started','yes')"],
+        job: { events_file: path.join(cwd, 'events'), progress_file: path.join(cwd, 'progress') },
+        signal: new AbortController().signal,
+        update(fields) {
+          updates.push(fields);
+          return false;
+        },
+      });
+      await assert.rejects(run, { reason: 'canceled' });
+      assert.equal(updates[0].target_identity.pid, updates[0].target_pid);
+      assert.equal(updates.at(-1).tree_cleanup.confirmed, true);
+      assert.equal(fs.existsSync(path.join(cwd, 'started')), false);
+    } finally {
+      rmTree(cwd);
+    }
+  }
+);
+
+test('Windows gate preserves sync and async spawn errors', jobObjectTests, async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-job-launch-'));
+  try {
+    for (const binary of [process.execPath, path.join(cwd, 'missing.exe')]) {
+      const run = runStreaming({
+        cwd,
+        driver: dshDriver,
+        binary,
+        args: binary === process.execPath ? ['-e', 'a'.repeat(40000)] : [],
+        job: { events_file: path.join(cwd, 'events'), progress_file: path.join(cwd, 'progress') },
+        signal: new AbortController().signal,
+        update() {},
+      });
+      await assert.rejects(run, { reason: 'launch_error', message: /failed to launch dsh/ });
+    }
+  } finally {
+    rmTree(cwd);
+  }
+});
+
+test(
+  'Windows job closes when the owning worker exits without cleanup',
+  jobObjectTests,
+  async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-job-close-'));
+    const ready = path.join(dir, 'ready');
+    const release = path.join(dir, 'release');
+    try {
+      const entry = pathToFileURL(path.join(ROOT_DIR, 'src', 'win-job.mjs')).href;
+      const leaf = [
+        "const fs = require('node:fs');",
+        'fs.writeFileSync(process.env.READY, String(process.pid));',
+        'setInterval(() => { if (fs.existsSync(process.env.RELEASE)) process.exit(); }, 50);',
+        'setTimeout(() => process.exit(), 20000);',
+      ].join('\n');
+      const owner = [
+        `import { prepareWindowsJob } from ${JSON.stringify(entry)};`,
+        "import fs from 'node:fs';",
+        'const signal = new AbortController().signal;',
+        'const job = await prepareWindowsJob({cwd:process.cwd(), signal});',
+        'if (!job) process.exit(2);',
+        `job.launch({binary:process.execPath,args:['-e',${JSON.stringify(leaf)}]});`,
+        'setInterval(() => { if (fs.existsSync(process.env.READY)) process.exit(91); }, 20);',
+        'setTimeout(() => process.exit(3), 10000);',
+      ].join('\n');
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', owner], {
+        cwd: dir,
+        windowsHide: true,
+        encoding: 'utf8',
+        env: buildChildEnv({ READY: ready, RELEASE: release }),
+      });
+      assert.equal(result.status, 91, result.stderr);
+      const pid = Number(fs.readFileSync(ready, 'utf8'));
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+        } catch (error) {
+          if (error.code === 'ESRCH') return;
+          throw error;
+        }
+        await delay(25);
+      }
+      assert.fail('target survived its job owner');
+    } finally {
+      fs.writeFileSync(release, 'stop');
+      await delay(100);
+      rmTree(dir);
+    }
+  }
+);
 
 test(
   'win32 CreateProcessW ceiling: agy handles 40 KiB prompt via --prompt-file without ENAMETOOLONG',

@@ -29,7 +29,7 @@ function readResultPreview(file) {
   }
 }
 
-export function buildFlowStatusSnapshot(job, { status = null, root } = {}) {
+export function buildFlowStatusSnapshot(job, { status = null, root, probe } = {}) {
   const wf = job?.workflow;
   if (!job || !wf) {
     return { ok: false, error: `Job "${job?.id || ''}" is not a staged checkpointed workflow.` };
@@ -73,7 +73,9 @@ export function buildFlowStatusSnapshot(job, { status = null, root } = {}) {
     };
   });
   const waitingStages = waitingStageKeys(wf);
-  const evidence = waitingStages.length ? buildWorkflowApprovalEvidence(job, null, root) : null;
+  const evidence = waitingStages.length
+    ? buildWorkflowApprovalEvidence(job, null, root, undefined, probe)
+    : null;
   const terminal = TERMINAL_JOB_STATUSES.has(jobStatus);
   let terminalSummary = null;
   if (terminal) {

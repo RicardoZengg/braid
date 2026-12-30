@@ -370,6 +370,8 @@ const DEFAULT_CANCEL_WAIT_MS =
 export async function reconcileJobExit(dir, prior, probe, opts = {}) {
   if (!prior || (opts.expected && !sameTargetExecution(prior, opts.expected))) return null;
   const reason = treeCleanupReason(prior);
+  // A PID snapshot cannot reconstruct a Job member whose intermediate parent already exited.
+  if (reason === 'job_exit_unconfirmed') return null;
   if (!reason && prior.status !== 'running') return null;
   const check = probe(prior);
   if (!workerGone(check)) return null;
