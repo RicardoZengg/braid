@@ -5,6 +5,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+pub mod board;
 pub mod events;
 
 /// The cross-language contract version, independent of the package version.
