@@ -1,12 +1,11 @@
 // Part 1: readJobEventTimeline unit tests. UI rendering tests are appended below by the UI work.
-// Codex command exit-code coverage lives in tests/hosts/codex-exit-code.test.mjs: this file is at
-// its 600 effective line cap.
+// Codex command exit-code coverage lives in tests/hosts/codex-exit-code.test.mjs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { readJobEventTimeline } from '../../src/job-events-stream.mjs';
+import { dispatchEvent, readJobEventTimeline } from '../../src/job-events-stream.mjs';
 import { emptyEventTelemetry } from '../../src/context-window.mjs';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 
@@ -445,6 +444,199 @@ test('B8 maxItems never truncates the cached timeline for other caps', () => {
       'returned items must be a copy and other caps must stay intact'
     );
   });
+});
+
+test('64 KiB reads split every interior UTF-8 byte and the CRLF pair', (t) => {
+  withTempDir((tmp) => {
+    const file = path.join(tmp, 'chunks.jsonl');
+    const size = 64 * 1024;
+    const prefix = '{"type":"text","text":"';
+    let data = '';
+    const expected = [];
+    for (const char of ['中', '🥝']) {
+      for (let cut = 1; cut < Buffer.byteLength(char); cut++) {
+        const padding = size - (Buffer.byteLength(data) % size) - prefix.length - cut;
+        data += `${' '.repeat(padding)}${prefix}${char}"}\n`;
+        expected.push(char);
+      }
+    }
+    const last = `${prefix}跨块"}\r`;
+    const end = (expected.length + 3) * size;
+    data += ' '.repeat(end - Buffer.byteLength(data + last)) + last + '\n';
+    fs.writeFileSync(file, data);
+    const reads = t.mock.method(fs, 'readSync');
+    const result = readJobEventTimeline(file);
+    assert.ok(reads.mock.calls.length >= end / size + 1);
+    assert.ok(reads.mock.calls.every((call) => call.arguments[3] <= size));
+    assert.deepEqual(
+      result.items.map((item) => item.text),
+      [...expected, '跨块']
+    );
+    assert.equal(result.byte_offset, end + 1);
+  });
+});
+
+test('bad bytes advance to LF, but a multi-chunk tail waits for the entire UTF-8 line', () => {
+  withTempDir((tmp) => {
+    const file = writeLines(path.join(tmp, 'tail.jsonl'), [{ type: 'text', text: 'first' }]);
+    fs.appendFileSync(file, '{bad json}\r\n');
+    fs.appendFileSync(file, Buffer.from([0xff, 10]));
+    const offset = fs.statSync(file).size;
+    const row = Buffer.from(' '.repeat(150000) + '{"type":"thinking","text":"🌱"}\r\n');
+    const cut = row.indexOf('🌱') + 2;
+    fs.appendFileSync(file, row.subarray(0, cut));
+    const before = readJobEventTimeline(file);
+    assert.equal(before.byte_offset, offset);
+    assert.equal(before.items.length, 1);
+    fs.appendFileSync(file, row.subarray(cut, -1));
+    assert.deepEqual(readJobEventTimeline(file), before);
+    fs.appendFileSync(file, '\n');
+    const after = readJobEventTimeline(file);
+    assert.equal(after.byte_offset, offset + row.length);
+    assert.equal(after.items.at(-1).text, '🌱');
+    assert.equal(after.total_thinking, 1);
+    assert.deepEqual(readJobEventTimeline(file), after);
+  });
+});
+
+test('rotation, truncation and equal-size rewrites invalidate a cache with a tail', () => {
+  withTempDir((tmp) => {
+    const file = path.join(tmp, 'replace.jsonl');
+    const replace = (text) => fs.writeFileSync(file, `{"type":"text","text":"${text}"}\n{`);
+    replace('a');
+    assert.equal(readJobEventTimeline(file).streaming_text, 'a');
+    replace('b');
+    fs.utimesSync(file, 1_700_000_000, 1_700_000_000);
+    assert.equal(readJobEventTimeline(file).streaming_text, 'b');
+    fs.renameSync(file, `${file}.old`);
+    replace('rotated');
+    assert.equal(readJobEventTimeline(file).streaming_text, 'rotated');
+    replace('x');
+    assert.equal(readJobEventTimeline(file).streaming_text, 'x');
+    fs.truncateSync(file);
+    assert.deepEqual(readJobEventTimeline(file), readJobEventTimeline(undefined));
+  });
+});
+
+test('an I/O failure after a decoded chunk cannot double-count the next refresh', (t) => {
+  withTempDir((tmp) => {
+    const file = writeLines(path.join(tmp, 'retry.jsonl'), [{ type: 'thinking', text: 'a' }]);
+    const offset = readJobEventTimeline(file).byte_offset;
+    fs.appendFileSync(file, '{"type":"thinking","text":"b"}\n' + ' '.repeat(70000) + '\n');
+    const read = fs.readSync;
+    const reads = t.mock.method(fs, 'readSync', (...args) => {
+      if (args[4] > offset) throw new Error('read interrupted');
+      return read(...args);
+    });
+    assert.deepEqual(readJobEventTimeline(file), readJobEventTimeline(undefined));
+    reads.mock.restore();
+    assert.equal(readJobEventTimeline(file).total_thinking, 2);
+  });
+});
+
+test('append, delta and independent windows keep exact counts, telemetry and timing', () => {
+  withTempDir((tmp) => {
+    const file = writeLines(path.join(tmp, 'append.jsonl'), [{ type: 'text', text: 'start' }]);
+    const small = () => readJobEventTimeline(file, { maxItems: 1 });
+    let full = readJobEventTimeline(file);
+    for (let i = 0; i < 130; i++) {
+      const id = `t${i}`;
+      const events = [
+        { type: 'thinking', text: id },
+        { type: 'tool_call', id, tool: 'read', ts: i * 10 },
+        { type: 'tool_result', id, result: 'ok', ts: i * 10 + 5 },
+        { type: 'usage', usage: { output_tokens: 1 } },
+      ];
+      fs.appendFileSync(file, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+      const delta = readJobEventTimeline(file, { byteOffset: full.byte_offset });
+      assert.equal(delta.items.length, 2);
+      assert.equal(delta.total_tool_calls, 1);
+      assert.equal(delta.telemetry.partial, true);
+      assert.deepEqual(delta.timing_ms, { tool_ms: 0, tool_samples: 0 });
+      assert.deepEqual(small().items, delta.items.slice(-1));
+      full = readJobEventTimeline(file);
+      assert.equal(full.byte_offset, delta.byte_offset);
+      assert.equal(full.total_tool_calls, i + 1);
+      assert.equal(full.total_thinking, i + 1);
+      assert.equal(full.telemetry.usage.output_tokens, i + 1);
+      assert.deepEqual(full.timing_ms, { tool_ms: (i + 1) * 5, tool_samples: i + 1 });
+    }
+    full.timing_ms.tool_ms = 0;
+    assert.equal(readJobEventTimeline(file).timing_ms.tool_ms, 650);
+    assert.equal(full.truncated, true);
+    assert.equal(full.items.length, 250);
+    assert.equal(full.items[0].text, 't5');
+    assert.equal(full.items.at(-1).id, 't129');
+    assert.equal(full.streaming_text, 'start');
+    assert.equal(small().total_tool_calls, 130);
+  });
+});
+
+test('late closes and reconnect replays update hidden tools without re-inserting them', () => {
+  withTempDir((tmp) => {
+    const thought = { type: 'item.completed', item: { type: 'reasoning', id: 'r', text: 'plan' } };
+    const file = writeLines(path.join(tmp, 'late.jsonl'), [
+      thought,
+      { type: 'tool_call', id: 'a', tool: 'read', input: 'file', ts: 10 },
+      { type: 'tool_call', id: 'b', tool: 'write', ts: 20 },
+    ]);
+    const refresh = (...events) => {
+      for (const event of events) fs.appendFileSync(file, `${JSON.stringify(event)}\n`);
+      return readJobEventTimeline(file, { maxItems: 1 });
+    };
+    assert.equal(refresh().active_tool.name, 'write');
+    const close = { type: 'tool_result', id: 'a', ts: 30, result: 'ok' };
+    assert.equal(refresh(close).active_tool.name, 'write');
+    const retry = refresh(
+      { type: 'tool_result', id: 'b', ts: 40 },
+      { type: 'error', message: 'Reconnecting 2/5' }
+    );
+    assert.equal(retry.reconnect_attempt, 2);
+    const resumed = refresh(thought, { type: 'tool_call_update', id: 'a', status: 'in_progress' });
+    assert.deepEqual(resumed.active_tool, { name: 'read', summary: 'file' });
+    assert.equal(resumed.reconnect_attempt, 0);
+    const end = refresh(close, close);
+    assert.equal(end.active_tool, null);
+    assert.deepEqual(end.items, retry.items);
+    assert.equal(end.total_thinking, 1);
+    assert.equal(end.total_tool_calls, 2);
+    assert.deepEqual(end.timing_ms, { tool_ms: 30, tool_samples: 2 });
+  });
+});
+
+test('normalizer retains only visible tools and pending calls across thousands of closes', () => {
+  const state = {
+    items: [],
+    maxItems: 8,
+    toolIndex: new Map(),
+    countedToolIds: new Set(),
+    totalToolCalls: 0,
+    toolTiming: new Map(),
+  };
+  const longText = '中🥝'.repeat(1000);
+  dispatchEvent({ type: 'tool_call', id: 'pending', tool: longText, input: longText }, state);
+  const active = state.activeTool;
+  for (let i = 0; i < 5000; i++) {
+    const id = `call-${i}`;
+    dispatchEvent({ type: 'tool_call', id }, state);
+    dispatchEvent({ type: 'tool_result', id, isError: i % 2 === 0 }, state);
+    assert.ok(state.items.length <= state.maxItems);
+    assert.ok(state.toolIndex.size <= state.maxItems + 1);
+  }
+  assert.equal(state.toolIndex.get('pending').status, 'running');
+  dispatchEvent({ type: 'tool_result', id: 'pending', result: longText }, state);
+  assert.ok(!state.toolIndex.has('pending'));
+  dispatchEvent({ type: 'tool_call_update', id: 'pending', status: 'in_progress' }, state);
+  assert.deepEqual(state.activeTool, active);
+  dispatchEvent({ type: 'tool_result', id: 'pending' }, state);
+  dispatchEvent({ type: 'tool_result', id: 'call-0' }, state);
+  assert.equal(state.totalToolCalls, 5001);
+  assert.equal(state.countedToolIds.size, 5001);
+  assert.deepEqual([...state.toolIndex.values()], state.items);
+  for (const record of state.toolTiming.values()) {
+    assert.ok(!('output_preview' in record));
+    assert.ok(!('input_preview' in record));
+  }
 });
 
 // ---------------------------------------------------------------------------
