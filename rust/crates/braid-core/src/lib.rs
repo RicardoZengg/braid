@@ -7,7 +7,6 @@ use serde_json::{Map, Value};
 
 pub mod board;
 pub mod events;
-pub mod events;
 pub mod observation;
 pub mod reader;
 
