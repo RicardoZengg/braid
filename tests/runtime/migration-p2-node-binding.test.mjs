@@ -263,3 +263,52 @@ test(
     );
   }
 );
+
+test(
+  'release delta transport matches JS across unchanged, patch, tool close, rotate and truncate',
+  { skip: !fs.existsSync(addonPath) && !requireAddon ? 'release .node not built' : false },
+  (t) => {
+    assert.ok(fs.existsSync(addonPath), `Build and copy the release addon to ${addonPath}`);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-delta-'));
+    t.after(() => {
+      resetNativeCoreForTest();
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const fileJs = path.join(dir, 'js.jsonl');
+    const fileRust = path.join(dir, 'rust.jsonl');
+    const appendBoth = (lines) => {
+      const payload = lines.map((line) => JSON.stringify(line) + '\n').join('');
+      fs.appendFileSync(fileJs, payload);
+      fs.appendFileSync(fileRust, payload);
+    };
+    const assertMatch = (maxItems = 3) => {
+      const jsOut = read(fileJs, { mode: 'js', maxItems });
+      const rustOut = read(fileRust, { mode: 'rust', maxItems });
+      assert.equal(status().backend, 'rust');
+      assert.deepEqual(rustOut, jsOut);
+    };
+
+    appendBoth([
+      { type: 'thinking', text: 't1', ts: 10 },
+      { type: 'tool_call', id: 'c1', tool: 'read', input: 'a.js', ts: 20 },
+      { type: 'text', text: 'he', ts: 30 },
+    ]);
+    assertMatch(3);
+    assertMatch(3); // unchanged hit
+    appendBoth([{ type: 'text', text: 'llo', delta: true, ts: 31 }]);
+    assertMatch(3); // in-place text delta patch
+    appendBoth([{ type: 'tool_result', id: 'c1', result: 'ok', ts: 40 }]);
+    assertMatch(3); // in-place tool update patch
+    appendBoth([
+      { type: 'thinking', text: 't2', ts: 50 },
+      { type: 'usage', input_tokens: 10, output_tokens: 5, ts: 60 },
+    ]);
+    assertMatch(3); // pop + telemetry update patch
+    fs.writeFileSync(fileJs, '{"type":"thinking","text":"rewritten"}\n');
+    fs.writeFileSync(fileRust, '{"type":"thinking","text":"rewritten"}\n');
+    assertMatch(3); // shrink/rewrite resets to full
+    fs.truncateSync(fileJs);
+    fs.truncateSync(fileRust);
+    assertMatch(3); // truncate to empty
+  }
+);

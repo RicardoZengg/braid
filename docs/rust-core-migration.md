@@ -119,9 +119,9 @@ P2-04 可与 P2-02、P2-03 同时开发。W 未通过时保留现有 Windows 监
 ### P2 · Rust 只读时间线试点
 
 - [x] **P2-01** · 集成线 · `p2/rust-workspace`（依赖 P1-03）：建立独立 Cargo Workspace 和构建检查；Rust 库可单独构建、测试，现有 npm 包不携带原型。（已合入 `migration/rust-core`，原分支提交 `e9d7f02`，详见 [p2-01-rust-workspace.md](migration/p2-01-rust-workspace.md)）
-- [ ] **P2-02** · A · `p2/rust-events`（依赖 P2-01、P1-01）：实现 NDJSON 解析与五驱动事件归一化，逐字段对照优化后的 JS。
-- [ ] **P2-03** · B · `p2/node-binding`（依赖 P2-01）：实现薄绑定、版本检测和加载失败回退；用固定输入独立验证，再与 P2-02 联测，确认实际调用 Rust。
-- [ ] **P2-04** · C · `p2/windows-prototype`（依赖 P2-01、P0-04）：独立验证 Rust Job Object 原型，按 W 提交采用或保留 JS 的结论，不切换 worker。
+- [x] **P2-02** · A · `p2/rust-events`（依赖 P2-01、P1-01）：实现 NDJSON 解析与五驱动事件归一化，逐字段对照优化后的 JS。（已合入 `migration/rust-core`，原分支提交 `d23883d`，531 组快照 0 差异，详见 [p2-02-rust-events.md](migration/p2-02-rust-events.md)）
+- [x] **P2-03** · B · `p2/node-binding`（依赖 P2-01）：实现薄绑定、版本检测和加载失败回退；用固定输入独立验证，再与 P2-02 联测，确认实际调用 Rust。（已合入 `migration/rust-core`，原分支提交 `8005e92`，16/16 端到端硬门槛通过，详见 [p2-03-node-binding.md](migration/p2-03-node-binding.md) 与 [p2-gate-report.md](migration/p2-gate-report.md)）
+- [x] **P2-04** · C · `p2/windows-prototype`（依赖 P2-01、P0-04）：独立验证 Rust Job Object 原型，按 W 提交采用或保留 JS 的结论，不切换 worker。（已合入 `migration/rust-core`，原分支提交 `1d6ec54`，Track W 裁决 P5-01 采用 Rust Job Object，详见 [p2-04-windows-prototype.md](migration/p2-04-windows-prototype.md)）
 
 **工程落点（拟建）**：在 `rust/` 下用一个 Cargo Workspace 管理 `braid-core` 与 `braid-node`。前者按上表逐步增加模块，不依赖 Node、宿主 SDK 或 UI；后者只负责版本与能力查询、类型转换、异步调度、资源释放和错误映射。P2 只建时间线所需代码，不预建空模块。构建工具链、最低 Rust 版本、目标平台、依赖和锁文件随 P2-01 固定，不能靠开发机全局环境才能复测。
 

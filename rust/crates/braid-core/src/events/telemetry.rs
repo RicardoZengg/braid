@@ -199,6 +199,7 @@ fn rounded(x: f64) -> f64 {
 pub(super) struct UsageState {
     data: Telemetry,
     last: Option<i64>,
+    pub(super) change_seq: u64,
 }
 
 impl UsageState {
@@ -278,6 +279,7 @@ impl UsageState {
         if steps.len() > 60 {
             steps.pop_front();
         }
+        self.change_seq += 1;
     }
 
     pub fn summary(&self, tools: ToolTiming, partial: bool) -> Telemetry {

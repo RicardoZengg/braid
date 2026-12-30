@@ -2,7 +2,8 @@
 
 use braid_core::{
     CORE_CONTRACT_VERSION, CoreError, EffectState, ErrorCategory, Handshake, core_failure_json,
-    events::read_job_event_timeline, validate_byte_offset,
+    events::{read_job_event_timeline, read_job_event_timeline_delta},
+    validate_byte_offset,
 };
 use serde_json::{Value, json};
 
@@ -43,6 +44,39 @@ pub fn read_job_event_timeline_json(request_json: String) -> String {
             }
         }
         Err(error) => core_failure_json(error).expect("core errors are always serializable"),
+    }
+}
+
+/// Fast delta wire path for cached full-timeline reads (`byteOffset == 0`).
+#[napi_derive::napi]
+pub fn read_job_event_timeline_delta_json(
+    events_file: String,
+    max_items: u32,
+    known_version: f64,
+) -> String {
+    if events_file.trim().is_empty()
+        || max_items == 0
+        || !known_version.is_finite()
+        || known_version < 0.0
+        || known_version.fract() != 0.0
+    {
+        return core_failure_json(CoreError {
+            category: ErrorCategory::InvalidInput,
+            effect: EffectState::NotApplied,
+        })
+        .expect("core errors are always serializable");
+    }
+    let known = known_version as u64;
+    let delta = read_job_event_timeline_delta(Some(&events_file), Some(max_items as usize), known);
+    match delta.to_json() {
+        Ok(delta_json) => {
+            format!(r#"{{"version":{CORE_CONTRACT_VERSION},"ok":true,"delta":{delta_json}}}"#)
+        }
+        Err(_) => core_failure_json(CoreError {
+            category: ErrorCategory::ExecutionFailed,
+            effect: EffectState::NotApplied,
+        })
+        .expect("core errors are always serializable"),
     }
 }
 

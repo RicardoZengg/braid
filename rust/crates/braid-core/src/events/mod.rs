@@ -7,7 +7,10 @@ mod reconnect;
 mod telemetry;
 
 use json::{Json, cap};
-pub use reader::{TimelineCache, read_job_event_timeline, read_job_event_timeline_in_cache};
+pub use reader::{
+    TimelineCache, read_job_event_timeline, read_job_event_timeline_delta,
+    read_job_event_timeline_in_cache,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -36,6 +39,8 @@ pub struct Tool {
     pub ts: Value,
     #[serde(skip)]
     visible: bool,
+    #[serde(skip)]
+    dirty_rev: u64,
 }
 
 impl Tool {
@@ -83,6 +88,49 @@ impl TimelineOutput {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TimelinePatch {
+    pub popped: usize,
+    pub updated: Vec<(usize, TimelineItem)>,
+    pub appended: Vec<TimelineItem>,
+    pub total_tool_calls: u64,
+    pub total_thinking: u64,
+    pub streaming_text: String,
+    pub byte_offset: u64,
+    pub truncated: bool,
+    pub live_state: String,
+    pub active_tool: Option<ActiveTool>,
+    pub reconnect_attempt: u64,
+    #[serde(rename = "last_event_ts")]
+    pub last_event_ts_raw: Value,
+    pub timing_ms: ToolTiming,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<Telemetry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum TimelineDelta {
+    Unchanged {
+        evidence_version: u64,
+    },
+    Patch {
+        evidence_version: u64,
+        patch: TimelinePatch,
+    },
+    Full {
+        evidence_version: u64,
+        result: TimelineOutput,
+    },
+}
+
+impl TimelineDelta {
+    /// JSON.stringify-compatible encoding, including isolated UTF-16 units.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        json::wire(self)
+    }
+}
+
 impl Default for TimelineOutput {
     fn default() -> Self {
         TimelineState::default().snapshot()
@@ -96,7 +144,7 @@ struct Record {
 }
 
 enum Slot {
-    Item(TimelineItem),
+    Item { item: TimelineItem, dirty_rev: u64 },
     Tool(Value),
 }
 
@@ -104,6 +152,8 @@ enum Slot {
 pub struct TimelineState {
     max_items: usize,
     items: VecDeque<Slot>,
+    pushed_total: u64,
+    current_rev: u64,
     truncated: bool,
     tool_index: HashMap<Value, Tool>,
     ledger: HashMap<Value, Record>,
@@ -135,6 +185,8 @@ impl TimelineState {
                 max_items
             },
             items: VecDeque::new(),
+            pushed_total: 0,
+            current_rev: 0,
             truncated: false,
             tool_index: HashMap::new(),
             ledger: HashMap::new(),
@@ -156,6 +208,91 @@ impl TimelineState {
         self.tool_index.len()
     }
 
+    fn head_seq(&self) -> u64 {
+        self.pushed_total.saturating_sub(self.items.len() as u64)
+    }
+
+    fn slot_item(&self, slot: &Slot) -> TimelineItem {
+        match slot {
+            Slot::Item { item, .. } => item.clone(),
+            Slot::Tool(id) => {
+                let mut tool = self.tool_index[id].clone();
+                tool.dirty_rev = 0;
+                TimelineItem::Tool(tool)
+            }
+        }
+    }
+
+    fn slot_dirty_rev(&self, slot: &Slot) -> u64 {
+        match slot {
+            Slot::Item { dirty_rev, .. } => *dirty_rev,
+            Slot::Tool(id) => self.tool_index[id].dirty_rev,
+        }
+    }
+
+    pub(crate) fn telemetry_sig(&self) -> (u64, ToolTiming) {
+        (self.telemetry.change_seq, self.spans.summary)
+    }
+
+    pub(crate) fn snapshot_delta(
+        &self,
+        prev_head_seq: u64,
+        prev_len: usize,
+        prev_tel_sig: (u64, ToolTiming),
+        rev: u64,
+    ) -> TimelineDelta {
+        let cur_head = self.head_seq();
+        let popped_u64 = cur_head.saturating_sub(prev_head_seq);
+        let popped = usize::try_from(popped_u64).unwrap_or(prev_len);
+        let kept = prev_len.saturating_sub(popped);
+        if kept == 0 || kept > self.items.len() {
+            return TimelineDelta::Full {
+                evidence_version: rev,
+                result: self.snapshot(),
+            };
+        }
+        let mut updated = Vec::new();
+        for idx in 0..kept {
+            if let Some(slot) = self.items.get(idx)
+                && self.slot_dirty_rev(slot) == rev
+            {
+                updated.push((idx, self.slot_item(slot)));
+            }
+        }
+        let appended = (kept..self.items.len())
+            .filter_map(|idx| self.items.get(idx).map(|slot| self.slot_item(slot)))
+            .collect();
+        let timing_ms = if self.partial {
+            ToolTiming::default()
+        } else {
+            self.spans.summary
+        };
+        let telemetry = if self.telemetry_sig() == prev_tel_sig {
+            None
+        } else {
+            Some(self.telemetry.summary(timing_ms, self.partial))
+        };
+        TimelineDelta::Patch {
+            evidence_version: rev,
+            patch: TimelinePatch {
+                popped,
+                updated,
+                appended,
+                total_tool_calls: self.ledger.len() as u64,
+                total_thinking: self.total_thinking,
+                streaming_text: self.streaming_text.clone(),
+                byte_offset: self.offset,
+                truncated: self.truncated,
+                live_state: self.live_state.into(),
+                active_tool: self.active.as_ref().map(|id| self.tool_index[id].active()),
+                reconnect_attempt: self.reconnect_attempt,
+                last_event_ts_raw: self.last_ts.clone(),
+                timing_ms,
+                telemetry,
+            },
+        }
+    }
+
     pub fn snapshot(&self) -> TimelineOutput {
         let timing_ms = if self.partial {
             ToolTiming::default()
@@ -163,14 +300,7 @@ impl TimelineState {
             self.spans.summary
         };
         TimelineOutput {
-            items: self
-                .items
-                .iter()
-                .map(|slot| match slot {
-                    Slot::Item(item) => item.clone(),
-                    Slot::Tool(id) => TimelineItem::Tool(self.tool_index[id].clone()),
-                })
-                .collect(),
+            items: self.items.iter().map(|slot| self.slot_item(slot)).collect(),
             total_tool_calls: self.ledger.len() as u64,
             total_thinking: self.total_thinking,
             streaming_text: self.streaming_text.clone(),
@@ -216,6 +346,7 @@ impl TimelineState {
             }
         }
         self.items.push_back(item);
+        self.pushed_total += 1;
     }
 
     fn note(&mut self, ts: &Value) {
@@ -225,31 +356,45 @@ impl TimelineState {
     }
 
     fn thinking(&mut self, s: &str, ts: &Value) {
-        self.push(Slot::Item(TimelineItem::Thinking {
-            text: cap(s, THINKING_CAP, false),
-            ts: ts.clone(),
-        }));
+        let rev = self.current_rev;
+        self.push(Slot::Item {
+            item: TimelineItem::Thinking {
+                text: cap(s, THINKING_CAP, false),
+                ts: ts.clone(),
+            },
+            dirty_rev: rev,
+        });
         self.total_thinking += 1;
         self.note(ts);
         self.leave("thinking");
     }
 
     fn text(&mut self, s: &str, ts: &Value, delta: bool) {
-        if delta && let Some(Slot::Item(TimelineItem::Text { text, .. })) = self.items.back_mut() {
+        let rev = self.current_rev;
+        if delta
+            && let Some(Slot::Item {
+                item: TimelineItem::Text { text, .. },
+                dirty_rev,
+            }) = self.items.back_mut()
+        {
             text.push_str(s);
             if text.len() > TEXT_CAP {
                 *text = cap(text, TEXT_CAP, false);
             }
+            *dirty_rev = rev;
             self.streaming_text.push_str(s);
             if self.streaming_text.len() > TEXT_CAP {
                 self.streaming_text = cap(&self.streaming_text, TEXT_CAP, true);
             }
             return;
         }
-        self.push(Slot::Item(TimelineItem::Text {
-            text: cap(s, TEXT_CAP, false),
-            ts: ts.clone(),
-        }));
+        self.push(Slot::Item {
+            item: TimelineItem::Text {
+                text: cap(s, TEXT_CAP, false),
+                ts: ts.clone(),
+            },
+            dirty_rev: rev,
+        });
         self.streaming_text = cap(s, TEXT_CAP, true);
         self.note(ts);
         self.leave("responding");
@@ -268,10 +413,14 @@ impl TimelineState {
         } else {
             "error"
         };
-        self.push(Slot::Item(TimelineItem::Error {
-            text: cap(s, TEXT_CAP, false),
-            ts: ts.clone(),
-        }));
+        let rev = self.current_rev;
+        self.push(Slot::Item {
+            item: TimelineItem::Error {
+                text: cap(s, TEXT_CAP, false),
+                ts: ts.clone(),
+            },
+            dirty_rev: rev,
+        });
         self.leave("error");
     }
 
@@ -287,6 +436,7 @@ impl TimelineState {
                 self.ledger.insert(id.clone(), Record::default());
                 (String::new(), String::new(), Value::Null)
             };
+            let rev = self.current_rev;
             self.tool_index.insert(
                 id.clone(),
                 Tool {
@@ -297,10 +447,13 @@ impl TimelineState {
                     output_preview: String::new(),
                     ts: original,
                     visible,
+                    dirty_rev: rev,
                 },
             );
         }
+        let rev = self.current_rev;
         let tool = self.tool_index.get_mut(&id).unwrap();
+        tool.dirty_rev = rev;
         if !fields.label.is_empty() {
             tool.tool = if tool.visible {
                 fields.label

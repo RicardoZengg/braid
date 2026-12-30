@@ -1,12 +1,21 @@
-use super::{DEFAULT_MAX_ITEMS, TimelineOutput, TimelineState, consume_line};
+use super::{DEFAULT_MAX_ITEMS, TimelineDelta, TimelineOutput, TimelineState, consume_line};
 use std::collections::VecDeque;
 use std::fs::{File, Metadata};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 const CHUNK: usize = 64 * 1024;
 const LIMIT: usize = 8;
+
+static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
+static PROCESS_CACHE: LazyLock<Mutex<TimelineCache>> =
+    LazyLock::new(|| Mutex::new(TimelineCache::default()));
+
+fn next_version() -> u64 {
+    NEXT_VERSION.fetch_add(1, Ordering::Relaxed)
+}
 
 struct Stamp {
     size: u64,
@@ -76,6 +85,7 @@ struct Entry {
     path: String,
     stamp: Stamp,
     state: TimelineState,
+    version: u64,
 }
 
 /// Eight independent `(path, max_items)` entries, least-recently used first.
@@ -108,7 +118,8 @@ fn consume(reader: impl Read, size: u64, state: &mut TimelineState) -> io::Resul
     if remaining == 0 {
         return Ok(());
     }
-    let mut reader = BufReader::with_capacity(CHUNK, reader.take(remaining));
+    let cap = (remaining as usize).min(CHUNK);
+    let mut reader = BufReader::with_capacity(cap, reader.take(remaining));
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -159,6 +170,7 @@ fn read(
             path: path.to_owned(),
             stamp,
             state: TimelineState::new(cap),
+            version: next_version(),
         })
     };
     if entry.state.offset < size {
@@ -167,12 +179,85 @@ fn read(
     refresh(cache, entry, file)
 }
 
+fn read_delta(
+    cache: &mut TimelineCache,
+    path: &str,
+    cap: usize,
+    known_version: u64,
+) -> io::Result<TimelineDelta> {
+    let cached = cache.take(path, cap);
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    let size = meta.len();
+    let stamp = Stamp::new(&meta, &mut file)?;
+    let (mut entry, resumed) = if let Some(mut entry) = cached.filter(|e| stamp.resumes(&e.stamp)) {
+        entry.stamp = stamp;
+        (entry, true)
+    } else {
+        (
+            Box::new(Entry {
+                path: path.to_owned(),
+                stamp,
+                state: TimelineState::new(cap),
+                version: next_version(),
+            }),
+            false,
+        )
+    };
+    let can_diff = resumed && known_version != 0 && entry.version == known_version;
+    if can_diff && entry.state.offset >= size {
+        let version = entry.version;
+        cache.remember(entry);
+        return Ok(TimelineDelta::Unchanged {
+            evidence_version: version,
+        });
+    }
+    let prev_offset = entry.state.offset;
+    let prev_head_seq = entry.state.head_seq();
+    let prev_len = entry.state.items.len();
+    let prev_tel_sig = entry.state.telemetry_sig();
+    let next_ver = if resumed {
+        next_version()
+    } else {
+        entry.version
+    };
+    entry.state.current_rev = next_ver;
+    if entry.state.offset < size {
+        file.seek(SeekFrom::Start(entry.state.offset))?;
+        consume(file, size, &mut entry.state)?;
+    }
+    let delta = if can_diff && entry.state.offset == prev_offset {
+        TimelineDelta::Unchanged {
+            evidence_version: entry.version,
+        }
+    } else if can_diff {
+        entry.version = next_ver;
+        entry
+            .state
+            .snapshot_delta(prev_head_seq, prev_len, prev_tel_sig, next_ver)
+    } else {
+        entry.version = next_ver;
+        TimelineDelta::Full {
+            evidence_version: next_ver,
+            result: entry.state.snapshot(),
+        }
+    };
+    cache.remember(entry);
+    Ok(delta)
+}
+
 fn refresh(
     cache: &mut TimelineCache,
     mut entry: Box<Entry>,
     reader: impl Read,
 ) -> io::Result<TimelineOutput> {
+    let prev_offset = entry.state.offset;
+    let next_ver = next_version();
+    entry.state.current_rev = next_ver;
     consume(reader, entry.stamp.size, &mut entry.state)?;
+    if entry.state.offset != prev_offset {
+        entry.version = next_ver;
+    }
     let output = entry.state.snapshot();
     cache.remember(entry);
     Ok(output)
@@ -192,14 +277,32 @@ pub fn read_job_event_timeline_in_cache(
     read(cache, path, cap, byte_offset.unwrap_or(0)).unwrap_or_default()
 }
 
+/// Read using the process cache, returning an unchanged/patch/full wire delta when possible.
+pub fn read_job_event_timeline_delta(
+    events_file: Option<&str>,
+    max_items: Option<usize>,
+    known_version: u64,
+) -> TimelineDelta {
+    let Some(path) = events_file.filter(|p| !p.is_empty()) else {
+        return TimelineDelta::Full {
+            evidence_version: 0,
+            result: TimelineOutput::default(),
+        };
+    };
+    let cap = max_items.filter(|&v| v > 0).unwrap_or(DEFAULT_MAX_ITEMS);
+    let mut cache = PROCESS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    read_delta(&mut cache, path, cap, known_version).unwrap_or_else(|_| TimelineDelta::Full {
+        evidence_version: 0,
+        result: TimelineOutput::default(),
+    })
+}
+
 /// Read using the process cache, or an isolated delta for a nonzero offset.
 pub fn read_job_event_timeline(
     events_file: Option<&str>,
     max_items: Option<usize>,
     byte_offset: Option<u64>,
 ) -> TimelineOutput {
-    static CACHE: LazyLock<Mutex<TimelineCache>> =
-        LazyLock::new(|| Mutex::new(TimelineCache::default()));
     if byte_offset.unwrap_or_default() > 0 {
         return read_job_event_timeline_in_cache(
             &mut TimelineCache::new(),
@@ -208,7 +311,7 @@ pub fn read_job_event_timeline(
             byte_offset,
         );
     }
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = PROCESS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     read_job_event_timeline_in_cache(&mut cache, events_file, max_items, byte_offset)
 }
 
