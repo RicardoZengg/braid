@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
 import { stripDeliverableFooter } from './envelope.mjs';
@@ -13,7 +14,10 @@ import {
 } from './observation.mjs';
 import { readTextRetry } from './state-lock.mjs';
 
-const JSON_CACHE_LIMIT = 500;
+// Two 500-row boards, each with spec, progress and terminal JSON plus one result per job.
+const JOB_CACHE_LIMIT = 1024;
+const JSON_CACHE_LIMIT = 3 * JOB_CACHE_LIMIT;
+const PROGRESS_BATCH_MIN = 32;
 const LATEST_TEXT_PREVIEW_BYTES = 320;
 const RESULT_SUMMARY_READ_BYTES = 4096;
 const RESULT_SUMMARY_DEFAULT_BYTES = 220;
@@ -21,6 +25,7 @@ const DETAIL_ACTIVITIES_MAX = 40;
 export const STALE_BUSY_THRESHOLD_MS = 15 * 60 * 1000;
 const jsonCache = new Map();
 const resultSummaryCache = new Map();
+const jobSummaryCache = new Map();
 const HTML_COMMENT_RE = /<!--[\s\S]*?(?:-->|$)/gu;
 const FENCE_LINE_RE = /^\s*(?:```|~~~)/u;
 const HEADING_LINE_RE = /^\s*#{1,6}\s+/u;
@@ -43,31 +48,44 @@ export function readBoardPreferences(workspace) {
   }
 }
 
-/**
- * File identity and timestamps memo for the JSON files a board poll re-reads every refresh:
- * an unchanged `progress.json` / `.status.json` must never be parsed twice.
- */
-export function readJsonCached(filePath) {
-  if (!filePath) return null;
-  let stat;
+function remember(cache, key, entry, limit) {
+  cache.delete(key);
+  cache.set(key, entry);
+  if (cache.size > limit) cache.delete(cache.keys().next().value);
+  return entry.value;
+}
+
+function fileInfo(file, throwIfNoEntry) {
+  const stat = fs.statSync(file, { bigint: true, throwIfNoEntry });
+  if (!stat) return null;
+  const { dev, ino, ctimeNs, mtimeNs, size } = stat;
+  return { stamp: `${dev}:${ino}:${ctimeNs}:${mtimeNs}:${size}`, size: Number(size) };
+}
+
+function readCachedFile(file, snapshot, cache, limit, read) {
+  if (!file) return null;
   try {
-    stat = fs.statSync(filePath);
+    const info = snapshot ? snapshot.files.get(file) : fileInfo(file, true);
+    if (info) {
+      const cached = cache.get(file);
+      const entry =
+        cached?.stamp === info.stamp ? cached : { stamp: info.stamp, value: read(file, info.size) };
+      return remember(cache, file, entry, limit);
+    }
   } catch {
-    jsonCache.delete(filePath);
-    return null;
+    // A failed read must not pin a fallback value or allow a later conditional hit.
+    if (snapshot) snapshot.valid = false;
   }
-  const cached = jsonCache.get(filePath);
-  if (cached?.stamp === fileStamp(stat)) {
-    return cached.value;
-  }
-  let value = null;
-  try {
-    value = JSON.parse(readTextRetry(filePath));
-  } catch {}
-  jsonCache.delete(filePath);
-  jsonCache.set(filePath, { stamp: fileStamp(stat), value });
-  if (jsonCache.size > JSON_CACHE_LIMIT) jsonCache.delete(jsonCache.keys().next().value);
-  return value;
+  cache.delete(file);
+  return null;
+}
+
+function readJson(file) {
+  return JSON.parse(readTextRetry(file));
+}
+
+export function readJsonCached(filePath, snapshot) {
+  return readCachedFile(filePath, snapshot, jsonCache, JSON_CACHE_LIMIT, readJson);
 }
 
 /** Markdown → readable single-paragraph plain text for card previews and titles. */
@@ -156,39 +174,28 @@ function pickResultLead(raw) {
  * Lead summary of a settled job's result file: cached by file stamp, reading at
  * most the first 4 KiB and only until the machine footer, so a board poll never re-reads it.
  */
-export function readResultSummaryCached(resultFile, byteLimit = RESULT_SUMMARY_DEFAULT_BYTES) {
-  if (!resultFile) return '';
-  let stat;
+function readResultLead(file, size) {
+  const readSize = Math.min(size, RESULT_SUMMARY_READ_BYTES);
+  if (!readSize) return '';
+  const fd = fs.openSync(file, 'r');
   try {
-    stat = fs.statSync(resultFile);
-  } catch {
-    resultSummaryCache.delete(resultFile);
-    return '';
+    const buf = Buffer.allocUnsafe(readSize);
+    const read = fs.readSync(fd, buf, 0, readSize, 0);
+    return pickResultLead(new StringDecoder('utf8').write(buf.subarray(0, read)));
+  } finally {
+    fs.closeSync(fd);
   }
-  const cached = resultSummaryCache.get(resultFile);
-  if (cached?.stamp === fileStamp(stat)) {
-    return truncateResultPreview(cached.lead, byteLimit);
-  }
-  let lead = '';
-  try {
-    const readSize = Math.min(stat.size, RESULT_SUMMARY_READ_BYTES);
-    if (readSize > 0) {
-      const fd = fs.openSync(resultFile, 'r');
-      try {
-        const buf = Buffer.allocUnsafe(readSize);
-        const read = fs.readSync(fd, buf, 0, readSize, 0);
-        lead = pickResultLead(new StringDecoder('utf8').write(buf.subarray(0, read)));
-      } finally {
-        fs.closeSync(fd);
-      }
-    }
-  } catch {}
-  resultSummaryCache.delete(resultFile);
-  resultSummaryCache.set(resultFile, { stamp: fileStamp(stat), lead });
-  if (resultSummaryCache.size > JSON_CACHE_LIMIT) {
-    resultSummaryCache.delete(resultSummaryCache.keys().next().value);
-  }
-  return truncateResultPreview(lead, byteLimit);
+}
+
+export function readResultSummaryCached(resultFile, byteLimit, snapshot) {
+  const lead = readCachedFile(
+    resultFile,
+    snapshot,
+    resultSummaryCache,
+    JOB_CACHE_LIMIT,
+    readResultLead
+  );
+  return truncateResultPreview(lead || '', byteLimit);
 }
 
 function extractProgressText(progress) {
@@ -379,15 +386,55 @@ export function computeBoardEtag(board) {
   return boardDigest({ ...board, updated_at: undefined, etag: undefined, jobs });
 }
 
-// 未发布的进度/终态文件也参与版本判定；权限或 I/O 异常不能当成文件不存在。
-export function boardFileStamp(file) {
-  if (!file) return null;
-  const stat = fs.statSync(file, { throwIfNoEntry: false });
-  return stat && fileStamp(stat);
+// Only skip negative lookups for standard progress paths. Never infer changes to existing
+// files from the directory mtime: in-place writes need a fresh file stamp on every query.
+export function indexMissingProgress(entries) {
+  const files = new Map();
+  if (entries.length < PROGRESS_BATCH_MIN) return files;
+  const groups = new Map();
+  for (const { job, entry } of entries) {
+    if (!job.progress_file || typeof job.id !== 'string' || !/^[a-zA-Z0-9_-]+$/u.test(job.id)) {
+      continue;
+    }
+    const dir = `${entry.trajectory_dir}${path.sep}jobs`;
+    if (job.progress_file !== `${dir}${path.sep}${job.id}.progress.json`) continue;
+    if (!groups.has(dir)) groups.set(dir, []);
+    groups.get(dir).push(job);
+  }
+  for (const [dir, jobs] of groups) {
+    if (jobs.length < PROGRESS_BATCH_MIN) continue;
+    try {
+      const names = new Set(fs.readdirSync(dir).map((name) => name.toUpperCase()));
+      for (const job of jobs) {
+        if (!names.has(`${job.id}.progress.json`.toUpperCase())) files.set(job.progress_file, null);
+      }
+    } catch {
+      // A directory may not be listable even when individual files are readable.
+    }
+  }
+  return files;
 }
 
-function fileStamp(stat) {
-  return `${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`;
+export function boardFileStamp(file, files = new Map()) {
+  if (!file) return null;
+  if (!files.has(file)) files.set(file, fileInfo(file, false));
+  return files.get(file)?.stamp;
+}
+
+export function readBoardSummary(snapshot, build) {
+  if (!snapshot) return build();
+  const { key, stamp } = snapshot;
+  let cached = jobSummaryCache.get(key);
+  if (cached?.stamp !== stamp) {
+    const value = build();
+    // Rows with a ticking elapsed time or heartbeat still need their per-read projection.
+    if (!snapshot.valid || !Date.parse(value.finished_at || '') || value.last_event_at) {
+      return value;
+    }
+    cached = { stamp, value };
+  }
+  // Callers enrich and mutate returned rows, including nested recovery and thread fields.
+  return structuredClone(remember(jobSummaryCache, key, cached, JOB_CACHE_LIMIT));
 }
 
 /** Accept `W/"<etag>"`, `"<etag>"` and a bare etag: clients echo whichever form they were given. */
