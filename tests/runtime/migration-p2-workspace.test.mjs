@@ -29,6 +29,9 @@ function nativeAddonPath() {
   return candidate;
 }
 
+const addonPath = path.join(ROOT_DIR, 'rust', 'target', 'release', 'braid_node.node');
+const requireNativeAddon = process.env.BRAID_REQUIRE_RUST_NODE === '1';
+
 test('Cargo workspace contains only the two non-placeholder P2 crates', () => {
   const result = run('cargo', [
     'metadata',
@@ -36,6 +39,8 @@ test('Cargo workspace contains only the two non-placeholder P2 crates', () => {
     rustManifest,
     '--format-version',
     '1',
+    '--no-deps',
+    '--frozen',
   ]);
   assert.equal(result.status, 0, result.stderr);
   const metadata = JSON.parse(result.stdout);
@@ -69,21 +74,34 @@ test('npm pack dry-run excludes Rust sources, manifests, and prototype binaries'
       : run(npm, npmArgs);
   assert.equal(result.status, 0, result.stderr ?? result.error?.message ?? 'npm failed');
   const report = JSON.parse(result.stdout);
-  const entries = Array.isArray(report) ? report : [report];
+  const entries = Array.isArray(report)
+    ? report
+    : Array.isArray(report.files)
+      ? [report]
+      : Object.values(report);
   const files = entries.flatMap((entry) => entry.files ?? []).map((entry) => entry.path);
+  assert.ok(files.includes('package.json'));
+  assert.ok(files.includes('src/cli.mjs'));
   for (const file of files) {
     assert.doesNotMatch(file, /(^|\/)rust\//u, file);
     assert.doesNotMatch(file, /\.rs$|(^|\/)Cargo\.toml$|\.node$/u, file);
   }
 });
 
-test('the built Rust N-API binding loads through createRequire and matches the JS contract', () => {
-  const addonPath = nativeAddonPath();
-  const addon = createRequire(import.meta.url)(addonPath);
-  assert.equal(typeof addon.getHandshakeJson, 'function');
-  assert.equal(typeof addon.isCompatibleVersion, 'function');
-  const handshake = JSON.parse(addon.getHandshakeJson());
-  assert.deepEqual(handshake, { version: CORE_CONTRACT_VERSION, operations: [] });
-  assert.equal(addon.isCompatibleVersion(CORE_CONTRACT_VERSION), true);
-  assert.equal(addon.isCompatibleVersion(CORE_CONTRACT_VERSION + 1), false);
-});
+test(
+  'the built Rust N-API binding loads through createRequire and matches the JS contract',
+  { skip: !fs.existsSync(addonPath) && !requireNativeAddon ? 'release .node not built' : false },
+  () => {
+    const builtAddonPath = nativeAddonPath();
+    const addon = createRequire(import.meta.url)(builtAddonPath);
+    assert.equal(typeof addon.getHandshakeJson, 'function');
+    assert.equal(typeof addon.isCompatibleVersion, 'function');
+    const handshake = JSON.parse(addon.getHandshakeJson());
+    assert.deepEqual(handshake, { version: CORE_CONTRACT_VERSION, operations: [] });
+    assert.equal(addon.isCompatibleVersion(CORE_CONTRACT_VERSION), true);
+    assert.equal(addon.isCompatibleVersion(CORE_CONTRACT_VERSION + 1), false);
+    assert.equal(addon.isCompatibleVersion(1.25), false);
+    assert.equal(addon.isCompatibleVersion(4_294_967_297), false);
+    assert.equal(addon.isCompatibleVersion(-4_294_967_295), false);
+  }
+);

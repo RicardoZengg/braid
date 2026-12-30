@@ -10,6 +10,6 @@ pub fn get_handshake_json() -> String {
 
 /// Return whether a peer speaks the exact frozen contract version.
 #[napi_derive::napi]
-pub fn is_compatible_version(version: u32) -> bool {
-    version == CORE_CONTRACT_VERSION
+pub fn is_compatible_version(version: f64) -> bool {
+    version == f64::from(CORE_CONTRACT_VERSION)
 }

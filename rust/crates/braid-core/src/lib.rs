@@ -80,8 +80,7 @@ pub struct CoreError {
 }
 
 /// A versioned failed response carrying a [`CoreError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoreFailure {
     /// Contract version.
     pub version: u32,
@@ -89,6 +88,41 @@ pub struct CoreFailure {
     pub ok: bool,
     /// Structured error.
     pub error: CoreError,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoreFailureWire {
+    version: u32,
+    ok: bool,
+    error: CoreError,
+}
+
+impl Serialize for CoreFailure {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        CoreFailureWire {
+            version: CORE_CONTRACT_VERSION,
+            ok: false,
+            error: self.error,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CoreFailure {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = CoreFailureWire::deserialize(deserializer)?;
+        if wire.version != CORE_CONTRACT_VERSION || wire.ok {
+            return Err(serde::de::Error::custom("invalid core failure envelope"));
+        }
+        Ok(Self::new(wire.error))
+    }
 }
 
 impl CoreFailure {
@@ -365,6 +399,14 @@ mod tests {
         };
         let encoded = core_failure_json(error).unwrap();
         assert_eq!(
+            encoded,
+            concat!(
+                "{\"version\":1,\"ok\":false,\"error\":{",
+                "\"category\":\"capability_unavailable\",",
+                "\"effect\":\"not_applied\"}}"
+            )
+        );
+        assert_eq!(
             serde_json::from_str::<Value>(&encoded).unwrap(),
             serde_json::json!({
                 "version": 1,
@@ -372,24 +414,38 @@ mod tests {
                 "error": {"category": "capability_unavailable", "effect": "not_applied"}
             })
         );
-        for category in [
-            ErrorCategory::InvalidInput,
-            ErrorCategory::Unauthorized,
-            ErrorCategory::NotFound,
-            ErrorCategory::CorruptState,
-            ErrorCategory::StaleEvidence,
-            ErrorCategory::CapabilityUnavailable,
-            ErrorCategory::ExecutionFailed,
+        for (category, wire) in [
+            (ErrorCategory::InvalidInput, "invalid_input"),
+            (ErrorCategory::Unauthorized, "unauthorized"),
+            (ErrorCategory::NotFound, "not_found"),
+            (ErrorCategory::CorruptState, "corrupt_state"),
+            (ErrorCategory::StaleEvidence, "stale_evidence"),
+            (
+                ErrorCategory::CapabilityUnavailable,
+                "capability_unavailable",
+            ),
+            (ErrorCategory::ExecutionFailed, "execution_failed"),
         ] {
-            for effect in [
-                EffectState::NotApplied,
-                EffectState::Applied,
-                EffectState::Unknown,
-            ] {
-                let value = serde_json::to_value(CoreError { category, effect }).unwrap();
-                assert!(value.get("category").is_some());
-                assert!(value.get("effect").is_some());
-            }
+            assert_eq!(serde_json::to_value(category).unwrap(), wire);
+        }
+        for (effect, wire) in [
+            (EffectState::NotApplied, "not_applied"),
+            (EffectState::Applied, "applied"),
+            (EffectState::Unknown, "unknown"),
+        ] {
+            assert_eq!(serde_json::to_value(effect).unwrap(), wire);
+        }
+        for bad in [
+            concat!(
+                "{\"version\":2,\"ok\":false,\"error\":{\"category\":\"invalid_input\",",
+                "\"effect\":\"not_applied\"}}"
+            ),
+            concat!(
+                "{\"version\":1,\"ok\":true,\"error\":{\"category\":\"invalid_input\",",
+                "\"effect\":\"not_applied\"}}"
+            ),
+        ] {
+            assert!(serde_json::from_str::<CoreFailure>(bad).is_err(), "{bad}");
         }
     }
 
@@ -401,6 +457,7 @@ mod tests {
             EncodedValue::Value(EncodedPrimitive::Bool(false)),
             EncodedValue::Value(EncodedPrimitive::Integer(0)),
             EncodedValue::Value(EncodedPrimitive::Float(1.5)),
+            EncodedValue::Value(EncodedPrimitive::String(String::new())),
             EncodedValue::Value(EncodedPrimitive::String("inherit".to_owned())),
         ];
         let wire = values
@@ -415,6 +472,7 @@ mod tests {
                 {"kind":"value","value":false},
                 {"kind":"value","value":0},
                 {"kind":"value","value":1.5},
+                {"kind":"value","value":""},
                 {"kind":"value","value":"inherit"}
             ])
         );
@@ -433,6 +491,16 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<EncodedValue>(bad).is_err(), "{bad}");
         }
+        for number in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            (MAX_JS_SAFE_INTEGER + 1) as f64,
+        ] {
+            assert!(
+                serde_json::to_value(EncodedValue::Value(EncodedPrimitive::Float(number))).is_err()
+            );
+        }
     }
 
     #[test]
@@ -444,6 +512,12 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&DurationSpec::Infinite).unwrap(),
             r#"{"kind":"infinite"}"#
+        );
+        assert!(
+            serde_json::to_value(DurationSpec::Milliseconds {
+                ms: MAX_JS_SAFE_INTEGER + 1,
+            })
+            .is_err()
         );
         for bad in [
             r#"{"kind":"ms"}"#,
@@ -462,11 +536,23 @@ mod tests {
     fn safe_integer_validation_keeps_zero_and_rejects_signed_or_rounded_values() {
         assert_eq!(validate_timestamp(0), Ok(0));
         assert_eq!(
+            validate_timestamp(i128::from(MAX_JS_SAFE_INTEGER)),
+            Ok(MAX_JS_SAFE_INTEGER)
+        );
+        assert_eq!(
             validate_byte_offset(i128::from(MAX_JS_SAFE_INTEGER)),
             Ok(MAX_JS_SAFE_INTEGER)
         );
         assert_eq!(validate_pid(1), Ok(1));
+        assert_eq!(
+            validate_pid(i128::from(MAX_JS_SAFE_INTEGER)),
+            Ok(MAX_JS_SAFE_INTEGER)
+        );
         assert_eq!(validate_parent_pid(0), Ok(0));
+        assert_eq!(
+            validate_parent_pid(i128::from(MAX_JS_SAFE_INTEGER)),
+            Ok(MAX_JS_SAFE_INTEGER)
+        );
         for value in [-1, 0, 1, i128::from(MAX_JS_SAFE_INTEGER) + 1] {
             assert_eq!(
                 validate_pid(value),
@@ -477,5 +563,6 @@ mod tests {
             assert_eq!(check(-1), Err(invalid()));
             assert_eq!(check(i128::from(MAX_JS_SAFE_INTEGER) + 1), Err(invalid()));
         }
+        assert_eq!(validate_parent_pid(-1), Err(invalid()));
     }
 }

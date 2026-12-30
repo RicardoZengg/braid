@@ -15,9 +15,11 @@
   `isCompatibleVersion()`。业务类型和版本常量来自 `braid-core`；绑定不读取文件、
   不启动进程、不向 stdout 输出诊断信息。
 
-`rust/rust-toolchain.toml` 固定 Rust `1.101.0`、`rustfmt`、`clippy` 和
-`x86_64-pc-windows-msvc` 目标。workspace 固定 edition 2024、MSRV `1.101`、统一 lint
-和 release profile（thin LTO、单 codegen unit、剥离符号）。`rust/Cargo.lock` 已提交。
+从 `rust/` 目录运行时，`rust/rust-toolchain.toml` 固定 Rust `1.101.0`、`rustfmt`、
+`clippy` 和 `x86_64-pc-windows-msvc` 目标。workspace 固定 edition 2024、MSRV `1.101`、
+统一 lint 和 release profile（thin LTO、单 codegen unit、剥离符号）。`rust/Cargo.lock`
+已提交。任务书的 `--manifest-path rust/Cargo.toml` 根目录命令使用当前 rustup 默认工具链；
+本机默认工具链也是 `1.101.0`，进入 `rust/` 后实测由该文件覆盖并自动安装精确通道。
 
 直接依赖使用精确版本：
 
@@ -63,9 +65,10 @@ Windows x64 MSVC 做了真机链接与 Node 加载验证，未宣称其他平台
 - 握手版本和空操作列表的精确 JSON；
 - 七种错误类别、三种效果状态以及版本化失败响应；
 - `absent`、`null`、布尔、整数、浮点和字符串的 `EncodedValue` 形态；
-- 额外字段、null、数组、非安全整数和非有限值拒绝；
+- 六种可重放值顺序、额外字段、null、数组、非安全整数和非有限值拒绝；
 - `ms`/`infinite` 严格字段集合、负数、浮点、超安全整数和夹带字段拒绝；
-- 时间戳、字节偏移、PID 和允许为 0 的父 PID 边界。
+- 所有错误/效果枚举的精确 wire 名称，以及时间戳、字节偏移、PID 和允许为 0 的父 PID
+  边界。
 
 `tests/runtime/migration-p2-workspace.test.mjs` 不提供 JS 回退。它会：
 
@@ -74,9 +77,10 @@ Windows x64 MSVC 做了真机链接与 Node 加载验证，未宣称其他平台
 2. 运行 `npm.cmd pack --dry-run --json`（Windows 通过 `cmd.exe /c npm.cmd ...`，
    同时设置 `windowsHide: true`），断言包清单不含 `rust/`、`.rs`、`Cargo.toml` 或
    `.node`；
-3. 要求预构建的 `rust/target/release/braid_node.node` 存在，然后用 `createRequire`
-   真加载并调用 `getHandshakeJson()`/`isCompatibleVersion()`。缺少构建产物时测试
-   直接失败并给出构建和复制命令，不会伪装为 JS 命中。
+3. 若存在预构建的 `rust/target/release/braid_node.node`，就用 `createRequire` 真加载并
+   调用 `getHandshakeJson()`/`isCompatibleVersion()`；没有产物时默认清晰跳过，不提供
+   JS 回退。设置 `BRAID_REQUIRE_RUST_NODE=1` 会把缺少产物变为带构建/复制命令的失败，
+   供原生验收门禁使用。
 
 ## 本机实测证据（Windows x64）
 
