@@ -9,6 +9,7 @@ pub mod board;
 pub mod events;
 pub mod lock;
 pub mod observation;
+pub mod process;
 pub mod reader;
 pub mod retention;
 pub mod store;
