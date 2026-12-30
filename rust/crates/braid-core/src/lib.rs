@@ -5,6 +5,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+pub mod events;
+
 /// The cross-language contract version, independent of the package version.
 pub const CORE_CONTRACT_VERSION: u32 = 1;
 /// The largest integer that can cross a JavaScript JSON boundary without rounding.
