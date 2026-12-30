@@ -189,7 +189,7 @@ P4-02 独占状态提交入口，P4-03 负责工作区变更、同步与清理�
 
 ### P5 · 接管执行、等待与取消
 
-- [ ] **P5-01** · C · `p5/process-runtime`（依赖 P4、P2-04 结论）：统一进程启动、身份登记和后代监管；Windows 仅在 W 通过后切换。
+- [x] **P5-01** · C · `p5/process-runtime`（依赖 P4、P2-04 结论）：统一进程启动、身份登记和后代监管；Windows 仅在 W 通过后切换。（已合入 `migration/rust-core`，原分支提交 `ad2c614`，`PROC_THREAD_ATTRIBUTE_JOB_LIST` 原子入 Job，96 项 Rust 单测 + 12/12 对账通过，详见 [p5-01-process-runtime.md](migration/p5-01-process-runtime.md)）
 - [ ] **P5-02** · C · `p5/stream-worker`（依赖 P5-01）：接管前台 `ask`、后台流式输出、进度、超时、验证与终态收集，覆盖无 `final` 崩溃和完成后挂起。
 - [ ] **P5-03** · D · `p5/wait-cancel`（依赖 P5-01）：实现单项与批量等待、取消和信号处理；到期不误杀，清理未确认不报成功。
 - [ ] **P5-04** · 集成线 · `p5/dispatch`（依赖 P5-02、P5-03）：接入所有派发来源、纠偏、回调与回注；重复认领、迟到回执不引发重复执行。
