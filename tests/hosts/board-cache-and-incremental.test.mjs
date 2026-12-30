@@ -948,7 +948,10 @@ test('P1-02: same IDs across roots and trajectories survive archive and delete',
     clearRepoFamilyCaches();
     const first = listWorkspaceBoard(a, { ifNoneMatch: null });
     const second = listWorkspaceBoard(b, { ifNoneMatch: first.etag });
-    assert.deepEqual(second.jobs.map((row) => row.latest_text), ['result B']);
+    assert.deepEqual(
+      second.jobs.map((row) => row.latest_text),
+      ['result B']
+    );
     const family = listWorkspaceBoard(a, { ifNoneMatch: second.etag });
     assert.equal(family.etag, first.etag);
     assert.deepEqual(family.jobs.map((row) => row.latest_text).sort(), ['result A', 'result C']);
@@ -959,7 +962,10 @@ test('P1-02: same IDs across roots and trajectories survive archive and delete',
     assert.equal(archived.jobs.find((row) => row.workspace_root === a).archived_at, null);
     assert.equal((await deleteWorkspaceJobs(child, options)).ok, true);
     const removed = listWorkspaceBoard(a, { ifNoneMatch: archived.etag });
-    assert.deepEqual(removed.jobs.map((row) => row.latest_text), ['result A']);
+    assert.deepEqual(
+      removed.jobs.map((row) => row.latest_text),
+      ['result A']
+    );
     assert.equal(listWorkspaceBoard(b, { ifNoneMatch: second.etag }).not_modified, true);
     assert.deepEqual(listWorkspaceBoard(a, { trajectoryDir: options.trajectoryDir }).jobs, []);
   });

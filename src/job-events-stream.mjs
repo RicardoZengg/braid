@@ -105,7 +105,7 @@ function consumeLines(fd, start, size, state) {
   const decoder = new StringDecoder('utf8');
   let tail = '';
   let offset = start;
-  for (let pos = start; pos < size; ) {
+  for (let pos = start; pos < size;) {
     const read = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - pos), pos);
     if (!read) break;
     const chunk = read === buffer.length ? buffer : buffer.subarray(0, read);
