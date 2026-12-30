@@ -4,3 +4,5 @@ node_modules/
 .DS_Store
 .ccpanes/
 .claude/settings.local.json
+rust/target/
+*.node
