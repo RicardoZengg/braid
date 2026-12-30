@@ -10,6 +10,7 @@ pub mod events;
 pub mod lock;
 pub mod observation;
 pub mod reader;
+pub mod store;
 
 /// The cross-language contract version, independent of the package version.
 pub const CORE_CONTRACT_VERSION: u32 = 1;
