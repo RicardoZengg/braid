@@ -13,7 +13,8 @@ import {
 } from '../../src/board-cache.mjs';
 import { workspaceTrajectoryDir } from '../../src/config.mjs';
 import { executeControlAction } from '../../src/control-actions.mjs';
-import { updateState } from '../../src/job-store.mjs';
+import { archiveWorkspaceJobs, deleteWorkspaceJobs } from '../../src/job-manage.mjs';
+import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { createWorkerProbe } from '../../src/process-tree.mjs';
 import {
   clearRepoFamilyCaches,
@@ -22,8 +23,9 @@ import {
 } from '../../src/repo-family.mjs';
 import { startSidecarServer } from '../../src/sidecar/server.mjs';
 import { listWorkspaceBoard, readBoardJobDetail } from '../../src/sidebar-state.mjs';
+import { buildJobArtifactPaths } from '../../src/worker-shared.mjs';
 import { SRC_DIR } from '../helpers/paths.mjs';
-import { withTempWorkspace } from '../helpers/sidebar.mjs';
+import { withTempWorkspace, withTempWorkspaces } from '../helpers/sidebar.mjs';
 import { buildChildEnv, rmTree } from '../helpers/windows.mjs';
 
 const HEAVY_DETAIL_KEYS = [
@@ -751,5 +753,214 @@ test('deleting a watched repo closes the watcher instead of hanging process exit
     assert.equal(child.status, 0, `deleted watcher dir hung exit: ${child.signal || child.stderr}`);
     assert.equal(child.stdout, 'watched 2', child.stderr);
     assert.equal(fs.existsSync(repo), false);
+  });
+});
+
+// Write the same settled file mix as P0-03, bypassing the normal state retention limit.
+function settledFixture(repo, count, label = 'A') {
+  const dir = workspaceStateDir(repo);
+  const state = path.join(dir, 'state.json');
+  const jobs = Array.from({ length: count }, (_, i) => {
+    const id = `codex-${i}`;
+    const files = buildJobArtifactPaths(path.join(dir, 'jobs'), id);
+    fs.writeFileSync(files.spec_file, JSON.stringify({ prompt: `task ${label}` }));
+    fs.writeFileSync(files.result_file, `result ${label}`);
+    fs.writeFileSync(`${files.result_file}.status.json`, '{"status":"done","reason":"ok"}');
+    return {
+      id,
+      target: 'codex',
+      cwd: repo,
+      status: 'done',
+      started_at: '2026-01-01T00:00:00Z',
+      finished_at: '2026-01-01T00:01:00Z',
+      model: `model-${label}`,
+      ...files,
+    };
+  });
+  const save = (size = count) => {
+    fs.writeFileSync(state, JSON.stringify({ workspace_root: repo, jobs: jobs.slice(0, size) }));
+  };
+  save();
+  return { jobs, save, state };
+}
+
+function measureBoard(repo, options) {
+  const dir = path.join(workspaceTrajectoryDir(repo), 'jobs');
+  const reads = [];
+  const stats = [];
+  const { statSync, readFileSync, openSync } = fs;
+  const artifact = (file) => typeof file === 'string' && path.dirname(file) === dir;
+  fs.statSync = (file, ...args) => {
+    if (artifact(file)) stats.push(file);
+    return statSync(file, ...args);
+  };
+  fs.readFileSync = (file, ...args) => {
+    if (artifact(file)) reads.push(file);
+    return readFileSync(file, ...args);
+  };
+  fs.openSync = (file, ...args) => {
+    if (artifact(file) && file.endsWith('.result.md')) reads.push(file);
+    return openSync(file, ...args);
+  };
+  try {
+    return { board: listWorkspaceBoard(repo, options), reads, stats };
+  } finally {
+    Object.assign(fs, { statSync, readFileSync, openSync });
+  }
+}
+
+test('P1-02: 500 settled rows stay hot across the two-JSON-per-job eviction cliff', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { jobs, save } = settledFixture(repo, 500);
+    for (const size of [249, 250, 251, 500]) {
+      save(size);
+      const first = listWorkspaceBoard(repo, { ifNoneMatch: null });
+      assert.equal(first.jobs.length, size);
+      const hot = measureBoard(repo, { ifNoneMatch: null });
+      assert.equal(hot.reads.length, 0, `${size} rows: ${hot.reads.length} artifact reads`);
+      assert.deepEqual(hot.board, { ...first, updated_at: hot.board.updated_at });
+    }
+    const { board, reads, stats } = measureBoard(repo);
+    assert.equal(reads.length, 0);
+    assert.equal(stats.length, new Set(stats).size, 'one probe per artifact on a plain read');
+    const filtered = measureBoard(repo, {
+      trajectoryDir: workspaceTrajectoryDir(repo),
+      jobFilter: () => true,
+    });
+    assert.equal(filtered.reads.length, 0, 'JSON and result caches also hit without row reuse');
+    assert.deepEqual(filtered.board.jobs, board.jobs);
+    const match = measureBoard(repo, { ifNoneMatch: `W/"${board.etag}"` });
+    assert.deepEqual(match.board, { not_modified: true, etag: board.etag });
+    assert.equal(match.reads.length, 0);
+    assert.ok(match.stats.length <= 3 * jobs.length, 'batch absent progress checks');
+
+    const job = jobs[250];
+    fs.writeFileSync(job.progress_file, '{"total_tool_calls":7}');
+    const next = measureBoard(repo, { ifNoneMatch: board.etag });
+    assert.deepEqual(next.reads, [job.progress_file]);
+    assert.equal(next.stats.filter((file) => file === jobs[0].result_file).length, 1);
+    assert.equal(next.board.jobs.find((row) => row.id === job.id).total_tool_calls, 7);
+    fs.unlinkSync(job.progress_file);
+    assert.equal(listWorkspaceBoard(repo, { ifNoneMatch: next.board.etag }).etag, board.etag);
+  });
+});
+
+test('P1-02: equal-length edits invalidate only the changed artifact and row', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { jobs, save, state } = settledFixture(repo, 2);
+    const [job, other] = jobs;
+    const meta = `${job.result_file}.status.json`;
+    const stamp = 1767225660;
+    for (const file of [job.spec_file, job.result_file, meta, state]) {
+      fs.utimesSync(file, stamp, stamp);
+    }
+    let board = listWorkspaceBoard(repo, { ifNoneMatch: null });
+    const refresh = (reads) => {
+      const next = measureBoard(repo, { ifNoneMatch: board.etag });
+      assert.deepEqual(next.reads, reads);
+      assert.notEqual(next.board.etag, board.etag);
+      const unchanged = (value) => value.jobs.find((row) => row.id === other.id);
+      assert.deepEqual(unchanged(next.board), unchanged(board));
+      board = next.board;
+      assert.deepEqual(listWorkspaceBoard(repo, { ifNoneMatch: board.etag }), {
+        not_modified: true,
+        etag: board.etag,
+      });
+      return board.jobs.find((row) => row.id === job.id);
+    };
+    const rewrite = (file, text) => {
+      assert.equal(Buffer.byteLength(text), fs.statSync(file).size);
+      fs.writeFileSync(file, text);
+      fs.utimesSync(file, stamp, stamp);
+      return refresh([file]);
+    };
+    assert.equal(rewrite(job.result_file, 'result B').latest_text, 'result B');
+    assert.equal(rewrite(meta, '{"status":"done","reason":"no"}').reason, 'no');
+    assert.equal(rewrite(job.spec_file, '{"prompt":"task B"}').prompt_preview, 'task B');
+    job.model = 'model-B';
+    save();
+    fs.utimesSync(state, stamp, stamp);
+    assert.equal(refresh([]).model, 'model-B');
+    fs.utimesSync(meta, stamp + 2, stamp + 2);
+    const touched = measureBoard(repo, { ifNoneMatch: board.etag });
+    assert.deepEqual(touched.reads, [meta]);
+    assert.equal(touched.board.etag, board.etag, 'unchanged projection keeps its ETag');
+    fs.unlinkSync(job.result_file);
+    assert.equal(refresh([]).has_result, false);
+  });
+});
+
+test('P1-02: failed reads and caller edits cannot poison a later response', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { jobs } = settledFixture(repo, 1);
+    const { readFileSync } = fs;
+    fs.readFileSync = (file, ...args) => {
+      if (file === jobs[0].spec_file) throw new Error('unavailable');
+      return readFileSync(file, ...args);
+    };
+    let first;
+    try {
+      first = listWorkspaceBoard(repo, { ifNoneMatch: null });
+    } finally {
+      fs.readFileSync = readFileSync;
+    }
+    assert.equal(first.jobs[0].prompt_preview, '');
+    const recovered = listWorkspaceBoard(repo, { ifNoneMatch: first.etag });
+    assert.equal(recovered.jobs[0].prompt_preview, 'task A');
+    recovered.jobs[0].recovery.reasons.push('poisoned');
+    const next = listWorkspaceBoard(repo);
+    assert.deepEqual(next.jobs[0].recovery.reasons, []);
+    assert.equal(next.etag, recovered.etag);
+  });
+});
+
+test('P1-02: reruns cannot reuse a previous execution at the same result path', async () => {
+  await withTempWorkspace(async ({ repo }) => {
+    const { jobs, save } = settledFixture(repo, 1);
+    const [job] = jobs;
+    job.workflow = { execution_seq: 1 };
+    save();
+    const first = listWorkspaceBoard(repo, { ifNoneMatch: null });
+    assert.equal(first.jobs[0].latest_text, 'result A');
+    job.workflow.execution_seq++;
+    save();
+    const rerun = listWorkspaceBoard(repo, { ifNoneMatch: first.etag });
+    assert.equal(rerun.jobs[0].has_result, false);
+    assert.equal(rerun.jobs[0].reason, null);
+    assert.notEqual(rerun.jobs[0].execution_id, first.jobs[0].execution_id);
+    fs.writeFileSync(job.result_file, 'result for rerun');
+    const meta = { status: 'done', execution_seq: 2, reason: 'new' };
+    fs.writeFileSync(`${job.result_file}.status.json`, JSON.stringify(meta));
+    const current = listWorkspaceBoard(repo, { ifNoneMatch: rerun.etag });
+    assert.equal(current.jobs[0].latest_text, 'result for rerun');
+    assert.equal(current.jobs[0].reason, 'new');
+  });
+});
+
+test('P1-02: same IDs across roots and trajectories survive archive and delete', async () => {
+  await withTempWorkspaces(2, async ({ repos: [a, b] }) => {
+    const child = path.join(a, 'child');
+    fs.mkdirSync(child);
+    runGit(['init', '-q'], child);
+    settledFixture(a, 1);
+    settledFixture(child, 1, 'C');
+    settledFixture(b, 1, 'B');
+    clearRepoFamilyCaches();
+    const first = listWorkspaceBoard(a, { ifNoneMatch: null });
+    const second = listWorkspaceBoard(b, { ifNoneMatch: first.etag });
+    assert.deepEqual(second.jobs.map((row) => row.latest_text), ['result B']);
+    const family = listWorkspaceBoard(a, { ifNoneMatch: second.etag });
+    assert.equal(family.etag, first.etag);
+    assert.deepEqual(family.jobs.map((row) => row.latest_text).sort(), ['result A', 'result C']);
+    const options = { ids: ['codex-0'], trajectoryDir: workspaceTrajectoryDir(child) };
+    assert.equal(archiveWorkspaceJobs(child, options).ok, true);
+    const archived = listWorkspaceBoard(a, { ifNoneMatch: first.etag });
+    assert.ok(archived.jobs.find((row) => row.workspace_root === child).archived_at);
+    assert.equal(archived.jobs.find((row) => row.workspace_root === a).archived_at, null);
+    assert.equal((await deleteWorkspaceJobs(child, options)).ok, true);
+    const removed = listWorkspaceBoard(a, { ifNoneMatch: archived.etag });
+    assert.deepEqual(removed.jobs.map((row) => row.latest_text), ['result A']);
+    assert.equal(listWorkspaceBoard(b, { ifNoneMatch: second.etag }).not_modified, true);
+    assert.deepEqual(listWorkspaceBoard(a, { trajectoryDir: options.trajectoryDir }).jobs, []);
   });
 });

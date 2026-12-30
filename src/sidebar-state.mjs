@@ -2,9 +2,11 @@ import path from 'node:path';
 import {
   boardDigest,
   boardFileStamp,
-  etagMatches,
   computeBoardEtag,
+  etagMatches,
+  indexMissingProgress,
   readBoardPreferences,
+  readBoardSummary,
 } from './board-cache.mjs';
 import { cancelAndWait } from './commands/cancel-tree.mjs';
 import { waitingStageKeys } from './flow/staged.mjs';
@@ -73,28 +75,43 @@ function compareBoardJobs(a, b) {
   return String(b.id || '').localeCompare(String(a.id || ''));
 }
 
-// 仅缓存已验证的输入摘要与标题引用，不缓存任务正文。非终态必须重新探测 worker。
+// Only settled inputs can skip a projection. Running jobs always re-probe their workers.
 const boardVersions = new Map();
-function settledVersion(entries, scope) {
-  if (
-    entries.some(
-      ({ job }) => !['done', 'attention', 'error', 'canceled', 'crashed'].includes(job.status)
-    )
-  )
-    return null;
-  try {
-    const files = entries.map(({ job, entry }) => [
-      boardFileStamp(job.spec_file),
-      boardFileStamp(job.progress_file),
-      boardFileStamp(job.result_file),
-      boardFileStamp(job.result_file && job.result_file + '.status.json'),
-      entry.worktree_name && classifyWorktreePath(entry.workspace_root),
-      readNativeTelemetry(job),
-    ]);
-    return boardDigest([scope, entries, files]);
-  } catch {
-    return null;
+function snapshotBoardJobs(entries, caller) {
+  const settled = entries.filter(({ job }) =>
+    ['done', 'attention', 'error', 'canceled', 'crashed'].includes(job.status)
+  );
+  const files = indexMissingProgress(settled);
+  for (const row of settled) {
+    const { job, entry } = row;
+    try {
+      const nativeTelemetry = readNativeTelemetry(job);
+      const stamp = boardDigest([
+        job,
+        entry,
+        caller,
+        boardFileStamp(job.spec_file, files),
+        boardFileStamp(job.progress_file, files),
+        boardFileStamp(job.result_file, files),
+        boardFileStamp(job.result_file && job.result_file + '.status.json', files),
+        nativeTelemetry,
+      ]);
+      const key = JSON.stringify([entry.trajectory_dir, job.id]);
+      row.snapshot = { files, key, stamp, nativeTelemetry, valid: true };
+    } catch {
+      // An unverifiable file is not a missing file. Use the original retry-aware read path.
+    }
   }
+}
+
+function settledVersion(entries, scope) {
+  if (entries.some(({ snapshot }) => !snapshot)) return null;
+  const roots = new Set();
+  const stamps = entries.map(({ entry, snapshot }) => {
+    if (entry.worktree_name) roots.add(entry.workspace_root);
+    return snapshot.stamp;
+  });
+  return boardDigest([scope, stamps, Array.from(roots, classifyWorktreePath)]);
 }
 
 export function listWorkspaceBoard(
@@ -135,6 +152,7 @@ export function listWorkspaceBoard(
   }
   const prefs = readBoardPreferences(workspace);
   const project = deriveProjectKey(workspace);
+  if (!jobFilter) snapshotBoardJobs(visible, normalizedCaller);
   const version =
     ifNoneMatch === undefined || jobFilter
       ? null
@@ -189,8 +207,10 @@ export function listWorkspaceBoard(
   }
   const threadSizes = new Map();
   for (const [dir, jobs] of turns) threadSizes.set(dir, buildThreadSizeIndex(jobs));
-  const jobs = familyEntries.map(({ job, entry }) => {
-    const item = buildBoardJobItem(job, normalizedCaller, entry, probe, staleBusyThresholdMs);
+  const jobs = familyEntries.map(({ job, entry, snapshot }) => {
+    const item = readBoardSummary(snapshot, () =>
+      buildBoardJobItem(job, normalizedCaller, entry, probe, staleBusyThresholdMs, snapshot)
+    );
     item.recovery.blocked ||= recoveryScope(job, currentHost, normalizedCaller);
     return {
       ...item,
@@ -226,7 +246,7 @@ export function listWorkspaceBoard(
     jobs,
   };
   const etag = computeBoardEtag(board);
-  if (version) {
+  if (version && visible.every(({ snapshot }) => snapshot.valid)) {
     boardVersions.set(version, { etag, refs, titles: boardDigest(resolved) });
     if (boardVersions.size > 32) boardVersions.delete(boardVersions.keys().next().value);
   }

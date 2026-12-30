@@ -108,10 +108,10 @@ function computeElapsedMs(startedAt, finishedAt, status) {
   return Math.max(0, endMs - startMs);
 }
 
-function enrichTerminalFields(job, status) {
+function enrichTerminalFields(job, status, snapshot) {
   const final =
     status !== 'running' && job.result_file
-      ? currentExecution(job, readJsonCached(`${job.result_file}.status.json`))
+      ? currentExecution(job, readJsonCached(`${job.result_file}.status.json`, snapshot))
       : null;
   const pick = (k) => job[k] || final?.[k] || null;
   const rawDelta = Array.isArray(job.workspace_delta)
@@ -131,9 +131,9 @@ export function readNativeTelemetry(job) {
   return DRIVERS[job?.target]?.readNativeTelemetry?.(job) ?? null;
 }
 
-function readCachedSpecMeta(specFile) {
+function readCachedSpecMeta(specFile, snapshot) {
   if (!specFile) return null;
-  const spec = readJsonCached(specFile);
+  const spec = readJsonCached(specFile, snapshot);
   if (!spec) return null;
   return {
     caller_host: spec.caller_host || null,
@@ -192,26 +192,28 @@ export function buildBoardJobItem(
   normalizedCallerSessionId,
   familyEntry = null,
   probe,
-  thresholdMs
+  thresholdMs,
+  snapshot
 ) {
   const record = job;
   job = { ...job, ...inspectJob(job, probe), report_reinject: currentReport(job) };
   const { status } = job;
-  const specMeta = readCachedSpecMeta(job.spec_file);
-  const progress = currentExecution(job, readJsonCached(job.progress_file));
+  const specMeta = readCachedSpecMeta(job.spec_file, snapshot);
+  const progress = currentExecution(job, readJsonCached(job.progress_file, snapshot));
   const progressSummary = summarizeBoardProgress(progress);
   const hasResult = hasCurrentResult(job);
   // Settled cards show the lead of the finished result; running cards keep the live tail.
   const latestText =
     status === 'running'
       ? progressSummary.latest_text
-      : (hasResult && readResultSummaryCached(job.result_file)) ||
+      : (hasResult && readResultSummaryCached(job.result_file, undefined, snapshot)) ||
         stripMarkdownPreview(progressSummary.latest_text);
   const { finishedAt, reason, branch, usage, workspaceDelta, verification } = enrichTerminalFields(
     job,
-    status
+    status,
+    snapshot
   );
-  const nativeTelemetry = readNativeTelemetry(job);
+  const nativeTelemetry = snapshot ? snapshot.nativeTelemetry : readNativeTelemetry(job);
   const effectiveUsage = usage || progress?.usage || nativeTelemetry?.usage || null;
   const item = {
     id: job.id,
