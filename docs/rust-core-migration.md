@@ -86,9 +86,9 @@ P2-04 可与 P2-02、P2-03 同时开发。W 未通过时保留现有 Windows 监
 
 ### P1 · 先优化 JS，固定公平对照
 
-- [ ] **P1-01** · A · `p1/js-stream`（依赖 P0-02）：优化事件分块读取与缓存，回放结果和字节偏移不变，提交内存曲线。
-- [ ] **P1-02** · D · `p1/js-query`（依赖 P0-03）：收拢 JS 查询与列表摘要逻辑；对照无变化、单项变化和跨工作区刷新，确认缓存失效正确。
-- [ ] **P1-03** · B · `p1/core-contract`（依赖 P0-01）：定义跨语言字段、缺省值、错误和版本兼容规则；用旧记录与非法输入验证契约，不改变公开入口。
+- [x] **P1-01** · A · `p1/js-stream`（依赖 P0-02）：优化事件分块读取与缓存，回放结果和字节偏移不变，提交内存曲线。（已合入 `migration/rust-core`，原分支提交 `4d496df`，详见 [p1-01-js-stream.md](migration/p1-01-js-stream.md)）
+- [x] **P1-02** · D · `p1/js-query`（依赖 P0-03）：收拢 JS 查询与列表摘要逻辑；对照无变化、单项变化和跨工作区刷新，确认缓存失效正确。（已合入 `migration/rust-core`，原分支提交 `ddf70b8`，详见 [p1-02-js-query.md](migration/p1-02-js-query.md)）
+- [x] **P1-03** · B · `p1/core-contract`（依赖 P0-01）：定义跨语言字段、缺省值、错误和版本兼容规则；用旧记录与非法输入验证契约，不改变公开入口。（已合入 `migration/rust-core`，原分支提交 `4002eb3`，详见 [p1-03-core-contract.md](migration/p1-03-core-contract.md)）
 
 在 [事件读取](../src/job-events-stream.mjs)和[归一化](../src/job-events-normalizers.mjs)中把整段分配、解码和拆行改为分块消费。限制窗口外已结束工具对象的驻留，保留未闭合工具、累计计数和去重依据。让[列表增量读取](../src/board-cache.mjs)和[详情](../src/sidebar-detail.mjs)继续共用同一接口。
 
