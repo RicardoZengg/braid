@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import {
   CORE_CONTRACT_VERSION,
   CORE_EFFECT_STATES,
+  CORE_ERROR_CATEGORIES,
   CORE_OPERATIONS,
   coreError,
   encodeCoreJson,
@@ -12,6 +13,7 @@ import {
 } from './core-contract.mjs';
 
 const TIMELINE = 'readJobEventTimeline';
+const READONLY_METHOD = 'invokeReadonlyQueryJson';
 const MIRROR_LIMIT = 8;
 const JS_STATUS = { backend: 'js', reason: null, handshake: null };
 let status = JS_STATUS;
@@ -169,10 +171,6 @@ function load(file) {
     }
     const handshake = { version, operations };
     if (version !== CORE_CONTRACT_VERSION) return { handshake, reason: 'version_mismatch' };
-    if (!operations.includes(TIMELINE)) return { handshake, reason: 'missing_operation' };
-    if (typeof addon.readJobEventTimelineJson !== 'function') {
-      return { handshake, reason: 'missing_export' };
-    }
     return { handshake, addon };
   } catch {
     return { reason: 'invalid_handshake' };
@@ -189,10 +187,30 @@ function binding(nodePath = process.env.BRAID_RUST_NODE_PATH) {
   return cached;
 }
 
-function invokeTimeline(addon, request) {
+function selectAddon(mode, nodePath, operation, method) {
+  let { addon, handshake = null, reason } = binding(nodePath);
+  try {
+    if (addon && !handshake.operations.includes(operation)) reason = 'missing_operation';
+    else if (addon && typeof addon[method] !== 'function') reason = 'missing_export';
+  } catch {
+    reason = 'invalid_handshake';
+  }
+  if (reason) {
+    timelineMirror.clear();
+    // A missing P3 peer may become available at the same path on the next query.
+    if (method === READONLY_METHOD) cached = undefined;
+    status = { backend: mode === 'auto' ? 'js' : null, reason, handshake };
+    if (mode === 'rust') fail('capability_unavailable');
+    return null;
+  }
+  status = { backend: null, reason: null, handshake };
+  return addon;
+}
+
+function invokeQuery(addon, method, operation, request) {
   let text, response;
   try {
-    text = addon.readJobEventTimelineJson(request);
+    text = addon[method](request);
     response = parseWire(text);
   } catch {
     // Neither loader details nor native exception text belong in a public error.
@@ -200,30 +218,72 @@ function invokeTimeline(addon, request) {
   }
   if (response?.version !== CORE_CONTRACT_VERSION) fail('capability_unavailable');
   const { ok, error, result, reasons, evidenceVersion } = response;
-  const contract = CORE_OPERATIONS[TIMELINE];
+  const contract = CORE_OPERATIONS[operation];
+  const errors = operation === TIMELINE ? contract.errors : CORE_ERROR_CATEGORIES;
   if (
     ok === false &&
-    contract.errors.includes(error?.category) &&
+    errors.includes(error?.category) &&
     CORE_EFFECT_STATES.includes(error.effect)
   ) {
     fail(error.category, error.effect);
   }
+  // The budget excludes the envelope, but observe's public JSON includes a final LF.
+  const maxBytes = contract.maxBytes - (operation === 'query.observe' ? 1 : 0);
   if (
     ok !== true ||
     error !== undefined ||
     !Array.isArray(reasons) ||
     !reasons.every((reason) => typeof reason === 'string') ||
     !(evidenceVersion === null || typeof evidenceVersion === 'string') ||
-    !Array.isArray(result?.items) ||
-    !Number.isSafeInteger(result.byte_offset) ||
-    result.byte_offset < 0 ||
-    // The budget excludes the envelope. Don't re-encode results that already fit.
-    (Buffer.byteLength(text) > contract.maxBytes &&
-      Buffer.byteLength(JSON.stringify(result)) > contract.maxBytes)
+    !result ||
+    typeof result !== 'object' ||
+    Array.isArray(result) ||
+    (operation === TIMELINE &&
+      (!Array.isArray(result.items) ||
+        !Number.isSafeInteger(result.byte_offset) ||
+        result.byte_offset < 0)) ||
+    ((operation !== TIMELINE || Buffer.byteLength(text) > maxBytes) &&
+      Buffer.byteLength(JSON.stringify(result)) > maxBytes)
   ) {
     fail('execution_failed');
   }
   return result;
+}
+
+// For trusted host callers only. null asks the caller to re-read authoritative files in JS.
+export function invokeNativeReadonlyQuery(operation, payload, options = {}) {
+  const mode = resolveCoreBackend(options.mode);
+  if (mode === 'js') {
+    status = JS_STATUS;
+    return null;
+  }
+  if (
+    typeof operation !== 'string' ||
+    !operation.trim() ||
+    !payload ||
+    typeof payload !== 'object' ||
+    Array.isArray(payload)
+  ) {
+    fail('invalid_input');
+  }
+  const contract = CORE_OPERATIONS[operation];
+  if (
+    !Object.hasOwn(CORE_OPERATIONS, operation) ||
+    contract.kind !== 'query' ||
+    contract.mode !== 'sync'
+  ) {
+    fail('capability_unavailable');
+  }
+  const addon = selectAddon(mode, options.nodePath, operation, READONLY_METHOD);
+  if (!addon) return null;
+  const request = encodeCoreJson({
+    version: CORE_CONTRACT_VERSION,
+    kind: 'query',
+    operation,
+    payload,
+  });
+  status.backend = 'rust';
+  return invokeQuery(addon, READONLY_METHOD, operation, request);
 }
 
 // Only a pre-dispatch decision can select the existing JS reader.
@@ -233,13 +293,9 @@ export function tryReadNativeTimeline(eventsFile, maxItems, byteOffset, options)
     status = JS_STATUS;
     return null;
   }
-  const { addon, handshake = null, reason = null } = binding(options.nodePath);
-  if (!addon) {
-    status = { backend: mode === 'auto' ? 'js' : null, reason, handshake };
-    if (mode === 'rust') fail('capability_unavailable');
-    return null;
-  }
-  status = { backend: null, reason: null, handshake };
+  const method = 'readJobEventTimelineJson';
+  const addon = selectAddon(mode, options.nodePath, TIMELINE, method);
+  if (!addon) return null;
   if (
     typeof eventsFile !== 'string' ||
     !eventsFile.trim() ||
@@ -260,5 +316,5 @@ export function tryReadNativeTimeline(eventsFile, maxItems, byteOffset, options)
     operation: TIMELINE,
     payload: { eventsFile, maxItems, byteOffset: validOffset },
   });
-  return invokeTimeline(addon, request);
+  return invokeQuery(addon, method, TIMELINE, request);
 }

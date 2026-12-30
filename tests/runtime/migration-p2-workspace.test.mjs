@@ -99,7 +99,26 @@ test(
     const handshake = JSON.parse(addon.getHandshakeJson());
     assert.deepEqual(handshake, {
       version: CORE_CONTRACT_VERSION,
-      operations: ['readJobEventTimeline'],
+      operations: [
+        'readJobEventTimeline',
+        'query.status',
+        'query.observe',
+        'query.result',
+        'query.board',
+        'query.detail',
+        'query.context',
+        'query.trajectories',
+        'query.diff',
+        'query.export',
+        'query.handoff',
+        'query.usage',
+        'policy.effective',
+        'policy.models',
+        'policy.route',
+        'workspace.preflight',
+        'recovery.preview',
+        'admin.diagnose',
+      ],
     });
     assert.equal(addon.isCompatibleVersion(CORE_CONTRACT_VERSION), true);
     assert.equal(addon.isCompatibleVersion(CORE_CONTRACT_VERSION + 1), false);
