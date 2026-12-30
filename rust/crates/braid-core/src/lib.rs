@@ -1,6 +1,6 @@
 //! Pure Rust foundations for the versioned Braid core contract.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
