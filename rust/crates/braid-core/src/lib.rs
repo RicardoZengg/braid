@@ -13,6 +13,7 @@ pub mod process;
 pub mod reader;
 pub mod retention;
 pub mod store;
+pub mod worker;
 
 /// The cross-language contract version, independent of the package version.
 pub const CORE_CONTRACT_VERSION: u32 = 1;
