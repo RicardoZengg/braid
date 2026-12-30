@@ -18,6 +18,7 @@ import {
   normalizeGenericEvent,
   noteTs,
 } from './job-events-normalizers.mjs';
+import { tryReadNativeTimeline } from './native-core.mjs';
 
 export {
   dispatchEvent,
@@ -163,10 +164,10 @@ function toolTimingFor(state, requested) {
  * Normalize a job's `events.jsonl` NDJSON stream into a compact UI timeline.
  * Supports incremental reads via `byteOffset` (partial trailing lines are never consumed).
  */
-export function readJobEventTimeline(
-  eventsFile,
-  { maxItems = DEFAULT_MAX_ITEMS, byteOffset = 0 } = {}
-) {
+export function readJobEventTimeline(eventsFile, options = {}) {
+  const { maxItems = DEFAULT_MAX_ITEMS, byteOffset = 0 } = options;
+  const native = tryReadNativeTimeline(eventsFile, maxItems, byteOffset, options);
+  if (native !== null) return native;
   if (!eventsFile) return emptyTimeline();
   const requested = Math.max(0, Math.floor(Number(byteOffset) || 0));
   const cap = Number.isFinite(maxItems) && maxItems >= 1 ? Math.floor(maxItems) : DEFAULT_MAX_ITEMS;
