@@ -63,6 +63,7 @@ test('release workflow verifies versions, tests 3 platforms, and gates npm publi
     '.codex-plugin/plugin.json',
     '.grok-plugin/plugin.json',
     'dsh/package.json',
+    'rust/Cargo.toml',
     'src/mcp/braid-mcp.mjs',
     'src/update-check.mjs',
   ];
@@ -73,7 +74,15 @@ test('release workflow verifies versions, tests 3 platforms, and gates npm publi
   assert.match(yml, /execFileSync\('npm', \['pack', '--dry-run', '--json'\]/u);
   assert.match(yml, /@ricardozengg\/braid/u);
 
-  assert.match(yml, /os: \[ubuntu-latest, macos-latest, windows-latest\]/u);
+  for (const osName of [
+    'ubuntu-latest',
+    'ubuntu-24.04-arm',
+    'macos-latest',
+    'macos-15-intel',
+    'windows-latest',
+  ]) {
+    assert.ok(yml.includes(osName), `release workflow must build/test on ${osName}`);
+  }
   assert.match(yml, /node tests\/run\.mjs --test-concurrency=4 --test-timeout=240000/u);
 
   assert.match(yml, /gh release view "\$TAG"/u);
