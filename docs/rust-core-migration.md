@@ -192,7 +192,7 @@ P4-02 独占状态提交入口，P4-03 负责工作区变更、同步与清理�
 - [x] **P5-01** · C · `p5/process-runtime`（依赖 P4、P2-04 结论）：统一进程启动、身份登记和后代监管；Windows 仅在 W 通过后切换。（已合入 `migration/rust-core`，原分支提交 `ad2c614`，`PROC_THREAD_ATTRIBUTE_JOB_LIST` 原子入 Job，96 项 Rust 单测 + 12/12 对账通过，详见 [p5-01-process-runtime.md](migration/p5-01-process-runtime.md)）
 - [x] **P5-02** · C · `p5/stream-worker`（依赖 P5-01）：接管前台 `ask`、后台流式输出、进度、超时、验证与终态收集，覆盖无 `final` 崩溃和完成后挂起。（已合入 `migration/rust-core`，原分支提交 `8da7f00`，65 组五驱动场景 0 差异，详见 [p5-02-stream-worker.md](migration/p5-02-stream-worker.md)）
 - [x] **P5-03** · D · `p5/wait-cancel`（依赖 P5-01）：实现单项与批量等待、取消和信号处理；到期不误杀，清理未确认不报成功。（已合入 `migration/rust-core`，45 组预算 + 57 组批量与取消树对账全过，详见 [p5-03-wait-cancel.md](migration/p5-03-wait-cancel.md)）
-- [ ] **P5-04** · 集成线 · `p5/dispatch`（依赖 P5-02、P5-03）：接入所有派发来源、纠偏、回调与回注；重复认领、迟到回执不引发重复执行。
+- [x] **P5-04** · 集成线 · `p5/dispatch`（依赖 P5-02、P5-03）：接入所有派发来源、纠偏、回调与回注；重复认领、迟到回执不引发重复执行。（已合入 `migration/rust-core`，原分支提交 `81ed0b4`，合并提交 `0b8a957`，314 字段 0 差异 + P0 预留安全修复，详见 [p5-04-dispatch.md](migration/p5-04-dispatch.md)）
 
 从[派发](../src/dispatch-service.mjs)和 [worker 登记](../src/job-worker.mjs)切入，按启动与身份登记 → [流式执行](../src/stream-worker.mjs) → `wait` / `cancel` → `continue` / `restart` / `steer` 切换。每轮启动前固定唯一监管者，存量 worker 由原实现收尾。驱动仍负责目标参数与协议，不让两个实现同时启动、发信号或投递回调。
 
