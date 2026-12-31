@@ -4,6 +4,7 @@ import { parseValidSendTimeout } from '../cli-args.mjs';
 import { loadEffectiveConfig } from '../config.mjs';
 import { resolveTargetBinary } from '../targets.mjs';
 import { loadFlowModule, resolveFlowFile } from './loader.mjs';
+import { nativeFlow } from './native.mjs';
 import { validateStagedWorkflowDefinition } from './staged.mjs';
 import { buildStagedGraphSnapshot, renderDagMermaid } from './trace-render.mjs';
 
@@ -29,29 +30,14 @@ function validateStagedTimeouts(def, errors) {
   }
 }
 
-function checkTargets(def, { config, errors, warnings }) {
-  const targets = [];
-  const seen = new Set();
+function targetFacts(def, config) {
+  const facts = {};
   const inspect = (target) => {
-    if (!target || seen.has(target)) return;
-    seen.add(target);
-    const enabled = config.agents?.[target]?.enabled !== false;
-    const binary = resolveTargetBinary(target);
-    if (!enabled) {
-      errors.push({
-        code: 'target_disabled',
-        target,
-        message: `Target "${target}" is disabled in Braid config.`,
-      });
-    }
-    if (!binary) {
-      warnings.push({
-        code: 'target_binary_missing',
-        target,
-        message: `Target CLI "${target}" not found on PATH.`,
-      });
-    }
-    targets.push({ id: target, enabled, binary_found: Boolean(binary) });
+    if (!target || Object.hasOwn(facts, target)) return;
+    facts[target] = {
+      enabled: config.agents?.[target]?.enabled !== false,
+      binary_found: Boolean(resolveTargetBinary(target)),
+    };
   };
   for (const stage of def.stages) {
     for (const task of stage.tasks) {
@@ -59,7 +45,30 @@ function checkTargets(def, { config, errors, warnings }) {
       if (task.retry?.handoffTo) inspect(task.retry.handoffTo);
     }
   }
-  return targets;
+  return facts;
+}
+
+function checkTargets(def, facts) {
+  const result = nativeFlow('validate_flow', () => ({
+    kind: 'staged',
+    source: JSON.stringify(def),
+    facts,
+  }));
+  if (result?.definition_hash === def.definitionHash) return result;
+
+  const targets = Object.entries(facts).map(([id, info]) => ({ id, ...info }));
+  return {
+    targets,
+    errors: targets
+      .filter((t) => !t.enabled)
+      .map(({ id }) => ({ code: 'target_disabled', target: id })),
+    warnings: targets
+      .filter((t) => !t.binary_found)
+      .map(({ id }) => ({ code: 'target_binary_missing', target: id })),
+    stages: buildStagedGraphSnapshot(def, null).stages,
+    stage_count: def.stages.length,
+    task_count: def.stages.reduce((sum, stage) => sum + stage.tasks.length, 0),
+  };
 }
 
 /**
@@ -94,15 +103,16 @@ export async function validateFlowFile(specifier, { workspaceRoot, explicitConfi
   }
 
   if (loaded.kind === 'functional') {
+    const result = nativeFlow('validate_flow', { kind: 'functional', source: '{}', facts: {} });
     return {
-      ok: true,
+      ok: result?.ok ?? true,
       kind: 'functional',
       name: resolved.name,
       path: resolved.filePath,
       scope: resolved.scope,
       note: FUNCTIONAL_NOTE,
-      warnings: [],
-      errors: [],
+      warnings: result?.warnings ?? [],
+      errors: result?.errors ?? [],
     };
   }
 
@@ -141,19 +151,22 @@ export async function validateFlowFile(specifier, { workspaceRoot, explicitConfi
       next_steps: [],
     });
   }
-  const targets = checkTargets(def, { config, errors, warnings });
-
-  const graph = buildStagedGraphSnapshot(def, null);
-  const taskCount = def.stages.reduce((sum, stage) => sum + stage.tasks.length, 0);
+  const result = checkTargets(def, targetFacts(def, config));
+  for (const issue of result.errors) {
+    errors.push({ ...issue, message: `Target "${issue.target}" is disabled in Braid config.` });
+  }
+  for (const issue of result.warnings) {
+    warnings.push({ ...issue, message: `Target CLI "${issue.target}" not found on PATH.` });
+  }
   return {
     ok: errors.length === 0,
     ...base,
     definition_hash: def.definitionHash,
-    stage_count: def.stages.length,
-    task_count: taskCount,
-    stages: graph.stages,
-    targets,
-    mermaid: renderDagMermaid(graph),
+    stage_count: result.stage_count,
+    task_count: result.task_count,
+    stages: result.stages,
+    targets: result.targets,
+    mermaid: renderDagMermaid({ stages: result.stages, parallelStages: def.parallelStages }),
     warnings,
     errors,
   };

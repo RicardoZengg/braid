@@ -30,6 +30,7 @@ import {
   collectStageOutputs,
   ensureWorkflowCheckpoint,
   markStagedTaskRunning,
+  readWorkflowCheckpoint,
   reconcileStagedWorkflow,
   releaseStagedFlowResumeClaim,
   saveWorkflowCheckpoint,
@@ -265,10 +266,10 @@ function renderApprovalDependency(stage) {
   );
 }
 
-function handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx) {
+function handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx, specFile) {
   if (wf.phase === 'waiting_approval') {
     const { approvals } = buildWorkflowApprovalEvidence(
-      { id: flowJobId, workflow: wf },
+      { id: flowJobId, workflow: wf, spec_file: specFile },
       null,
       root
     );
@@ -336,7 +337,7 @@ export async function runStagedWorkflow({
     }
     // Reload persisted approvals (e.g. a parallel stage approved while siblings are running) and
     // abort immediately if a newer generation superseded this worker.
-    const diskWf = lookupJob(flowJobId, root)?.job?.workflow;
+    const diskWf = readWorkflowCheckpoint(flowJobId, def, root);
     if (diskWf) {
       if ((Number(diskWf.execution_seq) || 1) !== expectedSeq) {
         return { kind: 'staged_superseded' };
@@ -455,7 +456,7 @@ export async function runStagedWorkflow({
       };
     }
 
-    const settled = handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx);
+    const settled = handleTerminalWorkflowPhase(flowJobId, def, wf, root, ctx, job.spec_file);
     if (settled) return settled;
 
     if (reduced.toDispatch.length > 0) {

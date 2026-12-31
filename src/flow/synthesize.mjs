@@ -3,9 +3,11 @@
 import { isAgentPreset } from './agent-preset.mjs';
 import {
   ensureFlowContext,
+  functionalAgent,
   publishFlowStage,
   requireNonEmptyPrompt,
   runAgentTurn,
+  startFunctional,
 } from './runtime.mjs';
 import { createStageGroupId } from './trace.mjs';
 
@@ -41,14 +43,18 @@ function resolveConcurrency(value, agentCount) {
   return Math.min(value, agentCount);
 }
 
-async function runWithConcurrency(items, limit, run) {
+async function runWithConcurrency(items, limit, execution, run) {
   const results = new Array(items.length);
   let cursor = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
+  const slots = execution?.actions ?? Array.from({ length: limit });
+  const workers = slots.map(async (first) => {
+    let action = first;
+    while (cursor < items.length && (!execution || (action && !execution.result))) {
       const index = cursor;
       cursor += 1;
-      results[index] = await run(items[index], index);
+      const { turn, next } = await run(items[index], index, action);
+      results[index] = turn;
+      action = next;
     }
   });
   await Promise.all(workers);
@@ -95,44 +101,67 @@ export async function synthesize(prompt, opts = {}) {
   const groupAbort = new AbortController();
   let firstErr = null;
   const missing = [];
-  const settled = await runWithConcurrency(agents, limit, async (member, i) => {
-    const role = member.role || `analyst-${i + 1}`;
-    try {
-      return await runAgentTurn(member, prompt, {
-        readonly: true,
-        schema: null,
-        stage,
-        groupId,
-        role,
-        signal: groupAbort.signal,
-      });
-    } catch (err) {
-      if (!firstErr) firstErr = err;
-      if (!allowPartial) groupAbort.abort();
-      missing.push({ role, error: err?.message || String(err) });
-      return null;
-    }
-  });
-  if (firstErr && (!allowPartial || !settled.some(Boolean))) throw firstErr;
-  const proposals = settled.filter(Boolean);
-
-  const synthPrompt = buildSynthesisPrompt(prompt, proposals, missing);
-  const synthTurn = await runAgentTurn(synthesizer, synthPrompt, {
-    readonly: true,
-    stage,
-    groupId,
-    role: 'synthesizer',
-  });
-  const result = {
+  const execution = startFunctional(ctx, {
     kind: 'synthesize',
-    text: synthTurn.text,
-    data: synthTurn.data,
-    proposals,
-    synthesizer: synthTurn,
-  };
-  if (missing.length) {
-    result.partial = true;
-    result.missing = missing;
+    prompt,
+    stage,
+    agents: agents.map(functionalAgent),
+    synthesizer: functionalAgent(synthesizer),
+    allowPartial: Boolean(allowPartial),
+    maxConcurrency: limit,
+  });
+  try {
+    const settled = await runWithConcurrency(
+      agents,
+      limit,
+      execution,
+      async (member, i, action) => {
+        const role = action?.flowMeta.flowRole || member.role || `analyst-${i + 1}`;
+        let turn;
+        try {
+          turn = await runAgentTurn(member, prompt, {
+            readonly: action?.readonly ?? true,
+            schema: null,
+            stage,
+            groupId,
+            role,
+            signal: groupAbort.signal,
+          });
+        } catch (err) {
+          if (!firstErr) firstErr = err;
+          const error = err?.message || String(err);
+          missing.push({ role, error });
+          if (execution && !execution.result) execution.complete(action, { error });
+          if (execution ? execution.result : !allowPartial) groupAbort.abort();
+          return { turn: null, next: execution?.result ? null : execution?.actions[0] };
+        }
+        if (execution && !execution.result) {
+          execution.complete(action, { status: 'done', jobId: turn.jobId, text: turn.text });
+        }
+        return { turn, next: execution?.result ? null : execution?.actions[0] };
+      }
+    );
+    if (firstErr && (execution ? execution.result : !allowPartial || !settled.some(Boolean)))
+      throw firstErr;
+    const proposals = settled.filter(Boolean);
+    const synthesis = execution?.actions[0];
+    const synthPrompt = buildSynthesisPrompt(prompt, proposals, missing);
+    const synthTurn = await runAgentTurn(synthesizer, synthPrompt, {
+      readonly: synthesis?.readonly ?? true,
+      stage,
+      groupId,
+      role: synthesis?.flowMeta.flowRole ?? 'synthesizer',
+    });
+    execution?.complete(synthesis, { status: 'done', jobId: synthTurn.jobId });
+    return {
+      kind: 'synthesize',
+      text: synthTurn.text,
+      data: synthTurn.data,
+      proposals,
+      synthesizer: synthTurn,
+      ...(missing.length ? { partial: true, missing } : {}),
+    };
+  } finally {
+    execution?.close();
   }
-  return result;
 }

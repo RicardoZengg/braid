@@ -14,12 +14,15 @@ import { excerpt } from '../observation.mjs';
 import { workerIdentityAsync } from '../process-tree.mjs';
 import { isAgentPreset } from './agent-preset.mjs';
 import { collectGitManifest } from './git-delta.mjs';
+import { nativeFlow } from './native.mjs';
 import {
   assertFlowAdmissionOpen,
   ensureFlowContext,
+  functionalAgent,
   publishFlowStage,
   requireNonEmptyPrompt,
   runAgentTurn,
+  startFunctional,
 } from './runtime.mjs';
 import { validateSchemaDefinition } from './schema.mjs';
 import { createStageGroupId, recordTraceStep } from './trace.mjs';
@@ -90,11 +93,23 @@ export function agent(spec, options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new Error('agent(spec, options) expects an options object.');
   }
-  const { target, model } = parseAgentSpec(spec, options);
+  const plan =
+    typeof spec === 'string'
+      ? nativeFlow('functional_step', {
+          spec,
+          options: {
+            model: options.model,
+            readonly: Boolean(options.readonly),
+            timeout: options.timeout,
+            schema: options.schema,
+          },
+        })
+      : null;
+  const { target, model } = plan ?? parseAgentSpec(spec, options);
   const driver = getDriver(target);
   const validatedTimeout =
     options.timeout !== undefined && options.timeout !== null
-      ? parseValidSendTimeout(options.timeout)
+      ? (plan?.timeout ?? parseValidSendTimeout(options.timeout))
       : undefined;
   const schema = options.schema !== undefined ? options.schema : null;
   validateSchemaDefinition(schema);
@@ -103,9 +118,9 @@ export function agent(spec, options = {}) {
     isBraidAgent: { value: true, enumerable: true },
     run: { value: preset, enumerable: true },
     target: { value: driver.id, enumerable: true },
-    model: { value: model, enumerable: true },
+    model: { value: model ?? options.model, enumerable: true },
     effort: { value: options.effort, enumerable: true },
-    readonly: { value: Boolean(options.readonly), enumerable: true },
+    readonly: { value: plan?.readonly ?? Boolean(options.readonly), enumerable: true },
     timeout: { value: validatedTimeout, enumerable: true },
     cwd: { value: options.cwd || null, enumerable: true },
     instructions: { value: options.instructions || '', enumerable: true },
@@ -277,10 +292,28 @@ export async function orchestrate(prompt, opts = {}) {
   );
   const ownerPid = ctx.ownerPid ?? process.pid;
   const ownerIdentity = await resolveOrchestrateOwnerIdentity(ctx, ownerPid);
-  fs.writeFileSync(
-    rosterFile,
-    JSON.stringify(
-      {
+  assertFlowAdmissionOpen(ctx);
+  const run = ctx.flowId
+    ? startFunctional(
+        ctx,
+        {
+          kind: 'orchestrate',
+          prompt,
+          stage,
+          isolation,
+          workers: workerMap,
+          lead: functionalAgent(lead),
+        },
+        { jobsDir, ownerPid, ownerIdentity: ownerPid === process.pid ? null : ownerIdentity }
+      )
+    : null;
+  try {
+    const action = run?.actions[0];
+    if (action) {
+      // A continuation can still spawn workers after the native lead handle closes.
+      fs.copyFileSync(action.env.BRAID_FLOW_ROSTER, rosterFile, fs.constants.COPYFILE_EXCL);
+    } else {
+      const roster = {
         flow_id: ctx.flowId,
         repo_root: ctx.root,
         stage,
@@ -290,22 +323,26 @@ export async function orchestrate(prompt, opts = {}) {
         owner_pid: ownerPid,
         owner_identity: ownerIdentity,
         workers: workerMap,
-      },
-      null,
-      2
-    ) + '\n'
-  );
-  ctx.rosterFiles?.add(rosterFile);
-
-  const leadPrompt = buildOrchestrateLeadPrompt(prompt, workerMap, isolation);
-  const rosterEnv = { BRAID_FLOW_ROSTER: rosterFile };
-  return runAgentTurn(lead, leadPrompt, {
-    stage,
-    groupId: createStageGroupId(stage),
-    role: 'lead',
-    resultKind: 'orchestrate',
-    stickyEnv: rosterEnv,
-  });
+      };
+      fs.writeFileSync(rosterFile, JSON.stringify(roster, null, 2) + '\n');
+    }
+    ctx.rosterFiles?.add(rosterFile);
+    const session = await runAgentTurn(
+      lead,
+      buildOrchestrateLeadPrompt(prompt, workerMap, isolation),
+      {
+        stage,
+        groupId: createStageGroupId(stage),
+        role: action?.flowMeta.flowRole ?? 'lead',
+        resultKind: 'orchestrate',
+        stickyEnv: { BRAID_FLOW_ROSTER: rosterFile },
+      }
+    );
+    run?.complete(action, { status: 'done', jobId: session.jobId, sessionId: session.sessionId });
+    return session;
+  } finally {
+    run?.close();
+  }
 }
 
 // --- 4. refine() ---
@@ -563,27 +600,44 @@ export async function refine(session, opts = {}) {
       priorEval,
     });
 
-  let lastEval = await runEval(0, null);
-  evaluations.push(lastEval);
-  if (lastEval.verdict === 'pass' || lastEval.verdict === 'blocked' || maxRounds === 0) {
-    return buildRefineResult(currentSession, lastEval, 0, evaluations, maxRounds);
-  }
-
-  for (let round = 1; round <= maxRounds; round++) {
-    const reworkPrompt =
-      `[Refine Round ${round}/${maxRounds} — Revision Requested]\n` +
-      `Summary: ${lastEval.summary}\n\n` +
-      `Address the following evaluation feedback, verify locally, and report what changed:\n` +
-      `${lastEval.feedback || lastEval.summary}`;
-    currentSession = await currentSession.continue(reworkPrompt, {
-      stage: fixStageName(stage, round),
-      groupId,
-    });
-    lastEval = await runEval(round, lastEval);
-    evaluations.push(lastEval);
-    if (lastEval.verdict === 'pass' || lastEval.verdict === 'blocked') {
-      return buildRefineResult(currentSession, lastEval, round, evaluations, maxRounds);
+  // Older callback-only sessions can continue without the job identity Rust needs.
+  const run =
+    maxRounds === 0 || (session.jobId && session.target)
+      ? startFunctional(ensureFlowContext(), {
+          kind: 'refine',
+          session: functionalAgent(session),
+          callbackId: 'evaluator',
+          maxRounds,
+          stage,
+        })
+      : null;
+  try {
+    for (let round = 0; ; round++) {
+      const evaluation = run?.actions[0];
+      const lastEval = await runEval(evaluation?.round ?? round, evaluations.at(-1) ?? null);
+      evaluations.push(lastEval);
+      run?.complete(evaluation, lastEval);
+      if (run ? run.result : lastEval.verdict !== 'revise' || round >= maxRounds) {
+        return buildRefineResult(currentSession, lastEval, round, evaluations, maxRounds);
+      }
+      const revision = run?.actions[0];
+      const reworkPrompt =
+        revision?.prompt ??
+        `[Refine Round ${round + 1}/${maxRounds} — Revision Requested]\n` +
+          `Summary: ${lastEval.summary}\n\n` +
+          `Address the following evaluation feedback, verify locally, and report what changed:\n` +
+          `${lastEval.feedback || lastEval.summary}`;
+      currentSession = await currentSession.continue(reworkPrompt, {
+        stage: revision?.flowMeta.flowStage ?? fixStageName(stage, round + 1),
+        groupId,
+      });
+      run?.complete(revision, {
+        status: 'done',
+        jobId: currentSession.jobId,
+        sessionId: currentSession.sessionId,
+      });
     }
+  } finally {
+    run?.close();
   }
-  return buildRefineResult(currentSession, lastEval, maxRounds, evaluations, maxRounds);
 }

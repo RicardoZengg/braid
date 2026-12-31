@@ -3,6 +3,7 @@ import path from 'node:path';
 import { die } from '../cli-args.mjs';
 import { braidHomeDir } from '../config.mjs';
 import { repoRoot } from '../job-store.mjs';
+import { nativeFlow } from './native.mjs';
 
 const PR_REVIEW_SOURCE = `import { agent, synthesize } from '@ricardozengg/braid/flow';
 
@@ -146,8 +147,18 @@ export function initFlowTemplate(
       'Invalid flow name: use 1-48 letters, digits, _ or -, starting with a letter/digit.'
     );
   }
-  const base = global ? braidHomeDir() : path.join(workspaceRoot, '.braid');
-  const filePath = path.resolve(base, 'flows', flowName, 'flow.mjs');
+  const home = braidHomeDir();
+  const plan = nativeFlow('init_plan', () => ({
+    root: global ? process.cwd() : path.resolve(workspaceRoot),
+    home: path.resolve(home),
+    template: templateId,
+    name: flowName,
+    global,
+    force,
+  }));
+  const filePath =
+    plan?.filePath ??
+    path.resolve(global ? home : path.join(workspaceRoot, '.braid'), 'flows', flowName, 'flow.mjs');
   const overwritten = fs.existsSync(filePath);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   try {
@@ -164,7 +175,7 @@ export function initFlowTemplate(
     ok: true,
     template: templateId,
     name: flowName,
-    scope: global ? 'global' : 'workspace',
+    scope: plan?.scope ?? (global ? 'global' : 'workspace'),
     filePath,
     overwritten,
   };

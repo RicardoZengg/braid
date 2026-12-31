@@ -27,6 +27,7 @@ import {
   matchesAnyGlob,
   readGitDiff,
 } from './git-delta.mjs';
+import { nativeFlow } from './native.mjs';
 import {
   appendSchemaInstruction,
   buildSchemaRepairPrompt,
@@ -81,6 +82,66 @@ export function assertFlowAdmissionOpen(ctx, extraSignal = null) {
   if (ctx?.closed || ctx?.signal?.aborted || extraSignal?.aborted) {
     throw Object.assign(new Error('Flow execution is closed or canceled.'), { reason: 'canceled' });
   }
+}
+
+// Keep callbacks, lazy git diffs and raw job records on the host.
+export function functionalAgent(agent) {
+  return {
+    kind: agent.kind,
+    target: agent.target,
+    model: agent.model,
+    effort: agent.effort,
+    role: agent.role,
+    instructions: agent.instructions,
+    readonly: agent.readonly,
+    timeout: agent.timeout,
+    cwd: agent.cwd,
+    jobId: agent.jobId,
+    sessionId: agent.sessionId,
+  };
+}
+
+export function startFunctional(ctx, request, extra = {}) {
+  assertFlowAdmissionOpen(ctx);
+  const { flowId, cwd, root, configPath, permissions, ownerPid, ownerIdentity, closed } = ctx;
+  const host = {
+    flowId,
+    cwd,
+    root,
+    configPath,
+    permissions,
+    ownerPid,
+    ownerIdentity,
+    closed,
+    canceled: ctx.signal?.aborted,
+    ...extra,
+  };
+  const start = nativeFlow('functional_step', { host, request });
+  if (!start) return null;
+  const { handle } = start;
+  const run = {
+    ...start,
+    complete({ callId }, reply) {
+      assertFlowAdmissionOpen(ctx);
+      const next = nativeFlow('functional_step', { handle, callId, reply });
+      // Once a child has run we must never restart the invocation on the JS backend.
+      if (!next) throw new Error('Flow execution is no longer active.');
+      Object.assign(this, next);
+    },
+    close() {
+      ctx.nativeRuns?.delete(this);
+      if (this.result) return;
+      try {
+        const closed = nativeFlow('functional_step', { handle, close: 'closed' });
+        this.result = closed?.result;
+      } catch (err) {
+        // A rejected callback can also have closed the native handle.
+        if (err.category !== 'stale_evidence') throw err;
+      }
+    },
+  };
+  ctx.nativeRuns?.add(run);
+  return run;
 }
 
 export function publishFlowStage(ctx, { phase, stepLabel, status = 'running', text = '' }) {
@@ -309,7 +370,17 @@ async function executeRawTurn(ctx, preset, prompt, opts) {
   return { job, rawText, cleanText };
 }
 
-async function resolveSchemaData(ctx, preset, initialExec, schema, execOpts) {
+async function resolveSchemaData(ctx, preset, initialExec, schema, execOpts, run) {
+  const receive = ({ job, cleanText }) => {
+    if (run && !run.result)
+      run.complete(run.actions[0], {
+        status: 'done',
+        jobId: job.id,
+        sessionId: job.conversation_id,
+        text: schema == null ? undefined : cleanText,
+      });
+  };
+  receive(initialExec);
   if (schema === null || schema === undefined) return { finalExec: initialExec, data: null };
   const first = parseAndCheckSchema(initialExec.cleanText, schema);
   if (first.ok) return { finalExec: initialExec, data: first.data };
@@ -317,12 +388,14 @@ async function resolveSchemaData(ctx, preset, initialExec, schema, execOpts) {
     throw new Error(`Structured output validation failed (${first.errors.join('; ')})`);
   }
   const repairPrompt = buildSchemaRepairPrompt(schema, first.errors);
+  const repair = run?.actions[0];
   const priorTurn = {
-    jobId: initialExec.job.id,
-    sessionId: initialExec.job.conversation_id,
+    jobId: repair?.continuedFrom ?? initialExec.job.id,
+    sessionId: repair?.conversationId ?? initialExec.job.conversation_id,
     rawJob: initialExec.job,
   };
   const repairedExec = await executeRawTurn(ctx, preset, repairPrompt, { ...execOpts, priorTurn });
+  receive(repairedExec);
   const second = parseAndCheckSchema(repairedExec.cleanText, schema);
   if (!second.ok) {
     throw new Error(
@@ -500,20 +573,24 @@ export async function runAgentTurn(preset, taskPrompt, callOpts = {}) {
     : captureGitBaseline(resolved.cwd);
   publishFlowStage(ctx, { phase: resolved.stage, stepLabel: resolved.stepKey, status: 'running' });
 
-  const prompt = composeTurnPrompt(
-    preset,
-    textInput,
-    resolved.schema,
-    Boolean(resolved.priorTurn),
-    callOpts.inheritInstructions
-  );
+  const run = startFunctional(ctx, {
+    kind: 'runAgentTurn',
+    agent: functionalAgent(preset),
+    prompt: textInput,
+    options: {
+      ...resolved,
+      priorTurn: resolved.priorTurn && functionalAgent(resolved.priorTurn),
+      inheritInstructions: callOpts.inheritInstructions,
+    },
+  });
+  const action = run?.actions[0];
   const execOpts = {
     priorTurn: resolved.priorTurn,
-    readonly: resolved.readonly,
-    timeout: resolved.timeout,
+    readonly: action?.readonly ?? resolved.readonly,
+    timeout: action?.timeout ?? resolved.timeout,
     env: callOpts.env || callOpts.stickyEnv || null,
-    stage: resolved.stage,
-    role: resolved.role,
+    stage: action?.flowMeta.flowStage ?? resolved.stage,
+    role: action?.flowMeta.flowRole ?? resolved.role,
     cwd: resolved.cwd,
     signal: callOpts.signal || null,
   };
@@ -523,17 +600,31 @@ export async function runAgentTurn(preset, taskPrompt, callOpts = {}) {
   let finalExec;
   let data;
   try {
+    // Schema text must retain the author's key order, not serde_json's map order.
+    const prompt =
+      action && resolved.schema == null
+        ? action.prompt
+        : composeTurnPrompt(
+            preset,
+            textInput,
+            resolved.schema,
+            Boolean(resolved.priorTurn),
+            callOpts.inheritInstructions
+          );
     initialExec = await executeRawTurn(ctx, preset, prompt, execOpts);
     ({ finalExec, data } = await resolveSchemaData(
       ctx,
       preset,
       initialExec,
       resolved.schema,
-      execOpts
+      execOpts,
+      run
     ));
   } catch (err) {
     recordTurnError(ctx, preset, resolved, err, startedAt, Date.now() - t0);
     throw err;
+  } finally {
+    run?.close();
   }
 
   recordTurnSuccess(ctx, preset, resolved, {

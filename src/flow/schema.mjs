@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
+import { encodeCoreJson } from '../core-contract.mjs';
+import { nativeFlow } from './native.mjs';
 
 const OPEN_TAG = '<braid-json>';
 const CLOSE_TAG = '</braid-json>';
@@ -113,8 +115,24 @@ function validateSchemaDefinitionNode(schema, path, errors) {
   }
 }
 
+function nativeSchema(schema, value) {
+  if (schema == null) return null;
+  return nativeFlow('validate_schema', () => {
+    try {
+      // Do not drop undefined subschemas or approximate JS RegExp semantics.
+      const source = encodeCoreJson(schema);
+      if (value === undefined) return { schema };
+      if (source.includes('"pattern":')) return null;
+      return { schema, raw: encodeCoreJson(value) };
+    } catch {
+      return null;
+    }
+  });
+}
+
 export function validateSchemaDefinition(schema) {
   if (schema === null || schema === undefined) return;
+  if (nativeSchema(schema)?.valid) return;
   const errors = [];
   validateSchemaDefinitionNode(schema, '$', errors);
   if (errors.length > 0) {
@@ -226,6 +244,8 @@ function validateSchemaNode(value, schema, path, errors) {
 }
 
 export function validateJsonSchema(value, schema) {
+  const checked = value === undefined ? null : nativeSchema(schema, value);
+  if (checked?.valid && isDeepStrictEqual(checked.value, value)) return { ok: true, errors: [] };
   const errors = [];
   validateSchemaDefinitionNode(schema, '$', errors);
   if (errors.length === 0) validateSchemaNode(value, schema, '$', errors);

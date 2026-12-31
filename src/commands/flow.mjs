@@ -153,6 +153,7 @@ async function executeFlowInProcess({ flowJobId, job, spec, root, signal, trace,
     ownerIdentityResolved: Boolean(job.worker_identity?.born),
     tracker: createActivityTracker(),
     rosterFiles,
+    nativeRuns: new Set(),
     trace,
   };
 
@@ -214,6 +215,8 @@ async function executeFlowInProcess({ flowJobId, job, spec, root, signal, trace,
     signal.removeEventListener('abort', onSignalAbort);
     ctx.closed = true;
     flowAbort.abort();
+    // A user callback may outlive Promise.race (or never settle). Revoke its native handle now.
+    for (const run of ctx.nativeRuns) run.close();
   }
 }
 

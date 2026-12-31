@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { resolveCoreBackend } from '../native-core.mjs';
 import {
   currentExecution,
   inspectJob,
@@ -26,6 +28,7 @@ import {
   verificationResult,
 } from '../verify-runner.mjs';
 import { FlowError } from './errors.mjs';
+import { frozenFlowSource, nativeFlow } from './native.mjs';
 import {
   computeAffectedStages,
   effectiveStageDependencies,
@@ -36,6 +39,10 @@ import {
 } from './staged.mjs';
 
 export function buildInitialWorkflowState(def) {
+  const native = nativeFlow('normalize_staged', () => ({ source: JSON.stringify(def) }));
+  if (native && native.initial.definition_hash === def.definitionHash) {
+    return orderedWorkflow(native.initial, def);
+  }
   const stages = def.stages.map((s, i) => {
     const iso = stageIsolationInfo(s);
     return {
@@ -99,8 +106,36 @@ export function persistFrozenWorkflowSpec(specFile, def) {
   atomicJSON(specFile, spec);
 }
 
+// serde_json sorts map keys; consumers enumerate task slots in declaration order.
+function orderedWorkflow(workflow, def) {
+  const tasks = {};
+  for (const stage of def.stages) {
+    for (const task of stage.tasks) {
+      const slot = taskSlotKey(stage.key, task.key);
+      tasks[slot] = workflow.tasks[slot];
+    }
+  }
+  return { ...workflow, tasks, pools: { ...def.pools } };
+}
+
+export function readWorkflowCheckpoint(flowId, def, root) {
+  const view = nativeFlow('checkpoint_read', () => ({
+    dir: workspaceStateDir(root),
+    id: flowId,
+    source: JSON.stringify(def),
+  }));
+  return view ? orderedWorkflow(view.job.workflow, def) : lookupJob(flowId, root)?.job?.workflow;
+}
+
 export function ensureWorkflowCheckpoint(flowId, def, specFile, root) {
   persistFrozenWorkflowSpec(specFile, def);
+  const saved = nativeFlow('checkpoint_save', () => ({
+    dir: workspaceStateDir(root),
+    id: flowId,
+    source: JSON.stringify(def),
+    definitionHash: def.definitionHash,
+  }));
+  if (saved) return orderedWorkflow(saved.workflow, def);
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
     if (!job) {
@@ -136,17 +171,24 @@ export function saveWorkflowCheckpoint(flowId, workflow, root, { expectedSeq = n
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
     if (!job) return null;
-    if (expectedSeq !== null && (job.workflow?.execution_seq ?? 1) !== expectedSeq)
-      return { stale: true };
-    // 同一轮并行分支的审批可能发生在读取快照与保存之间，重新归约以保留审批。
-    if (
-      expectedSeq !== null &&
-      job.workflow?.stages?.some(
-        (stage) =>
-          stage.approved_at && !workflow.stages.some((s) => s.key === stage.key && s.approved_at)
+    if (expectedSeq !== null) {
+      const plan = nativeFlow('checkpoint_save', () => ({
+        current: { execution_seq: job.workflow?.execution_seq, stages: job.workflow?.stages },
+        workflow: { stages: workflow.stages },
+        expectedSeq,
+      }));
+      if (plan ? plan.stale : (job.workflow?.execution_seq ?? 1) !== expectedSeq)
+        return { stale: true };
+      // A parallel approval may have landed between the worker's read and save.
+      if (
+        plan?.approvalChanged ??
+        job.workflow?.stages?.some(
+          (stage) =>
+            stage.approved_at && !workflow.stages.some((s) => s.key === stage.key && s.approved_at)
+        )
       )
-    )
-      return { approvalChanged: true, workflow: job.workflow };
+        return { approvalChanged: true, workflow: job.workflow };
+    }
     job.workflow = workflow;
     return job.workflow;
   }, root);
@@ -165,6 +207,40 @@ function sameFlowSnapshot(job, expected) {
   );
 }
 
+// Store takes state.lock itself and compares its version (parent, children, outputs
+// and evidence) inside the transaction. Never call it inside updateState.
+function controlCheckpoint(job, root, action, stage, def) {
+  const source = def ? JSON.stringify(def) : frozenFlowSource(job);
+  if (!source || !job?.workflow || job.target !== 'flow') return null;
+  const dir = workspaceStateDir(root);
+  const family = resolveFamilyTrajectories(root).map((entry) => entry.trajectory_dir);
+  const live = new Map();
+  if (stage && (action === 'approve' || action === 'resume')) {
+    const gate = job.workflow.stages.find((s) => s.key === stage);
+    if (
+      gate?.phase !== 'waiting_approval' ||
+      gate.approved_at ||
+      missingVerification(job.workflow, gate, root, null, live)
+    )
+      return null;
+  }
+  const scope = { dir, family, source, id: job.id, live: Object.fromEntries(live) };
+  const expected = nativeFlow('checkpoint_read', scope);
+  if (!expected) return null;
+  const conflict = {
+    ok: false,
+    conflict: true,
+    error: 'Flow execution changed. Refresh the flow.',
+  };
+  if (!isDeepStrictEqual(expected.job, job)) return conflict;
+  try {
+    return nativeFlow('checkpoint_control', { ...scope, expected, action, stage });
+  } catch (err) {
+    if (err.category === 'stale_evidence') return conflict;
+    throw err;
+  }
+}
+
 /**
  * Cancel a staged flow checkpoint. Bumping `execution_seq` first makes any in-flight worker's
  * next checkpoint write stale, so a late worker can never clobber the canceled record.
@@ -174,6 +250,46 @@ export function cancelStagedWorkflowCheckpoint(
   root,
   { trajectoryDir = null, expected = null, snapshot = null } = {}
 ) {
+  if (resolveCoreBackend() !== 'js' && !trajectoryDir) {
+    const job = lookupJob(flowId, root)?.job;
+    const status = job && liveJobStatus(job);
+    if (
+      job?.workflow &&
+      (!expected || (sameWorker(job, expected) && job.status === expected.status)) &&
+      (!snapshot || sameFlowSnapshot(job, snapshot)) &&
+      job.workflow.phase !== 'canceled' &&
+      ((status === 'running' && job.pid) ||
+        (status === 'attention' && job.workflow.phase === 'waiting_approval'))
+    ) {
+      const canceled = controlCheckpoint(job, root, 'cancel');
+      if (canceled?.conflict)
+        return { ok: false, error: 'Flow execution changed; recheck before canceling.' };
+      if (canceled) {
+        const { execution_seq, cancelJobIds } = canceled;
+        // A new rerun may already own the result path. Publish only for this generation.
+        updateState((state) => {
+          const current = state.jobs.find((j) => j.id === flowId);
+          if (
+            current?.workflow?.execution_seq !== execution_seq ||
+            current.workflow.phase !== 'canceled'
+          )
+            return;
+          if (current.status === 'canceled') current.reason = 'canceled';
+          publishCancellation(current, canceled.job.cancel_requested_at);
+        }, root);
+        return {
+          ok: true,
+          already_terminal: false,
+          flow_id: flowId,
+          status: canceled.job.status,
+          workflow_phase: 'canceled',
+          execution_seq,
+          was_running: status === 'running',
+          child_job_ids: [...new Set(cancelJobIds.filter(Boolean))],
+        };
+      }
+    }
+  }
   const cancel = (state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
     if (!job) return { ok: false, notFound: true, error: `Flow job "${flowId}" not found.` };
@@ -236,14 +352,7 @@ export function cancelStagedWorkflowCheckpoint(
       for (const task of Object.values(wf.tasks || {})) {
         if (['running', 'claimed'].includes(task.phase)) task.phase = 'canceled';
       }
-      if (job.result_file) {
-        writeJobResult(job, 'Workflow ' + flowId + ' canceled by user.\n', {
-          workflow: wf,
-          status: 'canceled',
-          reason: 'canceled',
-          finished_at: canceledAt,
-        });
-      }
+      publishCancellation(job, canceledAt);
     }
     if (status !== 'running') {
       job.status = 'canceled';
@@ -264,6 +373,16 @@ export function cancelStagedWorkflowCheckpoint(
   return trajectoryDir ? updateTrajectoryState(trajectoryDir, cancel) : updateState(cancel, root);
 }
 
+function publishCancellation(job, canceledAt) {
+  if (!job.result_file) return;
+  writeJobResult(job, 'Workflow ' + job.id + ' canceled by user.\n', {
+    workflow: job.workflow,
+    status: 'canceled',
+    reason: 'canceled',
+    finished_at: canceledAt,
+  });
+}
+
 /**
  * CAS-claim a pending stage task BEFORE spawning a detached worker.
  * Pre-allocates the child job ID atomically so duplicate resume/approval can never double-dispatch.
@@ -279,11 +398,22 @@ export function claimStagedTaskIntent(
   const slot = taskSlotKey(stageKey, taskKey);
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
-    if (expectedSeq !== null && (job?.workflow?.execution_seq ?? 1) !== expectedSeq) {
+    const tState = job?.workflow?.tasks?.[slot];
+    const plan = nativeFlow('checkpoint_control', () => ({
+      action: 'claim',
+      slot,
+      expectedSeq,
+      workflow: { execution_seq: job?.workflow?.execution_seq, tasks: { [slot]: tState } },
+    }));
+    if (
+      plan
+        ? plan.stale
+        : expectedSeq !== null && (job?.workflow?.execution_seq ?? 1) !== expectedSeq
+    ) {
       return { claimed: false, stale: true };
     }
-    const tState = job?.workflow?.tasks?.[slot];
-    if (!tState || tState.phase !== 'pending') return { claimed: false, jobId: tState?.job_id };
+    if (!(plan?.claimed ?? tState?.phase === 'pending'))
+      return { claimed: false, jobId: tState?.job_id };
     const jobId = makeJobId(target);
     tState.phase = 'claimed';
     tState.job_id = jobId;
@@ -545,6 +675,19 @@ export function approveStagedWorkflow(flowId, stageKey, { approvedVia = 'cli', r
   const found = lookupJob(flowId, root);
   if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };
   const targetRoot = found.root;
+  if (resolveCoreBackend() !== 'js' && approvedVia === 'cli' && found.job.workflow) {
+    const stage = pendingApproval(found.job.workflow, stageKey);
+    const approved = stage && controlCheckpoint(found.job, targetRoot, 'approve', stage);
+    if (approved?.conflict) return approved;
+    if (approved)
+      return {
+        ok: true,
+        stage_key: stage,
+        already_approved: false,
+        flow_id: flowId,
+        root: targetRoot,
+      };
+  }
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
     if (!job?.workflow) {
@@ -562,6 +705,50 @@ export function approveStagedWorkflow(flowId, stageKey, { approvedVia = 'cli', r
 }
 
 const RESUME_CLAIM_TTL_MS = 15_000;
+
+function pendingApproval(wf, key) {
+  if (['canceled', 'failed', 'done'].includes(wf.phase)) return null;
+  if (key != null && typeof key !== 'string') return null;
+  const waiting = (wf.stages || []).filter((s) => s.phase === 'waiting_approval' && !s.approved_at);
+  return key?.trim() || (waiting.length === 1 ? waiting[0].key : null);
+}
+
+function nativeClaim(flowId, root, expected, { fromStageKey, def, approveStageKey, approvedVia }) {
+  const job = loadState(root).jobs?.find((j) => j.id === flowId);
+  const wf = job?.workflow;
+  if (!wf || (expected && !sameFlowSnapshot(job, expected))) return null;
+  // Legacy markers and UI attribution must be updated in the original JS transaction.
+  const base = path.join(workspaceStateDir(root), 'jobs', flowId);
+  if (
+    (job.spec_file && job.spec_file !== base + '.spec.json') ||
+    (job.result_file && job.result_file !== base + '.result.md')
+  )
+    return null;
+  if (def) {
+    if (wf.definition_hash !== def.definitionHash) return null;
+    const claimed = controlCheckpoint(job, root, 'rerun', fromStageKey, def);
+    if (!claimed || claimed.conflict) return claimed;
+    const preserved = def.stages
+      .map((s) => s.key)
+      .filter((key) => !claimed.reset_stages.includes(key));
+    return { ...claimed, ok: true, from_stage: fromStageKey, preserved_stages: preserved };
+  }
+  let stage = null;
+  if (approveStageKey !== null || wf.phase === 'waiting_approval') {
+    stage = pendingApproval(wf, approveStageKey);
+    if (!stage || approvedVia !== 'cli') return null;
+  }
+  const claimed = controlCheckpoint(job, root, 'resume', stage);
+  if (!claimed || claimed.conflict) return claimed;
+  return {
+    ok: true,
+    claimed: true,
+    claim_token: claimed.claim_token,
+    execution_seq: claimed.execution_seq,
+    job: claimed.job,
+    approved_stage: stage,
+  };
+}
 
 function resumeClaimFresh(wf, nowMs, ttlMs) {
   if (!wf?.resume_claim_token) return false;
@@ -625,6 +812,10 @@ export function claimStagedFlowResume(
   root,
   { approveStageKey = null, approvedVia = 'ui', expected, claimTtlMs = RESUME_CLAIM_TTL_MS } = {}
 ) {
+  if (resolveCoreBackend() !== 'js' && claimTtlMs === RESUME_CLAIM_TTL_MS) {
+    const claim = nativeClaim(flowId, root, expected, { approveStageKey, approvedVia });
+    if (claim) return claim;
+  }
   return updateState((state) => {
     const job = (state.jobs || []).find((j) => j.id === flowId);
     if (!job) return { ok: false, error: `Flow job "${flowId}" not found.` };
@@ -679,6 +870,10 @@ export function claimStagedFlowRerun(
     affected = computeAffectedStages(def, fromStageKey);
   } catch (err) {
     return { ok: false, error: err?.why || err?.message || `Unknown stage "${fromStageKey}".` };
+  }
+  if (resolveCoreBackend() !== 'js' && claimTtlMs === RESUME_CLAIM_TTL_MS) {
+    const claim = nativeClaim(flowId, root, expected, { fromStageKey, def });
+    if (claim) return claim;
   }
   const affectedSet = new Set(affected);
   return updateState((state) => {
