@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { BUILTIN_CONFIG, braidHomeDir } from './config.mjs';
+import { invokeNativeCoreAction } from './native-core.mjs';
 
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SELF_DIR, '..');
@@ -48,6 +49,8 @@ export function compareSemver(a, b) {
   const pa = parseSemver(a);
   const pb = parseSemver(b);
   if (!pa || !pb) return 0;
+  const decision = invokeNativeCoreAction('compare_version', { a: pa, b: pb });
+  if (decision) return decision.order;
   for (let i = 0; i < 3; i += 1) {
     if (pa.parts[i] !== pb.parts[i]) return pa.parts[i] > pb.parts[i] ? 1 : -1;
   }
@@ -62,20 +65,45 @@ export function updateCheckCachePath() {
 }
 
 export function isUpdateCheckDisabled(config = null) {
-  const envVal = String(process.env.BRAID_NO_UPDATE_CHECK || '').toLowerCase();
-  if (envVal === '1' || envVal === 'true') return true;
-  return config?.updateCheck === false;
+  return updatePolicy({ config }).skip === 'disabled';
 }
 
-// Only the environment opt-out; a manual check may intentionally bypass `config.updateCheck`.
-function isUpdateCheckDisabledByEnv() {
-  const envVal = String(process.env.BRAID_NO_UPDATE_CHECK || '').toLowerCase();
-  return envVal === '1' || envVal === 'true';
-}
-
-function shouldSkipNetworkForEnv(url) {
-  if (process.env.BRAID_UPDATE_URL || (url && url !== DEFAULT_UPDATE_URL)) return false;
-  return Boolean(process.env.NODE_TEST_CONTEXT || process.env.CI);
+function updatePolicy(
+  {
+    config,
+    ignoreConfigDisable = false,
+    offline = false,
+    force = false,
+    url,
+    ttlMs,
+    fetchImpl = globalThis.fetch,
+  },
+  cache
+) {
+  const checked = Date.parse(cache?.checkedAt || '');
+  const endpoint = url || process.env.BRAID_UPDATE_URL || DEFAULT_UPDATE_URL;
+  const facts = {
+    env: String(process.env.BRAID_NO_UPDATE_CHECK || '').toLowerCase(),
+    enabled: config?.updateCheck !== false,
+    manual: ignoreConfigDisable === true,
+    offline: Boolean(offline),
+    force: Boolean(force),
+    fetch: typeof fetchImpl === 'function',
+    testEnv: Boolean(process.env.NODE_TEST_CONTEXT || process.env.CI),
+    customUrl: endpoint !== DEFAULT_UPDATE_URL,
+    age: Number.isFinite(checked) ? Date.now() - checked : null,
+    ttl: resolveTtlMs(ttlMs),
+    failed: Boolean(cache?.error),
+  };
+  const decision = invokeNativeCoreAction('update_policy', facts);
+  if (decision) return { ...decision, endpoint };
+  let skip = null;
+  if (['1', 'true'].includes(facts.env) || (!facts.enabled && !facts.manual)) skip = 'disabled';
+  else if (offline) skip = 'offline';
+  else if (facts.testEnv && !facts.customUrl) skip = 'test-env';
+  else if (!facts.fetch) skip = 'no-fetch';
+  const ttl = facts.failed ? Math.min(facts.ttl, FAILURE_BACKOFF_MS) : facts.ttl;
+  return { skip, cached: !force && facts.age !== null && facts.age < ttl, endpoint };
 }
 
 const FAILURE_BACKOFF_MS = 10 * 60 * 1000;
@@ -84,13 +112,6 @@ function resolveTtlMs(explicitTtlMs) {
   if (Number.isFinite(explicitTtlMs) && explicitTtlMs >= 0) return explicitTtlMs;
   const fromEnv = Number(process.env.BRAID_UPDATE_TTL_MS);
   return Number.isFinite(fromEnv) && fromEnv >= 0 ? fromEnv : DEFAULT_UPDATE_TTL_MS;
-}
-
-// A cached failure backs off to 10 minutes so a flaky network cannot trigger a probe per command.
-function cacheTtlMs(cache, explicitTtlMs) {
-  return cache?.error
-    ? Math.min(resolveTtlMs(explicitTtlMs), FAILURE_BACKOFF_MS)
-    : resolveTtlMs(explicitTtlMs);
 }
 
 export function readUpdateCache(cachePath = updateCheckCachePath()) {
@@ -108,13 +129,6 @@ function writeUpdateCache(payload, cachePath = updateCheckCachePath()) {
     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
     fs.writeFileSync(cachePath, JSON.stringify(payload, null, 2) + '\n');
   } catch {}
-}
-
-function isCacheFresh(cache, ttlMs) {
-  if (!cache?.checkedAt) return false;
-  const ts = Date.parse(cache.checkedAt);
-  if (!Number.isFinite(ts)) return false;
-  return Date.now() - ts < ttlMs;
 }
 
 function buildUpdateResult({
@@ -198,19 +212,11 @@ function skippedCheckResult(cache, reason) {
   });
 }
 
-function resolveNetworkSkipReason(offline, fetchImpl, url) {
-  if (offline) return 'offline';
-  if (shouldSkipNetworkForEnv(url)) return 'test-env';
-  if (typeof fetchImpl !== 'function') return 'no-fetch';
-  return null;
-}
-
 async function performNetworkCheck({ cache, cachePath, url, timeoutMs, fetchImpl }) {
   const now = new Date().toISOString();
+  let latestVersion;
   try {
-    const latestVersion = await fetchRemoteVersion(url, timeoutMs, fetchImpl);
-    writeUpdateCache({ ...(cache || {}), checkedAt: now, latestVersion, error: null }, cachePath);
-    return buildUpdateResult({ ok: true, latestVersion, checkedAt: now });
+    latestVersion = await fetchRemoteVersion(url, timeoutMs, fetchImpl);
   } catch (err) {
     const message = err?.name === 'AbortError' ? `timed out after ${timeoutMs}ms` : err.message;
     const prevLatest = cache?.latestVersion || null;
@@ -225,35 +231,28 @@ async function performNetworkCheck({ cache, cachePath, url, timeoutMs, fetchImpl
       checkedAt: now,
     });
   }
+  const result = buildUpdateResult({ ok: true, latestVersion, checkedAt: now });
+  writeUpdateCache({ ...(cache || {}), checkedAt: now, latestVersion, error: null }, cachePath);
+  return result;
 }
 
 export async function checkForUpdate(opts = {}) {
-  const {
-    force = false,
-    offline = false,
-    config = null,
-    ignoreConfigDisable = false,
-    fetchImpl = globalThis.fetch,
-  } = opts;
-  // A user-triggered check ignores `config.updateCheck === false` but never the env hard-stop.
-  if (ignoreConfigDisable ? isUpdateCheckDisabledByEnv() : isUpdateCheckDisabled(config)) {
-    return buildUpdateResult({ ok: false, skipped: true, reason: 'disabled' });
-  }
+  const { fetchImpl = globalThis.fetch } = opts;
   const cachePath = opts.cachePath || updateCheckCachePath();
   const cache = readUpdateCache(cachePath);
-  const url = opts.url || process.env.BRAID_UPDATE_URL || DEFAULT_UPDATE_URL;
+  const { skip, cached, endpoint } = updatePolicy(opts, cache);
+  // A user-triggered check ignores `config.updateCheck === false` but never the env hard-stop.
+  if (skip === 'disabled') {
+    return buildUpdateResult({ ok: false, skipped: true, reason: 'disabled' });
+  }
   // An explicit `offline` request outranks a cached failure: the caller asked for no
   // network, not for the previous network error.
-  const skipReason = resolveNetworkSkipReason(offline, fetchImpl, url);
-  if (skipReason) return skippedCheckResult(cache, skipReason);
-  const ttlMs = cacheTtlMs(cache, opts.ttlMs);
-  if (!force && isCacheFresh(cache, ttlMs)) {
-    return cachedCheckResult(cache);
-  }
+  if (skip) return skippedCheckResult(cache, skip);
+  if (cached) return cachedCheckResult(cache);
 
   const timeoutMs =
     opts.timeoutMs || Number(process.env.BRAID_UPDATE_TIMEOUT_MS) || DEFAULT_FETCH_TIMEOUT_MS;
-  return performNetworkCheck({ cache, cachePath, url, timeoutMs, fetchImpl });
+  return performNetworkCheck({ cache, cachePath, url: endpoint, timeoutMs, fetchImpl });
 }
 
 export function triggerBackgroundUpdateCheck({
@@ -262,9 +261,8 @@ export function triggerBackgroundUpdateCheck({
   binPath = DEFAULT_BRAID_BIN,
   cachePath = updateCheckCachePath(),
 } = {}) {
-  if (isUpdateCheckDisabled(config) || shouldSkipNetworkForEnv()) return false;
-  const cache = readUpdateCache(cachePath);
-  if (isCacheFresh(cache, cacheTtlMs(cache, ttlMs))) return false;
+  const { skip, cached } = updatePolicy({ config, ttlMs }, readUpdateCache(cachePath));
+  if (skip || cached) return false;
   try {
     const child = spawn(process.execPath, [binPath, '_update_check'], {
       cwd: os.tmpdir(),
@@ -388,66 +386,45 @@ export function detectInstallMode({
   void homeDir; // documented injectable seam; unused by the current priority table
   const host = String(currentHost || env.BRAID_HOST || 'agy').toLowerCase();
   const root = normalizeMatchPath(rootPath);
-  const downgrade = (mode, reason, command) => ({
-    install_mode: mode,
-    can_auto_update: false,
-    downgrade_reason: reason,
-    upgrade_command: withTargetVersion(command, targetVersion),
-  });
-
-  if (existsSync(path.join(rootPath, '.git'))) {
-    return downgrade(
-      'local-git',
-      'git-checkout',
-      'git pull && npm run sync:ui && node bin/braid.mjs install'
-    );
-  }
-  if (host === 'codex' && root.includes('/.codex/plugins/cache/braid/')) {
-    return downgrade(
-      'codex-remote-cache',
-      'codex-remote-plugin',
-      'Update Braid from Codex Plugins Manager (or reinstall from marketplace)'
-    );
-  }
-  if (host === 'codex') {
-    return downgrade(
-      'codex-local-marketplace',
-      'codex-local-plugin',
-      'npm install -g @ricardozengg/braid@<version> && braid install --host codex'
-    );
-  }
-  if (host === 'dsh' && root.includes('/.dsh/profiles/') && root.includes('/node_modules/')) {
-    return downgrade(
-      'dsh-remote-plugin',
-      'dsh-inprocess-plugin',
-      'Update Braid from DSH Plugin Manager and restart DSH Desktop'
-    );
-  }
-  if (host === 'dsh') {
-    return downgrade(
-      'dsh-local-path',
-      'dsh-inprocess-plugin',
-      'npm install -g @ricardozengg/braid@<version> && braid install --host dsh'
-    );
-  }
-
-  const targetHost = updateHostArg(host);
-  const command =
-    'npm install -g @ricardozengg/braid@<version> && braid install --host ' + targetHost;
+  const git = existsSync(path.join(rootPath, '.git'));
   let writable = true;
   try {
     accessSync(path.dirname(rootPath), fs.constants.W_OK);
   } catch {
     writable = false;
   }
-  return writable
-    ? {
-        install_mode: 'global-npm',
-        can_auto_update: true,
-        downgrade_reason: null,
-        upgrade_command: withTargetVersion(command, targetVersion),
-      }
-    : downgrade('global-npm', 'readonly-prefix', command);
+  const facts = { host, root, git, writable };
+  const decision = invokeNativeCoreAction('update_mode', facts) ?? legacyInstallMode(facts);
+  const manual = {
+    'local-git': 'git pull && npm run sync:ui && node bin/braid.mjs install',
+    'codex-remote-cache': 'Update Braid from Codex Plugins Manager (or reinstall from marketplace)',
+    'dsh-remote-plugin': 'Update Braid from DSH Plugin Manager and restart DSH Desktop',
+  };
+  const command =
+    manual[decision.install_mode] ||
+    'npm install -g @ricardozengg/braid@<version> && braid install --host ' + updateHostArg(host);
+  return { ...decision, upgrade_command: withTargetVersion(command, targetVersion) };
+}
+
+function legacyInstallMode({ host, root, git, writable }) {
+  const mode = (install_mode, downgrade_reason) => ({
+    install_mode,
+    downgrade_reason,
+    can_auto_update: !downgrade_reason,
+  });
+  if (git) return mode('local-git', 'git-checkout');
+  if (host === 'codex')
+    return root.includes('/.codex/plugins/cache/braid/')
+      ? mode('codex-remote-cache', 'codex-remote-plugin')
+      : mode('codex-local-marketplace', 'codex-local-plugin');
+  if (host === 'dsh')
+    return mode(
+      root.includes('/.dsh/profiles/') && root.includes('/node_modules/')
+        ? 'dsh-remote-plugin'
+        : 'dsh-local-path',
+      'dsh-inprocess-plugin'
+    );
+  return mode('global-npm', writable ? null : 'readonly-prefix');
 }
 
 /**
@@ -470,7 +447,7 @@ export function readCachedUpdateSnapshot({
     checked_at: cache?.checkedAt || null,
     error: cache?.error || null,
     update_check_enabled: config?.updateCheck !== false,
-    disabled_by_env: isUpdateCheckDisabledByEnv(),
+    disabled_by_env: isUpdateCheckDisabled(),
     releases_url: RELEASES_PAGE_URL,
     ...detectInstallMode({
       currentHost,

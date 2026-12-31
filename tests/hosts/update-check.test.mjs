@@ -53,6 +53,13 @@ function startPayloadServer(payload, capture = {}) {
   });
 }
 
+// These loopback fixtures test payloads and cache policy, not the caller's network budget.
+async function checkLoopback(opts) {
+  const result = await checkForUpdate({ ...opts, timeoutMs: 5000 });
+  assert.equal(result.ok, true, result.reason || result.error);
+  return result;
+}
+
 test('all plugin manifests share the exact PACKAGE_VERSION', () => {
   const manifestPaths = [
     'package.json',
@@ -86,8 +93,7 @@ test('checkForUpdate parses GitHub Release tags and package.json version fallbac
     const release = {};
     const gh = await startPayloadServer({ tag_name: 'v9.9.9', draft: false }, release);
     try {
-      const result = await checkForUpdate({ url: gh.url, cachePath: cachePath('gh.json') });
-      assert.equal(result.ok, true);
+      const result = await checkLoopback({ url: gh.url, cachePath: cachePath('gh.json') });
       assert.equal(result.latest_version, '9.9.9');
       assert.equal(result.update_available, true);
       assert.equal(release.headers.accept, 'application/vnd.github+json, application/json');
@@ -98,8 +104,7 @@ test('checkForUpdate parses GitHub Release tags and package.json version fallbac
 
     const npm = await startPayloadServer({ name: 'braid', version: '9.9.8' });
     try {
-      const result = await checkForUpdate({ url: npm.url, cachePath: cachePath('npm.json') });
-      assert.equal(result.ok, true);
+      const result = await checkLoopback({ url: npm.url, cachePath: cachePath('npm.json') });
       assert.equal(result.latest_version, '9.9.8');
     } finally {
       npm.server.close();
@@ -107,7 +112,11 @@ test('checkForUpdate parses GitHub Release tags and package.json version fallbac
 
     const draft = await startPayloadServer({ tag_name: 'v9.9.9', draft: true });
     try {
-      const result = await checkForUpdate({ url: draft.url, cachePath: cachePath('draft.json') });
+      const result = await checkForUpdate({
+        url: draft.url,
+        cachePath: cachePath('draft.json'),
+        timeoutMs: 5000,
+      });
       assert.equal(result.ok, false);
       assert.match(result.error, /missing valid version/);
     } finally {
@@ -116,11 +125,10 @@ test('checkForUpdate parses GitHub Release tags and package.json version fallbac
 
     const draftFallback = await startPayloadServer({ draft: true, version: '9.9.7' });
     try {
-      const result = await checkForUpdate({
+      const result = await checkLoopback({
         url: draftFallback.url,
         cachePath: cachePath('draft-fallback.json'),
       });
-      assert.equal(result.ok, true);
       assert.equal(result.latest_version, '9.9.7');
     } finally {
       draftFallback.server.close();
@@ -148,15 +156,13 @@ test('checkForUpdate uses HTTP server, respects TTL cache, and handles opt-out',
   });
   const cachePath = path.join(home, 'update-check.json');
   try {
-    const first = await checkForUpdate({ url, cachePath, ttlMs: 60_000 });
-    assert.equal(first.ok, true);
+    const first = await checkLoopback({ url, cachePath, ttlMs: 60_000 });
     assert.equal(first.cached, false);
     assert.equal(first.latest_version, NEWER_VERSION);
     assert.equal(first.update_available, true);
     assert.equal(hits, 1);
 
-    const second = await checkForUpdate({ url, cachePath, ttlMs: 60_000 });
-    assert.equal(second.ok, true);
+    const second = await checkLoopback({ url, cachePath, ttlMs: 60_000 });
     assert.equal(second.cached, true);
     assert.equal(second.update_available, true);
     assert.equal(hits, 1);

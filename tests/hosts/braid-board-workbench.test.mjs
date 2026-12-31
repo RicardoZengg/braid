@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { buildSessionTree } from '../../src/session-tree.mjs';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 
 const ALL_ENABLED = { agy: true, codex: true, claude: true, dsh: true, grok: true, flow: true };
@@ -137,7 +138,13 @@ function createWorkbenchFixture() {
   const adapter = {
     host: 'agy',
     prefillInput: (text) => state.prefilled.push(text),
-    fetchBoard: async () => ({ workspace: '/repo/braid', jobs, session_titles: {} }),
+    fetchBoard: async () => ({
+      workspace: '/repo/braid',
+      trajectory_id: 'traj-1',
+      jobs,
+      session_titles: {},
+      session_tree: buildSessionTree(jobs),
+    }),
     fetchDetail: async (id) => buildFixtureDetail(jobs, id),
     fetchDiff: async (id) => {
       state.diffCalls += 1;
@@ -201,7 +208,15 @@ function createWorkbenchFixture() {
     },
     fetchTrajectoryJobs: async (id) => ({
       ok: true,
-      jobs: id === 'traj-1' ? [...jobs] : [],
+      jobs:
+        id === 'traj-1'
+          ? jobs.map((job) => ({
+              trajectory_id: id,
+              execution_id: `exec-${job.id}`,
+              recovery: { revision: `rev-${job.id}`, reasons: [] },
+              ...job,
+            }))
+          : [],
       session_titles: { 'sess-alpha': 'Braid 委派任务功能优化' },
     }),
     deleteJobs: async (opts) => {
@@ -247,6 +262,8 @@ test('BraidBoard mountSettings renders 3 dense tabs, sessions delete, and palett
     confirmedRow.children.at(-1).click();
     await flushMicrotasks();
     assert.deepEqual(state.deletedBatches[0].ids, ['agy-p2-1']);
+    assert.equal(state.deletedBatches[0].executionId, 'exec-agy-p2-1');
+    assert.equal(state.deletedBatches[0].recoveryRevision, 'rev-agy-p2-1');
     assert.equal(container.querySelector('[data-job-id="agy-p2-1"]'), null);
 
     container.querySelector('[data-delete-session="sess-alpha"]').click();
@@ -433,6 +450,7 @@ test('BUG-07 board refreshes keep the focused follow-up input alive', async () =
       const next = { ...selected, last_event_at: `2026-12-04T11:0${i}:00Z` };
       adapter.fetchBoard = async () => ({
         workspace: '/repo/braid',
+        trajectory_id: 'traj-1',
         jobs: jobs.map((job) => (job.id === next.id ? next : job)),
       });
       await wb.refresh();
@@ -915,6 +933,24 @@ test('settings deletion reclassifies the surviving turn and clears the last deta
   });
 });
 
+test('settings disables deletion on missing or mismatched execution evidence', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, jobs, state } = createWorkbenchFixture();
+    jobs[0].recovery = null;
+    jobs[1].trajectory_id = 'other';
+    const panel = BraidBoard.mountSettings(container, adapter, { initialTab: 'sessions' });
+    await flushMicrotasks();
+    for (const selector of ['[data-session-control="row"]', '[data-delete-session="sess-alpha"]']) {
+      const button = container.querySelector(selector);
+      assert.equal(button.disabled, true);
+      button.click();
+      button.click();
+    }
+    assert.equal(state.deletedBatches.length, 0);
+    panel.destroy();
+  });
+});
+
 test('settings scopes batch confirmation and checks skipped and missing ids', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
     const { adapter, jobs, state } = createWorkbenchFixture();
@@ -940,6 +976,14 @@ test('settings scopes batch confirmation and checks skipped and missing ids', as
     assert.equal(q(batch).disabled, true);
     assert.equal(state.deletedBatches.length, 1);
     assert.equal(state.deletedBatches[0].cancelRunning, false);
+    assert.deepEqual(
+      state.deletedBatches[0].selections,
+      state.deletedBatches[0].ids.map((id) => ({
+        id,
+        executionId: `exec-${id}`,
+        recoveryRevision: `rev-${id}`,
+      }))
+    );
     const check = delayedRead();
     adapter.fetchTrajectoryJobs = () => check.promise;
     gate.finish({
@@ -951,7 +995,17 @@ test('settings scopes batch confirmation and checks skipped and missing ids', as
     await flushMicrotasks();
     assert.match(collectText(doc.body), /已删除 1 条，跳过 1 条任务，1 条未找到/);
     assert.equal(q(batch).disabled, true);
-    check.finish({ ok: true, jobs: [jobs[1]] });
+    check.finish({
+      ok: true,
+      jobs: [
+        {
+          ...jobs[1],
+          trajectory_id: 'traj-1',
+          execution_id: 'exec-2',
+          recovery: { revision: 'rev-2', reasons: [] },
+        },
+      ],
+    });
     await flushMicrotasks();
     assert.equal(q('.braid-set-job-row'), null, 'collapsed group stays closed');
     q('.braid-set-sess-btn').click();
@@ -999,9 +1053,15 @@ test('settings unknown receipt blocks duplicate cancellation until read retry', 
   });
 });
 
-test('settings modal applies confirmed cascade and keeps the empty workspace', async () => {
+test('settings modal ignores out-of-scope deletion receipts and keeps the workspace', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
     const { adapter, jobs, state } = createWorkbenchFixture();
+    const fetchJobs = adapter.fetchTrajectoryJobs;
+    adapter.fetchDetail = async (id) => ({
+      ...buildFixtureDetail(jobs, id),
+      job: (await fetchJobs('traj-1')).jobs.find((job) => job.id === id),
+      recovery: { actions: {} },
+    });
     jobs.splice(2);
     jobs[0].worktree_name = null;
     adapter.listWorktrees = async () => ({
@@ -1043,8 +1103,8 @@ test('settings modal applies confirmed cascade and keeps the empty workspace', a
     assert.equal(state.deletedBatches[0].trajectoryId, 'traj-1');
     assert.deepEqual(state.deletedBatches[0].ids, ['agy-p2-1']);
     assert.equal(doc.body.querySelector('.braid-modal-overlay'), null);
-    assert.equal(q('.braid-set-sess-group'), null);
-    assert.equal(q('[data-session-control="select-all"]'), null);
+    assert.ok(q('[data-job-id="agy-p2-0"]'));
+    assert.equal(q('[data-job-id="agy-p2-1"]'), null);
     assert.ok(q('[data-project-id="traj-1"]'));
     assert.equal(container.querySelectorAll('[data-retry-sessions]').length, 2);
     assert.match(collectText(q('[data-worktree-name="wt-a"]')), /0/);

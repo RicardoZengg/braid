@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { loadEffectiveConfig, workspaceTrajectoryDir } from './config.mjs';
 import { sh } from './envelope.mjs';
 import { cleanJobArtifacts, planArtifactCleanup } from './job-artifacts.mjs';
+import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
 import { registerRepoTrajectory, resolveFamilyTrajectories } from './repo-family.mjs';
 import { createWorkerProbe } from './process-tree.mjs';
 import {
@@ -109,6 +110,18 @@ export function readFinalStatusMeta(job) {
 
 // Flow 重跑复用结果文件路径，旧正文只能在本轮终态元数据发布后读取。
 export function hasCurrentResult(job) {
+  if (resolveCoreBackend() !== 'js') {
+    const { id, target, status, result_file = null, workflow = null } = job;
+    const facts = { result_exists: Boolean(result_file && fileExistsRetry(result_file)) };
+    if (workflow && result_file && fileExistsRetry(result_file + '.status.json')) {
+      facts.final = readFinalStatusMeta(job);
+    }
+    const decision = invokeNativeReadonlyQuery('query.result', {
+      job: { id, target, status, result_file, workflow },
+      facts,
+    });
+    if (decision !== null) return decision.result_available === true;
+  }
   if (!job.result_file || !fileExistsRetry(job.result_file)) return false;
   if (!job.workflow) return true;
   if (job.status === 'running') return false;

@@ -1,10 +1,16 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { resolveMcpRuntime } from './exec.mjs';
 
 // installer.mjs copies src/mcp/*.mjs verbatim into Codex plugin `mcp/` dirs, so the braid package
 // must be resolved at runtime from `braidBin` — never through a static `../` import.
-const DISCOVERY_ENV_KEYS = ['BRAID_HOME', 'BRAID_CONFIG', 'BRAID_CONFIG_DIR'];
+const DISCOVERY_ENV_KEYS = [
+  'BRAID_HOME',
+  'BRAID_CONFIG',
+  'BRAID_CONFIG_DIR',
+  'BRAID_CORE_BACKEND',
+  'BRAID_RUST_NODE_PATH',
+];
 // `braid_models` probes harness binaries, so their overrides must reach the CLI too.
 const BINARY_ENV_KEYS = ['AGY_BIN', 'CODEX_BIN', 'CLAUDE_BIN', 'DSH_BIN', 'GROK_BIN'];
 const MODEL_ENV_KEYS = [
@@ -19,7 +25,6 @@ const MODEL_ENV_KEYS = [
   'HOME',
   'USERPROFILE',
 ];
-const coreCache = new Map();
 
 function cliFailure(message, exitCode = 1) {
   return { text: `braid error: ${message}`, exitCode };
@@ -32,42 +37,8 @@ function envDiverges(env, keys) {
   return keys.some((key) => env[key] !== undefined && env[key] !== process.env[key]);
 }
 
-function resolveSrcDir(braidBin) {
-  if (!braidBin) return null;
-  const srcDir = path.resolve(path.dirname(String(braidBin)), '..', 'src');
-  return fs.existsSync(path.join(srcDir, 'job-store.mjs')) ? srcDir : null;
-}
-
 function importModule(srcDir, relPath) {
   return import(pathToFileURL(path.join(srcDir, relPath)).href);
-}
-
-async function loadCore(srcDir) {
-  const pending = coreCache.get(srcDir);
-  if (pending) return pending;
-  const promise = Promise.all([
-    importModule(srcDir, 'job-store.mjs'),
-    importModule(srcDir, 'cli-args.mjs'),
-    importModule(srcDir, 'job-diagnostics.mjs'),
-    importModule(srcDir, 'config.mjs'),
-    importModule(srcDir, 'flow/status.mjs'),
-    importModule(srcDir, 'process-tree.mjs'),
-  ]).then(([jobStore, cliArgs, diagnostics, config, flowStatus, processTree]) => ({
-    srcDir,
-    jobStore,
-    cliArgs,
-    diagnostics,
-    config,
-    flowStatus,
-    readWithWorkerProbe: processTree.readWithWorkerProbe,
-  }));
-  coreCache.set(srcDir, promise);
-  try {
-    return await promise;
-  } catch (error) {
-    coreCache.delete(srcDir);
-    throw error;
-  }
 }
 
 // Mirrors `renderJobResponse(job, { observeOnly: true })` without touching stdout/exitCode.
@@ -262,15 +233,35 @@ export async function runInProcess(braidBin, name, args = {}, cwd, env = null) {
   const envKeys =
     name === 'braid_models' || name === 'braid_route' ? MODEL_ENV_KEYS : DISCOVERY_ENV_KEYS;
   if (envDiverges(env, envKeys)) return null;
-  const srcDir = resolveSrcDir(braidBin);
-  if (!srcDir) return null;
+  const runtime = resolveMcpRuntime(braidBin);
+  if (runtime.error) return runtime.error;
+  if (!runtime.adapter) return null;
+  let core;
+  try {
+    const entry = await import(pathToFileURL(runtime.adapter).href);
+    core = await entry.loadMcpAdapter();
+  } catch {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: 'braid error: cannot load Braid package adapter; reinstall and restart the host.',
+    };
+  }
   let outcome;
   try {
-    outcome = await runner(await loadCore(srcDir), args || {}, cwd, env);
+    outcome = await runner(core, args || {}, cwd, env);
   } catch (error) {
     // `die()` already wrote its message to stderr; surface it as a normal CLI-shaped failure.
     if (error && (error.alreadyPrinted || error.exitCode !== undefined)) {
       return { exitCode: error.exitCode ?? 1, stdout: '', stderr: error.message };
+    }
+    // A probe may already have written its cache. Only the legacy JS read path can miss.
+    if (error?.category || name === 'braid_models' || core.backend !== 'js') {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `braid error: ${error?.category || 'MCP query failed'}`,
+      };
     }
     return null;
   }

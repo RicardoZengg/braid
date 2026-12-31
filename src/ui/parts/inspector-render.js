@@ -72,7 +72,7 @@ function createInspectorRender(ctx) {
       st.deletingId = id;
       render();
       if (ctx.deleteSessionJob) {
-        await ctx.deleteSessionJob(id, st.job.status === 'running');
+        await ctx.deleteSessionJob(st.job, st.job.status === 'running');
         return;
       }
       const trajectoryId = activeTrajectoryId();

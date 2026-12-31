@@ -256,8 +256,7 @@ function isStalledJob(job, detail) {
 }
 
 function renderStalledStrip(job, d, tr, hs) {
-  // A settled job can keep a stale notice in progress; it must never show the loop strip or its
-  // cancel/retry buttons.
+  // A stall is advisory, not authorization to cancel, restart or hand off.
   if (!job || !isLiveRunning(job.status)) return null;
   const stalled = isStalledJob(job, d);
   const stuck = stalled ? null : job.stuck_notice || d?.progress?.stuck_notice;
@@ -287,9 +286,6 @@ function renderStalledStrip(job, d, tr, hs) {
   addAction('stalled-view-log', tr.liveStalledViewLog, '', () => {
     if (typeof h.onViewLog === 'function') h.onViewLog();
   });
-  if (h.onCancelRetry)
-    addAction('stalled-cancel-retry', tr.liveStalledCancelRetry, 'is-primary', h.onCancelRetry);
-  if (h.onHandoff) addAction('stalled-handoff', tr.liveStalledHandoff, '', h.onHandoff);
   if (h.onSteer) addAction('stalled-steer', tr.steerPreview, '', h.onSteer);
   box.appendChild(acts);
   return box;

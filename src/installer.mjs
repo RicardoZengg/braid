@@ -10,13 +10,12 @@ import {
   discoverAllTargets,
   ensureDefaultGlobalConfig,
   globalConfigFilePath,
-  isAgentEnabled,
   loadEffectiveConfig,
   savePinnedTargets,
 } from './targets.mjs';
 import {
   guardPackageRootWrite,
-  INSTALLABLE_HOSTS,
+  installPlan,
   installForClaudeHost,
   installForDshHost,
   installForGrokHost,
@@ -106,9 +105,11 @@ export function installForAgyHost({
   const effectiveConfig = config || loadEffectiveConfig().config;
   const pluginDir = path.join(pluginsRoot, 'braid');
   const skillsRoot = path.join(pluginDir, 'skills');
-  const mountedTargets = MOUNTABLE_TARGET_IDS.filter(
-    (id) => force || (discovered[id]?.installed && isAgentEnabled(effectiveConfig, id))
-  );
+  const { mount: mountedTargets } = installPlan('agy', discovered, {
+    ids: MOUNTABLE_TARGET_IDS,
+    config: effectiveConfig,
+    force,
+  });
   const sidecarsRoot = path.join(pluginDir, 'sidecars');
   const sidecarPath = path.join(sidecarsRoot, 'braid_board', 'sidecar.json');
   const skills = [...mountedTargets.map((t) => `braid-${t}`), 'braid-jobs'];
@@ -119,7 +120,7 @@ export function installForAgyHost({
       pluginDir,
       sidecar: sidecarPath,
       skills,
-      registration_status: 'prepared',
+      ...registrationReceipt({ dryRun }),
     };
   }
 
@@ -178,7 +179,7 @@ export function installForAgyHost({
     sidecar: sidecarPath,
     skills: [...mountedTargets.map((t) => `braid-${t}`), 'braid-jobs'],
     // agy registers by discovering the written plugin bundle; no host CLI step exists.
-    registration_status: 'registered',
+    ...registrationReceipt({ attempted: true, ok: true }),
   };
 }
 
@@ -211,22 +212,22 @@ function writeCodexBundleAtRoot({
   mcpArgs = ['src/mcp/braid-mcp.mjs'],
 }) {
   const effectiveConfig = config || loadEffectiveConfig().config;
+  const { mount: mountedTargets } = installPlan('codex', discovered, {
+    ids: MOUNTABLE_TARGET_IDS,
+    force,
+    config: respectEnabled ? effectiveConfig : null,
+  });
   const skillsRoot = path.join(bundleRoot, 'skills');
   fs.rmSync(skillsRoot, { recursive: true, force: true });
   fs.mkdirSync(skillsRoot, { recursive: true });
 
-  const mountedTargets = [];
-  for (const targetId of MOUNTABLE_TARGET_IDS) {
-    const enabled = !respectEnabled || isAgentEnabled(effectiveConfig, targetId);
-    if (force || (discovered[targetId]?.installed && enabled)) {
-      mountedTargets.push(targetId);
-      const skillDir = path.join(skillsRoot, targetId);
-      writeCleanDirFile(
-        path.join(skillDir, 'SKILL.md'),
-        renderCodexHostTargetSkill({ targetId, braidBin })
-      );
-      writeTargetReferences(skillDir, targetId, 'mcp', braidBin);
-    }
+  for (const targetId of mountedTargets) {
+    const skillDir = path.join(skillsRoot, targetId);
+    writeCleanDirFile(
+      path.join(skillDir, 'SKILL.md'),
+      renderCodexHostTargetSkill({ targetId, braidBin })
+    );
+    writeTargetReferences(skillDir, targetId, 'mcp', braidBin);
   }
   writeCleanDirFile(path.join(skillsRoot, 'jobs', 'SKILL.md'), renderCodexHostJobsSkill());
 
@@ -309,7 +310,7 @@ function copyMarketplaceMcpFiles({ packageRoot, marketPluginRoot, braidBin, useL
   }
   writeCleanDirFile(
     path.join(marketPluginRoot, 'mcp', 'braid-runtime.json'),
-    JSON.stringify({ braidBin }, null, 2) + '\n'
+    JSON.stringify({ braidBin, version: PACKAGE_VERSION }, null, 2) + '\n'
   );
   if (useLauncher) {
     const launcherPath = path.join(marketPluginRoot, 'mcp', 'run-mcp.sh');
@@ -430,9 +431,11 @@ export function installForCodexHost({
 }) {
   const effectiveConfig = config || loadEffectiveConfig().config;
   if (dryRun) {
-    const mountedTargets = MOUNTABLE_TARGET_IDS.filter(
-      (id) => force || (discovered[id]?.installed && isAgentEnabled(effectiveConfig, id))
-    );
+    const { mount: mountedTargets } = installPlan('codex', discovered, {
+      ids: MOUNTABLE_TARGET_IDS,
+      config: effectiveConfig,
+      force,
+    });
     return {
       host: 'codex',
       dryRun: true,
@@ -440,7 +443,7 @@ export function installForCodexHost({
       marketplaceRoot,
       skills: [...mountedTargets.map((t) => `$braid:${t}`), 'braid:jobs'],
       registration: { attempted: false, ok: false, details: [] },
-      registration_status: 'prepared',
+      ...registrationReceipt({ dryRun }),
     };
   }
   const isSourceRepo = path.resolve(packageRoot) === path.resolve(PACKAGE_ROOT);
@@ -544,6 +547,8 @@ export function runInstall({
   registerWithCodexCli = true,
   registerWithDshCli,
 } = {}) {
+  const discovered = discoverAllTargets();
+  const plan = installPlan(host, discovered);
   if (!dryRun) {
     try {
       syncDshClient();
@@ -552,19 +557,17 @@ export function runInstall({
   const configFile = dryRun
     ? { path: globalConfigFilePath(), created: !fs.existsSync(globalConfigFilePath()) }
     : ensureDefaultGlobalConfig();
-  const discovered = discoverAllTargets();
   const pinned = {};
-  for (const [id, info] of Object.entries(discovered)) {
-    if (info.installed && info.binary) {
-      pinned[id] = { binary: info.binary, version: info.version, phase: info.phase };
-    }
+  for (const id of plan.pin) {
+    const info = discovered[id];
+    pinned[id] = { binary: info.binary, version: info.version, phase: info.phase };
   }
   const targetsPath = dryRun
     ? path.join(braidHomeDir(), 'targets.json')
     : savePinnedTargets(pinned);
 
-  const targetHosts = host === 'all' ? INSTALLABLE_HOSTS : [host];
-  const doDshReg = registerWithDshCli !== undefined ? registerWithDshCli : host === 'dsh';
+  const targetHosts = plan.hosts;
+  const doDshReg = registerWithDshCli !== undefined ? registerWithDshCli : plan.registerDsh;
   const ctx = {
     discovered,
     force,

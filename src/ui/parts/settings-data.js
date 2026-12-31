@@ -443,10 +443,34 @@ function createSettingsData(ctx) {
     return st.deletingJobs.has(`${id}:${jobId}`) || st.checkingJobs.get(id)?.has(jobId);
   }
 
-  async function deleteTrajJobs(trajId, ids, cancelRunning) {
-    if (st.destroyed || !adapter?.deleteJobs || !ids.length) return;
-    const live = new Set((st.trajJobs.get(trajId) || []).map((job) => job.id));
-    if (ids.some((id) => !live.has(id) || deleteBusy(trajId, id))) return;
+  function deleteSelection(trajId, job) {
+    if (!job || job._ambiguous || job.recovery?.blocked || st.readErrors.has(trajId)) return null;
+    const { trajectoryId, executionId, recoveryRevision } = recoveryTarget(job);
+    if (
+      trajectoryId !== trajId ||
+      job.trajectory_id !== trajId ||
+      !executionId ||
+      !recoveryRevision
+    )
+      return null;
+    return { id: job.id, executionId, recoveryRevision };
+  }
+
+  async function deleteTrajJobs(trajId, selections, cancelRunning) {
+    if (st.destroyed || !adapter?.deleteJobs || !selections.length) return;
+    const ids = selections.map((item) => item?.id);
+    const live = new Map((st.trajJobs.get(trajId) || []).map((job) => [job.id, job]));
+    const matches = () =>
+      selections.every((item) => {
+        const current = deleteSelection(trajId, live.get(item?.id));
+        return (
+          current &&
+          current.executionId === item.executionId &&
+          current.recoveryRevision === item.recoveryRevision
+        );
+      });
+    if (!matches() || new Set(ids).size !== ids.length) return reconcileJobs(trajId);
+    if (ids.some((id) => deleteBusy(trajId, id))) return;
     for (const id of ids) {
       st.deletingJobs.add(`${trajId}:${id}`);
       st.deleteReasons.delete(`${trajId}:${id}`);
@@ -454,7 +478,13 @@ function createSettingsData(ctx) {
     renderSessions();
     let res;
     try {
-      res = await adapter.deleteJobs({ ids, trajectoryId: trajId, cancelRunning });
+      const { executionId, recoveryRevision } = selections[0];
+      res = await adapter.deleteJobs({
+        ids,
+        trajectoryId: trajId,
+        cancelRunning,
+        ...(ids.length === 1 ? { executionId, recoveryRevision } : { selections }),
+      });
     } catch (err) {
       // 连接断开或超时不能证明写入失败；等待本轨迹回读后才允许再次取消。
       const rejected = err?.status >= 400 && err.status < 500 && err.status !== 408;
@@ -463,16 +493,24 @@ function createSettingsData(ctx) {
       for (const id of ids) st.deletingJobs.delete(`${trajId}:${id}`);
     }
     if (st.destroyed) return;
+    // A late receipt belongs to the confirmed executions, not replacements sharing their IDs.
+    live.clear();
+    for (const job of st.trajJobs.get(trajId) || []) live.set(job.id, job);
+    if (!matches()) return reconcileJobs(trajId);
     const tr = t();
+    const requested = new Set(ids);
     const deleted = new Set(
-      Array.isArray(res?.deleted) ? res.deleted.filter((id) => typeof id === 'string' && id) : []
+      Array.isArray(res?.deleted) ? res.deleted.filter((id) => requested.has(id)) : []
     );
     const skipped = Array.isArray(res?.skipped_running)
-      ? res.skipped_running.filter((job) => job?.id)
+      ? res.skipped_running.filter((job) => requested.has(job?.id))
       : [];
-    const missing = new Set(Array.isArray(res?.not_found) ? res.not_found : []);
+    const missing = new Set(
+      Array.isArray(res?.not_found) ? res.not_found.filter((id) => requested.has(id)) : []
+    );
     if (res?.ok === false && !deleted.size && !skipped.length && !missing.size) {
       showBraidToast(res.error || res.message || tr.diffReviewErrToast, 'error');
+      reconcileJobs(trajId);
       renderSessions();
       return;
     }
@@ -599,6 +637,7 @@ function createSettingsData(ctx) {
     loadTrajectories,
     loadTrajectoryJobs,
     loadWorktrees,
+    deleteSelection,
     deleteTrajJobs,
     deleteBusy,
     archiveTrajJobs,

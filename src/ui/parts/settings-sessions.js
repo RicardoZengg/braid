@@ -596,12 +596,19 @@ function renderSettingsSessionsTab(ctx, tr) {
     const selSet = st.selectedJobs.get(traj.id) || new Set();
     const canSupportWsDel = Boolean(adapter && typeof adapter.deleteTrajectory === 'function');
     const bulkWrap = el('div', 'braid-set-traj-actions');
+    const byId = new Map(trajJobs.map((job) => [job.id, job]));
     function bindDelete(button, action, ids, cancelRunning) {
       // 确认范围发生变化（搜索、选中或刷新）时必须重新确认。
-      const key = JSON.stringify([traj.id, action, ids, cancelRunning]);
+      const selections = ids.map((id) => ctx.deleteSelection(traj.id, byId.get(id)));
+      button.setAttribute('data-session-control', action);
+      if (!adapter?.deleteJobs || selections.includes(null) || byId.size !== trajJobs.length) {
+        button.disabled = true;
+        button.title = tr.recoveryStale;
+        return;
+      }
+      const key = JSON.stringify([traj.id, action, selections, cancelRunning]);
       const armed = st.deleteConfirmKey === key;
       const busy = ids.some((id) => ctx.deleteBusy(traj.id, id));
-      button.setAttribute('data-session-control', action);
       button.disabled = busy;
       if (busy || armed) {
         button.className = 'braid-mini-btn is-danger';
@@ -637,7 +644,7 @@ function renderSettingsSessionsTab(ctx, tr) {
         const submit = armed && st.deleteConfirmKey === key;
         ctx.clearDelConfirm();
         if (submit) {
-          void ctx.deleteTrajJobs(traj.id, ids, cancelRunning);
+          void ctx.deleteTrajJobs(traj.id, selections, cancelRunning);
           return;
         }
         st.deleteConfirmKey = key;
@@ -719,12 +726,7 @@ function renderSettingsSessionsTab(ctx, tr) {
     }
     if (canSupportWsDel) {
       // `can_delete_with_extras` is the explicit-confirm path (config.json / extra files).
-      const wsCanDelete =
-        traj.can_delete_with_extras !== undefined
-          ? Boolean(traj.can_delete_with_extras)
-          : traj.can_delete !== undefined
-            ? Boolean(traj.can_delete)
-            : !traj.is_active && (traj.total || 0) === 0;
+      const wsCanDelete = (traj.can_delete_with_extras ?? traj.can_delete) === true;
       const wsKey = `ws:${traj.id}`;
       const wsConfirm = st.deleteConfirmKey === wsKey;
       const extrasList = Array.isArray(traj.extra_files) ? traj.extra_files : [];
@@ -921,7 +923,8 @@ function renderSettingsSessionsTab(ctx, tr) {
                     getLang: () => st.lang,
                     getEnabledAgents: () => st.enabledAgents,
                     getUiPrefs: () => st.uiPrefs,
-                    deleteSessionJob: (id, running) => ctx.deleteTrajJobs(traj.id, [id], running),
+                    deleteSessionJob: (item, running) =>
+                      ctx.deleteTrajJobs(traj.id, [ctx.deleteSelection(traj.id, item)], running),
                   });
                 });
                 row.appendChild(openBtn);

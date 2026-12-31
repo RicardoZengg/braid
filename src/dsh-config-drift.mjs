@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { invokeNativeCoreAction } from './native-core.mjs';
 import { dshHomeDir, extractDshAgentDefaultModelFromText } from './drivers/dsh-protocol.mjs';
 
 function leadingIndentWidth(line) {
@@ -46,28 +47,40 @@ function readProfile(file) {
   return result;
 }
 
-function profileFindings(desktop, headless, root) {
-  if (!desktop.exists) return [];
+function driftPolicy({ desktop, headless, root, provider, homeExists }) {
   const available = new Set([...headless.providers, ...root.providers]);
   const missing = desktop.providers.filter((provider) => !available.has(provider));
-  const modelMissing = desktop.default_model && !headless.default_model && !root.default_model;
+  const a = desktop.default_model;
+  const b = headless.default_model;
+  const modelMissing = a && !b && !root.default_model;
+  const codes = [];
+  if (desktop.exists && headless.exists) {
+    if (missing.length) codes.push('missing_headless_providers');
+    if (modelMissing || (a && b && (a.provider !== b.provider || a.model !== b.model)))
+      codes.push('default_model_mismatch');
+  } else if (desktop.exists && (missing.length || modelMissing))
+    codes.push('headless_profile_missing');
+  if (provider && provider !== 'deepseek-official' && !available.has(provider) && homeExists)
+    codes.push('configured_provider_missing_in_headless');
+  return { codes, missing };
+}
+
+function profileFindings(desktop, headless, root, { codes, missing }) {
   const hint = `Compare ${desktop.path} with ${headless.path}; shared settings go in ${root.path}.`;
-  if (!headless.exists) {
-    return missing.length || modelMissing
-      ? [
-          {
-            code: 'headless_profile_missing',
-            severity: 'warn',
-            message:
-              'braid runs dsh --profile headless; desktop-only providers/models are unavailable.',
-            hint,
-            details: { missing_providers: missing, desktop: desktop.default_model },
-          },
-        ]
-      : [];
+  if (codes.includes('headless_profile_missing')) {
+    return [
+      {
+        code: 'headless_profile_missing',
+        severity: 'warn',
+        message:
+          'braid runs dsh --profile headless; desktop-only providers/models are unavailable.',
+        hint,
+        details: { missing_providers: missing, desktop: desktop.default_model },
+      },
+    ];
   }
   const findings = [];
-  if (missing.length)
+  if (codes.includes('missing_headless_providers'))
     findings.push({
       code: 'missing_headless_providers',
       severity: 'warn',
@@ -79,7 +92,7 @@ function profileFindings(desktop, headless, root) {
     });
   const a = desktop.default_model;
   const b = headless.default_model;
-  if (modelMissing || (a && b && (a.provider !== b.provider || a.model !== b.model))) {
+  if (codes.includes('default_model_mismatch')) {
     findings.push({
       code: 'default_model_mismatch',
       severity: 'warn',
@@ -97,15 +110,11 @@ export function detectDshConfigDrift({ dshHome = dshHomeDir(), braidConfig = nul
   const root = readProfile(path.join(dshHome, 'cordis.patch.yml'));
   const desktop = readProfile(path.join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'));
   const headless = readProfile(path.join(dshHome, 'profiles', 'headless', 'cordis.patch.yml'));
-  const findings = profileFindings(desktop, headless, root);
-  const provider = braidConfig?.defaults?.dsh?.provider;
-  if (
-    provider &&
-    provider !== 'deepseek-official' &&
-    !headless.providers.includes(provider) &&
-    !root.providers.includes(provider) &&
-    fs.existsSync(dshHome)
-  ) {
+  const provider = braidConfig?.defaults?.dsh?.provider ?? null;
+  const facts = { desktop, headless, root, provider, homeExists: fs.existsSync(dshHome) };
+  const decision = invokeNativeCoreAction('dsh_drift', facts) ?? driftPolicy(facts);
+  const findings = profileFindings(desktop, headless, root, decision);
+  if (decision.codes.includes('configured_provider_missing_in_headless')) {
     findings.push({
       code: 'configured_provider_missing_in_headless',
       severity: 'warn',

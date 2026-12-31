@@ -5,6 +5,7 @@ import path from 'node:path';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 import { runBraidInHome, withTempWorkspaces } from '../helpers/sidebar.mjs';
 import { readBoardJobDetail } from '../../src/sidebar-state.mjs';
+import { buildSessionTree } from '../../src/session-tree.mjs';
 import { startSidecarServer } from '../../src/sidecar/server.mjs';
 import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
 import { parseCliArgs } from '../../src/cli-args.mjs';
@@ -230,11 +231,22 @@ test('batch archive works in Workbench/Settings and Settings shows DSH drift', a
     const jobs = [
       { id: 'codex-1', target: 'codex', status: 'done', started_at: '2026-12-06T01:00:00Z' },
       { id: 'codex-2', target: 'codex', status: 'done', started_at: '2026-12-06T01:02:00Z' },
-    ];
+    ].map((job) => ({
+      ...job,
+      trajectory_id: 'proj-1',
+      execution_id: `run-${job.id}`,
+      recovery: { revision: `rev-${job.id}`, reasons: [] },
+    }));
     const adapter = {
       host: 'agy',
       getInitialState: () => ({ workspaceLabel: '/repo' }),
-      fetchBoard: async () => ({ workspace: '/repo', enabled_agents: ALL_ENABLED, jobs }),
+      fetchBoard: async () => ({
+        workspace: '/repo',
+        trajectory_id: 'proj-1',
+        enabled_agents: ALL_ENABLED,
+        jobs,
+        session_tree: buildSessionTree(jobs),
+      }),
       fetchDetail: async (id) => ({
         ok: true,
         job_id: id,
@@ -287,6 +299,7 @@ test('batch archive works in Workbench/Settings and Settings shows DSH drift', a
     await flushMicrotasks();
     assert.deepEqual(archivedCalls[0].ids, ['codex-1']);
     assert.equal(archivedCalls[0].archived, true);
+    assert.equal(archivedCalls[0].includeThread, false);
 
     // One-click Archive all completed
     container.querySelector('[data-action="archive-all-completed"]').click();
@@ -405,6 +418,7 @@ test('approval evidence card, redacted MD export, sidecar API, and CLI glue', as
     assert.equal(wfDetail.workflow_approval_evidence.verifications[0].ok, true);
 
     // 2. Verify Sidecar /api/export-markdown redacts secrets
+    let debrief;
     const server = await startSidecarServer({
       port: 0,
       token: 'tok',
@@ -418,6 +432,9 @@ test('approval evidence card, redacted MD export, sidecar API, and CLI glue', as
       assert.equal(res.status, 200);
       const body = await res.json();
       assert.equal(body.ok, true);
+      assert.equal(body.job_id, 'codex-2');
+      assert.ok(Number.isSafeInteger(body.redacted_count) && body.redacted_count > 0);
+      debrief = body;
       assert.match(body.markdown, /\[REDACTED:GITHUB_TOKEN\]/);
       assert.doesNotMatch(body.markdown, /ghp_1234567890/);
       assert.match(body.markdown, /-->\|handoff\|/);
@@ -445,7 +462,7 @@ test('approval evidence card, redacted MD export, sidecar API, and CLI glue', as
         fetchDetail: async () => ({ ...hoDetail, result_text: 'Handed off reply.' }),
         exportMarkdown: async (id) => {
           exportedId = id;
-          return { ok: true, markdown: '# Redacted debrief' };
+          return debrief;
         },
       };
       const wb = BraidBoard.mountWorkbench(container, adapter);
@@ -463,6 +480,65 @@ test('approval evidence card, redacted MD export, sidecar API, and CLI glue', as
     });
 
     assert.ok(loadState(repo).jobs.length >= 4);
+  });
+});
+
+test('Markdown export only copies a matching backend debrief for the active selection', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const copied = [];
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { clipboard: { writeText: (text) => copied.push(text) } },
+    });
+    const job = { id: 'one', target: 'agy', status: 'done' };
+    const other = { ...job, id: 'two' };
+    const adapter = {
+      host: 'agy',
+      getInitialState: () => ({ workspaceLabel: '/repo' }),
+      fetchBoard: async () => ({ workspace: '/repo', trajectory_id: 'main', jobs: [job, other] }),
+      fetchDetail: async () => ({ ok: true, job, prompt: 'local prompt', result_text: 'reply' }),
+    };
+    const btn = () => container.querySelector('[data-action="export-markdown"]');
+    const good = { ok: true, job_id: 'one', redacted_count: 0, markdown: '# Safe export' };
+    let wb;
+    try {
+      wb = BraidBoard.mountWorkbench(container, adapter);
+      await flushMicrotasks();
+      assert.equal(btn().disabled, true);
+      wb.destroy();
+      let result;
+      adapter.exportMarkdown = async () => result();
+      wb = BraidBoard.mountWorkbench(container, adapter);
+      await flushMicrotasks();
+      for (result of [
+        () => Promise.reject(new Error('offline')),
+        () => ({ ...good, ok: false }),
+        () => ({ ...good, job_id: 'two' }),
+        () => ({ ...good, redacted_count: undefined }),
+        () => ({ ...good, markdown: '' }),
+      ]) {
+        btn().click();
+        await flushMicrotasks();
+      }
+      assert.deepEqual(copied, []);
+      result = () => good;
+      btn().click();
+      await flushMicrotasks();
+      assert.deepEqual(copied, [good.markdown]);
+      let release;
+      result = () => new Promise((resolve) => (release = resolve));
+      btn().click();
+      container.querySelector('[data-job-id="two"]').click();
+      container.querySelector('[data-job-id="one"]').click();
+      release(good);
+      await flushMicrotasks();
+      assert.deepEqual(copied, [good.markdown], 'late A → B → A response must be discarded');
+    } finally {
+      wb?.destroy();
+      if (saved) Object.defineProperty(globalThis, 'navigator', saved);
+      else delete globalThis.navigator;
+    }
   });
 });
 

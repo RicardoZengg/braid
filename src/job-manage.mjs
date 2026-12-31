@@ -149,7 +149,7 @@ function buildBatchResults({ requested, expanded, byId, notFound, success, skipp
   return results;
 }
 
-async function resolveDeletableByRoot(expandedIds, byId, cancelRunning, trajectoryDir = null) {
+async function resolveDeletableByRoot(expandedIds, byId, cancelRunning, trajectoryDir, authorize) {
   const byRoot = new Map();
   const skippedRunning = [];
   const exited = new Map();
@@ -188,7 +188,7 @@ async function resolveDeletableByRoot(expandedIds, byId, cancelRunning, trajecto
         skippedRunning.push({ id, target: hit.job.target, status });
         continue;
       }
-      const canceled = await cancelBoardJob(root, id, { trajectoryDir, expected: job });
+      const canceled = await cancelBoardJob(root, id, { trajectoryDir, expected: job, authorize });
       if (!canceled.ok || canceled.status === 'running') {
         skippedRunning.push({
           id,
@@ -213,6 +213,7 @@ export async function deleteWorkspaceJobs(
     includeFlowChildren = false,
     cancelRunning = false,
     trajectoryDir = null,
+    authorize = null,
   } = {}
 ) {
   const requested = normalizeIds(ids);
@@ -235,7 +236,8 @@ export async function deleteWorkspaceJobs(
     expanded,
     byId,
     Boolean(cancelRunning),
-    trajectoryDir
+    trajectoryDir,
+    authorize
   );
 
   const deleted = [];
@@ -258,6 +260,7 @@ export async function deleteWorkspaceJobs(
         const status = liveJobStatus(job, check && unchanged ? () => check : undefined);
         if (
           !sameExecution(job, prior) ||
+          (authorize && !(cancelRunning && prior.status === 'running') && !authorize(job)) ||
           (prior.status !== 'running' && !unchanged) ||
           (check && !unchanged) ||
           status === 'running' ||

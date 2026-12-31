@@ -1,6 +1,11 @@
 import path from 'node:path';
+import { invokeNativeCoreAction, resolveCoreBackend } from './native-core.mjs';
+import { gitBranch } from './envelope.mjs';
+import { dshSessionStoreStatus } from './drivers/dsh-protocol.mjs';
+import { isSafeSessionId } from './host-sessions.mjs';
 import { etagMatches } from './board-cache.mjs';
 import {
+  braidHomeDir,
   enabledAgentsMap,
   globalConfigFilePath,
   isAgentEnabled,
@@ -32,6 +37,7 @@ import {
   loadState,
   loadTrajectoryJobs,
   lookupJob,
+  makeJobId,
   repoRoot,
 } from './job-store.mjs';
 import { discoverAllModelsAsync, MODEL_TARGETS } from './model-catalog.mjs';
@@ -44,11 +50,15 @@ import {
 import { dispatchSend, formatSendJsonPayload } from './dispatch-service.mjs';
 import { launchForkJob } from './fork.mjs';
 import { buildCompactHandoffSummary, launchHandoffJob } from './handoff.mjs';
-import { callbackRetryReason, dispatchJobCallbacks } from './job-callbacks.mjs';
+import {
+  callbackRetryReason,
+  callbackTargetFingerprint,
+  dispatchJobCallbacks,
+} from './job-callbacks.mjs';
 import { collectUsageLedger } from './usage-ledger.mjs';
-import { discoverAllTargetsAsync } from './targets.mjs';
-import { recoveryRevision } from './recovery.mjs';
-import { previewSteer, readSteerReceipt } from './steer.mjs';
+import { discoverAllTargetsAsync, isExecutableFile, resolveTargetBinary } from './targets.mjs';
+import { recoveryRevision, recoveryScope } from './recovery.mjs';
+import { previewSteer, readSteerReceipt, steerExecutionId } from './steer.mjs';
 import { readWithWorkerProbe } from './process-tree.mjs';
 import { executeSteer, steerRoots } from './steer-runtime.mjs';
 import {
@@ -65,10 +75,11 @@ import {
   buildWorktreeDeliverySummary,
   cleanupManagedWorktree,
   listManagedWorktrees,
+  matchesManagedWorktree,
   preflightManagedWorktree,
 } from './worktree.mjs';
 import { isInSameRepoFamily, resolveFamilyTrajectories } from './repo-family.mjs';
-import { resolveEffectiveRouting } from './config-patch.mjs';
+import { isHttpUrl, resolveEffectiveRouting } from './config-patch.mjs';
 import { getActiveCooldowns, readRoutingState, resetRoutingState } from './routing-state.mjs';
 import { evaluateRoute, SECONDARY_AGENT_IDS } from './routing.mjs';
 import { ROUTING_PRESETS } from './routing-presets.mjs';
@@ -324,19 +335,133 @@ async function handleModels(workspace, payload) {
   };
 }
 
-async function handleDelete(workspace, payload, trajectoryDir) {
+function controlScope(root, host, sessionId) {
+  return {
+    home: braidHomeDir(),
+    root,
+    now: new Date().toISOString(),
+    entry: 'control',
+    facts: { host, sessionId, global: !sessionId },
+  };
+}
+
+function currentSelection(scope, job, payload) {
+  const selected = invokeNativeCoreAction('recovery_selection', { ...scope, id: job.id });
+  if (selected)
+    return (
+      selected.id === job.id &&
+      selected.trajectoryId === payload.trajectoryId &&
+      selected.executionId === payload.executionId &&
+      selected.recoveryRevision === payload.recoveryRevision
+    );
+  return (
+    !recoveryScope(job, scope.facts.host, scope.facts.sessionId) &&
+    steerExecutionId(job) === payload.executionId &&
+    recoveryRevision(job) === payload.recoveryRevision
+  );
+}
+
+async function handleDelete({ workspace, payload, trajectoryDir, currentHost, sessionId }) {
   const ids = Array.isArray(payload?.ids) ? payload.ids : payload?.id ? [payload.id] : [];
   const pinnedDir =
     trajectoryDir ||
     (typeof payload?.trajectoryId === 'string' && payload.trajectoryId.trim()
       ? resolveTrajectoryDirById(payload.trajectoryId.trim())
       : null);
+  // A settings batch is one confirmation over exact executions, never a thread expansion.
+  let authorize;
+  const single =
+    Object.hasOwn(payload, 'executionId') || Object.hasOwn(payload, 'recoveryRevision');
+  if (single || Object.hasOwn(payload, 'selections')) {
+    const stale = {
+      ok: false,
+      status: 409,
+      body: {
+        ok: false,
+        reason: 'stale_snapshot',
+        error: 'Refresh the selected job before deleting.',
+      },
+    };
+    const selections = single
+      ? [
+          {
+            id: ids[0],
+            executionId: payload.executionId,
+            recoveryRevision: payload.recoveryRevision,
+          },
+        ]
+      : payload.selections;
+    if (
+      !workspace ||
+      !payload.trajectoryId ||
+      payload.includeThread ||
+      payload.includeFlowChildren ||
+      (single && Object.hasOwn(payload, 'selections')) ||
+      !Array.isArray(selections) ||
+      !ids.length ||
+      ids.length !== selections.length ||
+      new Set(ids).size !== ids.length ||
+      selections.some(
+        (item, i) =>
+          !item?.executionId ||
+          !item.recoveryRevision ||
+          item.id !== ids[i] ||
+          typeof item.id !== 'string' ||
+          !item.id ||
+          item.id.trim() !== item.id
+      )
+    )
+      return stale;
+    try {
+      const bound = resolveFamilyBoundScope({ workspace, payload, action: 'delete' });
+      if (!bound.ok) return bound;
+      if (
+        !pinnedDir ||
+        path.basename(pinnedDir) !== payload.trajectoryId ||
+        !isSameDirPath(workspaceTrajectoryDir(bound.root), pinnedDir)
+      )
+        return stale;
+      const selected = new Map(selections.map((item) => [item.id, item]));
+      const matches = loadTrajectoryJobs(pinnedDir, { strict: true }).filter((job) =>
+        selected.has(job.id)
+      );
+      const scope = controlScope(bound.root, currentHost, sessionId);
+      if (
+        matches.length !== ids.length ||
+        new Set(matches.map((job) => job.id)).size !== ids.length
+      )
+        return stale;
+      for (const job of matches) {
+        if (
+          !currentSelection(scope, job, {
+            ...selected.get(job.id),
+            trajectoryId: payload.trajectoryId,
+          })
+        )
+          return stale;
+      }
+      authorize = (job) => recoveryRevision(job) === selected.get(job.id)?.recoveryRevision;
+      workspace = bound.root;
+    } catch (error) {
+      return controlFailure(error);
+    }
+  } else if (
+    payload.trajectoryId &&
+    (!pinnedDir || path.basename(pinnedDir) !== payload.trajectoryId)
+  ) {
+    return {
+      ok: false,
+      status: 404,
+      body: { ok: false, error: 'Unknown or invalid trajectoryId.' },
+    };
+  }
   const res = await deleteWorkspaceJobs(workspace, {
     ids,
     includeThread: Boolean(payload?.includeThread),
     includeFlowChildren: Boolean(payload?.includeFlowChildren),
     cancelRunning: Boolean(payload?.cancelRunning),
     trajectoryDir: pinnedDir,
+    authorize,
   });
   const status = res.ok ? 200 : res.not_found?.length ? 404 : 400;
   return { ok: res.ok, status, body: res };
@@ -432,6 +557,74 @@ function buildControlSendOptions({ workspace, sessionId, payload, currentHost, c
   };
 }
 
+function controlFailure(error) {
+  const reason = error?.category || 'state_unavailable';
+  const status = reason === 'unauthorized' ? 403 : reason === 'invalid_input' ? 400 : 409;
+  return {
+    ok: false,
+    status,
+    body: { ok: false, reason, error: `Control action rejected: ${reason}.` },
+  };
+}
+
+// Never spread a browser request into the trusted facts supplied to P5.
+function launchFacts(scope, target, job) {
+  const facts = scope.facts;
+  facts.available =
+    Object.hasOwn(DRIVERS, target) && isExecutableFile(resolveTargetBinary(target)) ? [target] : [];
+  if (job?.branch || job?.worktree_branch) facts.branch = gitBranch(scope.root) ?? null;
+  if (job?.worktree_path)
+    facts.worktreeMatch = matchesManagedWorktree(scope.root, job.worktree_branch);
+  if (target === 'dsh' && isSafeSessionId(job?.conversation_id)) {
+    const store = dshSessionStoreStatus(job.conversation_id);
+    facts.dshStores = {
+      [job.conversation_id]: {
+        isolated: store === 'isolated' || store === 'ambiguous',
+        legacy: store === 'legacy' || store === 'ambiguous',
+      },
+    };
+  }
+}
+
+function controlPlan(scope, action, p, job) {
+  if (resolveCoreBackend() === 'js') return null;
+  const target = String(p.to || job?.target || '')
+    .trim()
+    .toLowerCase();
+  launchFacts(scope, target, job);
+  const request = {};
+  for (const key of [
+    'to',
+    'prompt',
+    'readonly',
+    'permissions',
+    'restricted',
+    'unrestricted',
+    'config',
+    'explicitConfigPath',
+    'verifyCmd',
+    'model',
+    'effort',
+    'timeout',
+    'raw',
+    'executionId',
+    'trajectoryId',
+    'recoveryRevision',
+    'baseCommit',
+  ]) {
+    if (p[key] !== undefined) request[key] = p[key];
+  }
+  if (job) request.id = job.id;
+  else request.cwd = p.cwd;
+  // Planning is not a claim. The shared launcher still owns allocation and worktree creation.
+  return invokeNativeCoreAction('dispatch_plan', {
+    ...scope,
+    action,
+    id: makeJobId(target),
+    request,
+  });
+}
+
 function handleSendAction({ workspace, sessionId, payload, currentHost }) {
   const cwd = payload?.cwd || workspace;
   if (!cwd) {
@@ -439,6 +632,17 @@ function handleSendAction({ workspace, sessionId, payload, currentHost }) {
   }
   try {
     const opts = buildControlSendOptions({ workspace, sessionId, payload, currentHost, cwd });
+    const plan = controlPlan(
+      controlScope(repoRoot(workspace || cwd), currentHost, sessionId),
+      'send',
+      opts
+    );
+    if (plan) {
+      opts.to = plan.spec.target;
+      opts.readonly = plan.spec.readonly;
+      opts.restricted = plan.spec.permissions === 'restricted';
+      opts.unrestricted = plan.spec.permissions === 'unrestricted';
+    }
     const { record } = dispatchSend(opts);
     return {
       ok: true,
@@ -446,6 +650,7 @@ function handleSendAction({ workspace, sessionId, payload, currentHost }) {
       body: { ok: true, ...formatSendJsonPayload(record), job: record },
     };
   } catch (err) {
+    if (err.category) return controlFailure(err);
     return {
       ok: false,
       status: 400,
@@ -541,65 +746,37 @@ async function handleCallbackRetry({ workspace, trajectoryDir, payload, expected
   )
     return { ok: false, status: 409, body: { ok: false, error: 'Callback execution changed.' } };
   const receipts = currentCallbacks(job);
-  const previous = receipts.find((item) => item?.kind === kind) || null;
-  if (!previous) {
-    return {
-      ok: false,
-      status: 400,
-      body: { ok: false, error: 'No delivery record for the selected channel.' },
-    };
-  }
-  if (previous.status === 'unknown' || previous.outcome_unknown) {
-    return {
-      ok: false,
-      status: 409,
-      body: {
-        ok: false,
-        code: 'callback_outcome_unknown',
-        error: 'Delivery outcome unknown. Verify with the receiver before taking further action.',
-      },
-    };
-  }
-  if (previous.status === 'pending') {
-    return {
-      ok: false,
-      status: 409,
-      body: {
-        ok: false,
-        code: 'callback_in_flight',
-        error: 'Callback delivery is already in progress.',
-      },
-    };
-  }
-  if (previous.status !== 'failed') {
-    return {
-      ok: false,
-      status: 400,
-      body: {
-        ok: false,
-        error: 'Only a failed channel configured for the current execution can be retried.',
-      },
-    };
-  }
   const expectedAttemptId =
     typeof payload?.attemptId === 'string' && payload.attemptId.trim()
       ? payload.attemptId.trim()
       : null;
-  if (expectedAttemptId && previous.attempt_id !== expectedAttemptId) {
-    return {
-      ok: false,
-      status: 409,
-      body: {
-        ok: false,
-        code: 'callback_execution_changed',
-        error: 'Callback execution changed. Refresh the delivery evidence.',
-      },
-    };
-  }
   const { config } = loadEffectiveConfig({ workspaceRoot: configRoot });
-  const retryReason = callbackRetryReason(job, config, kind, { expectedAttemptId });
+  const cfg = config.callbacks || {};
+  const target = String((kind === 'command' ? cfg.command : cfg.webhookUrl) || '').trim();
+  const fingerprints = {};
+  if (target && (kind === 'command' || isHttpUrl(target))) {
+    fingerprints[kind] = callbackTargetFingerprint(kind, target, {
+      webhookIdempotent: cfg.webhookIdempotent === true,
+    });
+  }
+  const current = { ...job, callback_receipts: receipts };
+  let retryReason;
+  try {
+    const decision = invokeNativeCoreAction('callback_retry_policy', {
+      job: current,
+      callbacks: { events: cfg.events || [], fingerprints },
+      kind,
+      attemptId: expectedAttemptId,
+    });
+    retryReason = decision
+      ? decision.reason
+      : callbackRetryReason(current, config, kind, { expectedAttemptId });
+  } catch (error) {
+    return controlFailure(error);
+  }
   if (retryReason) {
     const messages = {
+      missing_receipt: 'No delivery record for the selected channel.',
       config_changed:
         'Callback configuration changed. Refresh the delivery evidence before retrying.',
       in_flight: 'Callback delivery is already in progress.',
@@ -1390,8 +1567,7 @@ const CONTROL_ACTION_HANDLERS = {
     ),
   'session:note': handleSessionNoteAction,
   cancel: handleCancelAction,
-  delete: ({ workspace, trajectoryDir, payload }) =>
-    handleDelete(workspace, payload, trajectoryDir),
+  delete: handleDelete,
   archive: ({ workspace, trajectoryDir, payload }) =>
     handleArchive(workspace, payload, trajectoryDir),
   send: handleSendAction,
@@ -1537,15 +1713,18 @@ async function authorizeRecovery(
       return reject('approval_changed');
     const matches = loadState(bound.root).jobs.filter((job) => job.id === id);
     const [expected] = matches;
-    if (matches.length !== 1 || recoveryRevision(expected) !== payload.recoveryRevision)
-      return reject();
+    const scope = controlScope(bound.root, currentHost, sessionId);
+    if (matches.length !== 1 || !currentSelection(scope, expected, payload)) return reject();
+    if (['continue', 'restart', 'handoff', 'fork'].includes(act))
+      controlPlan(scope, act, payload, expected);
     return {
       ok: true,
       expected,
       workspace: bound.root,
       trajectoryDir: act.startsWith('flow:') ? null : dir,
     };
-  } catch {
+  } catch (error) {
+    if (error.category) return controlFailure(error);
     return reject('state_unavailable');
   }
 }

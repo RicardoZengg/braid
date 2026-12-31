@@ -79,6 +79,7 @@ function createControlAdapter(config) {
         withTraj(
           {
             ids: ids(p),
+            ...(p.selections !== undefined && { selections: p.selections }),
             includeThread: Boolean(p.includeThread),
             includeFlowChildren: Boolean(p.includeFlowChildren),
             cancelRunning: Boolean(p.cancelRunning),

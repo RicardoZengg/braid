@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { getAgentSpec, mapAgentSpecs } from './agent-registry.mjs';
 import { excerpt } from './observation.mjs';
 import { buildSpawnCommand } from './targets.mjs';
+import { invokeNativeCoreAction } from './native-core.mjs';
 
 const DEFAULT_HELP_PROBE_TIMEOUT_MS = 5000;
 
@@ -72,13 +73,13 @@ export function checkTargetCliContract(targetId, binary) {
         error: `probe \`${targetId} ${probe.args.join(' ')}\` failed: ${res.error}`,
       };
     }
-    for (const flag of probe.requiredFlags) {
-      if (res.output.includes(flag)) {
-        verifiedFlags += 1;
-      } else {
-        missingFlags.push(`${probe.args.join(' ')}: ${flag}`);
-      }
-    }
+    const { requiredFlags } = probe;
+    const decision = invokeNativeCoreAction('cli_contract', { requiredFlags, output: res.output });
+    const missing = decision
+      ? decision.missing
+      : requiredFlags.filter((flag) => !res.output.includes(flag));
+    verifiedFlags += requiredFlags.length - missing.length;
+    for (const flag of missing) missingFlags.push(`${probe.args.join(' ')}: ${flag}`);
   }
 
   return {

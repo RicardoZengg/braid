@@ -515,7 +515,7 @@ function callbackVerificationText(job, receipt, tr) {
   const idem = callbackIdempotencyKeyFor(job, receipt);
   if (idem) lines.push(`${tr.callbackIdempotencyKey}: ${idem}`);
   if (receipt && receipt.at) lines.push(`${tr.callbackAt}: ${receipt.at}`);
-  const reason = redactExportMarkdown((receipt && receipt.error) || '');
+  const reason = redactCallbackError((receipt && receipt.error) || '');
   if (reason) lines.push(`${tr.callbackReason}: ${reason}`);
   return lines.join('\n');
 }

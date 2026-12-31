@@ -148,13 +148,21 @@ function matchesRecoveryDetail(job, detail) {
 function recoveryBlock(job, detail, action, stale) {
   if (stale || !job || job._ambiguous || detail?.ok === false) return 'stale_snapshot';
   const summary = job?.recovery;
+  // A card (even one with no warnings) cannot prove a launch spec is still valid.
+  if (
+    action === 'restart' &&
+    (!summary ||
+      !detail?.recovery?.actions ||
+      (job._trajectory_id && job._trajectory_id !== job.trajectory_id))
+  )
+    return 'stale_snapshot';
   if (!summary) return null;
   if (summary.blocked) return summary.blocked;
   if (!job.execution_id || !job.trajectory_id || !summary.revision) return 'stale_snapshot';
   if (action === 'cancel' && job.worker_state === 'reused') return 'pid_reused';
   if (action === 'cancel' && job.worker_state !== 'matched') return 'worker_unverified';
   if (action === 'cancel' && job.cancel_requested_at) return 'cancel_pending';
-  if (!detail && !summary.reasons.length) return null;
+  if (!detail && !summary.reasons?.length) return null;
   if (!detail?.recovery || !detail.recovery.actions || !matchesRecoveryDetail(job, detail))
     return 'stale_snapshot';
   return detail.recovery.blocked || detail.recovery.actions?.[action] || null;
