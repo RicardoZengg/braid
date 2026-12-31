@@ -8,6 +8,7 @@ import {
   parseOptionalStallTimeout,
 } from '../cli-args.mjs';
 import { jobStatusOutcome } from '../job-status.mjs';
+import { invokeNativeRuntimeOp } from '../native-core.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import {
   currentExecution,
@@ -229,7 +230,10 @@ export async function waitForSingleJob(
   } = {}
 ) {
   let jobRoot = root;
+  const { readWaitSnapshot } = await import('../watch-wait.mjs');
   const findTarget = (lookupId) => {
+    const snapshot = readWaitSnapshot(jobRoot, { id: lookupId || '' });
+    if (snapshot) return snapshot.jobs[0];
     const found = lookupJob(lookupId, jobRoot);
     if (found) jobRoot = found.root;
     return found?.job || null;
@@ -281,14 +285,19 @@ export async function cmdWait(opts) {
   if (isUnlimitedTimeout(timeout)) {
     die(`invalid --timeout "${timeout}" (expected a finite duration, e.g. 100s or 20m)`);
   }
-  const budget = durationToMs(timeout);
+  const resolved = invokeNativeRuntimeOp('budget_resolve', { kind: 'wait', raw: timeout });
+  const budget = resolved?.ms ?? durationToMs(timeout);
   if (!Number.isFinite(budget) || budget < 0)
     die(`invalid --timeout "${timeout}" (examples: 100s, 20m)`);
   let stallMs;
   if (opts.stallTimeout !== undefined) {
     let value;
     try {
-      value = parseOptionalStallTimeout(opts.stallTimeout);
+      const stall = invokeNativeRuntimeOp('budget_resolve', {
+        kind: 'stall',
+        raw: opts.stallTimeout,
+      });
+      value = stall && !stall.error ? stall.value : parseOptionalStallTimeout(opts.stallTimeout);
     } catch (err) {
       die(`invalid --stall-timeout "${opts.stallTimeout}" (${err.message})`);
     }

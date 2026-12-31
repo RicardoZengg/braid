@@ -29,6 +29,7 @@ import {
   UI_PREF_KEYS,
 } from './config-patch.mjs';
 import { replaceFile, withStateLock } from './state-lock.mjs';
+import { invokeNativeRuntimeOp, resolveCoreBackend } from './native-core.mjs';
 
 export { BUILTIN_CONFIG, CONFIGURABLE_AGENT_IDS, TARGET_MODEL_SHORTCUTS };
 export const CONFIG_OVERRIDES_SYMBOL = Symbol('braid.configOverrides');
@@ -587,6 +588,31 @@ export function loadEffectiveConfig({
   includeRoutingLayers = false,
   routingDraft = undefined,
 } = {}) {
+  const explicit = explicitConfigPath || process.env.BRAID_CONFIG || null;
+  const home = braidHomeDir();
+  if (
+    resolveCoreBackend() !== 'js' &&
+    path.isAbsolute(home) &&
+    (!workspaceRoot || path.isAbsolute(workspaceRoot))
+  ) {
+    const paths = { home, includeRoutingLayers };
+    if (workspaceRoot) paths.root = workspaceRoot;
+    if (!process.env.BRAID_HOME && !process.env.BRAID_CONFIG_DIR) {
+      paths.legacy = path.join(os.homedir(), '.config', 'braid', 'config.json');
+    }
+    if (explicit) paths.explicit = path.resolve(explicit);
+    if (routingDraft !== undefined) paths.draft = JSON.stringify(routingDraft);
+    try {
+      const result = invokeNativeRuntimeOp('config_load', paths);
+      if (result) {
+        Object.defineProperty(result.config, CONFIG_OVERRIDES_SYMBOL, { value: result.overrides });
+        return result;
+      }
+    } catch (err) {
+      // Replay read-only validation for the public filename and routing diagnostics.
+      if (!['invalid_input', 'unauthorized', 'execution_failed'].includes(err.category)) throw err;
+    }
+  }
   let merged = structuredClone(BUILTIN_CONFIG);
   const loadedFiles = [];
   const sources = [];
@@ -630,7 +656,6 @@ export function loadEffectiveConfig({
     }
   }
 
-  const explicit = explicitConfigPath || process.env.BRAID_CONFIG || null;
   if (explicit) {
     const resolved = path.resolve(explicit);
     const data = readJsonIfExists(resolved);

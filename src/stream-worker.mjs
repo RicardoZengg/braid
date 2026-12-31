@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { DEFAULT_CANCEL_GRACE_MS } from './cli-args.mjs';
+import { invokeNativeRuntimeOp } from './native-core.mjs';
 import { createParser, excerpt, boundSnapshot } from './observation.mjs';
 import {
   DEFAULT_TOOL_STALL_WARN_MS,
@@ -226,11 +227,14 @@ function buildMissingResultError({ driver, job, outcome, stdoutTail, stderr, nat
  * Resolve a stop reason. Only a `hard_timeout` whose turn actually completed is delivered
  * (e.g. the child hung during teardown); a mid-turn narration fragment never becomes `done`.
  */
-function applyStopReason({ reason, finalized, session, stderr, cleanupConfirmed }) {
-  const hasCompletedResponse =
-    finalized.completed !== false &&
-    typeof finalized.payload?.response === 'string' &&
-    Boolean(finalized.payload.response.trim());
+function applyStopReason({
+  reason,
+  finalized,
+  session,
+  stderr,
+  cleanupConfirmed,
+  hasCompletedResponse,
+}) {
   if (finalized.streamFailure && reason !== 'canceled') return stderr;
   if (reason === 'post_completion_grace') {
     if (!hasCompletedResponse) {
@@ -290,7 +294,23 @@ function evaluateFinalizedStream({
   if (streamError && reason !== 'canceled')
     throw Object.assign(streamError, { reason: 'stream_error', native: finalized.native });
 
-  const nextStderr = applyStopReason({ reason, finalized, session, stderr, cleanupConfirmed });
+  const completed = finalized.completed !== false;
+  const response = finalized.payload?.response;
+  const hasResponse = typeof response === 'string' && Boolean(response.trim());
+  const plan = invokeNativeRuntimeOp('worker_stream_finalize', {
+    reason,
+    completed,
+    hasResponse,
+    cleanExit: outcome.exit === 0 && !outcome.killedSignal,
+  });
+  const nextStderr = applyStopReason({
+    reason,
+    finalized,
+    session,
+    stderr,
+    cleanupConfirmed,
+    hasCompletedResponse: plan?.deliverAfterStop ?? (completed && hasResponse),
+  });
   if (spawnError) {
     const hint = spawnError.code === 'ENOENT' ? `\n${driver.installHint || ''}` : '';
     throw Object.assign(
@@ -310,7 +330,7 @@ function evaluateFinalizedStream({
   }
   // Defensive: a driver that never emitted a terminal event but returned mid-turn narration
   // must not be reported as `done` just because the payload was non-empty.
-  if (isIncompleteCrash(finalized, outcome, reason)) {
+  if (plan?.incompleteCrash ?? isIncompleteCrash(finalized, outcome, reason)) {
     throw incompleteCrashError({
       driver,
       outcome,

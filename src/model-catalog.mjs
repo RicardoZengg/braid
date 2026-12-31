@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { AGENT_IDS } from './agent-registry.mjs';
 import { BUILTIN_CONFIG, braidHomeDir } from './config.mjs';
 import { replaceFile, withStateLock } from './state-lock.mjs';
+import { invokeNativeRuntimeOp } from './native-core.mjs';
 import {
   CLAUDE_EFFORTS,
   CODEX_EFFORTS,
@@ -519,10 +520,13 @@ function writeProbeCache(cachePath, cached, target, result, now) {
         updated_at: new Date(now).toISOString(),
         targets: { ...kept, [target]: result },
       };
+      const data = JSON.stringify(next, null, 2) + '\n';
+      if (invokeNativeRuntimeOp('probe_cache_write', { path: path.resolve(cachePath), data }))
+        return;
       const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
       const tmp = `${cachePath}.tmp-${suffix}`;
       try {
-        fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n');
+        fs.writeFileSync(tmp, data);
         replaceFile(tmp, cachePath);
       } finally {
         try {

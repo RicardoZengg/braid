@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { workspaceTrajectoryDir } from './config.mjs';
+import { invokeNativeRuntimeOp, resolveCoreBackend } from './native-core.mjs';
 import { sameWorker } from './job-store.mjs';
 import { createWorkerProbe } from './process-tree.mjs';
 
@@ -25,6 +27,25 @@ const LOCAL_ONLY_UNKNOWN_REASONS = new Set([
 export function jobWatchPaths(job) {
   if (!job?.spec_file) return [];
   return [path.dirname(path.dirname(job.spec_file))];
+}
+
+// The host keeps fs.watch, signals and the shared identity probe. A zero-budget core wait
+// samples state without blocking a writer (or an abort handler) on this same event loop.
+export function readWaitSnapshot(root, request) {
+  if (resolveCoreBackend() === 'js') return null;
+  const dir = path.resolve(workspaceTrajectoryDir(root));
+  try {
+    const snapshot = request.ids
+      ? invokeNativeRuntimeOp('batch_wait', { dir, ...request })
+      : invokeNativeRuntimeOp('wait_job', { dir, ...request });
+    // A projected worker exit needs the original row for the host's cached identity check.
+    if (snapshot?.jobs.some((job) => job.pid && job.worker_check)) return null;
+    return snapshot;
+  } catch (err) {
+    // Sibling trajectories, legacy records and read retries use the existing lookup path.
+    if (['not_found', 'corrupt_state', 'execution_failed'].includes(err.category)) return null;
+    throw err;
+  }
 }
 
 // state.json is published by atomic `rename`, which swaps the inode: watching the file

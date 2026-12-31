@@ -4,6 +4,7 @@ mod actions;
 mod admin;
 mod dispatch_ops;
 mod flow_ops;
+mod runtime_ops;
 mod state_ops;
 
 use braid_core::{
