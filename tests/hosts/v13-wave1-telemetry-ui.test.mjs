@@ -385,24 +385,14 @@ test('reconnecting, stalled and definite/unknown recovery notices stay distinct'
     const strip = container.querySelector('[data-live-notice="stalled"]');
     assert.ok(strip, 'a stale running job gets the intervention strip');
     assert.ok(strip.querySelector('[data-action="stalled-view-log"]'));
-    assert.ok(strip.querySelector('[data-action="stalled-handoff"]'));
-    const retryBtn = strip.querySelector('[data-action="stalled-cancel-retry"]');
-    assert.ok(retryBtn);
-    retryBtn.click();
-    retryBtn.click();
+    assert.equal(strip.querySelector('[data-action="stalled-handoff"]'), null);
+    assert.equal(strip.querySelector('[data-action="stalled-cancel-retry"]'), null);
+    strip.querySelector('[data-action="stalled-view-log"]').click();
     await flushMicrotasks();
-    assert.equal(stalled.calls.cancel, 1, 'cancel runs once: a double click is ignored');
-    assert.equal(stalled.calls.restart, 1);
-
-    // A refused cancel must never fall through to restart: that would spawn a second worker.
-    stalled.adapter.cancelJob = async () => {
-      stalled.calls.cancel += 1;
-      return { ok: false, error: 'cancel refused' };
-    };
-    container.querySelector('[data-action="stalled-cancel-retry"]').click();
+    assert.equal(container.querySelector('.braid-ins-tab.is-active')?.dataset?.insTab, 'trace');
+    assert.equal(stalled.calls.cancel + stalled.calls.restart, 0, 'legacy cards are advisory only');
+    container.querySelector('[data-ins-tab="conversation"]').click();
     await flushMicrotasks();
-    assert.equal(stalled.calls.cancel, 2);
-    assert.equal(stalled.calls.restart, 1, 'no restart after a failed cancel');
     stalledWb.destroy();
 
     const definite = makeAdapter([
@@ -416,7 +406,8 @@ test('reconnecting, stalled and definite/unknown recovery notices stay distinct'
     const primary = container
       .querySelector('.braid-rec-actions')
       .children.find((node) => String(node.className).includes('is-primary'));
-    assert.ok(primary, 'the definite rerun is the primary action');
+    assert.equal(primary, undefined, 'failure certainty is not restart evidence');
+    assert.equal(container.querySelector('.braid-rec-actions').children[0].disabled, true);
     assert.equal(container.querySelector('[data-action="recovery-view-diff"]'), null);
     definiteWb.destroy();
 
@@ -548,7 +539,7 @@ test('a loop notice reuses the stalled strip and clears in place', async () => {
     assert.match(collectText(strip), /bash/);
     assert.match(collectText(strip), /3/);
     assert.ok(strip.querySelector('[data-action="stalled-view-log"]'));
-    assert.ok(strip.querySelector('[data-action="stalled-cancel-retry"]'));
+    assert.equal(strip.querySelector('[data-action="stalled-cancel-retry"]'), null);
 
     // Real progress clears the notice: the next detail poll drops the strip in place.
     adapter.fetchDetail = async (id) => ({

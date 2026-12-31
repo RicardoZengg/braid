@@ -7,6 +7,7 @@ import { buildSpawnCommand, braidHomeDir } from './targets.mjs';
 import { PACKAGE_ROOT } from './installer-templates.mjs';
 import { syncDshClient } from './ui/sync-dsh-client.mjs';
 import { PACKAGE_VERSION } from './update-check.mjs';
+import { invokeNativeCoreAction } from './native-core.mjs';
 
 export const INSTALLABLE_HOSTS = Object.freeze(HOST_IDS.filter((id) => HOST_SPECS[id].installable));
 const REPO_URL = 'https://github.com/RicardoZengg/braid';
@@ -19,6 +20,34 @@ const KEYWORDS = (
 
 const DSH_PACKAGE_NAME = '@ricardozengg/braid';
 const LEGACY_DSH_PACKAGE_NAME = 'braid';
+
+export function installPlan(
+  host,
+  discovered = {},
+  { ids = Object.keys(discovered), config, force = false } = {}
+) {
+  const targets = ids.map((id) => ({
+    id,
+    installed: Boolean(discovered[id]?.installed),
+    binary: Boolean(discovered[id]?.binary),
+    enabled: config?.agents?.[id]?.enabled !== false,
+  }));
+  const decision = invokeNativeCoreAction('install_plan', {
+    host,
+    hosts: INSTALLABLE_HOSTS,
+    targets,
+    force,
+  });
+  if (decision) return decision;
+  if (host !== 'all' && !INSTALLABLE_HOSTS.includes(host))
+    throw new Error('Invalid installation host');
+  return {
+    hosts: host === 'all' ? INSTALLABLE_HOSTS : [host],
+    mount: targets.filter((t) => force || (t.installed && t.enabled)).map((t) => t.id),
+    pin: targets.filter((t) => t.installed && t.binary).map((t) => t.id),
+    registerDsh: host === 'dsh',
+  };
+}
 
 function writeJsonFile(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -121,6 +150,14 @@ export function registrationReceipt({
   error = '',
   nextCommand = '',
 } = {}) {
+  const decision = invokeNativeCoreAction('registration_receipt', {
+    dryRun,
+    attempted,
+    ok,
+    error,
+    nextCommand,
+  });
+  if (decision) return decision;
   if (dryRun) return { registration_status: 'prepared' };
   if (attempted && ok) return { registration_status: 'registered' };
   const receipt = attempted
@@ -313,14 +350,55 @@ export function installForGrokHost({ dryRun = false, packageRoot = PACKAGE_ROOT 
   };
 }
 
+// Neither a path in the installation ledger nor a directory name proves ownership.
+function bundleManifest(root, ...parts) {
+  try {
+    let dir = root;
+    for (const part of ['', ...parts]) {
+      dir = path.join(dir, part);
+      if (fs.lstatSync(dir).isSymbolicLink()) return null;
+    }
+    return JSON.parse(fs.readFileSync(dir, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function ownedBundle(host, plugin, market = null) {
+  const decision = invokeNativeCoreAction('uninstall_scope', { host, plugin, market });
+  if (decision) return decision.owned === true;
+  return (
+    plugin?.name === 'braid' &&
+    (host === 'agy'
+      ? plugin.repository === REPO_URL
+      : market?.name === 'braid-local' &&
+        Array.isArray(market.plugins) &&
+        market.plugins.some(
+          (item) => item?.name === 'braid' && item.source?.path === './plugins/braid'
+        ))
+  );
+}
+
+function removeEmpty(dir) {
+  if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+}
+
 function uninstallAgy({ manifest, dryRun, agyPluginsRoot }) {
   const defaultRoot =
     agyPluginsRoot ||
     process.env.BRAID_AGY_PLUGINS_DIR ||
     path.join(os.homedir(), '.gemini', 'config', 'plugins');
-  const pluginDir = manifest.hosts?.agy?.pluginDir || path.join(defaultRoot, 'braid');
-  const existed = fs.existsSync(pluginDir);
-  if (existed && !dryRun) fs.rmSync(pluginDir, { recursive: true, force: true });
+  const pluginDir = path.join(defaultRoot, 'braid');
+  const recorded = manifest.hosts?.agy?.pluginDir;
+  const existed =
+    (!recorded || path.resolve(recorded) === path.resolve(pluginDir)) &&
+    ownedBundle('agy', bundleManifest(pluginDir, 'plugin.json'));
+  if (existed && !dryRun) {
+    for (const part of ['plugin.json', 'README.md', 'skills', 'sidecars', 'assets']) {
+      fs.rmSync(path.join(pluginDir, part), { recursive: true, force: true });
+    }
+    removeEmpty(pluginDir);
+  }
   return { host: 'agy', dryRun, path: pluginDir, removed: existed };
 }
 
@@ -329,11 +407,16 @@ function uninstallCodex({ manifest, dryRun, codexMarketplaceRoot, discovered, re
     codexMarketplaceRoot ||
     process.env.BRAID_CODEX_MARKETPLACE_DIR ||
     path.join(braidHomeDir(), 'codex-marketplace');
-  const marketRoot = manifest.hosts?.codex?.marketplaceRoot || defaultRoot;
-  const existed = fs.existsSync(marketRoot);
+  const marketRoot = defaultRoot;
+  const recorded = manifest.hosts?.codex?.marketplaceRoot;
+  const market = bundleManifest(marketRoot, '.agents', 'plugins', 'marketplace.json');
+  const plugin = bundleManifest(marketRoot, 'plugins', 'braid', '.codex-plugin', 'plugin.json');
+  const existed =
+    (!recorded || path.resolve(recorded) === path.resolve(marketRoot)) &&
+    ownedBundle('codex', plugin, market);
   const cli = { attempted: false, ok: false };
   const codexBin = discovered?.codex?.binary;
-  if (registerWithCli && codexBin && !dryRun) {
+  if (existed && registerWithCli && codexBin && !dryRun) {
     cli.attempted = true;
     const pRm = runHostCli(codexBin, [
       '--enable',
@@ -352,7 +435,17 @@ function uninstallCodex({ manifest, dryRun, codexMarketplaceRoot, discovered, re
     ]);
     cli.ok = pRm.status === 0 || mRm.status === 0;
   }
-  if (existed && !dryRun) fs.rmSync(marketRoot, { recursive: true, force: true });
+  if (existed && !dryRun) {
+    fs.rmSync(path.join(marketRoot, 'plugins', 'braid'), { recursive: true, force: true });
+    const file = path.join(marketRoot, '.agents', 'plugins', 'marketplace.json');
+    market.plugins = market.plugins.filter(
+      (item) => item?.name !== 'braid' || item.source?.path !== './plugins/braid'
+    );
+    if (market.plugins.length || Object.keys(market).length > 2) writeJsonFile(file, market);
+    else fs.rmSync(file);
+    for (const part of ['plugins', '.agents/plugins', '.agents', ''])
+      removeEmpty(path.join(marketRoot, part));
+  }
   return { host: 'codex', dryRun, path: marketRoot, removed: existed, cli };
 }
 
@@ -405,7 +498,7 @@ export function runUninstall({
   agyPluginsRoot,
   codexMarketplaceRoot,
 } = {}) {
-  const targetHosts = host === 'all' ? INSTALLABLE_HOSTS : [host];
+  const { hosts: targetHosts } = installPlan(host);
   const manifestPath = installManifestPath();
   const manifest = readInstallManifest(manifestPath);
   const ctx = {
@@ -420,8 +513,10 @@ export function runUninstall({
 
   for (const h of targetHosts) {
     const uninstaller = Object.hasOwn(HOST_UNINSTALLERS, h) ? HOST_UNINSTALLERS[h] : null;
-    if (uninstaller) results.push(uninstaller(ctx));
-    if (!dryRun && manifest.hosts && manifest.hosts[h]) delete manifest.hosts[h];
+    if (!uninstaller) continue;
+    const result = uninstaller(ctx);
+    results.push(result);
+    if (!dryRun && result.removed && manifest.hosts?.[h]) delete manifest.hosts[h];
   }
 
   if (!dryRun && fs.existsSync(manifestPath)) {

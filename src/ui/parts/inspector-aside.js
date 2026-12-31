@@ -1,5 +1,5 @@
-/* Inspector metadata aside plus the redacted Markdown export used by the reply footer. */
-function redactExportMarkdown(raw) {
+/* Extra display protection for callback diagnostics, never a substitute for backend export. */
+function redactCallbackError(raw) {
   return String(raw || '')
     .replace(
       /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu,
@@ -17,21 +17,6 @@ function redactExportMarkdown(raw) {
       /(\bAuthorization\s*:\s*Bearer\s+)([A-Za-z0-9._~+/=-]{16,})/giu,
       '$1[REDACTED:BEARER_TOKEN]'
     );
-}
-
-function buildJobMarkdownExport(job, detail) {
-  const title = `${job.target || 'agent'} · ${shortModelLabel(job.model, job.effort)}`;
-  const prompt = (detail && detail.prompt) || job.prompt_preview || '';
-  const reply = (detail && detail.result_text) || '';
-  return redactExportMarkdown(
-    `# Braid Delegation: ${title}\n\n` +
-      `- **Job ID**: \`${job.id}\`\n` +
-      `- **Status**: ${job.status}\n` +
-      (job.branch ? `- **Branch**: \`${job.branch}\`\n` : '') +
-      `- **Duration**: ${formatClockDuration(job.elapsed_ms)}\n\n` +
-      `## Prompt\n\n${prompt}\n\n` +
-      `## Reply\n\n${reply || '*(no reply yet)*'}\n`
-  );
 }
 
 function reinjectStatusLabel(receipt, tr) {
@@ -292,7 +277,7 @@ function createInspectorAside(ctx) {
     if (item.exit_code != null) {
       appendDetailRow(rows, 'Exit', `exit ${item.exit_code}`, 'data-callback-exit');
     }
-    const reason = redactExportMarkdown(item.error || '');
+    const reason = redactCallbackError(item.error || '');
     if (reason) appendDetailRow(rows, tr.callbackReason, reason, 'data-callback-reason');
     if (item.attempts) {
       appendDetailRow(

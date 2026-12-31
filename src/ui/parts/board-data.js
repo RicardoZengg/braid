@@ -2,6 +2,7 @@
 function createBoardData(ctx) {
   const { state, t, adapter, modelPicker } = ctx;
   const copyTimers = new Map();
+  const restarting = new Set();
 
   function clearInlineDeleteConfirm() {
     if (state.deleteConfirmTimer) {
@@ -65,30 +66,8 @@ function createBoardData(ctx) {
       if (!res || res.ok === false) {
         throw new Error((res && (res.error || res.message)) || 'Failed to update archive state.');
       }
-      const updated = new Set(
-        Array.isArray(res.updated) && res.updated.length > 0 ? res.updated : [job.id]
-      );
-      const entry =
-        state.sessionTree && state.sessionTree.byTurn && state.sessionTree.byTurn.get(job.id);
-      const threadIds =
-        entry && entry.thread && Array.isArray(entry.thread.turn_ids) ? entry.thread.turn_ids : [];
-      for (const id of threadIds) updated.add(id);
-      if (
-        threadIds.length === 0 &&
-        state.sessionTree &&
-        Array.isArray(state.sessionTree.sessions)
-      ) {
-        for (const sess of state.sessionTree.sessions) {
-          for (const th of sess.threads || []) {
-            if (
-              th.head_job_id === job.id ||
-              (Array.isArray(th.turn_ids) && th.turn_ids.includes(job.id))
-            ) {
-              for (const id of th.turn_ids || []) updated.add(id);
-            }
-          }
-        }
-      }
+      if (!Array.isArray(res.updated) || !res.updated.length) return ctx.refresh({ force: true });
+      const updated = new Set(res.updated);
       const stamp = nextArchived ? new Date().toISOString() : null;
       state.jobs = state.jobs.map((j) => (updated.has(j.id) ? { ...j, archived_at: stamp } : j));
       state.error = '';
@@ -187,37 +166,33 @@ function createBoardData(ctx) {
   }
 
   async function handleCardRetry(job) {
-    if (
-      !job ||
-      state.destroyed ||
-      recoveryBlock(job, state.details.get(job.id), 'restart', state.boardStale)
-    )
-      return;
+    if (!job || state.destroyed || typeof adapter?.restartJob !== 'function') return;
+    const rev = state.scopeRev;
+    const detail = state.details.get(job.id);
+    const current = () =>
+      !state.destroyed &&
+      rev === state.scopeRev &&
+      state.jobs.some((row) => !row._ambiguous && matchesRecoveryDetail(row, detail));
+    if (recoveryBlock(job, detail, 'restart', state.boardStale) || !current()) return;
+    const key = JSON.stringify([job.trajectory_id, job.id, job.execution_id]);
+    if (restarting.has(key)) return;
+    restarting.add(key);
     const tr = t();
-    if (adapter && typeof adapter.restartJob === 'function') {
-      try {
-        const res = await adapter.restartJob({ id: job.id, ...recoveryTarget(job) });
-        if (res && res.ok) {
-          showBraidToast(tr.directRestartSentToast, 'ok');
-          if (typeof ctx.refresh === 'function') await ctx.refresh({ force: true });
-        } else {
-          showBraidToast((res && res.error) || tr.diffReviewErrToast, 'error');
-        }
-      } catch (err) {
-        showBraidToast((err && err.message) || tr.diffReviewErrToast, 'error');
+    try {
+      const res = await adapter.restartJob({ id: job.id, ...recoveryTarget(job, detail) });
+      if (!current()) return;
+      if (res?.ok) showBraidToast(tr.directRestartSentToast, 'ok');
+      else showBraidToast(res?.error || tr.diffReviewErrToast, 'error');
+    } catch (err) {
+      if (current()) showBraidToast(err?.message || tr.diffReviewErrToast, 'error');
+    } finally {
+      restarting.delete(key);
+      if (current()) {
+        state.details.delete(job.id);
+        ctx.renderCardById(job.id);
+        void ctx.refresh({ force: true });
       }
-      return;
     }
-    if (adapter && typeof adapter.prefillInput === 'function') {
-      try {
-        await adapter.prefillInput(`braid restart ${job.id}`);
-        showBraidToast(tr.insertedInline, 'ok');
-      } catch {
-        showBraidToast(tr.diffReviewErrToast, 'error');
-      }
-      return;
-    }
-    showBraidToast(tr.diffReviewErrToast, 'error');
   }
 
   async function handleCardHandoff(job, targetId) {

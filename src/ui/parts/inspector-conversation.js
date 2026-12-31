@@ -408,7 +408,7 @@ function createInspectorConversation(ctx) {
           );
           const code = callbackChannelCodeText(item);
           if (code) row.appendChild(el('span', 'braid-callback-code braid-mono', code));
-          const reason = redactExportMarkdown(item.error || '');
+          const reason = redactCallbackError(item.error || '');
           if (reason) row.appendChild(el('span', 'braid-callback-reason braid-mono', reason));
           const det = el('details', 'braid-callback-details');
           det.appendChild(
@@ -531,32 +531,45 @@ function createInspectorConversation(ctx) {
       more.appendChild(forkBtn);
     }
     const mdBtn = el('button', 'braid-ghost-btn', tr.insExportMd);
+    const epoch = st.selectionEpoch;
+    const trajectoryId = activeTrajectoryId();
+    const current = () =>
+      !st.destroyed &&
+      !ctx.detailBlocked() &&
+      st.selectionEpoch === epoch &&
+      activeTrajectoryId() === trajectoryId &&
+      st.job?.recovery?.revision === job.recovery?.revision;
     mdBtn.type = 'button';
-    mdBtn.disabled = Boolean(st.exportingMd);
+    mdBtn.disabled =
+      Boolean(st.exportingMd) || !current() || typeof adapter?.exportMarkdown !== 'function';
+    if (mdBtn.disabled && !st.exportingMd) mdBtn.title = tr.recoveryReadOnly;
     mdBtn.setAttribute('data-action', 'export-markdown');
     mdBtn.addEventListener('click', async () => {
-      if (st.exportingMd) return;
-      let md = '';
-      if (adapter && typeof adapter.exportMarkdown === 'function') {
-        st.exportingMd = true;
-        render();
-        try {
-          const res = await adapter.exportMarkdown(st.job.id, {
-            trajectoryId: activeTrajectoryId(),
-            includeThread: true,
-          });
-          if (res && res.ok && typeof res.markdown === 'string') md = res.markdown;
-        } catch {
-          /* fall back to client-side redacted markdown */
-        } finally {
-          st.exportingMd = false;
-          if (!st.destroyed) render();
+      if (mdBtn.disabled || st.exportingMd || !current()) return;
+      st.exportingMd = true;
+      render();
+      try {
+        const res = await adapter.exportMarkdown(job.id, { trajectoryId, includeThread: true });
+        if (!current()) return;
+        if (
+          res?.ok !== true ||
+          res.job_id !== job.id ||
+          !Number.isSafeInteger(res.redacted_count) ||
+          res.redacted_count < 0 ||
+          typeof res.markdown !== 'string' ||
+          !res.markdown.trim()
+        ) {
+          showBraidToast(tr.recoveryStale, 'error');
+          return;
         }
+        const ok = await copyTextSafe(res.markdown);
+        if (ok && current()) showBraidToast(tr.insExportMdToast || tr.copiedInline, 'ok');
+      } catch {
+        if (current()) showBraidToast(tr.recoveryStale, 'error');
+      } finally {
+        st.exportingMd = false;
+        if (!st.destroyed) render();
       }
-      if (st.destroyed || st.job?.id !== job.id) return;
-      if (!md) md = buildJobMarkdownExport(job, st.detail);
-      const ok = await copyTextSafe(md);
-      if (ok) showBraidToast(tr.insExportMdToast || tr.copiedInline, 'ok');
     });
     more.appendChild(mdBtn);
 

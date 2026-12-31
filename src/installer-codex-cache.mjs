@@ -4,6 +4,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { replaceFile } from './state-lock.mjs';
 import { PACKAGE_VERSION } from './update-check.mjs';
+import { invokeNativeCoreAction } from './native-core.mjs';
 
 function listFiles(root) {
   const files = [];
@@ -83,17 +84,22 @@ export function recoverCodexCache(
   const cacheSet = new Set(cacheFiles);
   const extraInCache = cacheFiles.filter((name) => !bundleSet.has(name));
   const extraInBundle = files.filter((name) => !cacheSet.has(name));
-  if (
-    extraInCache.some((name) => !isManagedRelPath(name)) ||
-    extraInBundle.some((name) => !isManagedRelPath(name))
-  ) {
-    return null;
-  }
   const manifest = path.join('.codex-plugin', 'plugin.json');
-  for (const root of [bundle, cache]) {
-    const plugin = JSON.parse(fs.readFileSync(path.join(root, manifest), 'utf8'));
-    if (plugin.name !== 'braid' || plugin.version !== PACKAGE_VERSION) return null;
-  }
+  const plugins = [bundle, cache].map((root) =>
+    JSON.parse(fs.readFileSync(path.join(root, manifest), 'utf8'))
+  );
+  const changed = [...extraInCache, ...extraInBundle];
+  const decision = invokeNativeCoreAction('codex_cache_policy', {
+    version: PACKAGE_VERSION,
+    bundle: plugins[0],
+    cache: plugins[1],
+    changed,
+  });
+  const allow = decision
+    ? decision.allow === true
+    : changed.every(isManagedRelPath) &&
+      plugins.every((plugin) => plugin?.name === 'braid' && plugin.version === PACKAGE_VERSION);
+  if (!allow) return null;
   const previous = new Map();
   const removed = new Map();
   const created = [];

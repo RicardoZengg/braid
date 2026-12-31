@@ -1,4 +1,7 @@
-//! Thin N-API binding; business logic stays in `braid-core`.
+//! Synchronous, side-effect-free host bridge. Dispatch planning stays in `braid-core`.
+
+mod actions;
+mod admin;
 
 use braid_core::{
     CORE_CONTRACT_VERSION, CoreError, EffectState, ErrorCategory, Handshake,
@@ -250,7 +253,7 @@ pub fn is_compatible_version(version: f64) -> bool {
 /// Synchronous queries over host-scoped paths or trusted replay facts only.
 #[napi_derive::napi]
 pub fn invoke_readonly_query_json(request_json: String) -> String {
-    let result = parse_query(&request_json).and_then(|request| {
+    let result = parse_request(&request_json, "query").and_then(|request| {
         let op = &request["operation"];
         let payload = &request["payload"];
         if op == TIMELINE_OP {
@@ -280,7 +283,7 @@ fn query_response(result: ReadResult<String>) -> String {
 /// Execute the frozen v1 `readJobEventTimeline` read-only query in `braid-core`.
 #[napi_derive::napi]
 pub fn read_job_event_timeline_json(request_json: String) -> String {
-    query_response(parse_query(&request_json).and_then(|request| {
+    query_response(parse_request(&request_json, "query").and_then(|request| {
         if request["operation"] != TIMELINE_OP {
             return Err(UNAVAILABLE);
         }
@@ -337,13 +340,13 @@ pub fn echo_query_probe_json(request_json: String) -> String {
     }
 }
 
-fn parse_query(input: &str) -> ReadResult<Value> {
+fn parse_request(input: &str, kind: &str) -> ReadResult<Value> {
     let request: Value = serde_json::from_str(input).map_err(|_| INVALID)?;
     text(&request["operation"])?;
     object(&request["payload"])?;
     if request.as_object().ok_or(INVALID)?.len() != 4
         || request.get("version").is_none()
-        || request["kind"] != "query"
+        || request["kind"] != kind
     {
         return Err(INVALID);
     }
@@ -369,7 +372,7 @@ fn timeline_result(p: &Value) -> ReadResult<String> {
 }
 
 fn probe_offset(input: &str) -> ReadResult<u64> {
-    let request = parse_query(input)?;
+    let request = parse_request(input, "query")?;
     if request["operation"] != "echoQueryProbe" {
         return Err(UNAVAILABLE);
     }

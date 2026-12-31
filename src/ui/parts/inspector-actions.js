@@ -103,10 +103,7 @@ function createInspectorActions(ctx) {
     if (!st.job || Boolean(ctx.recoveryBlocked('restart')) || st.dispatchingAction) return;
     const tr = t();
     const targetJobId = st.job.id;
-    if (!adapter || typeof adapter.restartJob !== 'function') {
-      emitCmd(`braid restart ${targetJobId}`);
-      return;
-    }
+    if (typeof adapter?.restartJob !== 'function') return;
     const current = ctx.beginAction();
     render();
     try {

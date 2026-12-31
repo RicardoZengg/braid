@@ -317,19 +317,14 @@ function createWorkbenchWorkspaces(ctx) {
       for (const job of groupJobs) jobs.push(job);
       const jobsById = new Map(groupJobs.map((job) => [job.id, job]));
       const { board } = group;
-      // 跨工作区拆分后只在本组任务上重建，老客户端也走这条兼容路径。
+      // Preserve server threads when splitting a family board. Never infer scope from lineage.
       const tree =
         board.jobs.length === group.jobs.length &&
         board.jobs.every(
           (j) => jobsById.has(j.id) && (!j.trajectory_id || j.trajectory_id === group.trajectoryId)
         )
           ? resolveSessionTree(board, group.jobs)
-          : buildClientSessionTreeFallback(
-              group.jobs,
-              board.session_titles,
-              primaryBoard.caller_session_id,
-              board.session_notes
-            );
+          : pruneSessionTree(board.session_tree || primaryBoard.session_tree, group.jobs);
       const serverThreads = new Map();
       for (const s of board.session_tree?.sessions || []) {
         for (const th of s.threads || []) {
@@ -501,24 +496,51 @@ function createWorkbenchWorkspaces(ctx) {
     const seen = new Set();
     const jobsByKey = new Map(st.jobs.map((job) => [boardJobKey(job), job]));
     for (const id of ids || []) {
-      const job = jobsByKey.get(id);
-      if (!job || job._board_stale) continue;
-      const trajectoryId = job._trajectory_id || job.trajectory_id || '';
-      const key = batchItemKey({ trajectoryId, id: job.id });
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const tree = st.sessionTree.byTurn.get(boardJobKey(job)) || st.sessionTree.byTurn.get(job.id);
-      frozen.push({
-        id: job.id,
-        trajectoryId,
-        executionId: job.execution_id || job.execution_seq || job.workflow?.execution_seq || null,
-        parentKey: tree?.sess.raw_key,
-        status: job.status || null,
-        target: job.target || null,
-        workspace: job._workspace_root || job.workspace_root || '',
-        label: job.prompt_preview || job.id,
-        threadIds: (tree?.thread?.turn_ids || [job.id]).map((key) => jobsByKey.get(key)?.id || key),
-      });
+      const tree = st.sessionTree.byTurn.get(id);
+      const thread = tree?.thread;
+      const trajectoryId = tree?.sess.trajectory_id;
+      const turns = Array.isArray(thread?.turn_ids)
+        ? thread.turn_ids.map((key) => jobsByKey.get(key))
+        : [];
+      if (
+        !trajectoryId ||
+        thread?.head_job_id !== id ||
+        !turns.length ||
+        !thread.turn_ids.includes(id) ||
+        (thread.trajectory_id && thread.trajectory_id !== trajectoryId) ||
+        turns.some(
+          (job) =>
+            !job ||
+            job._board_stale ||
+            job._ambiguous ||
+            job.recovery?.blocked ||
+            job.trajectory_id !== trajectoryId ||
+            job._trajectory_id !== trajectoryId ||
+            !job.execution_id ||
+            !job.recovery?.revision
+        )
+      ) {
+        onRefresh();
+        return [];
+      }
+      const threadIds = turns.map((job) => job.id);
+      for (const job of turns) {
+        const key = batchItemKey({ trajectoryId, id: job.id });
+        if (seen.has(key)) continue;
+        seen.add(key);
+        frozen.push({
+          id: job.id,
+          trajectoryId,
+          executionId: job.execution_id,
+          recoveryRevision: job.recovery.revision,
+          parentKey: tree.sess.raw_key,
+          status: job.status || null,
+          target: job.target || null,
+          workspace: job._workspace_root || job.workspace_root || '',
+          label: job.prompt_preview || job.id,
+          threadIds,
+        });
+      }
     }
     return frozen;
   }
@@ -562,11 +584,8 @@ function createWorkbenchWorkspaces(ctx) {
     const add = (raw, fallbackStatus = 'pending') => {
       const id = typeof raw === 'string' ? raw : raw?.id;
       if (!id) return;
-      const item = items.find((entry) => entry.id === id) || {
-        id,
-        trajectoryId: items[0]?.trajectoryId || '',
-        label: id,
-      };
+      const item = items.find((entry) => entry.id === id);
+      if (!item) return;
       const rawStatus = typeof raw === 'object' ? raw.status : fallbackStatus;
       const status = ['success', 'skipped', 'failed', 'pending'].includes(rawStatus)
         ? rawStatus
@@ -618,26 +637,25 @@ function createWorkbenchWorkspaces(ctx) {
     let count = 0;
     let error = null;
     const allResults = [];
+    const gen = scopeGen;
     const requests = [...bucketByTrajectory(selection)].map(async ([trajectoryId, items]) => {
       const ids = items.map((item) => item.id);
-      const payload =
-        operation === 'delete'
-          ? {
-              ids,
-              trajectoryId: trajectoryId || undefined,
-              includeThread: true,
-              cancelRunning: false,
-            }
-          : {
-              ids,
-              trajectoryId: trajectoryId || undefined,
-              includeThread: true,
-              archived: Boolean(options.archived),
-            };
+      const payload = { ids, trajectoryId, includeThread: false };
+      if (operation === 'delete') {
+        payload.cancelRunning = false;
+        payload.selections = items.map(({ id, executionId, recoveryRevision }) => ({
+          id,
+          executionId,
+          recoveryRevision,
+        }));
+      } else payload.archived = Boolean(options.archived);
       try {
         const response = await adapter[method](payload);
+        if (st.destroyed || gen !== scopeGen) return;
         const successKey = operation === 'delete' ? 'deleted' : 'updated';
-        const changed = Array.isArray(response?.[successKey]) ? response[successKey] : [];
+        const changed = Array.isArray(response?.[successKey])
+          ? response[successKey].filter((id) => ids.includes(id))
+          : [];
         count += changed.length;
         if (operation === 'delete' && changed.length)
           patchSharedUi({ jobsRemoved: { trajectoryId, ids: new Set(changed) } });
@@ -700,7 +718,7 @@ function createWorkbenchWorkspaces(ctx) {
     st.batchDeleteArmedFor = '';
     if (operation === 'archive') {
       for (const [trajectoryId, items] of bucketByTrajectory(changedSelection)) {
-        const affectedIds = [...new Set(items.flatMap((item) => item.threadIds || [item.id]))];
+        const affectedIds = items.map((item) => item.id);
         patchSharedUi({
           lastArchiveAt: Date.now(),
           archiveTrajectoryId: trajectoryId,
@@ -790,14 +808,25 @@ function createWorkbenchWorkspaces(ctx) {
     }
   }
 
-  function boardThreadIdsByJob(board, jobs) {
+  function completeTrajectory(board, trajectoryId) {
+    return (
+      board?.ok === true &&
+      !board.partial &&
+      !board.has_more &&
+      board.trajectory_id === trajectoryId &&
+      Array.isArray(board.jobs) &&
+      board.jobs.every((job) => job.trajectory_id === trajectoryId)
+    );
+  }
+
+  function boardThreadIdsByJob(board, trajectoryId) {
     const byJob = new Map();
-    const tree = resolveSessionTree(board, jobs);
-    for (const sess of tree?.sessions || []) {
+    for (const sess of board.session_tree?.sessions || []) {
       for (const th of sess.threads || []) {
-        const ids =
-          Array.isArray(th.turn_ids) && th.turn_ids.length ? th.turn_ids : [th.head_job_id];
-        for (const tid of ids) if (tid) byJob.set(tid, ids);
+        if (th.trajectory_id && th.trajectory_id !== trajectoryId) continue;
+        if (Array.isArray(th.turn_ids) && th.turn_ids.includes(th.head_job_id)) {
+          for (const id of th.turn_ids) byJob.set(id, th.turn_ids);
+        }
       }
     }
     return byJob;
@@ -834,35 +863,34 @@ function createWorkbenchWorkspaces(ctx) {
         try {
           const board = await adapter.fetchTrajectoryJobs(trajectoryId);
           if (gen !== scopeGen || st.destroyed) return;
-          if (!board || board.ok === false || !Array.isArray(board.jobs)) {
+          if (!completeTrajectory(board, trajectoryId)) {
             blocked.push(
               ...items.map((item) => batchResultEntry(item, 'pending', 'recheck_failed'))
             );
             continue;
           }
           const jobs = board.jobs;
-          const threadIdsByJob = boardThreadIdsByJob(board, jobs);
+          const threadIdsByJob = boardThreadIdsByJob(board, trajectoryId);
           for (const item of items) {
             const current = jobs.find((job) => job.id === item.id);
             if (!current) {
               blocked.push(batchResultEntry(item, 'skipped', 'not_found'));
               continue;
             }
-            const currentExecution =
-              current.execution_id ||
-              current.execution_seq ||
-              current.workflow?.execution_seq ||
-              null;
-            if (item.executionId && currentExecution && item.executionId !== currentExecution) {
+            if (
+              current._ambiguous ||
+              current.recovery?.blocked ||
+              item.executionId !== current.execution_id ||
+              item.recoveryRevision !== current.recovery?.revision
+            ) {
               blocked.push(batchResultEntry(item, 'skipped', 'execution_changed'));
               continue;
             }
-            const currentThreadIds = Array.isArray(current.thread_ids)
-              ? [...current.thread_ids]
-              : [...(threadIdsByJob.get(item.id) || [item.id])];
-            const prevScope = [...(item.threadIds || [item.id])].sort().join('|');
-            const nextScope = [...currentThreadIds].sort().join('|');
-            if (item.threadIds?.length && prevScope !== nextScope) {
+            const currentThreadIds = threadIdsByJob.get(item.id);
+            if (
+              !currentThreadIds ||
+              JSON.stringify(item.threadIds) !== JSON.stringify(currentThreadIds)
+            ) {
               blocked.push(batchResultEntry(item, 'skipped', 'scope_changed'));
               continue;
             }
@@ -939,7 +967,7 @@ function createWorkbenchWorkspaces(ctx) {
         try {
           const board = await adapter.fetchTrajectoryJobs(trajectoryId);
           if (gen !== scopeGen || st.destroyed) return;
-          if (!board || board.ok === false || !Array.isArray(board.jobs)) {
+          if (!completeTrajectory(board, trajectoryId)) {
             checked.push(
               ...items.map((item) => batchResultEntry(item, 'pending', 'recheck_failed'))
             );

@@ -102,6 +102,26 @@ function createFixture() {
   return { adapter, cloudJob, backendJob, state };
 }
 
+// Multi-turn navigation and thread-wide writes need the same scope as a real host snapshot.
+function withSessionTrees(adapter, { batch = false } = {}) {
+  const withTree = (read) => async (...args) => {
+    const board = await read(...args);
+    if (batch) board.trajectory_id ||= args[0];
+    const jobs = batch
+      ? board.jobs.map((job) => ({
+          trajectory_id: board.trajectory_id,
+          execution_id: `run-${job.id}`,
+          recovery: { revision: `rev-${job.id}`, reasons: [] },
+          ...job,
+        }))
+      : board.jobs;
+    return { ...board, jobs, session_tree: buildSessionTree(jobs) };
+  };
+  adapter.fetchBoard = withTree(adapter.fetchBoard);
+  adapter.fetchTrajectoryJobs = withTree(adapter.fetchTrajectoryJobs);
+  return adapter;
+}
+
 test('primary cards and details are usable before a slow trajectory returns', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const { adapter, state, cloudJob } = createFixture();
@@ -320,7 +340,7 @@ test('reopening a thread restores the chosen turn after workspace and search cha
         thread_turns: [first, cloudJob],
       };
     };
-    const wb = BraidBoard.mountWorkbench(container, adapter);
+    const wb = BraidBoard.mountWorkbench(container, withSessionTrees(adapter));
     await flushMicrotasks();
     container.querySelector('.braid-turn-chip').click();
     await flushMicrotasks();
@@ -778,10 +798,37 @@ test('a transient trajectory board failure keeps its workspace alive', async () 
   });
 });
 
+test('a missing session tree is navigation only, never a batch scope', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const { adapter, cloudJob, state } = createFixture();
+    const next = { ...cloudJob, id: 'next', continued_from: cloudJob.id };
+    let reads = 0;
+    adapter.fetchBoard = async () => {
+      reads += 1;
+      return { trajectory_id: 'traj-cloud', workspace: CLOUD, jobs: [cloudJob, next] };
+    };
+    const wb = BraidBoard.mountWorkbench(container, adapter);
+    try {
+      await flushMicrotasks();
+      assert.equal(container.querySelectorAll('.braid-wb-card').length, 3);
+      assert.equal(container.querySelector('[data-action="toggle-turns"]'), null);
+      container.querySelector('[data-action="toggle-batch-select"]').click();
+      container.querySelector('[data-action="wb-batch-select-all"]').click();
+      const before = reads;
+      container.querySelector('[data-action="wb-batch-archive"]').click();
+      await flushMicrotasks();
+      assert.equal(state.archiveCalls.length, 0);
+      assert.ok(reads > before);
+    } finally {
+      wb.destroy();
+    }
+  });
+});
+
 test('the batch bar paints labels up front and deletes per trajectory', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const { adapter, state } = createFixture();
-    const wb = BraidBoard.mountWorkbench(container, adapter);
+    const wb = BraidBoard.mountWorkbench(container, withSessionTrees(adapter, { batch: true }));
     await flushMicrotasks();
 
     container.querySelector('[data-action="toggle-batch-select"]').click();
@@ -840,11 +887,16 @@ test('the batch bar paints labels up front and deletes per trajectory', async ()
     ]);
     assert.equal(
       state.deleteCalls.every(
-        (call) => call.includeThread === true && call.cancelRunning === false
+        (call) => call.includeThread === false && call.cancelRunning === false
       ),
       true,
-      'batch delete keeps the safe no-cancel default'
+      'batch delete cannot expand a confirmed selection or cancel live jobs'
     );
+    for (const { ids, selections } of state.deleteCalls) {
+      assert.deepEqual(selections, ids.map((id) => ({
+        id, executionId: `run-${id}`, recoveryRevision: `rev-${id}`,
+      })));
+    }
     wb.destroy();
   });
 });
@@ -866,6 +918,7 @@ test('batch results preserve successes and single-flight retry only failed items
         ? { ok: false, failed: [{ id: opts.ids[0], error: 'disk_busy' }] }
         : { ok: true, deleted: opts.ids };
     };
+    withSessionTrees(adapter, { batch: true });
     const originalFetch = adapter.fetchTrajectoryJobs;
     let retryFetches = 0;
     let releaseRetry;
@@ -1123,7 +1176,7 @@ test('P1-06 workbench: dispatch entry, grouped nav, turns, followup meta and emp
       report_reinject: { status: 'delivered' },
     });
 
-    const wb = BraidBoard.mountWorkbench(container, adapter);
+    const wb = BraidBoard.mountWorkbench(container, withSessionTrees(adapter));
     await flushMicrotasks();
 
     // Sidebar grouped nav & new-delegation entry
@@ -1199,6 +1252,9 @@ test('P1-07 sidebar: state actions, scroll preservation and cross-window archive
     });
     const errJob = makeJob('sb-err-1', {
       status: 'error',
+      trajectory_id: 'traj-sync',
+      execution_id: 'exec-error',
+      recovery: { revision: 'rev-error', reasons: [] },
       caller_match: true,
       caller_host: 'agy',
       caller_session_id: 'sess-sync',
@@ -1224,6 +1280,7 @@ test('P1-07 sidebar: state actions, scroll preservation and cross-window archive
         ok: true,
         job_id: id,
         job: jobs.find((j) => j.id === id) || doneJob,
+        recovery: { actions: {} },
         prompt: 'prompt',
         result_text: 'result text',
       }),
@@ -1268,7 +1325,13 @@ test('P1-07 sidebar: state actions, scroll preservation and cross-window archive
 
     // Quick actions per state: cancel running, retry & handoff failed
     sbHost.querySelector('[data-action="card-cancel"]').click();
-    sbHost.querySelector('[data-action="card-retry"]').click();
+    assert.equal(sbHost.querySelector('[data-action="card-retry"]').disabled, true);
+    sbHost.querySelector('[data-action="card-view-error"]').click();
+    await flushMicrotasks();
+    const retry = sbHost.querySelector('[data-action="card-retry"]');
+    assert.equal(retry.disabled, false);
+    retry.click();
+    retry.click();
     sbHost.querySelector('[data-action="card-handoff"]').click();
     await flushMicrotasks();
     const handoffChoice = sbHost.querySelector('[data-handoff-agent]');
@@ -1276,7 +1339,7 @@ test('P1-07 sidebar: state actions, scroll preservation and cross-window archive
     handoffChoice.click();
     await flushMicrotasks();
     assert.deepEqual(calls.cancel, ['sb-run-1']);
-    assert.equal(calls.restart[0].id, 'sb-err-1');
+    assert.deepEqual(calls.restart, [{id:'sb-err-1', trajectoryId:'traj-sync', executionId:'exec-error', recoveryRevision:'rev-error'}]);
     assert.equal(calls.handoff[0].id, 'sb-err-1');
 
     // Scroll preservation on expand/collapse
@@ -1705,6 +1768,8 @@ test('settings invalidates one trajectory with stale board and checks pending', 
   await withFakeBoardEnv(async ({ BraidBoard, container, doc }) => {
     const { adapter, cloudJob, backendJob } = createFixture();
     backendJob.caller_match = true;
+    backendJob.execution_id = 'exec-backend';
+    backendJob.recovery = {revision: 'rev-backend', reasons: []};
     const wb = BraidBoard.mountWorkbench(container, adapter);
     const side = doc.createElement('div');
     const sidebar = BraidBoard.mount(side, {
@@ -1802,6 +1867,7 @@ test('H06: namesake task, exact turn and execution, A→B→A reading and scoped
         opts.trajectoryId === 'traj-cloud' ? cloudJob : id === head.id ? head : backendJob;
       return { ok: true, job: { ...job }, result_text: 'reply' };
     };
+    withSessionTrees(adapter);
     const mount = () => BraidBoard.mountWorkbench(container, adapter);
     let wb = mount();
     const groups = () => container.querySelectorAll('.braid-tree-ws');
@@ -2065,7 +2131,7 @@ test('S1/S2: retry blocks widened thread scope and drops late switched responses
         releaseDelete = () => resolve({ ok: true, deleted: opts.ids });
       });
     };
-    const wb = BraidBoard.mountWorkbench(container, adapter);
+    const wb = BraidBoard.mountWorkbench(container, withSessionTrees(adapter, { batch: true }));
     try {
       await flushMicrotasks();
       container.querySelector('[data-action="toggle-batch-select"]').click();
@@ -2125,12 +2191,12 @@ test('S3/P12: unverified batch wires Recheck and failed read never confirms', as
     const { adapter } = createFixture();
     adapter.deleteJobs = async () => ({ ok: false, error: 'gateway_timeout' });
     let fetchMode = 'error';
-    const wb = BraidBoard.mountWorkbench(container, adapter);
+    const wb = BraidBoard.mountWorkbench(container, withSessionTrees(adapter, { batch: true }));
     try {
       await flushMicrotasks();
       adapter.fetchTrajectoryJobs = async (trajectoryId) => {
         if (fetchMode === 'error') return { ok: false, error: 'read_failed' };
-        return { ok: true, trajectory_id: trajectoryId, jobs: [] };
+        return { ok: true, trajectory_id: trajectoryId, partial: fetchMode === 'partial', jobs: [] };
       };
       container.querySelector('[data-action="toggle-batch-select"]').click();
       await flushMicrotasks();
@@ -2154,8 +2220,14 @@ test('S3/P12: unverified batch wires Recheck and failed read never confirms', as
       assert.equal(afterErr.querySelectorAll('.is-success').length, 0);
       assert.equal(afterErr.querySelectorAll('.is-pending').length, 2);
 
-      fetchMode = 'empty';
+      fetchMode = 'partial';
       afterErr.querySelector('[data-action="recheck-batch-result"]').click();
+      await flushMicrotasks();
+      const afterPage = container.querySelector('[data-batch-result="delete"]');
+      assert.equal(afterPage.querySelectorAll('.is-pending').length, 2);
+
+      fetchMode = 'empty';
+      afterPage.querySelector('[data-action="recheck-batch-result"]').click();
       await flushMicrotasks();
       await flushMicrotasks();
       const afterOk = container.querySelector('[data-batch-result="delete"]');
@@ -2181,7 +2253,7 @@ test('S4/S5: historical turn updates highlight and keeps keyboard nav working', 
       ...(await origFetchBoard()),
       jobs: [olderTurn, cloudJob],
     });
-    const wb = BraidBoard.mountWorkbench(container, adapter);
+    const wb = BraidBoard.mountWorkbench(container, withSessionTrees(adapter));
     try {
       await flushMicrotasks();
       container.querySelector('[data-action="toggle-turns"]').click();

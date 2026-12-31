@@ -154,10 +154,7 @@ function createBoardCards(ctx) {
     const isDone = statusKey === 'done';
     const isCanceled = statusKey === 'canceled' || statusKey === 'cancelled';
     const canCancel = !state.boardStale && typeof adapter?.cancelJob === 'function';
-    const canRetry = Boolean(
-      adapter &&
-      (typeof adapter.restartJob === 'function' || typeof adapter.prefillInput === 'function')
-    );
+    const canRetry = typeof adapter?.restartJob === 'function';
     const canContinue = Boolean(
       adapter &&
       (typeof adapter.continueJob === 'function' || typeof adapter.prefillInput === 'function')
