@@ -300,7 +300,50 @@ fn status(a: &Args, id: Option<&str>) -> CliResult {
             &json!({"worker_check":job["worker_check"]}),
             view == "compact",
         );
-        println!("{}", render(format!("{record:#}")));
+        let formatted = if view == "compact"
+            && let Some(map) = record.as_object()
+        {
+            const ORDER: &[&str] = &[
+                "id",
+                "target",
+                "status",
+                "model",
+                "effort",
+                "readonly",
+                "started_at",
+                "finished_at",
+                "reason",
+                "execution_seq",
+                "thread_id",
+            ];
+            let mut lines = Vec::new();
+            for &key in ORDER {
+                if let Some(val) = map.get(key) {
+                    let k = serde_json::to_string(key).unwrap();
+                    let v = serde_json::to_string_pretty(val)
+                        .unwrap()
+                        .replace('\n', "\n  ");
+                    lines.push(format!("  {k}: {v}"));
+                }
+            }
+            for (key, val) in map {
+                if !ORDER.contains(&key.as_str()) {
+                    let k = serde_json::to_string(key).unwrap();
+                    let v = serde_json::to_string_pretty(val)
+                        .unwrap()
+                        .replace('\n', "\n  ");
+                    lines.push(format!("  {k}: {v}"));
+                }
+            }
+            if lines.is_empty() {
+                "{}".to_owned()
+            } else {
+                format!("{{\n{}\n}}", lines.join(",\n"))
+            }
+        } else {
+            format!("{record:#}")
+        };
+        println!("{}", render(formatted));
         return Ok(job_exit_code(text(&job["status"])).into());
     }
     let state = workspace(a)?.load_state()?;

@@ -15,14 +15,7 @@ mod transport;
 mod worktree;
 
 // Same wire identities, clock and secret filtering as the native CLI.
-#[path = "../../../braid-core/src/store/digest.rs"]
-mod digest;
-#[allow(dead_code, reason = "only the shared redactor is needed")]
-#[path = "../../../braid-core/src/observation/redaction.rs"]
-mod redaction;
-#[allow(dead_code, reason = "only the shared ISO parser is needed")]
-#[path = "../../../braid-core/src/observation/time.rs"]
-mod time;
+use crate::{digest, redaction, time};
 
 use braid_core::reader::policy::ConfigPaths;
 use digest::hash as sha256;

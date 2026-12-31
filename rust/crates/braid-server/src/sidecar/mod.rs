@@ -4,23 +4,18 @@ mod admin;
 mod assets;
 mod board;
 mod context;
-#[path = "../../../braid-core/src/store/digest.rs"]
-mod digest;
 mod dispatch;
 mod inspect;
 mod manage;
 mod order;
 mod recovery;
-#[path = "../../../braid-core/src/observation/redaction.rs"]
-mod redaction;
 mod routes;
 mod security;
 mod sessions;
 mod sse;
-#[allow(dead_code, reason = "control evidence only needs the core UTC parser")]
-#[path = "../../../braid-core/src/observation/time.rs"]
-mod time;
 mod workflow;
+
+use crate::{digest, redaction, time};
 
 use context::*;
 use routes::{Control, Reply};

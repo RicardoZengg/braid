@@ -144,9 +144,9 @@ R1 (二进制骨架 + Drivers + Worker)
 
 **目标**：`braid mcp` 直接提供完整 stdio MCP 服务，彻底消除“进程内快路径 vs CLI 子进程慢路径”的历史双路径。
 
-- [ ] **R3-01 · 双帧 JSON-RPC 传输层**：在 `braid-server::mcp` 实现自动识别换行 JSONL 与 LSP 风格 `Content-Length` 帧、`initialize` 能力协商、后台 `_update_check` 触发与 stdout 纯净保护（严禁向 stdout 打印诊断日志）。
-- [ ] **R3-02 · 14 标准工具全进程内直调**：迁入 [`src/mcp/tools.mjs`](../src/mcp/tools.mjs) 全部 14 个工具 Schema、精简投影与参数校验，直接调用 `braid-core` / `braid-runtime`，零子进程冷启动。
-- [ ] **R3-03 · Codex Apps UI 资源服务**：迁入 [`src/mcp/codex-app.mjs`](../src/mcp/codex-app.mjs) 的 `braid_global` / `braid_thread` / `braid_board` 与 `ui://braid/*` 单页 HTML 拼接；支持**开发期优先读盘（`src/ui/`）、发布期自动回退二进制内嵌资产**，并保留内容哈希 `?v=<rev>` 缓存破坏机制。
+- [x] **R3-01 · 双帧 JSON-RPC 传输层**：在 `braid-server::mcp` 实现自动识别换行 JSONL 与 LSP 风格 `Content-Length` 帧、`initialize` 能力协商、后台 `_update_check` 触发与 stdout 纯净保护（严禁向 stdout 打印诊断日志）。
+- [x] **R3-02 · 14 标准工具全进程内直调**：迁入 [`src/mcp/tools.mjs`](../src/mcp/tools.mjs) 全部 14 个工具 Schema、精简投影与参数校验，直接调用 `braid-core` / `braid-runtime`，零子进程冷启动。
+- [x] **R3-03 · Codex Apps UI 资源服务**：迁入 [`src/mcp/codex-app.mjs`](../src/mcp/codex-app.mjs) 的 `braid_global` / `braid_thread` / `braid_board` 与 `ui://braid/*` 单页 HTML 拼接；支持**开发期优先读盘（`src/ui/`）、发布期自动回退二进制内嵌资产**，并保留内容哈希 `?v=<rev>` 缓存破坏机制。
 
 **退出门禁**：
 
@@ -159,10 +159,10 @@ R1 (二进制骨架 + Drivers + Worker)
 
 **目标**：`braid sidecar` 接管 Antigravity 面板的全部 HTTP、SSE 与 39 个控制动作，彻底脱离 Node 运行。
 
-- [ ] **R4-01 · HTTP 服务与安全防线**：在 `braid-server::sidecar` 实现本地回环绑定、坏端口自动避让、标准启动握手行 `[sidecar] listening on 127.0.0.1:<port>`、Host/Origin 校验、常量时间 Token 比对（对齐 [`src/sidecar/security.mjs`](../src/sidecar/security.mjs)）。
-- [ ] **R4-02 · 静态资源与开发/发布双模加载**：实现内存缓存、`ETag` / `304`、`gzip` 压缩；检测到源码目录或 `BRAID_UI_DIR` 时实时读盘便于前端开发，缺省时无缝使用编译期内嵌资产。
-- [ ] **R4-03 · Repo-Family 实时 SSE Hub**：使用 `notify` 实现跨平台文件/目录监听（覆盖 `jobs/`、兄弟 Worktree、`repo-index` 与 `~/.braid/trajectories` 首次建目录），保留防抖、心跳与满池驱逐 `event: evicted`。
-- [ ] **R4-04 · 39 控制动作与 AGY 会话同步**：迁入 [`src/control-actions.mjs`](../src/control-actions.mjs) 与 [`src/sidecar/routes.mjs`](../src/sidecar/routes.mjs) 全部只读与变更路由（含 32 KiB 续问限制、复合动作前置核验、AGY 会话标题后台刷新与删除联动清理）。
+- [x] **R4-01 · HTTP 服务与安全防线**：在 `braid-server::sidecar` 实现本地回环绑定、坏端口自动避让、标准启动握手行 `[sidecar] listening on 127.0.0.1:<port>`、Host/Origin 校验、常量时间 Token 比对（对齐 [`src/sidecar/security.mjs`](../src/sidecar/security.mjs)）。
+- [x] **R4-02 · 静态资源与开发/发布双模加载**：实现内存缓存、`ETag` / `304`、`gzip` 压缩；检测到源码目录或 `BRAID_UI_DIR` 时实时读盘便于前端开发，缺省时无缝使用编译期内嵌资产。
+- [x] **R4-03 · Repo-Family 实时 SSE Hub**：使用 `notify` 实现跨平台文件/目录监听（覆盖 `jobs/`、兄弟 Worktree、`repo-index` 与 `~/.braid/trajectories` 首次建目录），保留防抖、心跳与满池驱逐 `event: evicted`。
+- [x] **R4-04 · 39 控制动作与 AGY 会话同步**：迁入 [`src/control-actions.mjs`](../src/control-actions.mjs) 与 [`src/sidecar/routes.mjs`](../src/sidecar/routes.mjs) 全部只读与变更路由（含 32 KiB 续问限制、复合动作前置核验、AGY 会话标题后台刷新与删除联动清理）。（合入 R3 + R4 + 全量 82 份内嵌 UI 资产后 Windows x64 release `braid.exe` 实测 **16.73 MiB**，位于 12–18 MiB 目标区间内。）
 
 **退出门禁**：
 
