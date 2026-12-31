@@ -110,7 +110,12 @@ export function readFinalStatusMeta(job) {
 
 // Flow 重跑复用结果文件路径，旧正文只能在本轮终态元数据发布后读取。
 export function hasCurrentResult(job) {
-  if (resolveCoreBackend() !== 'js') {
+  if (
+    resolveCoreBackend() !== 'js' &&
+    typeof job?.id === 'string' &&
+    typeof job?.target === 'string' &&
+    typeof job?.status === 'string'
+  ) {
     const { id, target, status, result_file = null, workflow = null } = job;
     const facts = { result_exists: Boolean(result_file && fileExistsRetry(result_file)) };
     if (workflow && result_file && fileExistsRetry(result_file + '.status.json')) {

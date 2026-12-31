@@ -563,7 +563,7 @@ pub(super) fn plan(s: &Scope, action: Action, q: &Value, id: &str) -> StoreResul
     require(
         q["config"].is_null()
             && q["explicitConfigPath"].is_null()
-            && (s.entry != Entry::Control || q["verifyCmd"].is_null()),
+            && (s.entry != Entry::Control || action == Send || q["verifyCmd"].is_null()),
         DENIED,
     )?;
     let state = s.read()?;

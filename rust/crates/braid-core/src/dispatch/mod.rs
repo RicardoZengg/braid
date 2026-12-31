@@ -169,16 +169,19 @@ impl Scope {
             let (host, session) = owner(job);
             let requested = policy::normalize_host_id(text(&self.facts["host"]));
             let sid = text(&self.facts["sessionId"]);
-            require(
-                requested.is_some()
-                    && requested == host
-                    && (if sid.is_empty() {
-                        self.facts["global"] == true
-                    } else {
-                        sid == session
-                    }),
-                DENIED,
-            )?;
+            let host_visible = match requested.as_deref() {
+                None => true,
+                Some(req) => match host.as_deref() {
+                    None | Some("cli") => true,
+                    Some(owner_host) => owner_host == req,
+                },
+            };
+            let session_visible = if sid.is_empty() {
+                self.facts["global"] == true
+            } else {
+                sid == session
+            };
+            require(host_visible && session_visible, DENIED)?;
         }
         Ok(())
     }

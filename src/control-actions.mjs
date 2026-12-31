@@ -341,7 +341,7 @@ function controlScope(root, host, sessionId) {
     root,
     now: new Date().toISOString(),
     entry: 'control',
-    facts: { host, sessionId, global: !sessionId },
+    facts: { host: host ?? null, sessionId: sessionId ?? null, global: !sessionId },
   };
 }
 
@@ -1715,8 +1715,20 @@ async function authorizeRecovery(
     const [expected] = matches;
     const scope = controlScope(bound.root, currentHost, sessionId);
     if (matches.length !== 1 || !currentSelection(scope, expected, payload)) return reject();
-    if (['continue', 'restart', 'handoff', 'fork'].includes(act))
+    if (['continue', 'restart', 'handoff', 'fork'].includes(act)) {
+      if (expected.status === 'running' || expected.status === 'queued') {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            reason: 'still_running',
+            error: `Job "${expected.id}" is still running.`,
+          },
+        };
+      }
       controlPlan(scope, act, payload, expected);
+    }
     return {
       ok: true,
       expected,
