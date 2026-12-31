@@ -4,6 +4,7 @@ Versioned release notes for **Braid** live here.
 
 ## Releases
 
+- **[v2.0.0](v2.0.0.md)** — Native Rust Core (`braid-core` + `braid-node`) major release with prebuilt 5-platform `.node` binaries (`win32-x64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`), native Win32 process probes, zero runtime dependencies / zero `postinstall`, and retirement of the legacy JS core (`JS transition = 0`).
 - **[v1.8.3](v1.8.3.md)** — UI reliability patch for Workbench recovery, independent settings saves, focus restoration, and narrow-layout behavior.
 - **[v1.8.2](v1.8.2.md)** — Four opt-in routing profiles, per-scenario model selection, and previews that explain why a backup agent was selected.
 - **[v1.8.1](v1.8.1.md)** — More reliable job recovery and steering, project routing overrides, Flow repair timeouts, and Workbench session handling. Adds `braid models --fast`.
