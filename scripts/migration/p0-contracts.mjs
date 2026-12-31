@@ -294,8 +294,11 @@ function normalize(records, root, trajectory) {
       .replaceAll(root.replaceAll('\\', '/'), '<TMP_ROOT>')
       .replace(/codex-\d{12}-[0-9a-f]{6}/gu, (id) => alias(id, 'JOB'))
       .replace(/(?<=\(pid )\d+(?=\))/gu, (id) => alias(id, 'PID'))
-      .replace(/("(?:pid|target_pid|parent)":\s*)(\d+)/gu, (_, prefix, pid) => {
+      .replace(/("(?:pid|target_pid|parent|group)":\s*)(\d+)/gu, (_, prefix, pid) => {
         return `${prefix}"${alias(pid, 'PID')}"`;
+      })
+      .replace(/("linux_start":\s*")([^"]+)(")/gu, (_, prefix, val, suffix) => {
+        return `${prefix}${alias(val, 'START')}${suffix}`;
       })
       .replace(times, (match, time) => match.replace(time, alias(time, 'TIME')))
       .replaceAll(path.basename(trajectory), '<TRAJ_1>');

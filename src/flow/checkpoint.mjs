@@ -208,7 +208,7 @@ function sameFlowSnapshot(job, expected) {
 
 // Store takes state.lock itself and compares its version (parent, children, outputs
 // and evidence) inside the transaction. Never call it inside updateState.
-function controlCheckpoint(job, root, action, stage, def) {
+function controlCheckpoint(job, root, action, stage, def, { pinned = true } = {}) {
   const source = def ? JSON.stringify(def) : frozenFlowSource(job);
   if (!source || !job?.workflow || job.target !== 'flow') return null;
   const dir = workspaceStateDir(root);
@@ -231,7 +231,16 @@ function controlCheckpoint(job, root, action, stage, def) {
     conflict: true,
     error: 'Flow execution changed. Refresh the flow.',
   };
-  if (!isDeepStrictEqual(expected.job, job)) return conflict;
+  if (pinned) {
+    if (!isDeepStrictEqual(expected.job, job)) return conflict;
+  } else if (
+    !sameWorker(expected.job, job) ||
+    expected.job.status !== job.status ||
+    expected.job.workflow?.execution_seq !== job.workflow?.execution_seq ||
+    expected.job.workflow?.phase !== job.workflow?.phase
+  ) {
+    return conflict;
+  }
   try {
     return nativeFlow('checkpoint_control', { ...scope, expected, action, stage });
   } catch (err) {
@@ -260,7 +269,9 @@ export function cancelStagedWorkflowCheckpoint(
       ((status === 'running' && job.pid) ||
         (status === 'attention' && job.workflow.phase === 'waiting_approval'))
     ) {
-      const canceled = controlCheckpoint(job, root, 'cancel');
+      const canceled = controlCheckpoint(job, root, 'cancel', undefined, undefined, {
+        pinned: Boolean(expected || snapshot),
+      });
       if (canceled?.conflict)
         return { ok: false, error: 'Flow execution changed; recheck before canceling.' };
       if (canceled) {

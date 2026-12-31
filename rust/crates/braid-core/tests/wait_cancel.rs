@@ -32,11 +32,13 @@ fn signal_is_opt_in_and_followed_by_an_independent_exit_barrier() {
     let (tx, rx) = mpsc::channel();
     let opts = WaitOptions {
         events: Some(&rx),
-        ..WaitOptions::new(ms(40))
+        ..WaitOptions::new(ms(200))
     };
     tx.send(WaitEvent::SigInt).unwrap();
     assert_eq!(wait_for_job(&tmp.0, "worker", &opts).unwrap().exit_code, 2);
     assert!(!marker(&job).exists());
+    // Drain any unread first signal so slow runners never treat it as a second signal below.
+    while rx.try_recv().is_ok() {}
     tx.send(WaitEvent::SigTerm).unwrap();
     thread::scope(|s| {
         s.spawn(|| {

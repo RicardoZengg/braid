@@ -40,16 +40,16 @@ impl ProcessIdentity {
         if self.pid <= 1 || self.pid != actual.pid {
             return Unknown;
         }
-        match (&self.linux_start, &actual.linux_start) {
-            (None, None) => {}
+        let linux_missing = match (&self.linux_start, &actual.linux_start) {
+            (None, None) => false,
             (Some(a), Some(b)) if valid_start(a) && valid_start(b) => {
                 return if a == b { Matched } else { Reused };
             }
-            _ => return Unknown,
-        }
+            _ => true,
+        };
         let stamp = |id: &Self| id.born.as_deref().and_then(filetime);
         match (stamp(self), stamp(actual)) {
-            (Some(a), Some(b)) if a == b => Matched,
+            (Some(a), Some(b)) if !linux_missing && a == b => Matched,
             // Overlapping intervals with different precision are not proof of reuse.
             (Some((a, da)), Some((b, db))) if a + da <= b || b + db <= a => Reused,
             _ => Unknown,

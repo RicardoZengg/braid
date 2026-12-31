@@ -266,6 +266,20 @@ async function smokeTest() {
   assert.deepEqual(loadState().jobs, []);
   const { backend } = getNativeCoreStatus();
   assert.equal(backend, 'rust');
+  if (process.platform === 'win32') {
+    // Warm up PowerShell CIM once on cold Windows CI runners so worker tree cleanup never hits a
+    // cold-start probe timeout.
+    spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        'Get-CimInstance Win32_Process -Filter "ProcessId=$PID" | Out-Null',
+      ],
+      { windowsHide: true, timeout: 20_000 }
+    );
+  }
   const tools = mcp();
   assert.equal(tools.length, 14);
   const called = [];
