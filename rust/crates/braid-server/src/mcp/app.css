@@ -1,0 +1,62 @@
+html,body,#board{height:100%;margin:0;min-height:0}
+body{display:flex;flex-direction:column;font:14px system-ui;
+background:var(--braid-bg,#faf9f5);color:var(--braid-ink,#141413)}
+:root[data-braid-theme='dark'] body{
+background:var(--braid-bg,#262624);color:var(--braid-ink,#eceae4)}
+#board{flex:1;overflow:auto}#notice:not(:empty){padding:12px}
+.braid-codex-gate{padding:12px;justify-content:flex-start}
+.braid-codex-card{width:100%;max-width:440px;margin:0 auto;padding:12px;border-radius:10px;
+border:1px solid var(--braid-border);background:var(--braid-surface);
+display:flex;flex-direction:column;gap:10px;min-width:0}
+.braid-codex-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.braid-codex-brand{display:inline-flex;align-items:center;gap:6px;flex:none}
+.braid-codex-dot{width:7px;height:7px;border-radius:999px;background:var(--braid-accent)}
+.braid-codex-title{font-size:12.5px;font-weight:650;color:var(--braid-ink)}
+.braid-codex-session{max-width:66%;padding:2px 7px;border-radius:6px;
+border:1px solid var(--braid-border);background:var(--braid-surface-subtle);
+color:var(--braid-secondary);font-size:11px;white-space:nowrap;overflow:hidden;
+text-overflow:ellipsis}
+.braid-codex-lead{margin:0;font-size:12px;line-height:1.45;color:var(--braid-secondary)}
+.braid-codex-section,.braid-codex-form{display:flex;flex-direction:column;gap:6px;min-width:0}
+.braid-codex-label{font-size:11px;font-weight:600;color:var(--braid-muted)}
+.braid-codex-roots{display:flex;flex-direction:column;gap:5px;min-width:0}
+.braid-codex-root-btn{width:100%;padding:7px 9px;border-radius:8px;text-align:left;cursor:pointer;
+border:1px solid var(--braid-border);background:var(--braid-surface-subtle);
+display:flex;flex-direction:column;gap:2px;min-width:0;transition:border-color .14s,background .14s}
+.braid-codex-root-btn:hover:not(:disabled){border-color:var(--braid-border-strong);
+background:var(--braid-surface-hover)}
+.braid-codex-root-btn[data-selected='true']{border-color:var(--braid-accent-border);
+background:var(--braid-accent-tint)}
+.braid-codex-root-btn:disabled{opacity:.58;cursor:wait}
+.braid-codex-root-name{font-size:12px;font-weight:600;color:var(--braid-ink);
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.braid-codex-root-path{font-size:11px;color:var(--braid-muted);
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.braid-codex-input-row{display:flex;gap:6px;align-items:center;min-width:0}
+.braid-codex-input{flex:1;min-width:0;height:32px;padding:0 9px;border-radius:7px;
+border:1px solid var(--braid-border-strong);background:var(--braid-bg);color:var(--braid-ink);
+font-size:12px}
+.braid-codex-input:focus{outline:2px solid var(--braid-accent-border);outline-offset:-1px}
+.braid-codex-input:disabled{opacity:.65}
+.braid-codex-submit{flex:none;height:32px;padding:0 11px;border:none;border-radius:7px;
+background:var(--braid-ink);color:var(--braid-bg);font-size:12px;font-weight:600;
+white-space:nowrap;cursor:pointer;transition:opacity .14s}
+.braid-codex-submit:hover:not(:disabled){opacity:.88}
+.braid-codex-submit:disabled{opacity:.55;cursor:wait}
+.braid-codex-status{padding:7px 9px;border-radius:8px;font-size:11.5px;line-height:1.45;
+border:1px solid var(--braid-border);background:var(--braid-surface-subtle);
+color:var(--braid-secondary);word-break:break-word}
+.braid-codex-status[data-tone='error']{
+border-color:color-mix(in srgb,var(--braid-red) 32%,transparent);
+background:var(--braid-red-tint);color:var(--braid-red-ink)}
+@media (max-width:280px){.braid-codex-input-row{flex-direction:column;align-items:stretch}}
+dialog{width:min(420px,92vw);padding:0;
+border:1px solid var(--braid-border-strong,GrayText);border-radius:10px;background:transparent}
+dialog form{padding:12px;display:grid;gap:8px}
+dialog form input,dialog form button,dialog form textarea{font:inherit;padding:6px;min-width:0;
+border:1px solid var(--braid-border-strong,GrayText);border-radius:6px;
+background:var(--braid-surface);color:inherit}
+dialog form.braid-settings-root{display:grid;height:auto;
+background:var(--braid-bg);color:var(--braid-ink)}
+dialog .braid-model-lines.is-inline-grid{grid-template-columns:1fr}
+dialog textarea{resize:vertical;background:var(--braid-surface);color:inherit}
