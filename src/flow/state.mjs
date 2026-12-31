@@ -124,9 +124,7 @@ export function hasCurrentResult(job) {
 
 export function settledInState(job, view) {
   return (
-    job.status !== 'running' ||
-    !job.pid ||
-    ['exited', 'reused'].includes(view?.worker_check?.state)
+    job.status !== 'running' || !job.pid || ['exited', 'reused'].includes(view?.worker_check?.state)
   );
 }
 

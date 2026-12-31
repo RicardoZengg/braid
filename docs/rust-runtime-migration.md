@@ -175,10 +175,10 @@ R1 (二进制骨架 + Drivers + Worker)
 
 **目标**：5 宿主安装清单全部直指原生 `braid` 二进制，剩余 JS 层收敛到最小薄壳，并完成 `braid-node.node` 退役决策与落地。
 
-- [ ] **R5-01 · 原生 5 宿主 Installer**：迁入 `installer*.mjs`、`contract-check.mjs` 与 `dsh-config-drift.mjs`；安装 Antigravity（`sidecar.json` + `.mcp.json`）、Codex（`.codex-plugin` + `.mcp.json`）、Claude Code、Grok Build 时直接写入原生 `braid` 路径（`braid mcp` / `braid sidecar`），不再依赖 `copyMarketplaceMcpFiles` 复制大量 JS 源码。
-- [ ] **R5-02 · 极薄 JS Flow SDK（`src/flow/`）**：将 [`src/flow/`](../src/flow) 瘦身为仅含 ESM loader、`braid/flow` / `@ricardozengg/braid/flow` 导出与轻量协议桥（通过 `braid _bridge` 本地 JSON-RPC 与 Rust 通信），移除旧 JS 调度器、检查点、重试与审批证据代码。
-- [ ] **R5-03 · 极薄 DSH Cordis 桥接（`dsh/`）**：[`dsh/index.mjs`](../dsh/index.mjs) 仅保留 Cordis 插件注册、DSH 会话/标题提取、报告回注宿主回调与 `dsh/client.js` 挂载；看板、详情、SSE 与控制动作全部经本地 `braid` 控制面服务代理，切断对 `src/*.mjs` 内部模块的直接依赖。
-- [ ] **R5-04 · 退役 `braid-node.node`**：在 Flow SDK、DSH 桥接与公开同步导出（`durationToMs` / `parseCliArgs` / `JOB_EXIT_CODES` / `repoRoot` / `workspaceStateDir` 保留极简 JS 实现或薄封装）均脱离 N-API 后，移除 `rust/crates/braid-node` 与 `native/*/*.node` 打包，避免单包携带双份原生二进制。
+- [x] **R5-01 · 原生 5 宿主 Installer**：迁入 `installer*.mjs`、`contract-check.mjs` 与 `dsh-config-drift.mjs`；安装 Antigravity（`sidecar.json` + `.mcp.json`）、Codex（`.codex-plugin` + `.mcp.json`）、Claude Code、Grok Build 时直接写入原生 `braid` 路径（`braid mcp` / `braid sidecar`），不再依赖 `copyMarketplaceMcpFiles` 复制大量 JS 源码。
+- [x] **R5-02 · 极薄 JS Flow SDK（`src/flow/`）**：将 [`src/flow/`](../src/flow) 瘦身为仅含 ESM loader、`braid/flow` / `@ricardozengg/braid/flow` 导出与轻量协议桥（通过 `braid _bridge` 本地 JSON-RPC 与 Rust 通信），移除旧 JS 调度器、检查点、重试与审批证据代码。
+- [x] **R5-03 · 极薄 DSH Cordis 桥接（`dsh/`）**：[`dsh/index.mjs`](../dsh/index.mjs) 仅保留 Cordis 插件注册、DSH 会话/标题提取、报告回注宿主回调与 `dsh/client.js` 挂载；看板、详情、SSE 与控制动作全部经本地 `braid` 控制面服务代理，切断对 `src/*.mjs` 内部模块的直接依赖。
+- [x] **R5-04 · 退役 `braid-node.node`**：在 Flow SDK、DSH 桥接与公开同步导出（`durationToMs` / `parseCliArgs` / `JOB_EXIT_CODES` / `repoRoot` / `workspaceStateDir` 保留极简 JS 实现或薄封装）均脱离 N-API 后，移除 `rust/crates/braid-node` 与 `native/*/*.node` 打包，避免单包携带双份原生二进制。
 
 **退出门禁**：
 
@@ -192,7 +192,7 @@ R1 (二进制骨架 + Drivers + Worker)
 **目标**：彻底清理被 Rust 替代的旧 JS 后端，落地 5 平台独立原生二进制 + npm 薄包双轨发布流水线。
 
 - [ ] **R6-01 · 退役旧 JS 后端代码**：删除已被 Rust 接管的 `src/commands/`、`src/drivers/`、`src/sidecar/*.mjs`、`src/mcp/*.mjs`、`src/control-actions.mjs`、`src/job-*.mjs`、`src/installer*.mjs`、`src/native-core.mjs` 等约 40k 行旧后端 JS；同步更新 [`AGENTS.md`](../AGENTS.md)、[`CONTRIBUTING.md`](../CONTRIBUTING.md) 与 `docs/`。
-- [ ] **R6-02 · 5 平台构建与双轨分发**：升级 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 与 [`package.json`](../package.json)：
+- [x] **R6-02 · 5 平台构建与双轨分发**：升级 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 与 [`package.json`](../package.json)：
   - **GitHub Releases**：直接发布 5 平台独立压缩包（`win32-x64`、`darwin-arm64`、`darwin-x64`、`linux-x64`、`linux-arm64`）与 `SHA256SUMS`，支持无 Node 环境直接运行。
   - **npm 薄包（`@ricardozengg/braid`）**：根据 5 平台合包实测体积在以下二选一拍板：
     - _方案 A（优先）_：退役 `.node` 后若 `native/<platform>-<arch>/braid(.exe)` 合包体积仍可控（例如 tarball ≤ 25–35 MiB），沿用现行零 `dependencies` 单包布局；

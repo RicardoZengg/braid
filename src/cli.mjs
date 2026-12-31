@@ -15,7 +15,12 @@ export { durationToMs, JOB_EXIT_CODES, parseCliArgs, repoRoot, workspaceStateDir
 export async function main(argv = process.argv.slice(2)) {
   try {
     // Leave native-only flags (including future ones) to the native parser.
-    if (!argv.length || argv[0] === 'help' || argv[0] === '_flow_worker' || argv.some((arg) => ['-h', '--help', '-v', '--version'].includes(arg))) {
+    const local =
+      !argv.length ||
+      argv[0] === 'help' ||
+      argv[0] === '_flow_worker' ||
+      argv.some((arg) => ['-h', '--help', '-v', '--version'].includes(arg));
+    if (local) {
       const { subcmd, opts } = parseCliArgs(argv);
       if (opts.version) {
         process.stdout.write(`braid ${PACKAGE_VERSION}\n`);

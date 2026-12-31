@@ -325,7 +325,9 @@ export async function runStagedWorkflow({
   let verificationDeadline = Infinity;
   const retryGrace = new Map();
   const cancelRequested = new Set();
-  const dir = job.spec_file ? path.dirname(path.dirname(job.spec_file)) : workspaceTrajectoryDir(root);
+  const dir = job.spec_file
+    ? path.dirname(path.dirname(job.spec_file))
+    : workspaceTrajectoryDir(root);
 
   while (true) {
     if (signal?.aborted) {

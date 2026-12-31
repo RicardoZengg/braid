@@ -638,7 +638,9 @@ export function missingVerification(wf, stage, root, byId, memo = new Map()) {
   for (const [slot, task] of Object.entries(wf.tasks || {})) {
     if (!task.verify || !sources.has(task.stage_key) || task.phase === 'skipped') continue;
     const child = byId.get(task.job_id);
-    if (isStaleTaskExecution(task, child) || child?.verification?.command !== task.verify) return slot;
+    if (isStaleTaskExecution(task, child) || child?.verification?.command !== task.verify) {
+      return slot;
+    }
     const { ok, freshness } = checkpointEvidence(child, memo);
     if (ok !== true || freshness !== 'current') return slot;
   }

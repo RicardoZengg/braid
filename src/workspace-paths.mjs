@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 export function braidHomeDir() {
-  return process.env.BRAID_HOME || process.env.BRAID_CONFIG_DIR || path.join(os.homedir(), '.braid');
+  return (
+    process.env.BRAID_HOME || process.env.BRAID_CONFIG_DIR || path.join(os.homedir(), '.braid')
+  );
 }
 
 const roots = new Map();
@@ -41,7 +43,11 @@ export function workspaceTrajectoryDir(workspaceRoot) {
   try {
     canonical = (fs.realpathSync.native || fs.realpathSync)(canonical);
   } catch {}
-  const slug = path.basename(canonical).replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'workspace';
+  const slug =
+    path
+      .basename(canonical)
+      .replace(/[^a-zA-Z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'workspace';
   const hash = createHash('sha256').update(canonical).digest('hex').slice(0, 16);
   return path.join(braidHomeDir(), 'trajectories', `${slug}-${hash}`);
 }

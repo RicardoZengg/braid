@@ -19,7 +19,8 @@ function formatFlowOutput(output) {
     !output.passed && output.feedback && output.feedback !== output.summary
       ? `\nFeedback: ${output.feedback}\n`
       : '';
-  return `[Refine: ${tag} in ${output.rounds} fix round(s) — ${output.summary || ''}]${feedback}\n\n${text}`;
+  const head = `[Refine: ${tag} in ${output.rounds} fix round(s) — ${output.summary || ''}]`;
+  return `${head}${feedback}\n\n${text}`;
 }
 
 async function execute(ctx, job, spec) {
@@ -51,7 +52,8 @@ async function execute(ctx, job, spec) {
 async function runWorker(ctx, job, spec) {
   const controller = new AbortController();
   ctx.signal = controller.signal;
-  const abort = (message, reason) => controller.abort(Object.assign(new Error(message), { reason }));
+  const abort = (message, reason) =>
+    controller.abort(Object.assign(new Error(message), { reason }));
   const cancel = () => abort('Execution canceled.', 'canceled');
   const check = () => {
     try {
@@ -74,7 +76,10 @@ async function runWorker(ctx, job, spec) {
     const interrupted = new Promise((_, reject) => {
       ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason), { once: true });
     });
-    return await Promise.race([runWithFlowContext(ctx, () => execute(ctx, job, spec)), interrupted]);
+    return await Promise.race([
+      runWithFlowContext(ctx, () => execute(ctx, job, spec)),
+      interrupted,
+    ]);
   } finally {
     clearTimeout(timer);
     clearInterval(poll);
@@ -93,7 +98,10 @@ async function runWorker(ctx, job, spec) {
 
 export async function cmdFlowWorker(flowId) {
   setWorkerMode(true);
-  const { stale, job, spec, root } = nativeState('worker_register', { id: flowId, pid: process.pid });
+  const { stale, job, spec, root } = nativeState('worker_register', {
+    id: flowId,
+    pid: process.pid,
+  });
   if (stale) return;
   process.stderr.write(`[braid] worker started ${flowId} pid=${process.pid}\n`);
   let trace;
