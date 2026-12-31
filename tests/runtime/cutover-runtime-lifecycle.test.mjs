@@ -65,11 +65,18 @@ test('runtime loads layered config and atomically replaces the probe cache', rel
     fs.writeFileSync(path.join(repo, 'braid.config.json'), '{"defaultReadonly":false}');
     const opts = { workspaceRoot: repo, includeRoutingLayers: true };
     process.env.BRAID_CORE_BACKEND = 'js';
-    const legacy = loadEffectiveConfig(opts);
+    assert.throws(() => loadEffectiveConfig(opts), {
+      category: 'capability_unavailable',
+      effect: 'not_applied',
+    });
     assert.deepEqual(calls(), []);
-    process.env.BRAID_CORE_BACKEND = 'rust';
+    delete process.env.BRAID_CORE_BACKEND;
     const result = loadEffectiveConfig(opts);
-    assert.deepEqual(result, legacy);
+    assert.deepEqual(
+      result.sources.map(({ scope }) => scope),
+      ['global', 'workspace']
+    );
+    assert.equal(result.config.defaultReadonly, false);
     assert.equal(result.config[CONFIG_OVERRIDES_SYMBOL], result.overrides);
     assert.equal(result.overrides.defaultReadonly.scope, 'workspace');
     assert.deepEqual(calls(), ['config_load']);

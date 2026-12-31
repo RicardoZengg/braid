@@ -91,19 +91,23 @@ test(
     const before = process.env.BRAID_CORE_BACKEND;
     try {
       process.env.BRAID_CORE_BACKEND = 'js';
-      const legacy = validateStagedWorkflowDefinition(raw);
-      process.env.BRAID_CORE_BACKEND = 'rust';
-      const actual = validateStagedWorkflowDefinition(raw);
-      assert.equal(getNativeCoreStatus().backend, 'rust');
-      assert.equal(JSON.stringify(actual), JSON.stringify(legacy));
-      const normalized = invoke('normalize_staged', { source: JSON.stringify(raw) });
-      assert.equal(normalized.initial.definition_hash, legacy.definitionHash);
-      assert.equal(normalized.canonical, JSON.stringify({ ...legacy, definitionHash: undefined }));
-      assert.throws(() => validateStagedWorkflowDefinition({ stages: [] }), FlowError);
+      assert.throws(() => validateStagedWorkflowDefinition(raw), {
+        category: 'capability_unavailable',
+        effect: 'not_applied',
+      });
     } finally {
       if (before === undefined) delete process.env.BRAID_CORE_BACKEND;
       else process.env.BRAID_CORE_BACKEND = before;
     }
+    const actual = validateStagedWorkflowDefinition(raw);
+    assert.equal(getNativeCoreStatus().backend, 'rust');
+    assert.equal(actual.definitionHash, '7f1261f0ba2337ac');
+    assert.deepEqual(Object.keys(actual.pools), ['z', 'a']);
+    assert.deepEqual(Object.keys(actual.stages[0].tasks[0].schema.properties), ['z', 'a']);
+    const normalized = invoke('normalize_staged', { source: JSON.stringify(raw) });
+    assert.equal(normalized.initial.definition_hash, actual.definitionHash);
+    assert.equal(normalized.canonical, JSON.stringify({ ...actual, definitionHash: undefined }));
+    assert.throws(() => validateStagedWorkflowDefinition({ stages: [] }), FlowError);
   }
 );
 

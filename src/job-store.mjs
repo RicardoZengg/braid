@@ -4,11 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { braidHomeDir, loadEffectiveConfig, workspaceTrajectoryDir } from './config.mjs';
 import { sh } from './envelope.mjs';
 import { cleanJobArtifacts, planArtifactCleanup } from './job-artifacts.mjs';
-import {
-  invokeNativeReadonlyQuery,
-  invokeNativeStateOp,
-  resolveCoreBackend,
-} from './native-core.mjs';
+import { invokeNativeReadonlyQuery, invokeNativeStateOp } from './native-core.mjs';
 import { registerRepoTrajectory, resolveFamilyTrajectories } from './repo-family.mjs';
 import { createWorkerProbe } from './process-tree.mjs';
 import {
@@ -61,26 +57,16 @@ export function workspaceStateDir(root = repoRoot()) {
   return dir;
 }
 
-function stateFilePath(root = repoRoot(), { create = true } = {}) {
-  // Read paths must not create `~/.braid/trajectories/<slug>/` just by looking.
-  const dir = create ? workspaceStateDir(root) : workspaceTrajectoryDir(root);
-  return path.join(dir, 'state.json');
-}
-
-function lockDirPath(root = repoRoot()) {
-  return path.join(workspaceStateDir(root), 'state.lock');
-}
-
 export function readStateText(file) {
   // Keep the host retry/error contract on locked reads and oversized snapshots.
-  if (!stateLockHeld() && resolveCoreBackend() !== 'js') {
+  if (!stateLockHeld()) {
     try {
       const result = invokeNativeStateOp('state_read', {
         dir: path.resolve(path.dirname(file)),
         raw: true,
       });
-      if (result?.missing) return null;
-      if (result?.raw != null) return result.raw;
+      if (result.missing) return null;
+      if (result.raw != null) return result.raw;
     } catch (err) {
       if (err.category !== 'execution_failed' && err.category !== 'corrupt_state') throw err;
     }
@@ -105,7 +91,7 @@ function loadStateFile(file) {
 }
 
 export function loadState(root = repoRoot()) {
-  return loadStateFile(stateFilePath(root, { create: false }));
+  return loadStateFile(path.join(workspaceTrajectoryDir(root), 'state.json'));
 }
 
 export function pidAlive(pid) {
@@ -134,7 +120,6 @@ export function readFinalStatusMeta(job) {
 // Flow 重跑复用结果文件路径，旧正文只能在本轮终态元数据发布后读取。
 export function hasCurrentResult(job) {
   if (
-    resolveCoreBackend() !== 'js' &&
     typeof job?.id === 'string' &&
     typeof job?.target === 'string' &&
     typeof job?.status === 'string'
@@ -148,7 +133,7 @@ export function hasCurrentResult(job) {
       job: { id, target, status, result_file, workflow },
       facts,
     });
-    if (decision !== null) return decision.result_available === true;
+    return decision.result_available === true;
   }
   if (!job.result_file || !fileExistsRetry(job.result_file)) return false;
   if (!job.workflow) return true;
@@ -378,29 +363,24 @@ function terminalCompletedMs(job) {
   return Number.isFinite(start) ? start : 0;
 }
 
-function terminalCompletedSeq(job) {
-  if (Number.isInteger(job.completed_seq)) return job.completed_seq;
-  if (!TERMINAL_STATUSES.has(job.status) && readFinalStatusMeta(job)) {
-    return Number.MAX_SAFE_INTEGER;
+function retentionConfig(root) {
+  let config;
+  try {
+    config = loadEffectiveConfig({ workspaceRoot: root }).config;
+  } catch (error) {
+    if (error.category === 'capability_unavailable') throw error;
   }
-  return 0;
-}
-
-function resolveMaxRetainedJobs(root) {
-  try {
-    const n = loadEffectiveConfig({ workspaceRoot: root }).config?.maxRetainedJobs;
-    if (Number.isInteger(n) && n >= 1) return n;
-  } catch {}
-  return MAX_RETAINED_JOBS;
-}
-
-function resolveMaxRetainedDays(root) {
-  try {
-    const n = loadEffectiveConfig({ workspaceRoot: root }).config?.maxRetainedDays;
-    // 0 is a legal "off" value here, so it must not be swallowed by a `|| 5` fallback.
-    if (Number.isInteger(n) && n >= 0) return n;
-  } catch {}
-  return DEFAULT_MAX_RETAINED_DAYS;
+  const { maxRetainedJobs, maxRetainedDays } = config || {};
+  return {
+    maxRetainedJobs:
+      Number.isInteger(maxRetainedJobs) && maxRetainedJobs >= 1
+        ? maxRetainedJobs
+        : MAX_RETAINED_JOBS,
+    maxRetainedDays:
+      Number.isInteger(maxRetainedDays) && maxRetainedDays >= 0
+        ? maxRetainedDays
+        : DEFAULT_MAX_RETAINED_DAYS,
+  };
 }
 
 export function collectActiveFlowIds(jobs) {
@@ -481,52 +461,16 @@ function expiredJobIds(jobs, maxRetainedDays, nowMs, rootOf) {
   return expired;
 }
 
-function pruneOldJobs(
-  jobs,
-  maxRetained = MAX_RETAINED_JOBS,
-  maxRetainedDays = DEFAULT_MAX_RETAINED_DAYS,
-  nowMs = Date.now()
-) {
+function pruneOldJobs(jobs, config) {
   if (!Array.isArray(jobs)) return [];
-  if (jobs.length && resolveCoreBackend() !== 'js') {
-    const result = invokeNativeStateOp('retention_prune', {
-      jobs: JSON.parse(JSON.stringify(jobs)),
-      config: { maxRetainedJobs: maxRetained, maxRetainedDays },
-      now: nowMs,
-    });
-    if (result) {
-      const removed = new Set(result.matched_ids);
-      return removed.size ? jobs.filter((job) => !removed.has(job.id)) : jobs;
-    }
-  }
-  let kept = jobs;
-  if (maxRetainedDays > 0 && kept.length > 0) {
-    const expired = expiredJobIds(kept, maxRetainedDays, nowMs, collectThreadRoots(kept));
-    if (expired.size > 0) {
-      kept = kept.filter((job) => !expired.has(job.id));
-    }
-  }
-  const activeFlowIds = collectActiveFlowIds(kept);
-  const rootOf = collectThreadRoots(kept);
-  const pinned = new Set(
-    kept.filter((job) => isJobProtectedFromPrune(job, activeFlowIds)).map((job) => rootOf(job.id))
-  );
-  const terminal = [];
-  for (let i = 0; i < kept.length; i++) {
-    if (!pinned.has(rootOf(kept[i].id))) {
-      terminal.push({
-        job: kept[i],
-        idx: i,
-        completedMs: terminalCompletedMs(kept[i]),
-        seq: terminalCompletedSeq(kept[i]),
-      });
-    }
-  }
-  if (terminal.length <= maxRetained) return kept;
-  terminal.sort((a, b) => a.completedMs - b.completedMs || a.seq - b.seq || a.idx - b.idx);
-  const evictable = terminal.slice(0, terminal.length - maxRetained).map((e) => e.job);
-  const evictedIds = new Set(evictable.map((j) => j.id));
-  return kept.filter((j) => !evictedIds.has(j.id));
+  if (!jobs.length) return jobs;
+  const result = invokeNativeStateOp('retention_prune', {
+    jobs: JSON.parse(JSON.stringify(jobs)),
+    config,
+    now: Date.now(),
+  });
+  const removed = new Set(result.matched_ids);
+  return removed.size ? jobs.filter((job) => !removed.has(job.id)) : jobs;
 }
 
 function writeStateFile(file, state, mutation) {
@@ -534,14 +478,16 @@ function writeStateFile(file, state, mutation) {
   // A pending cleanup is published by the host that owns the bigint lstat
   // evidence. No unlink is allowed until its final rename succeeds.
   if (!state.pending_artifacts?.length) {
-    const saved = mutation
-      ? invokeNativeStateOp(mutation.operation, {
-          dir: path.resolve(path.dirname(file)),
-          id: mutation.id,
-          snapshot: data,
-        })
-      : invokeNativeStateOp('atomic_write', { file: path.resolve(file), data });
-    if (saved) return;
+    if (mutation) {
+      invokeNativeStateOp(mutation.operation, {
+        dir: path.resolve(path.dirname(file)),
+        id: mutation.id,
+        snapshot: data,
+      });
+    } else {
+      invokeNativeStateOp('atomic_write', { file: path.resolve(file), data });
+    }
+    return;
   }
   const tmp = `${file}.tmp-${process.pid}`;
   try {
@@ -609,7 +555,6 @@ export function artifactFileIds(dir, plan) {
 }
 
 export function nativeCleanup(operation, dir, jobs, options) {
-  if (resolveCoreBackend() === 'js') return null;
   const home = path.resolve(braidHomeDir());
   const name = path.basename(dir);
   if (path.resolve(dir) !== path.join(home, 'trajectories', name)) return null;
@@ -622,10 +567,7 @@ export function nativeCleanup(operation, dir, jobs, options) {
 
 export function retryArtifactCleanup(dir, { dryRun = false } = {}) {
   const file = path.join(dir, 'state.json');
-  if (
-    resolveCoreBackend() !== 'js' &&
-    path.dirname(path.resolve(dir)) === path.resolve(braidHomeDir(), 'trajectories')
-  ) {
+  if (path.dirname(path.resolve(dir)) === path.resolve(braidHomeDir(), 'trajectories')) {
     const pending = loadStateFile(file).pending_artifacts;
     if (!Array.isArray(pending) || !pending.length) return null;
     const result = invokeNativeStateOp('artifact_cleanup', {
@@ -634,7 +576,7 @@ export function retryArtifactCleanup(dir, { dryRun = false } = {}) {
       fileIds: artifactFileIds(dir, pending),
       dryRun,
     });
-    if (result) return { matched: result.matched, removed: result.removed, failed: result.failed };
+    return { matched: result.matched, removed: result.removed, failed: result.failed };
   }
   const inspect = () => {
     const state = loadStateFile(file);
@@ -646,8 +588,7 @@ export function retryArtifactCleanup(dir, { dryRun = false } = {}) {
 
 // Registration and target startup are callback-based in the worker. Capture
 // only the fields needed to distinguish them, never run a callback twice.
-function mutateLocked(file, state, mutator, patchId) {
-  if (!nativeStateLockHeld(path.dirname(file))) return { result: mutator(state) };
+function mutateLocked(state, mutator, patchId) {
   const jobs = state.jobs;
   const before = jobs.map(
     ({
@@ -708,11 +649,17 @@ export function updateState(mutator, root = repoRoot()) {
 }
 
 function updateWorkspace(mutator, root = repoRoot(), patchId) {
-  const lock = lockDirPath(root);
-  const file = stateFilePath(root);
-  const maxRetained = resolveMaxRetainedJobs(root);
-  const maxRetainedDays = resolveMaxRetainedDays(root);
-  return withStoreLock(lock, () => {
+  // Resolve native policy before creating a trajectory, including on an empty prune.
+  const config = retentionConfig(root);
+  // Relative config paths use host diagnostics, so verify the store before mkdir there too.
+  if (!path.isAbsolute(braidHomeDir()) || (root && !path.isAbsolute(root))) {
+    const dir = path.resolve(workspaceTrajectoryDir(root));
+    if (!fs.existsSync(path.join(dir, 'jobs')))
+      invokeNativeStateOp('state_read', { dir, raw: true });
+  }
+  const dir = workspaceStateDir(root);
+  const file = path.join(dir, 'state.json');
+  return withStoreLock(path.join(dir, 'state.lock'), () => {
     const state = loadStateFile(file);
     state.jobs ||= [];
     state.sessions ||= {};
@@ -720,9 +667,9 @@ function updateWorkspace(mutator, root = repoRoot(), patchId) {
       state.workspace_root = path.normalize(path.resolve(root));
     }
     const before = state.jobs;
-    const { result, mutation } = mutateLocked(file, state, mutator, patchId);
+    const { result, mutation } = mutateLocked(state, mutator, patchId);
     const candidates = state.jobs;
-    state.jobs = pruneOldJobs(candidates, maxRetained, maxRetainedDays);
+    state.jobs = pruneOldJobs(candidates, config);
     commitState(file, state, before === candidates ? before : before.concat(candidates), mutation);
     try {
       registerRepoTrajectory(root);
@@ -744,12 +691,13 @@ export function maybePruneExpiredJobs(
   const last = pruneThrottle.get(key);
   if (minIntervalMs > 0 && last !== undefined && nowMs - last < minIntervalMs) return false;
   pruneThrottle.set(key, nowMs);
-  const days = resolveMaxRetainedDays(root);
+  const days = retentionConfig(root).maxRetainedDays;
   if (!(days > 0)) return false;
   let jobs;
   try {
-    jobs = loadStateFile(stateFilePath(root, { create: false })).jobs;
-  } catch {
+    jobs = loadState(root).jobs;
+  } catch (error) {
+    if (error.category === 'capability_unavailable') throw error;
     return false;
   }
   if (!Array.isArray(jobs) || jobs.length === 0) return false;
@@ -767,7 +715,7 @@ export function updateTrajectoryState(trajDir, mutator, { skipNull = false } = {
     state.jobs ||= [];
     state.sessions ||= {};
     const before = state.jobs;
-    const { result, mutation } = mutateLocked(file, state, mutator);
+    const { result, mutation } = mutateLocked(state, mutator);
     if (!skipNull || result !== null) commitState(file, state, before, mutation);
     return result;
   });
@@ -793,7 +741,7 @@ export function loadTrajectoryJobs(trajDir, { strict = false } = {}) {
     return parsed.jobs;
   } catch (err) {
     if (err?.code === 'ENOENT') return [];
-    if (strict) throw err;
+    if (strict || err.category === 'capability_unavailable') throw err;
     return [];
   }
 }
@@ -934,13 +882,13 @@ export function writeJobResult(current, body, preview) {
     current.workflow?.execution_seq === preview.workflow?.execution_seq &&
     preview.status !== 'canceled'
   ) {
-    const saved = invokeNativeStateOp('job_publish_result', {
+    invokeNativeStateOp('job_publish_result', {
       dir: path.resolve(dir),
       expected: current,
       body,
       metadata: JSON.parse(JSON.stringify(metadata)),
     });
-    if (saved) return;
+    return;
   }
   const tmpResult = `${current.result_file}.tmp-${process.pid}`;
   fs.writeFileSync(tmpResult, body);

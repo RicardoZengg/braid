@@ -17,7 +17,7 @@ import {
   summarizeCallbackReceipts,
 } from './board-cache.mjs';
 import { braidHomeDir, isSameDirPath, workspaceTrajectoryDir } from './config.mjs';
-import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
+import { invokeNativeReadonlyQuery } from './native-core.mjs';
 import {
   applyJobUsageTelemetry,
   describeUsageTelemetry,
@@ -44,7 +44,7 @@ import {
 } from './job-store.mjs';
 import { excerpt } from './observation.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
-import { collectFlowChildIds, collectThreadJobIds } from './session-tree.mjs';
+import { collectFlowChildIds } from './session-tree.mjs';
 import { computeVerificationFreshness } from './verify-runner.mjs';
 
 const PROMPT_PREVIEW_BYTES = 260;
@@ -275,14 +275,12 @@ export function collectFamilyJobs(workspace) {
   const seen = new Set();
   const entries = [];
   let primaryDir = null;
-  const native =
-    resolveCoreBackend() !== 'js' &&
-    fs.existsSync(workspace) &&
-    !process.env.GIT_DIR &&
-    !process.env.GIT_WORK_TREE
+  const trajectories =
+    fs.existsSync(workspace) && !process.env.GIT_DIR && !process.env.GIT_WORK_TREE
       ? invokeNativeReadonlyQuery('query.trajectories', { home: braidHomeDir(), root: workspace })
-      : null;
-  for (const entry of native?.trajectories ?? resolveFamilyTrajectories(workspace)) {
+          .trajectories
+      : resolveFamilyTrajectories(workspace);
+  for (const entry of trajectories) {
     if (entry.is_primary && !primaryDir) primaryDir = entry.trajectory_dir;
     for (const job of loadTrajectoryJobs(entry.trajectory_dir, { strict: true })) {
       const key = JSON.stringify([entry.trajectory_dir, job?.id]);
@@ -492,47 +490,40 @@ export function readBoardJobDetail(
     full ? RESULT_FULL_MAX_BYTES : RESULT_MAX_BYTES,
     { stripFooter: true }
   );
-  const native = resolveCoreBackend() !== 'js';
-  let detail = null;
-  if (native) {
-    const withStatus = (job, fallback) =>
-      typeof job.status === 'string' ? job : { ...job, status: fallback };
-    const row = {
-      job: withStatus(rawJob, item.status),
-      inspection: { status: item.status },
-      spec,
-      result: resultEx.text,
-    };
-    const final = rawJob.result_file && readJsonCached(`${rawJob.result_file}.status.json`);
-    if (final) row.final = final;
-    detail = invokeNativeReadonlyQuery('query.detail', {
-      workspace,
-      trajectory: item.trajectory_id,
-      now: new Date().toISOString(),
-      entries: threadEntries.map(({ job }) =>
-        job === rawJob ? row : { job: withStatus(job, inspectJob(job, probe).status) }
-      ),
-      detail: { id: targetId, full: Boolean(full) },
+  const withStatus = (job, fallback) =>
+    typeof job.status === 'string' ? job : { ...job, status: fallback };
+  const row = {
+    job: withStatus(rawJob, item.status),
+    inspection: { status: item.status },
+    spec,
+    result: resultEx.text,
+  };
+  const final = rawJob.result_file && readJsonCached(`${rawJob.result_file}.status.json`);
+  if (final) row.final = final;
+  const detail = invokeNativeReadonlyQuery('query.detail', {
+    workspace,
+    trajectory: item.trajectory_id,
+    now: new Date().toISOString(),
+    entries: threadEntries.map(({ job }) =>
+      job === rawJob ? row : { job: withStatus(job, inspectJob(job, probe).status) }
+    ),
+    detail: { id: targetId, full: Boolean(full) },
+  });
+  if (item.usage) {
+    const context = invokeNativeReadonlyQuery('query.context', {
+      target: item.target,
+      model: item.model ?? '',
+      usage: item.usage,
+      officialContext: readNativeTelemetry(rawJob)?.context_window ?? null,
     });
-    if (item.usage) {
-      const context = invokeNativeReadonlyQuery('query.context', {
-        target: item.target,
-        model: item.model ?? '',
-        usage: item.usage,
-        officialContext: readNativeTelemetry(rawJob)?.context_window ?? null,
-      });
-      if (context) item.context_window = context.context_window;
-    }
+    item.context_window = context.context_window;
   }
-  const prompt = detail ?? extractPromptAndEnvelope(spec, full);
-  const envelope = detail ? detail.envelope : prompt.combinedEnv;
-  if (!item.branch && envelope) {
-    const bm = /^branch:\s*(.+)$/mu.exec(envelope);
+  if (!item.branch && detail.envelope) {
+    const bm = /^branch:\s*(.+)$/mu.exec(detail.envelope);
     if (bm && bm[1]) item.branch = bm[1].trim();
   }
   const enrichedRaw = { ...rawJob, finished_at: item.finished_at, reason: item.reason };
-  const threadIds = detail?.thread_job_ids ?? collectThreadJobIds(allRawJobs, rawJob);
-  const threadTurns = buildDetailThreadTurns(threadEntries, threadIds, probe);
+  const threadTurns = buildDetailThreadTurns(threadEntries, detail.thread_job_ids, probe);
   const handedOffFromMeta = buildHandedOffFromMeta(rawJob, allRawJobs, probe);
   const forkedFromMeta = buildForkedFromMeta(rawJob, allRawJobs, probe);
   // One workspace snapshot per detail build: every freshness probe reuses it.
@@ -574,28 +565,24 @@ export function readBoardJobDetail(
     approvalEvidence,
     scope
   );
-  if (native) {
-    // Launch permissions and channel checks still require the host's fresh identity/config probes.
-    const preview = invokeNativeReadonlyQuery('recovery.preview', {
-      job: typeof rawJob.status === 'string' ? rawJob : { ...rawJob, status: item.status },
-      facts: {
-        observed_at: recovery.checked_at,
-        worker_check: item.worker_check ?? null,
-        scope: scope ?? null,
-        spec,
-        approval_revision: recovery.approval_revision,
-        approvals: (approvalEvidence?.approvals ?? []).map((a) => ({
-          waiting_stage: { key: a.waiting_stage.key },
-          verify_gate_blocked: Boolean(a.verify_gate_blocked),
-        })),
-      },
-    });
-    if (preview) {
-      recovery.can_reconcile = preview.can_reconcile;
-      recovery.blocked_stages = preview.blocked_stages;
-      recovery.spec_available = preview.spec_available;
-    }
-  }
+  // Launch permissions and channel checks still require the host's fresh identity/config probes.
+  const preview = invokeNativeReadonlyQuery('recovery.preview', {
+    job: row.job,
+    facts: {
+      observed_at: recovery.checked_at,
+      worker_check: item.worker_check ?? null,
+      scope: scope ?? null,
+      spec,
+      approval_revision: recovery.approval_revision,
+      approvals: (approvalEvidence?.approvals ?? []).map((a) => ({
+        waiting_stage: { key: a.waiting_stage.key },
+        verify_gate_blocked: Boolean(a.verify_gate_blocked),
+      })),
+    },
+  });
+  recovery.can_reconcile = preview.can_reconcile;
+  recovery.blocked_stages = preview.blocked_stages;
+  recovery.spec_available = preview.spec_available;
   item.recovery.blocked ||= scope;
   return {
     ok: true,
@@ -604,14 +591,12 @@ export function readBoardJobDetail(
     job_id: item.id,
     full: Boolean(full),
     job: item,
-    prompt: detail?.prompt ?? prompt.promptEx.text,
-    prompt_truncated: detail?.prompt_truncated ?? prompt.promptEx.truncated,
-    has_envelope: detail?.has_envelope ?? Boolean(envelope),
-    envelope: detail?.envelope ?? prompt.envelopeEx.text,
-    workspace_delta:
-      detail?.workspace_delta ??
-      enrichTerminalFields(rawJob, item.status).workspaceDelta.slice(0, 50),
-    thread_job_ids: threadIds,
+    prompt: detail.prompt,
+    prompt_truncated: detail.prompt_truncated,
+    has_envelope: detail.has_envelope,
+    envelope: detail.envelope,
+    workspace_delta: detail.workspace_delta,
+    thread_job_ids: detail.thread_job_ids,
     thread_turns: threadTurns.turns,
     thread_usage: threadTurns.usage,
     flow_child_ids:
@@ -634,8 +619,8 @@ export function readBoardJobDetail(
     }),
     progress,
     timeline,
-    result_text: detail?.result_text ?? resultEx.text,
-    result_truncated: resultEx.truncated || Boolean(detail?.result_truncated),
+    result_text: detail.result_text,
+    result_truncated: resultEx.truncated || Boolean(detail.result_truncated),
     log_tail: readTail(rawJob.log_file, LOG_TAIL_MAX_BYTES),
   };
 }

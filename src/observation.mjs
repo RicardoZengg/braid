@@ -1,7 +1,7 @@
 import { redactSensitiveText } from './guardrails.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { normalizeUsageTokens } from './context-window.mjs';
-import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
+import { invokeNativeReadonlyQuery } from './native-core.mjs';
 import {
   boundPendingDecision,
   parseDecisionBlock,
@@ -36,7 +36,7 @@ export const bytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8')
 
 // Keep the host's single identity probe. Sidecar inspection may explicitly clear optional fields.
 export function queryInspectedJob(operation, job, view, facts = {}, compact = false) {
-  if (resolveCoreBackend() === 'js' || !job?.id || !job.target || !view.status) return null;
+  if (!job?.id || !job.target || !view.status) return null;
   const record = { ...job, ...view };
   for (const key of Object.keys(record)) if (record[key] === undefined) delete record[key];
   return invokeNativeReadonlyQuery(operation, {

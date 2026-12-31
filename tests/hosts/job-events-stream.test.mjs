@@ -446,41 +446,31 @@ test('B8 maxItems never truncates the cached timeline for other caps', () => {
   });
 });
 
-test('64 KiB reads split every interior UTF-8 byte and the CRLF pair', (t) => {
-  const prevBackend = process.env.BRAID_CORE_BACKEND;
-  process.env.BRAID_CORE_BACKEND = 'js';
-  try {
-    withTempDir((tmp) => {
-      const file = path.join(tmp, 'chunks.jsonl');
-      const size = 64 * 1024;
-      const prefix = '{"type":"text","text":"';
-      let data = '';
-      const expected = [];
-      for (const char of ['中', '🥝']) {
-        for (let cut = 1; cut < Buffer.byteLength(char); cut++) {
-          const padding = size - (Buffer.byteLength(data) % size) - prefix.length - cut;
-          data += `${' '.repeat(padding)}${prefix}${char}"}\n`;
-          expected.push(char);
-        }
+test('native timeline preserves UTF-8 and CRLF across 64 KiB boundaries', () => {
+  withTempDir((tmp) => {
+    const file = path.join(tmp, 'chunks.jsonl');
+    const size = 64 * 1024;
+    const prefix = '{"type":"text","text":"';
+    let data = '';
+    const expected = [];
+    for (const char of ['中', '🥝']) {
+      for (let cut = 1; cut < Buffer.byteLength(char); cut++) {
+        const padding = size - (Buffer.byteLength(data) % size) - prefix.length - cut;
+        data += `${' '.repeat(padding)}${prefix}${char}"}\n`;
+        expected.push(char);
       }
-      const last = `${prefix}跨块"}\r`;
-      const end = (expected.length + 3) * size;
-      data += ' '.repeat(end - Buffer.byteLength(data + last)) + last + '\n';
-      fs.writeFileSync(file, data);
-      const reads = t.mock.method(fs, 'readSync');
-      const result = readJobEventTimeline(file);
-      assert.ok(reads.mock.calls.length >= end / size + 1);
-      assert.ok(reads.mock.calls.every((call) => call.arguments[3] <= size));
-      assert.deepEqual(
-        result.items.map((item) => item.text),
-        [...expected, '跨块']
-      );
-      assert.equal(result.byte_offset, end + 1);
-    });
-  } finally {
-    if (prevBackend === undefined) delete process.env.BRAID_CORE_BACKEND;
-    else process.env.BRAID_CORE_BACKEND = prevBackend;
-  }
+    }
+    const last = `${prefix}跨块"}\r`;
+    const end = (expected.length + 3) * size;
+    data += ' '.repeat(end - Buffer.byteLength(data + last)) + last + '\n';
+    fs.writeFileSync(file, data);
+    const result = readJobEventTimeline(file);
+    assert.deepEqual(
+      result.items.map((item) => item.text),
+      [...expected, '跨块']
+    );
+    assert.equal(result.byte_offset, end + 1);
+  });
 });
 
 test('bad bytes advance to LF, but a multi-chunk tail waits for the entire UTF-8 line', () => {
@@ -525,27 +515,19 @@ test('rotation, truncation and equal-size rewrites invalidate a cache with a tai
   });
 });
 
-test('an I/O failure after a decoded chunk cannot double-count the next refresh', (t) => {
-  const prevBackend = process.env.BRAID_CORE_BACKEND;
-  process.env.BRAID_CORE_BACKEND = 'js';
-  try {
-    withTempDir((tmp) => {
-      const file = writeLines(path.join(tmp, 'retry.jsonl'), [{ type: 'thinking', text: 'a' }]);
-      const offset = readJobEventTimeline(file).byte_offset;
-      fs.appendFileSync(file, '{"type":"thinking","text":"b"}\n' + ' '.repeat(70000) + '\n');
-      const read = fs.readSync;
-      const reads = t.mock.method(fs, 'readSync', (...args) => {
-        if (args[4] > offset) throw new Error('read interrupted');
-        return read(...args);
-      });
-      assert.deepEqual(readJobEventTimeline(file), readJobEventTimeline(undefined));
-      reads.mock.restore();
-      assert.equal(readJobEventTimeline(file).total_thinking, 2);
+test('missing binding rejects a warm timeline and a repaired read counts each event once', () => {
+  withTempDir((tmp) => {
+    const file = writeLines(path.join(tmp, 'retry.jsonl'), [{ type: 'thinking', text: 'a' }]);
+    assert.equal(readJobEventTimeline(file).total_thinking, 1);
+    fs.appendFileSync(file, '{"type":"thinking","text":"b"}\n');
+    const options = { nodePath: path.join(tmp, 'missing.node') };
+    assert.throws(() => readJobEventTimeline(file, options), {
+      category: 'capability_unavailable',
+      effect: 'not_applied',
     });
-  } finally {
-    if (prevBackend === undefined) delete process.env.BRAID_CORE_BACKEND;
-    else process.env.BRAID_CORE_BACKEND = prevBackend;
-  }
+    assert.deepEqual(readJobEventTimeline(undefined, options), readJobEventTimeline(undefined));
+    assert.equal(readJobEventTimeline(file).total_thinking, 2);
+  });
 });
 
 test('append, delta and independent windows keep exact counts, telemetry and timing', () => {

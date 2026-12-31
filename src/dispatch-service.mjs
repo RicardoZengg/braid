@@ -14,7 +14,7 @@ import {
   treeCleanupReason,
 } from './job-store.mjs';
 import { launchDetachedJob } from './job-worker.mjs';
-import { invokeNativeDispatchOp, resolveCoreBackend } from './native-core.mjs';
+import { getNativeCoreStatus, invokeNativeDispatchOp } from './native-core.mjs';
 import { resolveEffectiveRoutingDepth } from './routing-state.mjs';
 import {
   assertAgentEnabled,
@@ -138,7 +138,6 @@ function buildSendLaunchOpts(
 }
 
 function launchPlanned(action, root, launch, options) {
-  if (resolveCoreBackend() === 'js') return launchDetachedJob(launch);
   const { target, followupSource: source, worktreeMeta: tree } = launch;
   const facts = {
     available: resolveTargetBinary(target) ? [target] : [],
@@ -185,6 +184,8 @@ function launchPlanned(action, root, launch, options) {
       ? invokeNativeDispatchOp('dispatch_auto_plan', { ...payload, reserved: true })
       : invokeNativeDispatchOp('dispatch_plan', payload);
   } catch (err) {
+    // A missing binding must not be mistaken for a missing target CLI.
+    if (err.category === 'capability_unavailable' && !getNativeCoreStatus().backend) throw err;
     // Pre-P5 snapshots can have no stored prompt or a sentinel pid. Host reservations
     // still validate their original execution and any competing steer before launch.
     if (source && (source.pid === -1 || (action === 'restart' && !launch.prompt))) {
@@ -203,7 +204,6 @@ function launchPlanned(action, root, launch, options) {
     if (!facts.available.length) return launchDetachedJob(launch);
     throw err;
   }
-  if (!plan) return launchDetachedJob(launch);
   const { spec } = plan;
   return launchDetachedJob({
     ...launch,

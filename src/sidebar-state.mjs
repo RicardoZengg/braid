@@ -9,21 +9,19 @@ import {
   readBoardSummary,
 } from './board-cache.mjs';
 import { cancelAndWait } from './commands/cancel-tree.mjs';
-import { waitingStageKeys } from './flow/staged.mjs';
 import {
   extractSessionRefsFromJobs,
   isJobVisibleToHost,
   resolveHostSessions,
 } from './host-sessions.mjs';
-import { inspectJob, liveJobStatus, loadTrajectoryJobs } from './job-store.mjs';
-import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
+import { inspectJob, loadTrajectoryJobs } from './job-store.mjs';
+import { invokeNativeReadonlyQuery } from './native-core.mjs';
 import { recoveryScope } from './recovery.mjs';
 import { createWorkerProbe } from './process-tree.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import {
   buildSessionTree,
   classifyWorktreePath,
-  buildThreadSizeIndex,
   collectFlowChildIds,
   collectThreadJobIds,
   deriveProjectKey,
@@ -173,24 +171,21 @@ export function listWorkspaceBoard(
     if (boardDigest(titles) === cached.titles) return { not_modified: true, etag: cached.etag };
   }
   const now = new Date().toISOString();
-  const native =
-    resolveCoreBackend() !== 'js'
-      ? invokeNativeReadonlyQuery('query.board', {
-          workspace,
-          now,
-          trajectory: primaryDir ? path.basename(primaryDir) : null,
-          session_id: normalizedCaller,
-          project,
-          preferences: prefs,
-          entries: visible.map((row) => {
-            const { job, entry } = row;
-            row.inspection = inspectJob(job, probe);
-            const { status, worker_check = null } = row.inspection;
-            return { job, trajectory: entry.trajectory_dir, inspection: { status, worker_check } };
-          }),
-        })
-      : null;
-  const grouped = native ? nativeGroups(native.jobs, visible) : groupBoardJobs(visible, probe);
+  const native = invokeNativeReadonlyQuery('query.board', {
+    workspace,
+    now,
+    trajectory: primaryDir ? path.basename(primaryDir) : null,
+    session_id: normalizedCaller,
+    project,
+    preferences: prefs,
+    entries: visible.map((row) => {
+      const { job, entry } = row;
+      row.inspection = inspectJob(job, probe);
+      const { status, worker_check = null } = row.inspection;
+      return { job, trajectory: entry.trajectory_dir, inspection: { status, worker_check } };
+    }),
+  });
+  const grouped = nativeGroups(native.jobs, visible);
   const jobs = grouped.map(({ job, entry, snapshot, counts, inspection }) => {
     const item = readBoardSummary(snapshot, () =>
       buildBoardJobItem(
@@ -252,52 +247,6 @@ function nativeGroups(jobs, visible) {
       },
     })
   );
-}
-
-function groupBoardJobs(visible, probe) {
-  const rawJobs = visible.map(({ job }) => job);
-  const byId = new Map();
-  for (const job of rawJobs) byId.set(job.id, byId.has(job.id) ? null : job);
-  const flowCounts = new Map();
-  const groupedChildren = new Set();
-  for (const job of rawJobs) {
-    if (job.target !== 'flow' || !job.workflow) continue;
-    const waiting = waitingStageKeys(job.workflow);
-    const children = byId.get(job.id)
-      ? collectFlowChildIds(rawJobs, job).filter((id) => byId.get(id))
-      : [];
-    const status = liveJobStatus(job, probe);
-    const actionable =
-      waiting.length > 0 ||
-      job.verification ||
-      job.report_reinject ||
-      job.callback_receipts?.length ||
-      job.workflow.phase === 'canceled' ||
-      ['running', 'attention', 'error', 'crashed', 'canceled'].includes(status);
-    if (!actionable && children.length === 0) continue;
-    flowCounts.set(job, {
-      flow_child_count: children.length,
-      waiting_approval_count: waiting.length,
-    });
-    for (const id of children) groupedChildren.add(id);
-  }
-  const familyEntries = visible.filter(({ job }) =>
-    job.target === 'flow' ? flowCounts.has(job) : !groupedChildren.has(job.id)
-  );
-  const turns = new Map();
-  for (const { job, entry } of familyEntries) {
-    if (!turns.has(entry.trajectory_dir)) turns.set(entry.trajectory_dir, []);
-    turns.get(entry.trajectory_dir).push(job);
-  }
-  const threadSizes = new Map();
-  for (const [dir, jobs] of turns) threadSizes.set(dir, buildThreadSizeIndex(jobs));
-  return familyEntries.map((row) => ({
-    ...row,
-    counts: {
-      thread_size: threadSizes.get(row.entry.trajectory_dir).get(row.job.id) || 1,
-      ...(flowCounts.get(row.job) || { flow_child_count: 0 }),
-    },
-  }));
 }
 
 const cancelFail = (id, status, message, extra) => ({

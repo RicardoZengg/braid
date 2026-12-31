@@ -6,7 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { readJobEventTimeline as read } from '../../src/job-events-stream.mjs';
-import { getNativeCoreStatus as status, resetNativeCoreForTest } from '../../src/native-core.mjs';
+import {
+  getNativeCoreStatus as status,
+  invokeNativeReadonlyQuery,
+  resetNativeCoreForTest,
+} from '../../src/native-core.mjs';
 import { ROOT_DIR } from '../helpers/paths.mjs';
 
 const addonPath = path.join(ROOT_DIR, 'rust', 'target', 'release', 'braid_node.node');
@@ -49,7 +53,7 @@ function fakeAddon(t, binding) {
   return { eventsFile, nodePath };
 }
 
-test('JS never loads the addon; missing and corrupt addons fail closed without stdout', (t) => {
+test('forced JS, missing and corrupt addons fail closed without stdout', (t) => {
   const { eventsFile, nodePath } = fixture(t);
   assertStdout(
     `
@@ -59,26 +63,23 @@ test('JS never loads the addon; missing and corrupt addons fail closed without s
       const { readJobEventTimeline: read } = await import('./src/job-events-stream.mjs');
       const { getNativeCoreStatus: status } = await import('./src/native-core.mjs');
       const file = process.env.EVENTS_FILE;
-      const js = read(file);
-      assert.equal(js.total_thinking, 1);
-      assert.equal(js.byte_offset, 60 * 1024);
-      assert.deepEqual(read(file, { mode: 'invalid' }), js);
-      assert.equal(status().backend, 'js');
+      const unavailable = { category: 'capability_unavailable', effect: 'not_applied' };
+      assert.throws(() => read(file, { mode: 'js' }), {
+        ...unavailable, message: /retired.*roll back/i,
+      });
       assert.equal(loads, 0);
 
-      process.env.BRAID_CORE_BACKEND = 'auto';
       for (const [nodePath, reason] of [
         [process.env.BRAID_RUST_NODE_PATH + '.missing.node', 'missing'],
         [undefined, 'load_failed'],
       ]) {
-        assert.deepEqual(read(file, { nodePath }), js);
-        assert.equal(status().backend, 'js');
-        assert.equal(status().reason, reason);
-        assert.throws(() => read(file, { mode: 'rust', nodePath }), {
-          category: 'capability_unavailable', effect: 'not_applied',
-        });
-        assert.equal(status().backend, null);
-        assert.equal(status().reason, reason);
+        for (const mode of [undefined, 'invalid', 'auto', 'rust']) {
+          assert.throws(() => read(file, { mode, nodePath }), {
+            ...unavailable, message: /reinstall.*roll back/i,
+          });
+          assert.equal(status().backend, null);
+          assert.equal(status().reason, reason);
+        }
       }
       assert.ok(loads > 0);
     `,
@@ -86,14 +87,16 @@ test('JS never loads the addon; missing and corrupt addons fail closed without s
   );
 });
 
-test('MCP stdout contains exactly one JSON-RPC reply after native fallback', (t) => {
+test('MCP stdout contains exactly one JSON-RPC reply after a binding failure', (t) => {
   const { eventsFile, nodePath } = fixture(t);
   assertStdout(
     `
       import { readJobEventTimeline as read } from './src/job-events-stream.mjs';
       import { getNativeCoreStatus as status } from './src/native-core.mjs';
       import './src/mcp/braid-mcp.mjs';
-      assert.equal(read(process.env.EVENTS_FILE).total_thinking, 1);
+      assert.throws(() => read(process.env.EVENTS_FILE), {
+        category: 'capability_unavailable', effect: 'not_applied',
+      });
       assert.equal(status().reason, 'load_failed');
     `,
     {
@@ -129,13 +132,11 @@ test('both a compatible handshake and a callable timeline export are required', 
       getHandshakeJson: () => response,
       readJobEventTimelineJson: response === handshake ? undefined : () => calls++,
     });
-    const js = read(eventsFile, { mode: 'js' });
-    assert.deepEqual(read(eventsFile, { mode: 'auto', nodePath }), js);
-    assert.equal(status().backend, 'js');
-    assert.equal(status().reason, reason);
-    assert.throws(() => read(eventsFile, { mode: 'rust', nodePath }), unavailable);
-    assert.equal(status().reason, reason);
-    assert.equal(status().backend, null);
+    for (const mode of ['auto', 'rust']) {
+      assert.throws(() => read(eventsFile, { mode, nodePath }), unavailable);
+      assert.equal(status().reason, reason);
+      assert.equal(status().backend, null);
+    }
   }
   assert.equal(calls, 0);
 });
@@ -149,8 +150,7 @@ test('auto and rust dispatch the v1 query and return only the native timeline', 
       return JSON.stringify({ version: 1, ok: true, result, reasons: [], evidenceVersion: null });
     },
   });
-  const js = read(eventsFile, { mode: 'js' });
-  const result = { ...js, streaming_text: 'native' };
+  const result = { items: [], byte_offset: 7, streaming_text: 'native' };
   for (const mode of ['auto', 'rust']) {
     const options = { mode, nodePath, byteOffset: 7, maxItems: 3 };
     assert.deepEqual(read(eventsFile, options), result);
@@ -165,9 +165,8 @@ test('auto and rust dispatch the v1 query and return only the native timeline', 
     operation: 'readJobEventTimeline',
     payload: { eventsFile, maxItems: 3, byteOffset: 7 },
   };
+  assert.throws(() => read(eventsFile, { mode: 'js', nodePath }), unavailable);
   assert.deepEqual(requests, [request, request]);
-  assert.deepEqual(read(eventsFile, { mode: 'js', nodePath }), js);
-  assert.equal(status().backend, 'js');
 });
 
 test('auto never retries a rejected, thrown or malformed query through JS', (t) => {
@@ -221,26 +220,19 @@ test(
       import { readJobEventTimeline as read } from './src/job-events-stream.mjs';
       import { getNativeCoreStatus as status } from './src/native-core.mjs';
       const file = process.env.EVENTS_FILE;
-      const js = read(file);
-      assert.deepEqual(read(file, { mode: 'auto' }), js);
+      const timeline = read(file);
+      assert.equal(timeline.total_thinking, 1);
+      assert.equal(timeline.byte_offset, 60 * 1024);
+      assert.equal(status().backend, 'rust');
+      assert.deepEqual(read(file, { mode: 'auto' }), timeline);
       const addon = createRequire(import.meta.url)('./rust/target/release/braid_node.node');
       const handshake = JSON.parse(addon.getHandshakeJson());
       assert.equal(handshake.version, 1);
       assert.ok(Array.isArray(handshake.operations));
       assert.ok(!handshake.operations.includes('echoQueryProbe'));
       assert.deepEqual(status().handshake, handshake);
-      process.env.BRAID_CORE_BACKEND = 'rust';
-      if (handshake.operations.includes('readJobEventTimeline')) {
-        assert.equal(status().backend, 'rust');
-        assert.deepEqual(read(file), js);
-        assert.equal(status().backend, 'rust');
-      } else {
-        assert.equal(status().backend, 'js');
-        assert.equal(status().reason, 'missing_operation');
-        assert.throws(() => read(file), {
-          category: 'capability_unavailable', effect: 'not_applied',
-        });
-      }
+      assert.ok(handshake.operations.includes('readJobEventTimeline'));
+      assert.deepEqual(read(file, { mode: 'rust' }), timeline);
       const payload = { byteOffset: Number.MAX_SAFE_INTEGER };
       const query = { version: 1, kind: 'query', operation: 'echoQueryProbe', payload };
       const probe = (text) => JSON.parse(addon.echoQueryProbeJson(text));
@@ -265,7 +257,7 @@ test(
 );
 
 test(
-  'release delta transport matches JS across unchanged, patch, tool close, rotate and truncate',
+  'release delta transport matches full queries across unchanged, patch, tool close and truncate',
   { skip: !fs.existsSync(addonPath) && !requireAddon ? 'release .node not built' : false },
   (t) => {
     assert.ok(fs.existsSync(addonPath), `Build and copy the release addon to ${addonPath}`);
@@ -274,41 +266,41 @@ test(
       resetNativeCoreForTest();
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
     });
-    const fileJs = path.join(dir, 'js.jsonl');
-    const fileRust = path.join(dir, 'rust.jsonl');
-    const appendBoth = (lines) => {
+    const eventsFile = path.join(dir, 'events.jsonl');
+    const append = (lines) => {
       const payload = lines.map((line) => JSON.stringify(line) + '\n').join('');
-      fs.appendFileSync(fileJs, payload);
-      fs.appendFileSync(fileRust, payload);
+      fs.appendFileSync(eventsFile, payload);
     };
-    const assertMatch = (maxItems = 3) => {
-      const jsOut = read(fileJs, { mode: 'js', maxItems });
-      const rustOut = read(fileRust, { mode: 'rust', maxItems });
+    const assertMatch = (maxItems) => {
+      const delta = read(eventsFile, { maxItems });
       assert.equal(status().backend, 'rust');
-      assert.deepEqual(rustOut, jsOut);
+      const full = invokeNativeReadonlyQuery('readJobEventTimeline', {
+        eventsFile,
+        maxItems,
+        byteOffset: 0,
+      });
+      assert.deepEqual(delta, full);
     };
 
-    appendBoth([
+    append([
       { type: 'thinking', text: 't1', ts: 10 },
       { type: 'tool_call', id: 'c1', tool: 'read', input: 'a.js', ts: 20 },
       { type: 'text', text: 'he', ts: 30 },
     ]);
     assertMatch(3);
     assertMatch(3); // unchanged hit
-    appendBoth([{ type: 'text', text: 'llo', delta: true, ts: 31 }]);
+    append([{ type: 'text', text: 'llo', delta: true, ts: 31 }]);
     assertMatch(3); // in-place text delta patch
-    appendBoth([{ type: 'tool_result', id: 'c1', result: 'ok', ts: 40 }]);
+    append([{ type: 'tool_result', id: 'c1', result: 'ok', ts: 40 }]);
     assertMatch(3); // in-place tool update patch
-    appendBoth([
+    append([
       { type: 'thinking', text: 't2', ts: 50 },
       { type: 'usage', input_tokens: 10, output_tokens: 5, ts: 60 },
     ]);
     assertMatch(3); // pop + telemetry update patch
-    fs.writeFileSync(fileJs, '{"type":"thinking","text":"rewritten"}\n');
-    fs.writeFileSync(fileRust, '{"type":"thinking","text":"rewritten"}\n');
+    fs.writeFileSync(eventsFile, '{"type":"thinking","text":"rewritten"}\n');
     assertMatch(3); // shrink/rewrite resets to full
-    fs.truncateSync(fileJs);
-    fs.truncateSync(fileRust);
+    fs.truncateSync(eventsFile);
     assertMatch(3); // truncate to empty
   }
 );

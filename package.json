@@ -17,10 +17,10 @@
   "icon": "./assets/icon.svg",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/RicardoZengg/braid.git"
+    "url": "git+https://github.com/RicardoZengg/braid-rust.git"
   },
-  "homepage": "https://github.com/RicardoZengg/braid",
-  "bugs": "https://github.com/RicardoZengg/braid/issues",
+  "homepage": "https://github.com/RicardoZengg/braid-rust",
+  "bugs": "https://github.com/RicardoZengg/braid-rust/issues",
   "keywords": [
     "braid",
     "braid-flow",

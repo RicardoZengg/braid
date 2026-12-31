@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { invokeNativeRuntimeOp, resolveCoreBackend } from '../native-core.mjs';
+import { invokeNativeRuntimeOp } from '../native-core.mjs';
 import { workspaceTrajectoryDir } from '../config.mjs';
 import {
   applyWorkerExit,
@@ -337,7 +337,6 @@ export function cancelJobTree(id, root, opts = {}) {
 }
 
 function registerTree(id, root, dir, opts) {
-  if (resolveCoreBackend() === 'js') return null;
   // Never substitute OS evidence for an injected probe, clock, signal or authorization hook.
   if (Object.keys(opts).some((key) => !['trajectoryDir', 'expected', 'waitMs'].includes(key))) {
     return null;

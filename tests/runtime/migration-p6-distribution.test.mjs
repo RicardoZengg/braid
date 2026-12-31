@@ -6,7 +6,7 @@ import { ROOT_DIR } from '../helpers/paths.mjs';
 let summary;
 test.before(() => {
   const script = 'scripts/migration/p6-03-e2e-and-package.mjs';
-  const run = spawnSync(process.execPath, [script, '--allow-missing-native'], {
+  const run = spawnSync(process.execPath, [script], {
     cwd: ROOT_DIR,
     encoding: 'utf8',
     windowsHide: true,
@@ -16,20 +16,22 @@ test.before(() => {
   summary = JSON.parse(run.stdout);
 });
 
-test('P6-03: offline tarball runs CLI and clean MCP frames without a native addon', () => {
+test('P6-03: installed CLI and all MCP tools require Rust and fail closed', () => {
   const { pack, smoke } = summary;
   assert.ok(pack.files > 0 && pack.unpacked > pack.bytes && pack.bytes > 0);
   assert.equal(pack.native, 0);
-  assert.deepEqual(smoke.js, { backend: 'js', reason: null, tools: 14 });
-  assert.deepEqual(smoke.auto, { backend: 'js', reason: 'missing', tools: 14 });
-  assert.deepEqual(smoke.rust, { error: 'capability_unavailable', effect: 'not_applied' });
+  assert.deepEqual(smoke.rust, { backend: 'rust', tools: 14 });
+  assert.deepEqual(Object.keys(smoke.missing), ['status', 'observe', 'send', 'result', 'prune']);
+  for (const failure of [...Object.values(smoke.missing), smoke.auto, smoke.js]) {
+    assert.deepEqual(failure, { category: 'capability_unavailable', effect: 'not_applied' });
+  }
 });
 
 test('P6-03: isolated routing, late completion, stale verification, rerun and lost ACK', () => {
   const { scenarios } = summary;
   assert.equal(scenarios.length, 5);
   for (const row of scenarios) {
-    assert.equal(row.actual_backend, 'js');
+    assert.equal(row.actual_backend, 'rust');
     assert.ok(row.input && row.disk && row.output && row.actions);
   }
   const [quota, wait, nested, flow, receipt] = scenarios;
@@ -49,28 +51,24 @@ test('P6-03: isolated routing, late completion, stale verification, rerun and lo
   assert.equal(receipt.actions.deletions, 0);
 });
 
-test('P6-03: real release reader hands the unchanged trajectory back to JS', (t) => {
-  const { rollback } = summary;
-  if (rollback.skipped) {
-    assert.notEqual(process.env.BRAID_REQUIRE_RUST_NODE, '1');
-    assert.ok(!process.env.BRAID_RUST_NODE_PATH);
-    return t.skip(rollback.skipped);
-  }
-  assert.deepEqual(rollback.actual_backend, ['rust', 'js']);
-  assert.equal(rollback.protocol, 1);
-  assert.ok(rollback.events_bytes > 0);
-  assert.deepEqual(rollback.starts, ['exec', 'resume']);
-  assert.equal(rollback.kept, 2);
-  assert.equal(rollback.cleaned, 1);
+test('P6-03: standard JSON/NDJSON trajectories survive binding loss and repair', () => {
+  const { compatibility } = summary;
+  assert.equal(compatibility.actual_backend, 'rust');
+  assert.equal(compatibility.protocol, 1);
+  assert.ok(compatibility.events_bytes > 0 && compatibility.events > 0);
+  assert.deepEqual(compatibility.starts, ['exec', 'resume']);
+  assert.equal(compatibility.kept, 2);
+  assert.equal(compatibility.cleaned, 1);
 });
 
-test('P6-03: transition still ships JS and leaves release approval outstanding', () => {
+test('P6-03: no JS transition entries or fallback switches; release approval is separate', () => {
   const { host, retirement } = summary;
   assert.equal(retirement.inventory.control, 39);
   assert.equal(retirement.inventory.mcp, 14);
-  assert.ok(retirement.js_modules.includes('job-store'));
-  assert.equal(retirement.forced_js, true);
-  assert.equal(retirement.auto_fallback, true);
+  assert.deepEqual(retirement.totals, { rust: 114, adapter: 125, transition: 0 });
+  assert.equal(retirement.retired, true);
+  assert.equal(retirement.forced_js_blocked, true);
+  assert.equal(retirement.missing_binding_fail_closed, true);
   const here = `${host.os}/${host.arch}/node${host.node.slice(1).split('.')[0]}`;
   const targets = ['win32/x64', 'darwin/arm64', 'darwin/x64', 'linux/x64', 'linux/arm64'];
   const matrix = targets.flatMap((p) => [`${p}/node20`, `${p}/node22`]);

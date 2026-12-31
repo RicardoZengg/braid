@@ -26,14 +26,6 @@ function publish(file, bytes) {
   }
 }
 
-const MANAGED_SUBDIRS = new Set(['.codex-plugin', 'assets', 'mcp', 'skills', 'ui']);
-
-function isManagedRelPath(rel) {
-  if (rel === '.mcp.json') return true;
-  const parts = rel.split(/[/\\]/u);
-  return parts.length >= 2 && MANAGED_SUBDIRS.has(parts[0]);
-}
-
 function pruneEmptyParents(dir, stopRoot) {
   const root = path.resolve(stopRoot);
   let cur = path.resolve(dir);
@@ -95,11 +87,7 @@ export function recoverCodexCache(
     cache: plugins[1],
     changed,
   });
-  const allow = decision
-    ? decision.allow === true
-    : changed.every(isManagedRelPath) &&
-      plugins.every((plugin) => plugin?.name === 'braid' && plugin.version === PACKAGE_VERSION);
-  if (!allow) return null;
+  if (decision.allow !== true) return null;
   const previous = new Map();
   const removed = new Map();
   const created = [];

@@ -15,7 +15,7 @@ import {
   resolveAgyModel,
 } from './drivers/agy-protocol.mjs';
 import { detectSensitiveMatches, redactSensitiveText } from './guardrails.mjs';
-import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
+import { invokeNativeReadonlyQuery } from './native-core.mjs';
 import {
   readRoutingState,
   releaseSessionAutoDelegate,
@@ -279,7 +279,7 @@ function keepLocalResult({
 export function evaluateRoute(request = {}, deps = {}) {
   const req = request && typeof request === 'object' && !Array.isArray(request) ? request : {};
   const session = resolveRoutingSession(req, deps.env);
-  const evaluation = evaluatePolicy(req, deps, session, resolveCoreBackend() !== 'js');
+  const evaluation = evaluatePolicy(req, deps, session, true);
   return { ...evaluation, session_scope: session.scope };
 }
 
@@ -381,7 +381,7 @@ function evaluatePolicy(req, deps, session, preview = false) {
     };
     const result = invokeNativeReadonlyQuery('policy.route', { request, facts });
     // A preview must never relax the host's sensitive-input boundary.
-    if (result && redaction.has_secrets && !result.redaction.has_secrets) return null;
+    if (redaction.has_secrets && !result.redaction.has_secrets) return null;
     return result;
   };
 

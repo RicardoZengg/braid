@@ -240,7 +240,7 @@ test(
   }
 );
 
-test('unavailable queries drop warm delta mirrors and let JS reread the current config', (t) => {
+test('unavailable queries drop warm delta mirrors and fail closed until repair', (t) => {
   const paths = fixture(t);
   const { root } = paths;
   const versions = [];
@@ -263,12 +263,13 @@ test('unavailable queries drop warm delta mirrors and let JS reread the current 
   const partial = fakeAddon(t, path.join(root, 'partial.node'), {
     getHandshakeJson: () => handshake(1),
   });
-  const defaults = {
+  const retired = {
+    mode: 'js',
     get nodePath() {
-      throw new Error('js loaded addon');
+      throw new Error('forced JS must fail before loading an addon');
     },
   };
-  assert.equal(invoke(operation, undefined, defaults), null);
+  assert.throws(() => invoke(operation, paths, retired), failure('capability_unavailable'));
   for (const [filePath, reason] of [
     [broken + '.missing.node', 'missing'],
     [broken, 'load_failed'],
@@ -280,12 +281,9 @@ test('unavailable queries drop warm delta mirrors and let JS reread the current 
     warm();
     warm();
     assert.deepEqual(versions, [0, 42]);
-    const maxRetainedJobs = 100 + reason.length;
-    fs.writeFileSync(path.join(root, 'braid.config.json'), JSON.stringify({ maxRetainedJobs }));
     const read = (mode) => invoke(operation, paths, { mode, nodePath: filePath });
-    const result = read('auto') ?? loadEffectiveConfig({ workspaceRoot: root });
-    assert.equal(result.config.maxRetainedJobs, maxRetainedJobs);
-    assert.equal(status().backend, 'js');
+    assert.throws(() => read('auto'), failure('capability_unavailable'));
+    assert.equal(status().backend, null);
     assert.equal(status().reason, reason);
     warm();
     assert.deepEqual(versions, [0, 42, 0]);
@@ -295,7 +293,7 @@ test('unavailable queries drop warm delta mirrors and let JS reread the current 
   // A failed load must not permanently suppress a newly available peer at the same path.
   const restored = path.join(root, 'restored.node');
   const options = { mode: 'auto', nodePath: restored };
-  assert.equal(invoke(operation, paths, options), null);
+  assert.throws(() => invoke(operation, paths, options), failure('capability_unavailable'));
   fakeAddon(t, restored, {
     getHandshakeJson: () => handshake(1),
     invokeReadonlyQueryJson: () =>
@@ -308,6 +306,7 @@ test('unavailable queries drop warm delta mirrors and let JS reread the current 
       }),
   });
   assert.deepEqual(invoke(operation, paths, options), { loadedFiles: [] });
+  assert.equal(status().backend, 'rust');
 });
 
 test('P3-only peers cannot expand the contract or mask a rejected or oversized reply', (t) => {
@@ -353,7 +352,7 @@ test('P3-only peers cannot expand the contract or mask a rejected or oversized r
   assert.equal(read('query.result').text.length, 3000);
 });
 
-test('MCP fd 1 contains only the ping reply across P3 dispatch and native fallback', (t) => {
+test('MCP fd 1 contains only the ping reply across P3 dispatch and native failures', (t) => {
   const { root } = fixture(t);
   const broken = path.join(root, 'broken.node');
   fs.writeFileSync(broken, Buffer.from([0, 1, 2, 3]));
@@ -363,8 +362,9 @@ test('MCP fd 1 contains only the ping reply across P3 dispatch and native fallba
     import './src/mcp/braid-mcp.mjs';
     const query = (nodePath) => read('admin.diagnose', { jobs: [] }, { nodePath });
     if (process.env.RELEASE_ADDON) assert.equal(query(process.env.RELEASE_ADDON).jobs.total, 0);
-    assert.equal(query(process.env.BROKEN), null);
-    assert.equal(query(process.env.BROKEN + '.missing.node'), null);
+    const unavailable = { category: 'capability_unavailable', effect: 'not_applied' };
+    assert.throws(() => query(process.env.BROKEN), unavailable);
+    assert.throws(() => query(process.env.BROKEN + '.missing.node'), unavailable);
   `;
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
     cwd: ROOT_DIR,

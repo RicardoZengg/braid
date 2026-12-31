@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { gitBranch, sh } from './envelope.mjs';
 import { gitHeadSha, readGitDiff } from './flow/git-delta.mjs';
-import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
+import { invokeNativeReadonlyQuery } from './native-core.mjs';
 import {
   loadTrajectoryJobs,
   normalizeWorkspaceDeltaPath,
@@ -299,13 +299,13 @@ function emptyBranchDiff(root, job, isGit) {
 
 // Git and bounded, regular-file-only untracked previews stay on the host.
 function nativeDiff(job, mode, facts, diff = '', truncated = false) {
-  if (resolveCoreBackend() === 'js' || !job.target || !job.status) return null;
+  if (!job.target || !job.status) return null;
   const result = invokeNativeReadonlyQuery('query.diff', {
     row: { job },
     mode,
     facts: { ...facts, [`${mode}_diff`]: diff },
   });
-  if (result && truncated) result.truncated = true;
+  if (truncated) result.truncated = true;
   return result;
 }
 

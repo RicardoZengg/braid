@@ -1,4 +1,4 @@
-import { realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,13 +16,21 @@ const TIMELINE = 'readJobEventTimeline';
 const READONLY_METHOD = 'invokeReadonlyQueryJson';
 const ACTION_METHOD = 'invokeCoreActionJson';
 const MIRROR_LIMIT = 8;
-const JS_STATUS = { backend: 'js', reason: null, handshake: null };
-let status = JS_STATUS;
+const INITIAL_STATUS = { backend: null, reason: null, handshake: null };
+let status = INITIAL_STATUS;
 let cached;
 const timelineMirror = new Map();
 
 export function resolveCoreBackend(mode = process.env.BRAID_CORE_BACKEND) {
-  return mode === 'auto' || mode === 'rust' ? mode : 'js';
+  if (mode === 'js') {
+    fail(
+      'capability_unavailable',
+      'not_applied',
+      'Legacy JS core has been retired; unset BRAID_CORE_BACKEND ' +
+        'or roll back to the previous release.'
+    );
+  }
+  return 'rust';
 }
 
 export function getNativeCoreStatus() {
@@ -31,7 +39,7 @@ export function getNativeCoreStatus() {
 
 export function resetNativeCoreForTest() {
   cached = undefined;
-  status = JS_STATUS;
+  status = INITIAL_STATUS;
   timelineMirror.clear();
 }
 
@@ -141,8 +149,8 @@ function invokeTimelineDelta(addon, mirrorKey, eventsFile, maxItems) {
   fail('execution_failed');
 }
 
-function fail(category, effect = 'not_applied') {
-  throw Object.assign(new Error(category), coreError(category, effect));
+function fail(category, effect = 'not_applied', message = category) {
+  throw Object.assign(new Error(message), coreError(category, effect));
 }
 
 function parseWire(text) {
@@ -178,10 +186,18 @@ function load(file) {
   }
 }
 
+function defaultBindingPath() {
+  const packaged = fileURLToPath(
+    new URL(`../native/${process.platform}-${process.arch}/braid_node.node`, import.meta.url)
+  );
+  if (existsSync(packaged)) return packaged;
+  return fileURLToPath(new URL('../rust/target/release/braid_node.node', import.meta.url));
+}
+
 function binding(nodePath = process.env.BRAID_RUST_NODE_PATH) {
   const file =
     nodePath === undefined
-      ? fileURLToPath(new URL('../rust/target/release/braid_node.node', import.meta.url))
+      ? defaultBindingPath()
       : typeof nodePath === 'string' && resolve(nodePath);
   if (!file) return { reason: 'invalid_path' };
   if (cached?.file !== file) cached = { file, ...load(file) };
@@ -219,11 +235,15 @@ function selectAddon(mode, nodePath, operation, method) {
   }
   if (reason) {
     timelineMirror.clear();
-    // A missing peer may become available at the same path on the next query.
-    if (method === READONLY_METHOD || channelHandshake) cached = undefined;
-    status = { backend: mode === 'auto' ? 'js' : null, reason, handshake };
-    if (mode === 'rust') fail('capability_unavailable');
-    return null;
+    // Always re-probe on the next call so a repaired binding works without restarting.
+    cached = undefined;
+    status = { backend: null, reason, handshake };
+    fail(
+      'capability_unavailable',
+      'not_applied',
+      `Native Rust core binding unavailable (${reason}). ` +
+        'Reinstall @ricardozengg/braid for your platform or roll back to the previous version.'
+    );
   }
   status = { backend: null, reason: null, handshake };
   return addon;
@@ -279,10 +299,6 @@ function invokeQuery(addon, method, operation, request) {
 
 function invokeChannel(method, kind, operation, payload, options = {}) {
   const mode = resolveCoreBackend(options.mode);
-  if (mode === 'js') {
-    status = JS_STATUS;
-    return null;
-  }
   if (
     typeof operation !== 'string' ||
     !operation.trim() ||
@@ -292,7 +308,6 @@ function invokeChannel(method, kind, operation, payload, options = {}) {
   )
     fail('invalid_input');
   const addon = selectAddon(mode, options.nodePath, operation, method);
-  if (!addon) return null;
   const request = encodeCoreJson({
     version: CORE_CONTRACT_VERSION,
     kind,
@@ -324,13 +339,9 @@ export function invokeNativeDispatchOp(operation, payload, options = {}) {
   return invokeChannel('invokeDispatchOpJson', 'dispatch', operation, payload, options);
 }
 
-// For trusted host callers only. null asks the caller to re-read authoritative files in JS.
+// For trusted host callers only. Legacy JS core is retired; fails closed without the native addon.
 export function invokeNativeReadonlyQuery(operation, payload, options = {}) {
   const mode = resolveCoreBackend(options.mode);
-  if (mode === 'js') {
-    status = JS_STATUS;
-    return null;
-  }
   if (
     typeof operation !== 'string' ||
     !operation.trim() ||
@@ -349,7 +360,6 @@ export function invokeNativeReadonlyQuery(operation, payload, options = {}) {
     fail('capability_unavailable');
   }
   const addon = selectAddon(mode, options.nodePath, operation, READONLY_METHOD);
-  if (!addon) return null;
   const request = encodeCoreJson({
     version: CORE_CONTRACT_VERSION,
     kind: 'query',
@@ -360,16 +370,11 @@ export function invokeNativeReadonlyQuery(operation, payload, options = {}) {
   return invokeQuery(addon, READONLY_METHOD, operation, request);
 }
 
-// Only a pre-dispatch decision can select the existing JS reader.
-export function tryReadNativeTimeline(eventsFile, maxItems, byteOffset, options) {
+// Always reads through the native Rust timeline reader (fails closed if unavailable).
+export function tryReadNativeTimeline(eventsFile, maxItems, byteOffset, options = {}) {
   const mode = resolveCoreBackend(options.mode);
-  if (mode === 'js') {
-    status = JS_STATUS;
-    return null;
-  }
   const method = 'readJobEventTimelineJson';
   const addon = selectAddon(mode, options.nodePath, TIMELINE, method);
-  if (!addon) return null;
   if (
     typeof eventsFile !== 'string' ||
     !eventsFile.trim() ||

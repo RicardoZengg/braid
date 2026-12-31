@@ -1,9 +1,11 @@
-name: Rust core transitional package
+name: Rust core release verification
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
   pull_request:
-    branches: ['migration/**']
+    branches: [main, 'migration/**']
     paths:
       - 'rust/**'
       - 'src/**'
@@ -16,7 +18,7 @@ permissions:
 
 jobs:
   verify:
-    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || !github.event.pull_request.draft
     strategy:
       fail-fast: false
       matrix:
@@ -82,7 +84,7 @@ jobs:
             shasum -a 256 -c SHA256SUMS
           fi
       # Rust is build-only. No npm dependencies, user-side compiler or install-time downloads.
-      - name: Audit npm pack --dry-run --json, install offline, run E2E and mandatory rollback
+      - name: Audit npm pack --dry-run --json, install offline, run E2E and fail-closed verification
         working-directory: .
         run: node scripts/migration/p6-03-e2e-and-package.mjs
       - name: Retain manual review evidence only (never publish)

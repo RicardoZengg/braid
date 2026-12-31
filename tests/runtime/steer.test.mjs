@@ -14,7 +14,7 @@ import {
 } from '../../src/drivers/dsh-protocol.mjs';
 import { createManagedWorktree } from '../../src/worktree.mjs';
 import { workspaceTrajectoryDir } from '../../src/config.mjs';
-import { resetNativeCoreForTest, resolveCoreBackend } from '../../src/native-core.mjs';
+import { resetNativeCoreForTest } from '../../src/native-core.mjs';
 import { createWorkerProbe } from '../../src/process-tree.mjs';
 import {
   previewSteer,
@@ -356,10 +356,8 @@ test('failed state commit cannot claim an operation or expose the write error', 
       if (name.startsWith(file + '.tmp-')) throw new Error('private write error');
       return write(name, ...args);
     });
-    if (resolveCoreBackend() !== 'js') {
-      process.env.BRAID_RUST_NODE_PATH = path.join(path.dirname(file), 'missing-private.node');
-      resetNativeCoreForTest();
-    }
+    process.env.BRAID_RUST_NODE_PATH = path.join(path.dirname(file), 'missing-private.node');
+    resetNativeCoreForTest();
     let failed;
     try {
       failed = registerSteer(scope, request, options);
@@ -1236,11 +1234,9 @@ test('interruption after spawn leaves spec evidence but cannot launch a second w
     const worker = t.mock.method(cp, 'spawn', (cmd, args, opts) => {
       if (!opts?.detached || !args.includes('_worker')) return spawn(cmd, args, opts);
       launches++;
-      if (resolveCoreBackend() !== 'js') {
-        interrupted = true;
-        process.env.BRAID_RUST_NODE_PATH = path.join(path.dirname(file), 'interrupted-commit.node');
-        resetNativeCoreForTest();
-      }
+      interrupted = true;
+      process.env.BRAID_RUST_NODE_PATH = path.join(path.dirname(file), 'interrupted-commit.node');
+      resetNativeCoreForTest();
       return { pid: 34567, unref() {} };
     });
     const fail = t.mock.method(fs, 'writeFileSync', (name, ...args) => {
