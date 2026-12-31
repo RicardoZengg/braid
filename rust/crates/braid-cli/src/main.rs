@@ -37,6 +37,9 @@ fn redact(input: &str) -> String {
 fn run() -> CliResult {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = raw.first().map(String::as_str) {
+        if first == "_bridge" {
+            return commands::bridge::run();
+        }
         if first == "mcp" {
             return braid_server::mcp::run_stdio_mcp(&raw[1..]).map_err(CliError::from);
         }
