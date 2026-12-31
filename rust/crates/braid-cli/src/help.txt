@@ -1,0 +1,73 @@
+Persona-free point-to-point cross-harness headless session primitive
+
+Usage:
+  braid send --to <agy|codex|claude|dsh|grok> [--readonly|--writable]
+    [--restricted|--unrestricted] [--worktree [name]] [--mirror-env] [--verify <cmd>]
+    [--wait] [--raw] [--model <id>] [--effort <low|medium|high|xhigh|max>]
+    [--timeout <dur>] [--wait-timeout <dur|none>] [--stall-timeout <dur|none>]
+    [--config <path>]
+    [--caller-host <host>] [--caller-session <id>] [--caller-title <title>]
+    (--prompt <t> | --prompt-file <p> | --stdin)
+  braid ask  --to <agy|codex|claude|dsh|grok> [--restricted|--unrestricted]
+    [--model <id>] [--effort <lvl>] [--timeout <dur>] [--config <path>]
+    (--prompt <t> | --prompt-file <p> | --stdin)
+  braid continue (--id <job-id> | --last [--to <target>]) [--wait]
+    [--wait-timeout <dur|none>] [--stall-timeout <dur|none>]
+    [--restricted|--unrestricted] [--timeout <dur>] [--model <id>] [--effort <lvl>]
+    [--caller-host <host>] [--caller-session <id>] [--caller-title <title>]
+    (--prompt <t> | --prompt-file <p> | --stdin)
+  braid steer <job-id> [--operation-id <id>] [--dry-run] [--json]
+    (--prompt <t> | --prompt-file <p> | --stdin)
+    Interrupts a running job if needed; resumes only after verified exit.
+  braid steer <job-id> --receipt --operation-id <id> [--json]
+    Optional selection: --trajectory <id> --execution-id <id>
+  braid wait [<job-id>...] [--timeout <dur>] [--stall-timeout <dur|none>] [--fail-fast]
+  braid observe [<job-id>]
+  braid result [<job-id>] [--markdown] [--redact]
+  braid cancel <job-id>
+  braid callback retry <job-id> <webhook|command> [--config <path>]
+  braid restart <job-id> [--wait] [--wait-timeout <dur|none>] [--stall-timeout <dur|none>]
+    [--timeout <dur>]
+  braid handoff <job-id> --to <agy|codex|claude|dsh|grok> [--prompt <note>]
+    [--readonly|--writable] [--model <id>] [--effort <lvl>] [--timeout <dur>]
+    [--wait] [--wait-timeout <dur|none>] [--json]
+  braid fork <job-id> [--to <agy|codex|claude|dsh|grok>] [--model <id>] [--effort <lvl>]
+    [--worktree <name|auto>] [--base-commit <sha|ref>] [--readonly|--writable]
+    [--prompt <t> | --prompt-file <p> | --stdin] [--timeout <dur>] [--wait] [--json]
+  braid status [<job-id>]
+  braid flow <name|path> [--wait] [--foreground] [--restricted|--unrestricted]
+    [--timeout <dur>] [--config <path>] [--json] (--prompt <t> | --prompt-file <p> | --stdin)
+    (`--restricted` propagates restricted target permissions across child harness turns)
+  braid flow list [--json] | status <flow-id> [--json] | trace [<id>] [--markdown|--json]
+  braid flow validate <name|path> [--config <path>] [--json]
+  braid flow init [<template>] [<name>] [--global] [--force] [--json]
+  braid flow approve <flow-id> [<stage-key>] [--wait] [--json]
+  braid flow resume <flow-id> [--wait] [--json]
+  braid flow cancel <flow-id> [--json]
+  braid flow rerun <flow-id> --from <stage> [--wait] [--json]
+  braid flow spawn <worker> [--timeout <dur>] [--json]
+    (--prompt <t> | --prompt-file <p> | --stdin)
+  braid worktree list [--json] | cleanup <name|path> [--force] [--json]
+  braid worktree preflight <name|path> [--target <ref>] [--json]
+  braid worktree summary <name|path> [--target <ref>] [--json]
+  braid route [--scenario <name>] [--readonly] [--worktree] [--effort <lvl>]
+    [--caller-host <host>] [--session <id>] [--files <a,b>] [--config <path>] [--json]
+    [--execute] [--prompt <t> | --prompt-file <p> | --stdin]
+    (read-only suggestion by default; --execute only dispatches an auto_safe decision)
+  braid route cooldown [--json]
+  braid route reset [--target <id>] [--model <m>] [--all] [--json]
+  braid models [--to <target>] [--refresh|--fast] [--json]
+  braid config set <group>.<target>.<key>=<value> [...] [--json]
+  braid config [--init [--global | --workspace | --trajectory] [--force]]
+    [--config <path>] [--json]
+  braid doctor [--check] [--ping] [--fix [--dry-run]] [--offline] [--json]
+  braid update [--check] [--json]
+  braid usage [--days <n>] [--all] [--json]
+  braid prune [--older-than <dur>] [--all --empty-workspaces | --trajectory <id>]
+    [--force] [--dry-run] [--json]
+  braid install [--host all|agy|codex|dsh|claude|grok] [--dry-run] [--force] [--json]
+  braid uninstall [--host all|agy|codex|dsh|claude|grok] [--dry-run] [--json]
+  braid ui [--port <n>] [--no-open] [--json]
+
+Exit codes for `wait` / `--wait` / `status <id>`:
+  0 = done | 2 = running | 3 = error/crashed | 4 = canceled | 5 = attention (resumable)
