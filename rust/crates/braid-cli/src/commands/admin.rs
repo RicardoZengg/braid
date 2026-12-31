@@ -6,7 +6,7 @@ mod update;
 
 use crate::{Args, CliResult, config, paths, root, text, trajectory};
 use braid_core::{lock, reader::policy, store::policy_store, worker};
-use braid_runtime::targets;
+use braid_runtime::{installer, targets};
 use serde_json::{Value, json};
 use std::{env, fs, io::Write, path::Path};
 pub use update::notify;
@@ -14,11 +14,90 @@ pub use update::notify;
 pub fn run(a: &Args) -> CliResult {
     match a.cmd.as_str() {
         "config" => cmd_config(a),
+        "install" => cmd_install(a),
+        "uninstall" => cmd_uninstall(a),
+        "ui" => cmd_ui(a),
         "models" => models::run(a),
         "doctor" => doctor::run(a),
         "update" | "_update_check" => update::run(a),
         _ => unreachable!(),
     }
+}
+
+const INSTALL_HOSTS: &[&str] = &["all", "agy", "codex", "dsh", "claude", "grok"];
+
+fn install_opts(a: &Args) -> CliResult<installer::InstallOpts> {
+    let host = a.get("host").unwrap_or("all").trim().to_ascii_lowercase();
+    if !INSTALL_HOSTS.contains(&host.as_str()) {
+        return Err(
+            format!("invalid --host \"{host}\" (expected all|agy|codex|dsh|claude|grok)").into(),
+        );
+    }
+    Ok(installer::InstallOpts {
+        host,
+        dry_run: a.flag("dryRun"),
+        force: a.flag("force"),
+        no_codex_cli: a.flag("noCodexCli"),
+        json: a.flag("json"),
+    })
+}
+
+fn print_installer_result(value: &Value, json_output: bool) {
+    if json_output {
+        println!("{value:#}");
+    } else if value["results"].is_array() {
+        println!("braid installer");
+        for result in list(&value["results"]) {
+            let host = text(&result["host"]);
+            let status = text(&result["registration_status"]);
+            if status.is_empty() {
+                println!(
+                    "  {host}: {}",
+                    if result["removed"] == true {
+                        "removed"
+                    } else {
+                        "unchanged"
+                    }
+                );
+            } else {
+                println!("  {host}: {status}");
+            }
+            if let Some(next) = result["next_command"].as_str() {
+                println!("    next: {next}");
+            }
+        }
+    } else {
+        println!("{value}");
+    }
+}
+
+fn cmd_install(a: &Args) -> CliResult {
+    let opts = install_opts(a)?;
+    let value = installer::run_install(&opts)?;
+    print_installer_result(&value, opts.json);
+    Ok(0)
+}
+
+fn cmd_uninstall(a: &Args) -> CliResult {
+    let opts = install_opts(a)?;
+    let value = installer::run_uninstall(&opts)?;
+    print_installer_result(&value, opts.json);
+    Ok(0)
+}
+
+fn cmd_ui(a: &Args) -> CliResult {
+    let mut sidecar_args = Vec::new();
+    if let Some(port) = a.get("port").filter(|s| !s.is_empty()) {
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| format!("invalid --port \"{port}\""))?;
+        sidecar_args.extend(["--port".to_owned(), port.to_string()]);
+    }
+    sidecar_args.extend([
+        "--workspace".to_owned(),
+        root()?.to_string_lossy().into_owned(),
+    ]);
+    braid_server::sidecar::run_sidecar(&sidecar_args).map_err(Into::into)
 }
 
 fn list(v: &Value) -> &[Value] {
