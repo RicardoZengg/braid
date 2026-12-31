@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::time::SystemTime;
 
 const MIME: &str = "text/html;profile=mcp-app";
-const VIEW: &str = include_str!("../../../../../src/mcp/codex-view.mjs");
+const VIEW: &str = include_str!("codex-view.mjs");
 const FILES: [&str; 2] = ["braid-board.js", "braid-board.css"];
 
 pub(super) fn supports(name: &str, caps: &Value) -> bool {

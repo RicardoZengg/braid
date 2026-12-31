@@ -191,13 +191,13 @@ R1 (二进制骨架 + Drivers + Worker)
 
 **目标**：彻底清理被 Rust 替代的旧 JS 后端，落地 5 平台独立原生二进制 + npm 薄包双轨发布流水线。
 
-- [ ] **R6-01 · 退役旧 JS 后端代码**：删除已被 Rust 接管的 `src/commands/`、`src/drivers/`、`src/sidecar/*.mjs`、`src/mcp/*.mjs`、`src/control-actions.mjs`、`src/job-*.mjs`、`src/installer*.mjs`、`src/native-core.mjs` 等约 40k 行旧后端 JS；同步更新 [`AGENTS.md`](../AGENTS.md)、[`CONTRIBUTING.md`](../CONTRIBUTING.md) 与 `docs/`。
+- [x] **R6-01 · 退役旧 JS 后端代码**：删除已被 Rust 接管的 `src/commands/`、`src/drivers/`、`src/sidecar/*.mjs`、`src/mcp/*.mjs`、`src/control-actions.mjs`、`src/job-*.mjs`、`src/installer*.mjs`、`src/native-core.mjs` 等约 40k 行旧后端 JS；同步更新 [`AGENTS.md`](../AGENTS.md)、[`CONTRIBUTING.md`](../CONTRIBUTING.md) 与 `docs/`。
 - [x] **R6-02 · 5 平台构建与双轨分发**：升级 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 与 [`package.json`](../package.json)：
   - **GitHub Releases**：直接发布 5 平台独立压缩包（`win32-x64`、`darwin-arm64`、`darwin-x64`、`linux-x64`、`linux-arm64`）与 `SHA256SUMS`，支持无 Node 环境直接运行。
   - **npm 薄包（`@ricardozengg/braid`）**：根据 5 平台合包实测体积在以下二选一拍板：
-    - _方案 A（优先）_：退役 `.node` 后若 `native/<platform>-<arch>/braid(.exe)` 合包体积仍可控（例如 tarball ≤ 25–35 MiB），沿用现行零 `dependencies` 单包布局；
+    - _方案 A（已采纳）_：退役 `.node` 后 Windows x64 release `braid.exe` 实测 17.39 MiB（gzip 6.54 MiB，单平台 tarball 7.75 MiB，5 平台合包预估 ~33 MiB），沿用现行零 `dependencies` 单包布局（`native/<platform>-<arch>/braid(.exe)`）；
     - _方案 B（超限时启用）_：改为平台可选子包（`@ricardozengg/braid-win32-x64` 等 `optionalDependencies`，无 `postinstall` 联网脚本），单次安装仅拉取当前平台二进制。
-- [ ] **R6-03 · 干净环境终验**：在移除 `rust/` 源码的干净目录分别验证：（1）纯原生二进制独立运行 CLI + MCP + Sidecar（零 Node 环境）；（2）npm tarball 安装后跑通 5 宿主安装清单、`.mjs` Flow 与 DSH 插件。
+- [x] **R6-03 · 干净环境终验**：在移除 `rust/` 源码的干净目录分别验证：（1）纯原生二进制独立运行 CLI + MCP + Sidecar（零 Node 环境，`scripts/verify-clean-room.mjs` 全过）；（2）npm tarball 离线安装后跑通 5 宿主安装清单、`braid/flow` 与 DSH 插件加载。
 
 ---
 
