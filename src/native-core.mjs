@@ -188,27 +188,38 @@ function binding(nodePath = process.env.BRAID_RUST_NODE_PATH) {
   return cached;
 }
 
+const CHANNEL_HANDSHAKES = {
+  [ACTION_METHOD]: 'getActionHandshakeJson',
+  invokeStateOpJson: 'getStateHandshakeJson',
+  invokeFlowOpJson: 'getFlowHandshakeJson',
+  invokeRuntimeOpJson: 'getRuntimeHandshakeJson',
+};
+
 function selectAddon(mode, nodePath, operation, method) {
   let { addon, handshake = null, reason } = binding(nodePath);
+  const channelHandshake = CHANNEL_HANDSHAKES[method];
   try {
-    if (addon && method === ACTION_METHOD) {
-      handshake = parseWire(addon.getActionHandshakeJson());
-      if (handshake.version !== CORE_CONTRACT_VERSION) reason = 'version_mismatch';
-      else if (
-        !Array.isArray(handshake.operations) ||
-        !handshake.operations.every((op) => typeof op === 'string')
-      )
-        reason = 'invalid_handshake';
+    if (addon && channelHandshake) {
+      if (typeof addon[channelHandshake] !== 'function') reason = 'missing_export';
+      else {
+        handshake = parseWire(addon[channelHandshake]());
+        if (handshake.version !== CORE_CONTRACT_VERSION) reason = 'version_mismatch';
+        else if (
+          !Array.isArray(handshake.operations) ||
+          !handshake.operations.every((op) => typeof op === 'string')
+        )
+          reason = 'invalid_handshake';
+      }
     }
     if (addon && !reason && !handshake.operations.includes(operation)) reason = 'missing_operation';
-    else if (addon && typeof addon[method] !== 'function') reason = 'missing_export';
+    else if (addon && !reason && typeof addon[method] !== 'function') reason = 'missing_export';
   } catch {
     reason = 'invalid_handshake';
   }
   if (reason) {
     timelineMirror.clear();
-    // A missing P3 peer may become available at the same path on the next query.
-    if (method === READONLY_METHOD || method === ACTION_METHOD) cached = undefined;
+    // A missing peer may become available at the same path on the next query.
+    if (method === READONLY_METHOD || channelHandshake) cached = undefined;
     status = { backend: mode === 'auto' ? 'js' : null, reason, handshake };
     if (mode === 'rust') fail('capability_unavailable');
     return null;
@@ -239,9 +250,11 @@ function invokeQuery(addon, method, operation, request) {
   }
   // The budget excludes the envelope, but observe's public JSON includes a final LF.
   const maxBytes =
-    method === ACTION_METHOD
-      ? 2 * 1024 * 1024
-      : contract.maxBytes - (operation === 'query.observe' ? 1 : 0);
+    method === 'invokeRuntimeOpJson'
+      ? 40 * 1024 * 1024
+      : CHANNEL_HANDSHAKES[method]
+        ? 4 * 1024 * 1024
+        : contract.maxBytes - (operation === 'query.observe' ? 1 : 0);
   if (
     ok !== true ||
     error !== undefined ||
@@ -263,8 +276,7 @@ function invokeQuery(addon, method, operation, request) {
   return result;
 }
 
-// Trusted host facts only. These operations return decisions, never commit side effects.
-export function invokeNativeCoreAction(operation, payload, options = {}) {
+function invokeChannel(method, kind, operation, payload, options = {}) {
   const mode = resolveCoreBackend(options.mode);
   if (mode === 'js') {
     status = JS_STATUS;
@@ -278,16 +290,33 @@ export function invokeNativeCoreAction(operation, payload, options = {}) {
     Array.isArray(payload)
   )
     fail('invalid_input');
-  const addon = selectAddon(mode, options.nodePath, operation, ACTION_METHOD);
+  const addon = selectAddon(mode, options.nodePath, operation, method);
   if (!addon) return null;
   const request = encodeCoreJson({
     version: CORE_CONTRACT_VERSION,
-    kind: 'action',
+    kind,
     operation,
     payload,
   });
   status.backend = 'rust';
-  return invokeQuery(addon, ACTION_METHOD, operation, request);
+  return invokeQuery(addon, method, operation, request);
+}
+
+// Trusted host facts only. These operations return decisions, never commit side effects.
+export function invokeNativeCoreAction(operation, payload, options = {}) {
+  return invokeChannel(ACTION_METHOD, 'action', operation, payload, options);
+}
+
+export function invokeNativeStateOp(operation, payload, options = {}) {
+  return invokeChannel('invokeStateOpJson', 'state', operation, payload, options);
+}
+
+export function invokeNativeFlowOp(operation, payload, options = {}) {
+  return invokeChannel('invokeFlowOpJson', 'flow', operation, payload, options);
+}
+
+export function invokeNativeRuntimeOp(operation, payload, options = {}) {
+  return invokeChannel('invokeRuntimeOpJson', 'runtime', operation, payload, options);
 }
 
 // For trusted host callers only. null asks the caller to re-read authoritative files in JS.
