@@ -28,7 +28,11 @@ struct Sandbox {
 impl Sandbox {
     fn new() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let home = std::env::temp_dir().join(format!(
+        let base = option_env!("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        fs::create_dir_all(&base).unwrap();
+        let home = base.join(format!(
             "braid runtime {}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
@@ -36,6 +40,7 @@ impl Sandbox {
         fs::create_dir(&home).unwrap();
         let root = home.join("workspace");
         fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
         let dir = workspace_trajectory_dir(&home, &root).unwrap();
         fs::create_dir_all(dir.join("jobs")).unwrap();
         Self { home, root, dir }

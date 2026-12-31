@@ -132,8 +132,150 @@ struct Live<'a> {
     effective: Instant,
     activity: Instant,
     intervals: Vec<u64>,
+    touched: Vec<String>,
     snapshot: Value,
     published: Option<Instant>,
+}
+
+fn push_touched(out: &mut Vec<String>, raw: Option<&str>) {
+    let Some(path) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if out.len() < 100 && !out.iter().any(|existing| existing == path) {
+        out.push(path.to_owned());
+    }
+}
+
+fn collect_touched_files(driver: &str, e: &Value, out: &mut Vec<String>) {
+    match driver {
+        "agy" => {
+            if e["event"] == "step_update" {
+                let su = &e["step_update"];
+                if su["step_type"] == "tool" {
+                    let name = su["tool_name"]
+                        .as_str()
+                        .or_else(|| su["tool_info"]["name"].as_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if name.contains("write_file") || name.contains("edit_file") {
+                        push_touched(out, su["tool_info"]["parameters"]["Path"].as_str());
+                    }
+                }
+            }
+        }
+        "codex" => {
+            let item = &e["item"];
+            if item["type"] == "file_change"
+                && let Some(changes) = item["changes"].as_array()
+            {
+                for change in changes {
+                    push_touched(out, change["path"].as_str());
+                }
+            }
+        }
+        "claude" => {
+            if e["type"] == "assistant"
+                && let Some(blocks) = e["message"]["content"].as_array()
+            {
+                for block in blocks {
+                    if block["type"] == "tool_use" {
+                        let name = block["name"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if matches!(
+                            name.as_str(),
+                            "edit" | "write" | "multiedit" | "notebookedit"
+                        ) {
+                            let input = &block["input"];
+                            push_touched(
+                                out,
+                                input["file_path"]
+                                    .as_str()
+                                    .or_else(|| input["notebook_path"].as_str())
+                                    .or_else(|| input["path"].as_str()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        "dsh" => {
+            if matches!(e["type"].as_str(), Some("tool_call" | "tool/call")) {
+                let name = e["name"]
+                    .as_str()
+                    .or_else(|| e["tool"].as_str())
+                    .or_else(|| e["toolName"].as_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if name.contains("write") || name.contains("edit") || name.contains("patch") {
+                    let input = ["input", "args", "arguments"]
+                        .into_iter()
+                        .map(|k| &e[k])
+                        .find(|v| v.is_object());
+                    if let Some(input) = input {
+                        push_touched(
+                            out,
+                            input["path"]
+                                .as_str()
+                                .or_else(|| input["file_path"].as_str())
+                                .or_else(|| input["filePath"].as_str()),
+                        );
+                    }
+                }
+            }
+        }
+        "grok" => {
+            if matches!(e["type"].as_str(), Some("tool_call" | "tool_call_update")) {
+                if let Some(locations) = e["locations"].as_array() {
+                    for loc in locations {
+                        push_touched(out, loc["path"].as_str());
+                    }
+                }
+                let kind = e["kind"].as_str().unwrap_or_default().to_ascii_lowercase();
+                let name = e["name"]
+                    .as_str()
+                    .or_else(|| e["tool"].as_str())
+                    .or_else(|| e["toolName"].as_str())
+                    .or_else(|| e["title"].as_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let mutating = matches!(kind.as_str(), "edit" | "delete" | "move")
+                    || matches!(
+                        name.as_str(),
+                        "write"
+                            | "write_file"
+                            | "edit"
+                            | "edit_file"
+                            | "search_replace"
+                            | "hashline_edit"
+                            | "strreplace"
+                            | "multiedit"
+                            | "notebookedit"
+                            | "editnotebook"
+                            | "patch"
+                            | "delete"
+                    );
+                if mutating {
+                    let input = ["rawInput", "input", "args", "arguments"]
+                        .into_iter()
+                        .map(|k| &e[k])
+                        .find(|v| v.is_object());
+                    if let Some(input) = input {
+                        push_touched(
+                            out,
+                            input["path"]
+                                .as_str()
+                                .or_else(|| input["file_path"].as_str())
+                                .or_else(|| input["filePath"].as_str())
+                                .or_else(|| input["target_file"].as_str()),
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 impl<'a> Live<'a> {
@@ -175,6 +317,7 @@ impl<'a> Live<'a> {
             effective: start,
             activity: start,
             intervals: vec![],
+            touched: vec![],
             snapshot: Value::Null,
             published: None,
         })
@@ -206,6 +349,7 @@ impl<'a> Live<'a> {
         self.offset += raw.len() as u64;
         events::consume_line(&raw, &mut self.timeline);
         if let Some(e) = parsed {
+            collect_touched_files(self.session.driver, &e, &mut self.touched);
             self.last_event = Some(time.clone());
             if self.session.accept(&e) {
                 let ms = self.effective.elapsed().as_millis() as u64;
@@ -284,7 +428,7 @@ impl<'a> Live<'a> {
             "active_tool":t.active_tool,"total_tool_calls":t.total_tool_calls,"total_thinking":t.total_thinking,
             "reconnect_attempt":t.reconnect_attempt.max(self.session.agy_attempt),"last_event_at":self.last_event,
             "last_progress_at":self.last_progress,"step_intervals_ms":self.intervals,"byte_offset":self.offset,
-            "usage":t.telemetry.context_usage,"stall_signal":null});
+            "touched_files":self.touched,"usage":t.telemetry.context_usage,"stall_signal":null});
         if let Some(tool) = &t.active_tool {
             snapshot["active_tool"]["summary"] = redact(&tool.summary, true).into();
         }

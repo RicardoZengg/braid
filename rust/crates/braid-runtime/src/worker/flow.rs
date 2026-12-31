@@ -709,8 +709,15 @@ mod tests {
     fn approval_is_persisted_without_launching_a_target() {
         let source = "stages:\n  - key: plan\n    requiresApproval: true\n    tasks:\n      - key: review\n        target: codex\n        prompt: 'Review: {{prompt}}'";
         let def = definition(source, true).unwrap();
-        let dir = env::temp_dir().join(format!("braid-gate-{}", process::id()));
-        fs::create_dir(&dir).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = option_env!("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"));
+        let dir = base.join(format!("braid-gate-{}-{nanos}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
         fs::create_dir(dir.join("jobs")).unwrap();
         let job = json!({"id":"flow-1","target":"flow","status":"running","pid":process::id()});
         fs::write(dir.join("state.json"), json!({"jobs":[job]}).to_string()).unwrap();

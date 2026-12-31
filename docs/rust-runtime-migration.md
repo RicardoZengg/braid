@@ -112,9 +112,9 @@ R1 (二进制骨架 + Drivers + Worker)
 
 **目标**：所有后台任务（`_worker`）、声明式 Flow（`_flow_worker`）和前台只读 `ask` 由原生 `braid` 二进制直接执行和监管，消除后台常驻 Node 进程。
 
-- [ ] **R1-01 · Workspace 骨架与原生二进制探测**：新增 `braid-runtime` 与 `braid-cli`（实现 `--version`、`_worker`、`_flow_worker`、`ask`）；JS 派发层支持按 `BRAID_BIN_NATIVE` / `native/<platform>-<arch>/braid(.exe)` 自动定位原生二进制，并提供灰度开关 `BRAID_NATIVE_WORKER=1|0`。
-- [ ] **R1-02 · 5 驱动命令行编码与流式协议解码**：将 `agy` / `codex` / `claude` / `dsh` / `grok` 的命令构造（模型、effort、权限、resume 参数差异）、stdout/stderr NDJSON 解析、重连容错与回合完成标记迁入 `braid-runtime::drivers`，与 `braid-core::events` 共享事件结构。
-- [ ] **R1-03 · Worker 生命周期、Windows Git Bash 与交付执行**：迁移 `win-shell.mjs`、`job-worker.mjs`、`stream-worker.mjs`、`verify-runner.mjs`、`job-callbacks.mjs`；复用 `braid-core::process`（含 Windows `PROC_THREAD_ATTRIBUTE_JOB_LIST` 原子入 Job）与 `braid-core::worker` 状态发布序列（正文 → `.status.json` → `state.json`）。
+- [x] **R1-01 · Workspace 骨架与原生二进制探测**：新增 `braid-runtime` 与 `braid-cli`（实现 `--version`、`_worker`、`_flow_worker`、`ask`）；JS 派发层支持按 `BRAID_BIN_NATIVE` / `native/<platform>-<arch>/braid(.exe)` 自动定位原生二进制，并提供灰度开关 `BRAID_NATIVE_WORKER=1|0`。
+- [x] **R1-02 · 5 驱动命令行编码与流式协议解码**：将 `agy` / `codex` / `claude` / `dsh` / `grok` 的命令构造（模型、effort、权限、resume 参数差异）、stdout/stderr NDJSON 解析、重连容错与回合完成标记迁入 `braid-runtime::drivers`，与 `braid-core::events` 共享事件结构。
+- [x] **R1-03 · Worker 生命周期、Windows Git Bash 与交付执行**：迁移 `win-shell.mjs`、`job-worker.mjs`、`stream-worker.mjs`、`verify-runner.mjs`、`job-callbacks.mjs`；复用 `braid-core::process`（含 Windows `PROC_THREAD_ATTRIBUTE_JOB_LIST` 原子入 Job）与 `braid-core::worker` 状态发布序列（正文 → `.status.json` → `state.json`）。（Windows x64 release `braid.exe` 实测体积 **5.98 MiB**，纯 Rust TLS 无 OpenSSL/C 依赖。）
 
 **退出门禁**：
 

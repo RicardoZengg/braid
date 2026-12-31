@@ -21,7 +21,11 @@ fn isolated(name: &str, vars: &[(&str, &str)], check: impl FnOnce(&Path)) {
         check(Path::new(&root));
         return;
     }
-    let root = std::env::temp_dir().join(format!("braid drivers {} {name}", std::process::id()));
+    let base = option_env!("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&base).unwrap();
+    let root = base.join(format!("braid drivers {} {name}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", name, "--nocapture"])

@@ -85,17 +85,13 @@ pub(super) fn encode(
     let guard = Cleanup(inv.cleanup_files);
     let cwd = inv.cwd.as_deref().unwrap_or(cwd);
     let env = target_env(base, job);
-    let command = targets::build_spawn_command(binary, &inv.args, PLATFORM, &env, Some(cwd));
-    // Windows Job supervision quotes arguments itself. Passing the encoded /c string
-    // through it a second time would corrupt batch arguments and metacharacters.
-    let (program, args) = if command.windows_verbatim_arguments {
-        (binary.to_owned(), inv.args)
-    } else {
-        (command.cmd, command.args)
-    };
-    let mut spec = SpawnSpec::new(program);
-    spec.cwd = Some(cwd.into());
-    spec.args = args;
+    let mut spec =
+        targets::build_spawn_spec(binary, &inv.args, &env, Some(cwd)).unwrap_or_else(|_| {
+            let mut fallback = SpawnSpec::new(binary);
+            fallback.args = inv.args;
+            fallback.cwd = Some(cwd.into());
+            fallback
+        });
     spec.env_overrides = env
         .into_iter()
         .filter(|(k, v)| base.get(k) != Some(v))
