@@ -10,7 +10,7 @@ mod steer;
 mod usage_prune;
 mod worktree;
 
-use crate::{Args, CliResult, config, js_fallback, root};
+use crate::{Args, CliResult, config, root};
 use braid_core::{lifecycle::parse_finite_timeout, reader::policy};
 use braid_runtime::{drivers, targets, worker};
 
@@ -32,9 +32,9 @@ pub fn run(a: &Args) -> CliResult {
         "flow" => flow::run(a),
         "worktree" => worktree::run(a),
         "route" => route::run(a),
-        "models" | "config" | "doctor" | "update" | "_update_check" => admin::run(a),
+        "models" | "config" | "doctor" | "update" | "_update_check" | "install" | "uninstall"
+        | "ui" => admin::run(a),
         "usage" | "prune" => usage_prune::run(a),
-        "install" | "uninstall" | "ui" => js_fallback::run(a),
         other => Err(format!("unknown subcommand \"{other}\" (run `braid --help`)").into()),
     }
 }
