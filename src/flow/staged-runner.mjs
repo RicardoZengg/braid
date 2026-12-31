@@ -1,25 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_CANCEL_GRACE_MS, parseValidSendTimeout } from '../cli-args.mjs';
-import { cancelAndWait } from '../commands/cancel-tree.mjs';
-import { cancelJobTree } from '../commands/lifecycle.mjs';
-import { redactSensitiveText } from '../guardrails.mjs';
-import { buildFlowRecoveryHint } from '../job-diagnostics.mjs';
-import { inspectJob, lookupJob } from '../job-store.mjs';
-import { launchDetachedJob } from '../job-worker.mjs';
+import { workspaceTrajectoryDir } from '../workspace-paths.mjs';
 import { buildWorkflowApprovalEvidence } from './approval-evidence.mjs';
+import { dispatchTurn, nativeFlow } from './native.mjs';
 import {
-  cleanupManagedWorktree,
-  createManagedWorktree,
-  resolveWorktreeAnchoredCwd,
-} from '../worktree.mjs';
-import {
-  createWaitProbe,
-  DEFAULT_WAIT_IDENTITY_RECHECK_MS,
-  jobWatchPaths,
-  watchWait,
-} from '../watch-wait.mjs';
-import { spawnDetachedWorkerProcess } from '../worker-shared.mjs';
+  cancelAndWait,
+  cancelJobTree,
+  inspectJob,
+  lookupJob,
+  redactSensitiveText,
+} from './state.mjs';
 import {
   attachStagedFlowResumePid,
   cancelStagedWorkflowCheckpoint,
@@ -56,17 +47,38 @@ import { recordTraceStep } from './trace.mjs';
 // kept at the latency the old idle poll had.
 const STAGE_FALLBACK_MS = 250;
 
-// watchWait only wakes on a truthy check(): a bare fs event would spin on FSEvents replay.
-// Any child transition rewrites state.json, so its mtime/size is the cheap change signal.
-function stateFileSignature(job) {
-  const [dir] = jobWatchPaths(job);
-  if (!dir) return null;
+function stateFileSignature(dir) {
   try {
     const stat = fs.statSync(path.join(dir, 'state.json'));
     return `${stat.mtimeMs}:${stat.size}`;
   } catch {
     return null;
   }
+}
+
+// Watch the directory: state.json is atomically replaced, not written in place.
+function waitForStageChange(dir, signal, deadline) {
+  const before = stateFileSignature(dir);
+  return new Promise((resolve) => {
+    let watcher;
+    const timer = setTimeout(done, Math.max(0, Math.min(STAGE_FALLBACK_MS, deadline - Date.now())));
+    function done() {
+      clearTimeout(timer);
+      watcher?.close();
+      signal?.removeEventListener('abort', done);
+      resolve();
+    }
+    if (signal?.aborted) return done();
+    signal?.addEventListener('abort', done, { once: true });
+    try {
+      watcher = fs.watch(dir, (_, file) => {
+        if ((!file || file === 'state.json') && stateFileSignature(dir) !== before) done();
+      });
+      watcher.on('error', () => watcher.close());
+    } catch {
+      // A missed or unsupported watch falls back to the bounded timer.
+    }
+  });
 }
 
 export function buildStagedSummaryMarkdown(def, wf, outputs) {
@@ -167,8 +179,7 @@ function dispatchSingleStagedTask({
     stepLabel: `${item.stageKey}/${item.task.key}`,
     status: 'running',
   });
-  let taskCwd = spec.cwd;
-  let worktreeMeta = null;
+  let worktree;
   if (item.task.worktree) {
     const explicitName =
       typeof item.task.worktree === 'string' &&
@@ -176,56 +187,41 @@ function dispatchSingleStagedTask({
       item.task.worktree !== 'auto'
         ? item.task.worktree
         : null;
-    const wtName =
+    worktree =
       explicitName ||
       (def.parallelStages === true
         ? `${flowJobId}-${item.stageKey}-${item.task.key}`
         : `${flowJobId}-${item.task.key}`);
-    worktreeMeta = createManagedWorktree(root, {
-      name: wtName,
-      mirrorEnv: Boolean(item.task.mirrorEnv),
-    });
-    taskCwd = resolveWorktreeAnchoredCwd(spec.cwd, root, worktreeMeta.path).cwd;
   }
-  let rec;
-  try {
-    rec = launchDetachedJob({
-      jobId: claimed.jobId,
-      target: item.task.target,
-      prompt,
-      readonly: item.task.readonly,
-      permissions: spec.permissions || null,
-      explicitConfigPath: spec.explicit_config_path || null,
-      model: item.task.model || undefined,
-      effort: item.task.effort || undefined,
-      timeout,
-      worktreeMeta,
-      verifyCmd: item.task.verify || null,
-      flowMeta: {
-        flowId: flowJobId,
-        parentJobId: flowJobId,
-        flowStage: item.stageKey,
-        flowRole: item.task.key,
-        workflowTask: {
-          flow_id: flowJobId,
-          stage_key: item.stageKey,
-          task_key: item.task.key,
-          execution_seq: expectedSeq,
-        },
-        ownerPid: ctx?.ownerPid || process.pid,
-        ownerIdentity: ctx?.ownerIdentity || null,
+  const rec = dispatchTurn({
+    jobId: claimed.jobId,
+    target: item.task.target,
+    prompt,
+    readonly: item.task.readonly,
+    permissions: spec.permissions || null,
+    explicitConfigPath: spec.explicit_config_path || null,
+    model: item.task.model || undefined,
+    effort: item.task.effort || undefined,
+    timeout,
+    worktree,
+    mirrorEnv: Boolean(item.task.mirrorEnv),
+    verifyCmd: item.task.verify || null,
+    flowMeta: {
+      flowId: flowJobId,
+      parentJobId: flowJobId,
+      flowStage: item.stageKey,
+      flowRole: item.task.key,
+      workflowTask: {
+        flow_id: flowJobId,
+        stage_key: item.stageKey,
+        task_key: item.task.key,
+        execution_seq: expectedSeq,
       },
-      cwd: taskCwd,
-    });
-  } catch (err) {
-    // Validation/binary failures must not leak the worktree we just created.
-    if (worktreeMeta) {
-      try {
-        cleanupManagedWorktree(root, worktreeMeta.path, { force: true });
-      } catch {}
-    }
-    throw err;
-  }
+      ownerPid: ctx?.ownerPid || process.pid,
+      ownerIdentity: ctx?.ownerIdentity || null,
+    },
+    cwd: spec.cwd || root,
+  });
   const marked = markStagedTaskRunning(flowJobId, item.stageKey, item.task.key, rec.id, root, {
     expectedSeq,
   });
@@ -329,7 +325,7 @@ export async function runStagedWorkflow({
   let verificationDeadline = Infinity;
   const retryGrace = new Map();
   const cancelRequested = new Set();
-  const childProbe = createWaitProbe({ identityRecheckMs: DEFAULT_WAIT_IDENTITY_RECHECK_MS });
+  const dir = job.spec_file ? path.dirname(path.dirname(job.spec_file)) : workspaceTrajectoryDir(root);
 
   while (true) {
     if (signal?.aborted) {
@@ -351,7 +347,7 @@ export async function runStagedWorkflow({
         if (inMemStage.phase === 'waiting_approval') inMemStage.phase = 'pending';
       }
     }
-    const rawObs = collectChildObservations(flowJobId, root, { probe: childProbe });
+    const rawObs = collectChildObservations(flowJobId, root);
     const observations = await finalizeCompletedTaskResults(
       flowJobId,
       def,
@@ -386,7 +382,7 @@ export async function runStagedWorkflow({
           };
         }
       }
-      matchedStageOutputs = collectStageOutputs(def, observedWf, root, { probe: childProbe });
+      matchedStageOutputs = collectStageOutputs(def, observedWf, root);
     }
     const reduced = reduceStagedWorkflow(def, wf, observations, {
       verificationExpired: Date.now() >= verificationDeadline,
@@ -435,7 +431,11 @@ export async function runStagedWorkflow({
 
     if (reduced.gateBlocked) {
       const g = reduced.gateBlocked;
-      const recovery = buildFlowRecoveryHint({ ...job, reason: 'blocked', workflow: wf });
+      const recovery = nativeFlow(
+        'recovery_hint',
+        { job: { ...job, reason: 'blocked', workflow: wf } },
+        { strict: true }
+      );
       if (trace) {
         recordTraceStep(trace, {
           stage: g.stage,
@@ -460,9 +460,7 @@ export async function runStagedWorkflow({
     if (settled) return settled;
 
     if (reduced.toDispatch.length > 0) {
-      const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root, {
-        probe: childProbe,
-      });
+      const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root);
       const skippedStages = new Set(
         (wf.stages || []).filter((s) => s.phase === 'skipped').map((s) => s.key)
       );
@@ -486,15 +484,7 @@ export async function runStagedWorkflow({
       }
     }
 
-    const waitedFrom = stateFileSignature(job);
-    await watchWait({
-      paths: jobWatchPaths(job),
-      watchFile: 'state.json',
-      signal,
-      deadline: verificationDeadline,
-      fallbackMs: STAGE_FALLBACK_MS,
-      check: () => stateFileSignature(job) !== waitedFrom,
-    });
+    await waitForStageChange(dir, signal, verificationDeadline);
   }
 }
 
@@ -556,6 +546,19 @@ function spawnClaimedFlowWorker(flowId, targetRoot, claim, spawnWorker, extra = 
   const job = claim.job;
   let child;
   try {
+    if (!spawnWorker) {
+      const { pid } = nativeFlow(
+        'spawn_flow_worker',
+        {
+          id: flowId,
+          root: targetRoot,
+          claim_token: claim.claim_token,
+          execution_seq: claim.execution_seq,
+        },
+        { strict: true, fresh: true }
+      );
+      return { ok: true, flow_id: flowId, status: 'running', pid, ...extra };
+    }
     child = spawnWorker(flowId, job.cwd || targetRoot, job.log_file, '_flow_worker');
   } catch (err) {
     const error = err?.message || 'failed to spawn flow worker';
@@ -582,12 +585,7 @@ function spawnClaimedFlowWorker(flowId, targetRoot, claim, spawnWorker, extra = 
 export function resumeStagedFlowWorker(
   flowId,
   workspaceRoot,
-  {
-    approveStageKey = null,
-    approvedVia = 'ui',
-    expected,
-    spawnWorker = spawnDetachedWorkerProcess,
-  } = {}
+  { approveStageKey = null, approvedVia = 'ui', expected, spawnWorker } = {}
 ) {
   const found = lookupJob(flowId, workspaceRoot);
   if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };
@@ -618,7 +616,7 @@ export function resumeStagedFlowWorker(
 export function rerunStagedFlowWorker(
   flowId,
   workspaceRoot,
-  { fromStageKey, expected, spawnWorker = spawnDetachedWorkerProcess } = {}
+  { fromStageKey, expected, spawnWorker } = {}
 ) {
   const found = lookupJob(flowId, workspaceRoot);
   if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };

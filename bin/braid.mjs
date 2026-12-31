@@ -2,11 +2,11 @@
 import { spawnSync } from 'node:child_process';
 import { resolveNativeBraidBin } from '../src/native-bin.mjs';
 
-const subcmd = process.argv[2];
-const skipNative =
-  process.env.BRAID_CLI_BACKEND === 'js' || subcmd === '_worker' || subcmd === '_flow_worker';
-const native = skipNative ? null : resolveNativeBraidBin();
-if (native) {
+const worker = process.argv[2] === '_flow_worker';
+const native = worker ? null : resolveNativeBraidBin();
+if (worker) {
+  await (await import('../src/flow/worker-host.mjs')).cmdFlowWorker(process.argv[3]);
+} else if (native) {
   const { status, signal, error } = spawnSync(native, process.argv.slice(2), { stdio: 'inherit' });
   if (error) {
     process.stderr.write(`braid error: ${error.message}\n`);

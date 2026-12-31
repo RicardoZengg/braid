@@ -38,7 +38,7 @@ fn workspace(a: &Args) -> CliResult<Workspace> {
     Ok(Workspace::open(&paths(a).home, &root()?, None)?)
 }
 
-fn family(home: &Path, root: &Path) -> CliResult<Vec<PathBuf>> {
+pub(super) fn family(home: &Path, root: &Path) -> CliResult<Vec<PathBuf>> {
     let members = Workspace::open(home, root, None)?.resolve_family_trajectories()?;
     let mut dirs = Vec::with_capacity(members.len());
     for member in members {

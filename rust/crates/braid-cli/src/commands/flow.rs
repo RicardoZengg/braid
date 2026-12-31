@@ -1,6 +1,6 @@
 //! Flow CLI admission and presentation. Checkpoint ownership lives in braid-core;
 //! the same supervisor runs in the foreground and in `_flow_worker`.
-mod control;
+pub(super) mod control;
 mod repair;
 mod spawn;
 pub(super) mod verification;
@@ -153,7 +153,12 @@ fn launch(a: &Args, resolved: Value, root: &Path) -> CliResult {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     writeln!(options.open(spec_path)?, "{spec:#}")?;
     let foreground = a.flag("foreground");
-    let mut child = if foreground {
+    // On Unix the ESM host replaces its worker via exec; keep the CLI alive to print the result.
+    let replaces_worker = cfg!(unix)
+        && file
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("mjs"));
+    let mut child = if foreground && !replaces_worker {
         None
     } else {
         Some(spawn_worker(
@@ -177,9 +182,9 @@ fn launch(a: &Args, resolved: Value, root: &Path) -> CliResult {
         return Err(err.into());
     }
     if foreground || a.flag("wait") {
-        if foreground {
+        if child.is_none() {
             braid_runtime::worker::cmd_flow_worker(&id)?;
-        } else {
+        } else if !foreground {
             eprintln!("[braid] flow {id} started (flow={name}, timeout={timeout})");
         }
         let budget = lifecycle::resolve_wait_budget_ms(&json!(timeout), lifecycle::WAIT_GRACE_MS)?;

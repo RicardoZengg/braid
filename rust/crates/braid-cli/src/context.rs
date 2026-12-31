@@ -1,5 +1,5 @@
 //! Filesystem and host inputs shared by command adapters. Never derive the home from a job.
-use crate::{Args, CliError, CliResult, js_fallback};
+use crate::{Args, CliError, CliResult};
 use braid_core::ErrorCategory;
 use braid_core::reader::{
     policy::{self, ConfigPaths, EffectiveConfig},
@@ -156,17 +156,7 @@ pub fn spawn_worker(kind: &str, id: &str, root: &Path, log: &Path) -> CliResult<
         return Err("Invalid worker log path".into());
     }
     let file = OpenOptions::new().create(true).append(true).open(log)?;
-    let legacy = env::var("BRAID_NATIVE_WORKER")
-        .is_ok_and(|s| s.trim() == "0" || s.trim().eq_ignore_ascii_case("false"));
-    let mut cmd = if legacy {
-        js_fallback::command()?
-    } else {
-        Command::new(env::current_exe()?)
-    };
-    if kind == "_flow_worker" {
-        // The runtime transfers dynamic flows to the JS worker with their new owner PID.
-        cmd.env("BRAID_CLI_BACKEND", "js");
-    }
+    let mut cmd = Command::new(env::current_exe()?);
     // A relative override belongs to the caller, not the worker's new worktree.
     if env_path("BRAID_HOME")
         .or_else(|| env_path("BRAID_CONFIG_DIR"))

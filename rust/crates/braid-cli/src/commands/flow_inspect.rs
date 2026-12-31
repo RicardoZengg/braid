@@ -298,7 +298,7 @@ fn validate(a: &Args, loader: &Loader<'_>) -> CliResult {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("mjs"))
     {
-        return js_fallback::run(a);
+        return report(a, specifier, js_fallback::validate_flow(a)?);
     }
     let mut result = match source(file) {
         Err(e) => {
@@ -393,6 +393,9 @@ fn report(a: &Args, specifier: &str, r: Value) -> CliResult {
                 println!("  - {}{suffix}", text(&t["id"]));
             }
             println!("\n{}", render::dag(&r, &[], false));
+        }
+        if let Some(note) = r["note"].as_str() {
+            println!("Note: {note}");
         }
         for k in ["warning", "error"] {
             for issue in list(&r[format!("{k}s")]) {

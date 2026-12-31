@@ -441,6 +441,42 @@ pub(super) fn cancel(
     timeout: Duration,
     events: Option<&Receiver<WaitEvent>>,
 ) -> StoreResult<CancelReport> {
+    cancel_tree(dirs, expected, timeout, events, true)
+}
+
+/// A finishing flow still owns the parent. Pin it on every scan and child commit,
+/// but never register a cancellation against the parent itself.
+pub fn cancel_descendants(
+    dirs: &[&Path],
+    expected: &Value,
+    timeout: Duration,
+) -> StoreResult<CancelReport> {
+    cancel_tree(dirs, expected, timeout, None, false)
+}
+
+/// Read-only descendant check used by Flow cancel waits. The root itself is never inspected.
+pub fn has_running_descendants(dirs: &[&Path], expected: &Value) -> StoreResult<bool> {
+    let tree = scan(dirs, expected)?;
+    for (_, job) in tree.iter().skip(1) {
+        let worker = if job["status"] == "running" || !job["cancel_requested_at"].is_null() {
+            worker_check(job)
+        } else {
+            Check::Unknown
+        };
+        if blocker(job, worker).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn cancel_tree(
+    dirs: &[&Path],
+    expected: &Value,
+    timeout: Duration,
+    events: Option<&Receiver<WaitEvent>>,
+    include_root: bool,
+) -> StoreResult<CancelReport> {
     let start = Instant::now();
     let mut requested = vec![];
     let mut pins = HashMap::new();
@@ -449,7 +485,8 @@ pub(super) fn cancel(
         loop {
             let tree = scan(dirs, &parent)?;
             let mut remaining = vec![];
-            for (index, (dir, job)) in tree.iter().enumerate() {
+            let skip = usize::from(!include_root);
+            for (index, (dir, job)) in tree.iter().enumerate().skip(skip) {
                 let id = text(&job["id"]);
                 if let Some((pinned, prior)) = pins.get(id)
                     && (dir != pinned || !same_target(job, prior))
@@ -493,7 +530,7 @@ pub(super) fn cancel(
                 }
                 pins.insert(id.to_owned(), (*dir, current));
             }
-            if tree.len() != pins.len() {
+            if tree.len() != pins.len() + skip {
                 return Err(error(ErrorCategory::StaleEvidence));
             }
             let left = timeout.saturating_sub(start.elapsed());
@@ -507,7 +544,9 @@ pub(super) fn cancel(
                 );
             if !pending || interrupted {
                 let ok = remaining.is_empty()
-                    && (parent["status"] == "canceled" || expected["status"] != "running");
+                    && (!include_root
+                        || parent["status"] == "canceled"
+                        || expected["status"] != "running");
                 return Ok(CancelReport {
                     ok,
                     interrupted,

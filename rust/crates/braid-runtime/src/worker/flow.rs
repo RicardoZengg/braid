@@ -37,7 +37,7 @@ fn js_entrypoint(exe: &Path) -> Option<PathBuf> {
     Some(root.join("bin/braid.mjs"))
 }
 
-// runWorkerLifecycle only accepts a running record owned by process.pid.
+// FlowHost only accepts a running record owned by the Node worker's PID.
 fn transfer(ctx: &JobContext, pid: u32) -> io::Result<bool> {
     lock::update_trajectory_state(&ctx.dir, Default::default(), |state| {
         let Some(job) = state["jobs"].as_array_mut().and_then(|jobs| {
@@ -588,7 +588,7 @@ fn run_staged(ctx: &mut JobContext, workers: &mut Vec<Worker>) -> Result<Outcome
     }
 }
 
-fn finish(ctx: &JobContext, outcome: Outcome) -> Result<i32, RuntimeError> {
+fn finish(ctx: &JobContext, outcome: (Option<&str>, String)) -> Result<i32, RuntimeError> {
     let state = state::load_state(&ctx.dir).map_err(core)?;
     let Some(current) = list(&state["jobs"])
         .iter()
@@ -605,7 +605,7 @@ fn finish(ctx: &JobContext, outcome: Outcome) -> Result<i32, RuntimeError> {
     }
     let (status, code) = match reason {
         None => ("done", 0),
-        Some("waiting_approval" | "attention") => ("attention", 5),
+        Some("waiting_approval" | "attention" | "blocked") => ("attention", 5),
         Some("canceled") => ("canceled", 4),
         _ => ("error", 3),
     };
@@ -616,9 +616,10 @@ fn finish(ctx: &JobContext, outcome: Outcome) -> Result<i32, RuntimeError> {
             status,
             body: &body,
             reason,
+            warnings: reason == Some("blocked"),
             finished_at: &timestamp(),
             failure_certainty: reason
-                .filter(|r| *r != "waiting_approval")
+                .filter(|r| !matches!(*r, "waiting_approval" | "blocked"))
                 .map(|r| observation::failure_certainty(current, r).into()),
             ..Default::default()
         },
@@ -633,6 +634,84 @@ fn finish(ctx: &JobContext, outcome: Outcome) -> Result<i32, RuntimeError> {
         );
     }
     Ok(code)
+}
+
+/// One registered ESM worker per bridge session. Keep the trusted paths and
+/// execution evidence here, never accept replacements from a callback.
+pub struct FlowHost(JobContext);
+
+impl FlowHost {
+    pub fn register(id: &str, pid: u32) -> Result<Option<Self>, RuntimeError> {
+        let mut ctx = JobContext::load(id)?;
+        if ctx.job["target"] != "flow"
+            || !text(&ctx.spec["flow_file"])
+                .to_ascii_lowercase()
+                .ends_with(".mjs")
+        {
+            return Err(RuntimeError::new(3, "not an ESM flow"));
+        }
+        if ctx.job["status"] != "running"
+            || ctx.job["pid"] != pid
+            || !ctx.job["worker_started_at"].is_null()
+        {
+            return Ok(None);
+        }
+        let identity = ProcessIdentity::probe(pid)?
+            .ok_or_else(|| io::Error::other("worker identity unavailable"))?;
+        ctx.job = jobs::record_worker(
+            &ctx.dir,
+            &ctx.job,
+            pid.into(),
+            &timestamp(),
+            json!(identity),
+        )?;
+        ctx.spec["explicit_config_path"] = json!(ctx.paths.explicit);
+        Ok(Some(Self(ctx)))
+    }
+
+    pub fn snapshot(&self) -> Value {
+        json!({"job": self.0.job, "spec": self.0.spec, "root": self.0.root})
+    }
+
+    pub fn cancelled(&self) -> bool {
+        cancelled(&self.0)
+    }
+
+    pub fn settle(&self) -> Result<lifecycle::CancelReport, RuntimeError> {
+        let ctx = &self.0;
+        let family = workspace::Workspace::open(&ctx.paths.home, &ctx.root, None)?
+            .resolve_family_trajectories()?;
+        let dirs: Vec<_> = family.iter().map(|t| t.trajectory_dir.as_path()).collect();
+        if dirs.first().copied() != Some(ctx.dir.as_path())
+            || dirs.iter().any(|dir| {
+                dir.is_symlink()
+                    || dir.join("state.json").is_symlink()
+                    || dir.join("jobs").is_symlink()
+            })
+        {
+            return Err(RuntimeError::new(3, "invalid trajectory path"));
+        }
+        Ok(lifecycle::cancel_descendants(
+            &dirs,
+            &ctx.job,
+            Duration::from_millis(lifecycle::CANCEL_GRACE_MS),
+        )?)
+    }
+
+    pub fn finish(self, reason: Option<&str>, body: &str) -> Result<i32, RuntimeError> {
+        let body = match reason {
+            None | Some("waiting_approval" | "blocked") => body.to_owned(),
+            Some(reason) => {
+                let heading = if reason == "attention" {
+                    "Job needs attention"
+                } else {
+                    "Job failed"
+                };
+                format!("{heading}:\n{}\n", crate::delivery::redact(body))
+            }
+        };
+        finish(&self.0, (reason, body))
+    }
 }
 
 /// Run an owned staged checkpoint, or hand a JavaScript flow to its ESM host.

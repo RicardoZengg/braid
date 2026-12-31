@@ -7,11 +7,7 @@ import {
   isUnlimitedTimeout,
   parseValidSendTimeout,
 } from '../cli-args.mjs';
-import { getDriver } from '../drivers/index.mjs';
-import { cliCommandPrefix, resolveBraidBinPath } from '../installer-templates.mjs';
-import { workspaceStateDir } from '../job-store.mjs';
-import { excerpt } from '../observation.mjs';
-import { workerIdentityAsync } from '../process-tree.mjs';
+import { workspaceStateDir } from '../workspace-paths.mjs';
 import { isAgentPreset } from './agent-preset.mjs';
 import { collectGitManifest } from './git-delta.mjs';
 import { nativeFlow } from './native.mjs';
@@ -25,6 +21,8 @@ import {
   startFunctional,
 } from './runtime.mjs';
 import { validateSchemaDefinition } from './schema.mjs';
+import { cliCommandPrefix, targetId } from './sdk-helpers.mjs';
+import { excerpt } from './state.mjs';
 import { createStageGroupId, recordTraceStep } from './trace.mjs';
 import { evalStageName, fixStageName } from './trace-render.mjs';
 
@@ -106,7 +104,7 @@ export function agent(spec, options = {}) {
         })
       : null;
   const { target, model } = plan ?? parseAgentSpec(spec, options);
-  const driver = getDriver(target);
+  const id = targetId(target);
   const validatedTimeout =
     options.timeout !== undefined && options.timeout !== null
       ? (plan?.timeout ?? parseValidSendTimeout(options.timeout))
@@ -117,7 +115,7 @@ export function agent(spec, options = {}) {
   Object.defineProperties(preset, {
     isBraidAgent: { value: true, enumerable: true },
     run: { value: preset, enumerable: true },
-    target: { value: driver.id, enumerable: true },
+    target: { value: id, enumerable: true },
     model: { value: model ?? options.model, enumerable: true },
     effort: { value: options.effort, enumerable: true },
     readonly: { value: plan?.readonly ?? Boolean(options.readonly), enumerable: true },
@@ -196,14 +194,7 @@ async function resolveOrchestrateOwnerIdentity(ctx, ownerPid) {
     return null;
   }
   const pending = Promise.resolve()
-    .then(() => {
-      try {
-        return nativeFlow('owner_identity', { pid: ownerPid });
-      } catch {
-        return null;
-      }
-    })
-    .then((identity) => (hasOwnerIdentity(identity) ? identity : workerIdentityAsync(ownerPid)))
+    .then(() => nativeFlow('owner_identity', { pid: ownerPid }, { strict: true }))
     .then((identity) => {
       ctx.ownerIdentityResolved = true;
       if (hasOwnerIdentity(identity)) ctx.ownerIdentity = identity;
@@ -245,7 +236,7 @@ function resolveOrchestrateWaitTimeout(workerMap) {
 }
 
 function buildOrchestrateLeadPrompt(prompt, workerMap, isolation) {
-  const cmd = cliCommandPrefix(resolveBraidBinPath());
+  const cmd = cliCommandPrefix(process.env.BRAID_BIN || undefined);
   const waitTimeout = resolveOrchestrateWaitTimeout(workerMap);
   const rows = Object.values(workerMap).map((w) => {
     const mode = w.readonly ? 'readonly' : 'writable';

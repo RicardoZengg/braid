@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -11,6 +10,7 @@ import {
   encodeCoreJson,
 } from '../core-contract.mjs';
 import { resolveNativeBraidBin } from '../native-bin.mjs';
+import { braidHomeDir } from '../workspace-paths.mjs';
 
 const MAX_INPUT = 40 * 1024 * 1024;
 const MAX_RESULT = 4 * 1024 * 1024;
@@ -147,11 +147,7 @@ export function dispatchTurn({ env, ...turn }) {
   });
 }
 
-export function braidHomeDir() {
-  return (
-    process.env.BRAID_HOME || process.env.BRAID_CONFIG_DIR || path.join(os.homedir(), '.braid')
-  );
-}
+export { braidHomeDir };
 
 export function workspace(cwd = process.cwd()) {
   return nativeState('workspace', { cwd: path.resolve(cwd), home: path.resolve(braidHomeDir()) });
@@ -159,11 +155,11 @@ export function workspace(cwd = process.cwd()) {
 
 // Host objects can contain optional undefined fields. Keep the wire JSON-only,
 // and let legacy validators supply the public FlowError and its exact diagnostics.
-export function nativeFlow(operation, payload, { strict = false } = {}) {
+export function nativeFlow(operation, payload, { strict = false, fresh = false } = {}) {
   const input = typeof payload === 'function' ? payload() : payload;
   if (!input) return null;
   try {
-    return request('flow', operation, input);
+    return request('flow', operation, input, fresh ? {} : undefined);
   } catch (err) {
     if (
       !strict &&

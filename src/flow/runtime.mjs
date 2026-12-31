@@ -1,25 +1,12 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout } from '../cli-args.mjs';
-import { loadEffectiveConfig } from '../config.mjs';
 import {
-  cancelFlowDescendants,
-  cancelJobTree,
-  hasRunningDescendants,
-} from '../commands/lifecycle.mjs';
-import { formatStandingInstructions, stripDeliverableFooter } from '../envelope.mjs';
-import { inspectJob, loadState, repoRoot, settledInState } from '../job-store.mjs';
-import { launchDetachedJob } from '../job-worker.mjs';
-import { boundSnapshot, createActivityTracker, excerpt } from '../observation.mjs';
-import { fileExistsRetry, readTextRetry } from '../state-lock.mjs';
-import { atomicJSON } from '../stream-worker.mjs';
-import {
-  createWaitProbe,
-  DEFAULT_WAIT_IDENTITY_RECHECK_MS,
-  jobWatchPaths,
-  watchWait,
-} from '../watch-wait.mjs';
-import { DEFAULT_CANCEL_GRACE_MS } from '../worker-shared.mjs';
+  DEFAULT_CANCEL_GRACE_MS,
+  DEFAULT_SEND_TIMEOUT,
+  parseValidSendTimeout,
+} from '../cli-args.mjs';
+import { repoRoot } from '../workspace-paths.mjs';
 import {
   captureGitBaseline,
   collectGitFiles,
@@ -27,7 +14,7 @@ import {
   matchesAnyGlob,
   readGitDiff,
 } from './git-delta.mjs';
-import { nativeFlow } from './native.mjs';
+import { dispatchTurn, nativeFlow, nativeState } from './native.mjs';
 import {
   appendSchemaInstruction,
   buildSchemaRepairPrompt,
@@ -35,13 +22,61 @@ import {
   validateJsonSchema,
   validateSchemaDefinition,
 } from './schema.mjs';
+import {
+  atomicJSON,
+  cancelFlowDescendants,
+  cancelJobTree,
+  excerpt,
+  fileExistsRetry,
+  hasRunningDescendants,
+  inspectJob,
+  loadState,
+  readTextRetry,
+  settledInState,
+  stripDeliverableFooter,
+} from './state.mjs';
 import { recordTraceStep } from './trace.mjs';
 
 const POLL_INTERVAL_MS = 80;
 const WAIT_FALLBACK_MS = 200;
+const WATCH_DEBOUNCE_MS = 15;
 const STEP_FAILURE_PREVIEW_BYTES = 600;
 const ERROR_PREVIEW_CHARS = 120;
 const flowContextStorage = new AsyncLocalStorage();
+
+// The native observation module folds these events into the bounded progress snapshot.
+function createFlowTracker() {
+  const events = [];
+  const at = () => new Date().toISOString();
+  return {
+    events,
+    upsertActivity({ key, tool, status, input, output } = {}) {
+      events.push({
+        op: 'tool',
+        at: at(),
+        key,
+        tool,
+        status,
+        ...(input !== undefined ? { input } : {}),
+        ...(output !== undefined ? { output } : {}),
+      });
+    },
+    updateText({ key, text, status, delta = false } = {}) {
+      events.push({ op: 'text', at: at(), key, text, status, ...(delta ? { delta: true } : {}) });
+    },
+    setPhase(phase) {
+      if (typeof phase === 'string' && phase) events.push({ op: 'phase', at: at(), phase });
+    },
+    recordTouchedFile(file) {
+      if (typeof file === 'string' && file) events.push({ op: 'file', at: at(), path: file });
+    },
+  };
+}
+
+function formatStandingInstructions(instructions) {
+  const trimmed = String(instructions || '').trim();
+  return trimmed ? `[Standing Instructions]\n${trimmed}` : '';
+}
 
 export function requireNonEmptyPrompt(value, label = 'Flow prompt') {
   if (typeof value !== 'string' || !value.trim()) {
@@ -72,7 +107,7 @@ export function ensureFlowContext() {
     ownerIdentity: null,
     ownerIdentityPromise: null,
     ownerIdentityResolved: false,
-    tracker: createActivityTracker(),
+    tracker: createFlowTracker(),
     rosterFiles: new Set(),
     trace: null,
   };
@@ -159,14 +194,19 @@ export function publishFlowStage(ctx, { phase, stepLabel, status = 'running', te
   try {
     atomicJSON(
       ctx.progressFile,
-      boundSnapshot({ ...ctx.tracker.snapshot(), execution_seq: ctx.executionSeq ?? 1 })
+      nativeState('progress_snapshot', {
+        events: ctx.tracker.events ?? [],
+        executionSeq: ctx.executionSeq ?? 1,
+      })
     );
   } catch {}
 }
 
 function abortRunningChildJob(jobId, root) {
   try {
-    return cancelJobTree(jobId, root);
+    const res = cancelJobTree(jobId, root);
+    if (res?.notFound) return { ok: false, error: `Job "${jobId}" not found.` };
+    return { ok: true, ...res };
   } catch (err) {
     return { ok: false, error: err?.message || 'Failed to cancel child job.' };
   }
@@ -217,25 +257,82 @@ function linkAbortSignals(signals) {
   };
 }
 
+function jobWatchDirs(job) {
+  if (!job?.spec_file) return [];
+  return [path.dirname(path.dirname(job.spec_file))];
+}
+
+// fs.watch on the trajectory dir wakes the wait early; the heartbeat bounds missed events.
+function waitForJobStateChange(job, signal, check) {
+  if (check()) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const watchers = [];
+    let done = false;
+    let debounce = null;
+    let heartbeat = null;
+    const finish = (error) => {
+      if (done) return;
+      done = true;
+      if (debounce) clearTimeout(debounce);
+      if (heartbeat) clearTimeout(heartbeat);
+      signal?.removeEventListener('abort', onAbort);
+      for (const watcher of watchers) {
+        try {
+          watcher.close();
+        } catch {}
+      }
+      if (error) reject(error);
+      else resolve();
+    };
+    const recheck = () => {
+      if (done) return;
+      if (debounce) {
+        clearTimeout(debounce);
+        debounce = null;
+      }
+      if (heartbeat) {
+        clearTimeout(heartbeat);
+        heartbeat = null;
+      }
+      let ready;
+      try {
+        ready = check();
+      } catch (error) {
+        finish(error);
+        return;
+      }
+      if (ready || signal?.aborted) {
+        finish();
+        return;
+      }
+      heartbeat = setTimeout(recheck, WAIT_FALLBACK_MS);
+    };
+    const onAbort = () => finish();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) {
+      finish();
+      return;
+    }
+    for (const dir of jobWatchDirs(job)) {
+      try {
+        const watcher = fs.watch(dir, (_event, filename) => {
+          if (filename && filename !== 'state.json') return;
+          if (debounce) return;
+          debounce = setTimeout(recheck, WATCH_DEBOUNCE_MS);
+        });
+        watcher.on('error', () => watcher.close());
+        watchers.push(watcher);
+      } catch {
+        // A missing or unsupported watch falls back to the bounded heartbeat.
+      }
+    }
+    heartbeat = setTimeout(recheck, WAIT_FALLBACK_MS);
+  });
+}
+
 export async function awaitDetachedJob(jobId, root, isAborted, signals = []) {
   const watch = { deadline: 0, error: null };
-  const ctx = flowContextStorage.getStore() ?? {};
-  const waitProbe = (ctx.childWaitProbe ??= createWaitProbe({
-    identityRecheckMs: DEFAULT_WAIT_IDENTITY_RECHECK_MS,
-    refreshPeers: true,
-  }));
   const { signal, dispose } = linkAbortSignals(signals);
-  // The shared probe owns one identity timer for all child waiters. Its getter reloads the exact
-  // trajectory snapshot so a rerun/PID reuse is never judged from the last callback's object.
-  waitProbe.registerWaiter(jobId, {
-    getJob: () => {
-      try {
-        return (loadState(root).jobs || []).find((item) => item.id === jobId) || null;
-      } catch {
-        return null;
-      }
-    },
-  });
   try {
     while (true) {
       stepCancelWatch(jobId, root, isAborted, watch);
@@ -243,11 +340,7 @@ export async function awaitDetachedJob(jobId, root, isAborted, signals = []) {
         const jobs = loadState(root).jobs || [];
         const found = jobs.find((j) => j.id === jobId);
         if (!found) throw new Error(`Child job "${jobId}" disappeared from state.json.`);
-        // Cancellation teardown always uses fresh uncached verification; normal waiting uses the
-        // throttled wait probe so 200ms fallback ticks do not spawn PowerShell.
-        const view = watch.deadline
-          ? inspectJob(found)
-          : inspectJob(found, (job) => waitProbe(job, jobs));
+        const view = inspectJob(found);
         return { job: found, status: view.status, view };
       };
       let { job, status, view } = readCurrent();
@@ -263,17 +356,10 @@ export async function awaitDetachedJob(jobId, root, isAborted, signals = []) {
           await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
           continue;
         }
-        await watchWait({
-          paths: jobWatchPaths(job),
-          watchFile: 'state.json',
-          signal,
-          fallbackMs: WAIT_FALLBACK_MS,
-          repeat: true,
-          check: () => {
-            if (isAborted()) return true;
-            ({ job, status, view } = readCurrent());
-            return status !== 'running' && settledInState(job, view);
-          },
+        await waitForJobStateChange(job, signal, () => {
+          if (isAborted()) return true;
+          ({ job, status, view } = readCurrent());
+          return status !== 'running' && settledInState(job, view);
         });
         if (isAborted() && !watch.deadline) continue;
         state = checkDone();
@@ -287,7 +373,6 @@ export async function awaitDetachedJob(jobId, root, isAborted, signals = []) {
       }
     }
   } finally {
-    waitProbe.forget(jobId);
     dispose();
   }
 }
@@ -360,7 +445,7 @@ function buildTurnJobOptions(ctx, preset, prompt, opts) {
 async function executeRawTurn(ctx, preset, prompt, opts) {
   const isAborted = () => Boolean(ctx.closed || ctx.signal?.aborted || opts.signal?.aborted);
   assertFlowAdmissionOpen(ctx, opts.signal);
-  const record = launchDetachedJob(buildTurnJobOptions(ctx, preset, prompt, opts));
+  const record = dispatchTurn(buildTurnJobOptions(ctx, preset, prompt, opts));
   const childRoot = repoRoot(opts.cwd);
   const { job, status } = await awaitDetachedJob(record.id, childRoot, isAborted, [
     ctx.signal,
@@ -424,11 +509,8 @@ function resolveTurnCallOptions(ctx, preset, callOpts) {
   let rawTimeout = callOpts.timeout !== undefined ? callOpts.timeout : preset.timeout;
   if (rawTimeout === undefined) {
     try {
-      const cfg = loadEffectiveConfig({
-        workspaceRoot: ctx.root,
-        explicitConfigPath: ctx.configPath,
-      }).config;
-      rawTimeout = cfg?.timeouts?.send;
+      const cfg = nativeFlow('turn_context', { root: ctx.root, configPath: ctx.configPath });
+      rawTimeout = cfg?.timeout;
     } catch {}
   }
   const timeout = parseValidSendTimeout(rawTimeout, DEFAULT_SEND_TIMEOUT);

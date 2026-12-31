@@ -1,8 +1,7 @@
 /* Zero-token `braid flow validate`: import and statically inspect a flow without dispatching a
    single agent or touching `state.json`. */
+import path from 'node:path';
 import { parseValidSendTimeout } from '../cli-args.mjs';
-import { loadEffectiveConfig } from '../config.mjs';
-import { resolveTargetBinary } from '../targets.mjs';
 import { loadFlowModule, resolveFlowFile } from './loader.mjs';
 import { nativeFlow } from './native.mjs';
 import { validateStagedWorkflowDefinition } from './staged.mjs';
@@ -30,25 +29,18 @@ function validateStagedTimeouts(def, errors) {
   }
 }
 
-function targetFacts(def, config) {
-  const facts = {};
-  const inspect = (target) => {
-    if (!target || Object.hasOwn(facts, target)) return;
-    facts[target] = {
-      enabled: config.agents?.[target]?.enabled !== false,
-      binary_found: Boolean(resolveTargetBinary(target)),
-    };
-  };
+function targetIds(def) {
+  const targets = new Set();
   for (const stage of def.stages) {
     for (const task of stage.tasks) {
-      inspect(task.target);
-      if (task.retry?.handoffTo) inspect(task.retry.handoffTo);
+      targets.add(task.target);
+      if (task.retry?.handoffTo) targets.add(task.retry.handoffTo);
     }
   }
-  return facts;
+  return [...targets];
 }
 
-function checkTargets(def, facts) {
+function checkTargets(def, facts, ids) {
   const result = nativeFlow('validate_flow', () => ({
     kind: 'staged',
     source: JSON.stringify(def),
@@ -56,7 +48,7 @@ function checkTargets(def, facts) {
   }));
   if (result?.definition_hash === def.definitionHash) return result;
 
-  const targets = Object.entries(facts).map(([id, info]) => ({ id, ...info }));
+  const targets = ids.map((id) => ({ id, ...facts[id] }));
   return {
     targets,
     errors: targets
@@ -140,18 +132,21 @@ export async function validateFlowFile(specifier, { workspaceRoot, explicitConfi
 
   validateStagedTimeouts(def, errors);
 
-  let config = {};
-  try {
-    config = loadEffectiveConfig({ workspaceRoot, explicitConfigPath }).config;
-  } catch (err) {
+  const targets = targetIds(def);
+  const { facts, configError } = nativeFlow(
+    'target_facts',
+    { root: path.resolve(workspaceRoot || process.cwd()), configPath: explicitConfigPath, targets },
+    { strict: true, fresh: true }
+  );
+  if (configError) {
     errors.push({
       code: 'config_load_error',
-      message: err.message,
+      message: configError,
       expected: null,
       next_steps: [],
     });
   }
-  const result = checkTargets(def, targetFacts(def, config));
+  const result = checkTargets(def, facts, targets);
   for (const issue of result.errors) {
     errors.push({ ...issue, message: `Target "${issue.target}" is disabled in Braid config.` });
   }
