@@ -2,6 +2,7 @@
 
 mod actions;
 mod admin;
+mod state_ops;
 
 use braid_core::{
     CORE_CONTRACT_VERSION, CoreError, EffectState, ErrorCategory, Handshake,

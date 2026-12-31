@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { publishConfigDraft } from './config-patch.mjs';
+import { invokeNativeStateOp, resolveCoreBackend } from './native-core.mjs';
 
 const pause = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
 
@@ -8,9 +10,36 @@ const TRANSIENT = ['EPERM', 'EBUSY', 'EACCES'];
 const CONTENDED = ['EEXIST', 'ENOTEMPTY', ...TRANSIENT];
 const READDIR_SAFE = ['ENOENT', 'ENOTDIR', ...TRANSIENT];
 const REAP_SAFE = ['ENOENT', ...CONTENDED];
+const nativeLocks = new Set();
 
 /** Atomic replace that survives Windows sharing violations. */
 export function replaceFile(tmp, file) {
+  // These callers prepare their complete draft under a named lock. Publish it
+  // without reacquiring the lock or replaying validation/backup side effects.
+  if (nativeLocks.size) {
+    const target = path.resolve(file);
+    const dir = path.dirname(target);
+    let saved;
+    if (path.basename(target) === 'config.json' && nativeLocks.has(`${target}.lock`)) {
+      saved = publishConfigDraft(dir, readTextRetry(tmp));
+    } else if (
+      path.basename(target) === 'session-notes.json' &&
+      nativeLocks.has(path.join(dir, 'session-notes.lock'))
+    ) {
+      saved = invokeNativeStateOp('session_note_set', {
+        dir,
+        prepared: JSON.parse(readTextRetry(tmp)),
+      });
+    } else if (nativeLocks.has(`${target}.lock`)) {
+      saved = invokeNativeStateOp('atomic_write', { file: target, data: readTextRetry(tmp) });
+    }
+    if (saved) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {} // already published; never signal a retry
+      return;
+    }
+  }
   for (let attempt = 0; ; attempt++) {
     try {
       fs.renameSync(tmp, file);
@@ -123,9 +152,39 @@ function releaseAcquiredLock(lock, owner) {
 
 let lockDepth = 0;
 export const stateLockHeld = () => lockDepth > 0;
+export const nativeStateLockHeld = (dir) => nativeLocks.has(path.resolve(dir, 'state.lock'));
+
+// State and policy transactions share the P4 guard. Arbitrary callers of the
+// low-level lock primitive can still use the portable directory protocol.
+export function withStoreLock(lock, change) {
+  const file = path.resolve(lock);
+  const options = { mode: resolveCoreBackend(), nodePath: process.env.BRAID_RUST_NODE_PATH };
+  const result = invokeNativeStateOp('lock_acquire', { path: file }, options);
+  if (!result) return withDirectoryLock(lock, change);
+  if (result.timeout)
+    throw new Error(
+      `Timed out acquiring braid state lock: ${lock}. ` +
+        'If no braid process is running, inspect and remove the stale lock.'
+    );
+  nativeLocks.add(file);
+  lockDepth++;
+  try {
+    return change();
+  } finally {
+    lockDepth--;
+    nativeLocks.delete(file);
+    invokeNativeStateOp('lock_release', { path: file }, { ...options, mode: 'rust' });
+  }
+}
 
 /** Publish a nonempty lock directory atomically and reap dead holders safely. */
 export function withStateLock(lock, change) {
+  return lock.endsWith('.json.lock') || path.basename(lock) === 'session-notes.lock'
+    ? withStoreLock(lock, change)
+    : withDirectoryLock(lock, change);
+}
+
+function withDirectoryLock(lock, change) {
   const owner = `owner-${process.pid}-${randomUUID()}`;
   const candidate = `${lock}.${owner}`;
   fs.mkdirSync(candidate);

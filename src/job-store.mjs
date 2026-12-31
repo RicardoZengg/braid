@@ -1,18 +1,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { loadEffectiveConfig, workspaceTrajectoryDir } from './config.mjs';
+import { braidHomeDir, loadEffectiveConfig, workspaceTrajectoryDir } from './config.mjs';
 import { sh } from './envelope.mjs';
 import { cleanJobArtifacts, planArtifactCleanup } from './job-artifacts.mjs';
-import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
+import {
+  invokeNativeReadonlyQuery,
+  invokeNativeStateOp,
+  resolveCoreBackend,
+} from './native-core.mjs';
 import { registerRepoTrajectory, resolveFamilyTrajectories } from './repo-family.mjs';
 import { createWorkerProbe } from './process-tree.mjs';
 import {
   stateLockHeld,
+  nativeStateLockHeld,
   fileExistsRetry,
   readTextRetry,
   replaceFile,
-  withStateLock,
+  withStoreLock,
 } from './state-lock.mjs';
 import { atomicJSON } from './stream-worker.mjs';
 import { die, DEFAULT_MAX_RETAINED_DAYS, MAX_RETAINED_JOBS } from './cli-args.mjs';
@@ -66,10 +71,28 @@ function lockDirPath(root = repoRoot()) {
   return path.join(workspaceStateDir(root), 'state.lock');
 }
 
+export function readStateText(file) {
+  // Keep the host retry/error contract on locked reads and oversized snapshots.
+  if (!stateLockHeld() && resolveCoreBackend() !== 'js') {
+    try {
+      const result = invokeNativeStateOp('state_read', {
+        dir: path.resolve(path.dirname(file)),
+        raw: true,
+      });
+      if (result?.missing) return null;
+      if (result?.raw != null) return result.raw;
+    } catch (err) {
+      if (err.category !== 'execution_failed' && err.category !== 'corrupt_state') throw err;
+    }
+  }
+  return readTextRetry(file);
+}
+
 function loadStateFile(file) {
   let raw;
   try {
-    raw = readTextRetry(file);
+    raw = readStateText(file);
+    if (raw === null) return { jobs: [], sessions: {} };
   } catch (error) {
     if (error?.code === 'ENOENT') return { jobs: [], sessions: {} };
     throw error;
@@ -465,6 +488,17 @@ function pruneOldJobs(
   nowMs = Date.now()
 ) {
   if (!Array.isArray(jobs)) return [];
+  if (jobs.length && resolveCoreBackend() !== 'js') {
+    const result = invokeNativeStateOp('retention_prune', {
+      jobs: JSON.parse(JSON.stringify(jobs)),
+      config: { maxRetainedJobs: maxRetained, maxRetainedDays },
+      now: nowMs,
+    });
+    if (result) {
+      const removed = new Set(result.matched_ids);
+      return removed.size ? jobs.filter((job) => !removed.has(job.id)) : jobs;
+    }
+  }
   let kept = jobs;
   if (maxRetainedDays > 0 && kept.length > 0) {
     const expired = expiredJobIds(kept, maxRetainedDays, nowMs, collectThreadRoots(kept));
@@ -495,10 +529,23 @@ function pruneOldJobs(
   return kept.filter((j) => !evictedIds.has(j.id));
 }
 
-function writeStateFile(file, state) {
+function writeStateFile(file, state, mutation) {
+  const data = JSON.stringify(state, null, 2) + '\n';
+  // A pending cleanup is published by the host that owns the bigint lstat
+  // evidence. No unlink is allowed until its final rename succeeds.
+  if (!state.pending_artifacts?.length) {
+    const saved = mutation
+      ? invokeNativeStateOp(mutation.operation, {
+          dir: path.resolve(path.dirname(file)),
+          id: mutation.id,
+          snapshot: data,
+        })
+      : invokeNativeStateOp('atomic_write', { file: path.resolve(file), data });
+    if (saved) return;
+  }
   const tmp = `${file}.tmp-${process.pid}`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
+    fs.writeFileSync(tmp, data);
     replaceFile(tmp, file);
   } finally {
     fs.rmSync(tmp, { force: true });
@@ -506,7 +553,7 @@ function writeStateFile(file, state) {
 }
 
 // 计划和记录删除一起落盘。持锁完成清理，崩溃后 doctor 可从已提交状态安全重试。
-function commitState(file, state, before) {
+function commitState(file, state, before, mutation) {
   const kept = new Set(state.jobs.map((job) => job.id));
   const removed = before.filter((job) => !kept.has(job.id));
   for (const job of removed) delete state.sessions[job.id];
@@ -520,7 +567,7 @@ function commitState(file, state, before) {
   const dir = path.dirname(file);
   const plan = removed.length ? planArtifactCleanup(dir, removed) : [];
   if (plan.length) state.pending_artifacts = [...(state.pending_artifacts || []), ...plan];
-  writeStateFile(file, state);
+  writeStateFile(file, state, mutation && kept.has(mutation.id) ? mutation : null);
   if (plan.length) settleArtifacts(file, state);
 }
 
@@ -540,22 +587,105 @@ export function settleArtifacts(file, state, dryRun = false) {
   return report;
 }
 
+export function artifactFileIds(dir, plan) {
+  const jobs = path.resolve(dir, 'jobs');
+  if (!fs.lstatSync(jobs, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const ids = [];
+  for (const row of plan) {
+    if (
+      typeof row?.name !== 'string' ||
+      /[/\\:\0]/u.test(row.name) ||
+      path.basename(row.name) !== row.name
+    )
+      continue;
+    const file = path.join(jobs, row.name);
+    try {
+      const s = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (s?.isFile())
+        ids.push([file, [s.dev, s.ino, s.birthtimeNs, s.mtimeNs, s.ctimeNs, s.size].join(':')]);
+    } catch {} // Missing proof is never permission to unlink.
+  }
+  return ids;
+}
+
+export function nativeCleanup(operation, dir, jobs, options) {
+  if (resolveCoreBackend() === 'js') return null;
+  const home = path.resolve(braidHomeDir());
+  const name = path.basename(dir);
+  if (path.resolve(dir) !== path.join(home, 'trajectories', name)) return null;
+  const fileIds = planArtifactCleanup(dir, jobs).map(({ name, identity }) => [
+    path.resolve(dir, 'jobs', name),
+    identity,
+  ]);
+  return invokeNativeStateOp(operation, { home, name, fileIds, ...options });
+}
+
 export function retryArtifactCleanup(dir, { dryRun = false } = {}) {
   const file = path.join(dir, 'state.json');
+  if (
+    resolveCoreBackend() !== 'js' &&
+    path.dirname(path.resolve(dir)) === path.resolve(braidHomeDir(), 'trajectories')
+  ) {
+    const pending = loadStateFile(file).pending_artifacts;
+    if (!Array.isArray(pending) || !pending.length) return null;
+    const result = invokeNativeStateOp('artifact_cleanup', {
+      home: path.resolve(braidHomeDir()),
+      name: path.basename(dir),
+      fileIds: artifactFileIds(dir, pending),
+      dryRun,
+    });
+    if (result) return { matched: result.matched, removed: result.removed, failed: result.failed };
+  }
   const inspect = () => {
     const state = loadStateFile(file);
     if (!Array.isArray(state.pending_artifacts) || !state.pending_artifacts.length) return null;
     return settleArtifacts(file, state, dryRun);
   };
-  return dryRun ? inspect() : withStateLock(path.join(dir, 'state.lock'), inspect);
+  return dryRun ? inspect() : withStoreLock(path.join(dir, 'state.lock'), inspect);
+}
+
+// Registration and target startup are callback-based in the worker. Capture
+// only the fields needed to distinguish them, never run a callback twice.
+function mutateLocked(file, state, mutator, patchId) {
+  if (!nativeStateLockHeld(path.dirname(file))) return { result: mutator(state) };
+  const jobs = state.jobs;
+  const before = jobs.map(({ worker_started_at, target_pid, target_identity, tree_cleanup }) => ({
+    worker_started_at,
+    target_pid,
+    target_identity,
+    tree_cleanup,
+  }));
+  const result = mutator(state);
+  let mutation;
+  if (
+    state.jobs === jobs &&
+    jobs.length === before.length + 1 &&
+    jobs.at(-1)?.status === 'running' &&
+    jobs.at(-1).id
+  ) {
+    mutation = { operation: 'job_register', id: jobs.at(-1).id };
+  } else if (state.jobs === jobs && jobs.length === before.length) {
+    const identity = jobs.find(
+      (job, i) =>
+        job.status === 'running' &&
+        Object.keys(before[i]).some((key) => job[key] !== before[i][key])
+    );
+    if (identity) mutation = { operation: 'job_publish_identity', id: identity.id };
+    else if (patchId && result) mutation = { operation: 'job_patch', id: patchId };
+  }
+  return { result, mutation };
 }
 
 export function updateState(mutator, root = repoRoot()) {
+  return updateWorkspace(mutator, root);
+}
+
+function updateWorkspace(mutator, root = repoRoot(), patchId) {
   const lock = lockDirPath(root);
   const file = stateFilePath(root);
   const maxRetained = resolveMaxRetainedJobs(root);
   const maxRetainedDays = resolveMaxRetainedDays(root);
-  return withStateLock(lock, () => {
+  return withStoreLock(lock, () => {
     const state = loadStateFile(file);
     state.jobs ||= [];
     state.sessions ||= {};
@@ -563,10 +693,10 @@ export function updateState(mutator, root = repoRoot()) {
       state.workspace_root = path.normalize(path.resolve(root));
     }
     const before = state.jobs;
-    const result = mutator(state);
+    const { result, mutation } = mutateLocked(file, state, mutator, patchId);
     const candidates = state.jobs;
     state.jobs = pruneOldJobs(candidates, maxRetained, maxRetainedDays);
-    commitState(file, state, before === candidates ? before : before.concat(candidates));
+    commitState(file, state, before === candidates ? before : before.concat(candidates), mutation);
     try {
       registerRepoTrajectory(root);
     } catch {}
@@ -605,13 +735,13 @@ export function maybePruneExpiredJobs(
 // is unknown (legacy dirs whose hash no longer maps back to a live repo path).
 export function updateTrajectoryState(trajDir, mutator, { skipNull = false } = {}) {
   const file = path.join(trajDir, 'state.json');
-  return withStateLock(path.join(trajDir, 'state.lock'), () => {
+  return withStoreLock(path.join(trajDir, 'state.lock'), () => {
     const state = loadStateFile(file);
     state.jobs ||= [];
     state.sessions ||= {};
     const before = state.jobs;
-    const result = mutator(state);
-    if (!skipNull || result !== null) commitState(file, state, before);
+    const { result, mutation } = mutateLocked(file, state, mutator);
+    if (!skipNull || result !== null) commitState(file, state, before, mutation);
     return result;
   });
 }
@@ -626,9 +756,10 @@ export function makeJobId(target) {
 
 export function loadTrajectoryJobs(trajDir, { strict = false } = {}) {
   const file = path.join(trajDir, 'state.json');
-  if (!fs.existsSync(file)) return [];
   try {
-    const parsed = JSON.parse(readTextRetry(file));
+    const raw = readStateText(file);
+    if (raw === null) return [];
+    const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.jobs)) {
       throw new Error(`Invalid state file structure: ${file}`);
     }
@@ -745,19 +876,19 @@ export function findJob(id, root = repoRoot()) {
 }
 
 export function updateJob(jobId, fields, root) {
-  return updateState((state) => {
-    const job = state.jobs.find((j) => j.id === jobId);
-    if (job) Object.assign(job, typeof fields === 'function' ? fields(job) : fields);
-    return job;
-  }, root);
+  return updateWorkspace(
+    (state) => {
+      const job = state.jobs.find((j) => j.id === jobId);
+      if (job) Object.assign(job, typeof fields === 'function' ? fields(job) : fields);
+      return job;
+    },
+    root,
+    jobId
+  );
 }
 
 export function writeJobResult(current, body, preview) {
-  const tmpResult = `${current.result_file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmpResult, body);
-  replaceFile(tmpResult, current.result_file);
-
-  atomicJSON(current.result_file + '.status.json', {
+  const metadata = {
     status: preview.status,
     ...(preview.workflow ? { execution_seq: preview.workflow.execution_seq } : {}),
     ...(preview.verification ? { verification: preview.verification } : {}),
@@ -766,7 +897,28 @@ export function writeJobResult(current, body, preview) {
     finished_at: preview.finished_at,
     warnings: Boolean(preview.warnings),
     ...(preview.native ? { native: preview.native } : {}),
-  });
+  };
+  const dir = path.dirname(path.dirname(current.result_file));
+  if (
+    nativeStateLockHeld(dir) &&
+    current.target &&
+    typeof body === 'string' &&
+    current.result_file === path.join(dir, 'jobs', `${current.id}.result.md`) &&
+    current.workflow?.execution_seq === preview.workflow?.execution_seq &&
+    preview.status !== 'canceled'
+  ) {
+    const saved = invokeNativeStateOp('job_publish_result', {
+      dir: path.resolve(dir),
+      expected: current,
+      body,
+      metadata: JSON.parse(JSON.stringify(metadata)),
+    });
+    if (saved) return;
+  }
+  const tmpResult = `${current.result_file}.tmp-${process.pid}`;
+  fs.writeFileSync(tmpResult, body);
+  replaceFile(tmpResult, current.result_file);
+  atomicJSON(current.result_file + '.status.json', metadata);
 }
 
 export function finishJob(

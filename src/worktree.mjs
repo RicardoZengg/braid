@@ -6,6 +6,7 @@ import { braidHomeDir, realpathNative } from './config.mjs';
 import { sh } from './envelope.mjs';
 import { redactSensitiveText } from './guardrails.mjs';
 import { liveJobStatus, loadTrajectoryJobs, repoRoot } from './job-store.mjs';
+import { invokeNativeStateOp } from './native-core.mjs';
 import { gitCommonDir, resolveFamilyTrajectories } from './repo-family.mjs';
 
 const SAFE_WT_NAME_RE = /[^a-zA-Z0-9._-]+/gu;
@@ -226,7 +227,8 @@ export function createManagedWorktree(
     }
     startSha = head.out.trim();
   }
-  fs.mkdirSync(bucketDir, { recursive: true });
+  const home = path.resolve(braidHomeDir());
+  fs.mkdirSync(home, { recursive: true });
   const baseName = sanitizeWorktreeName(name);
   let finalName = baseName;
   let wtPath = path.join(bucketDir, finalName);
@@ -236,6 +238,15 @@ export function createManagedWorktree(
     wtPath = path.join(bucketDir, finalName);
     branch = `braid/${finalName}`;
   }
+  const created = invokeNativeStateOp('worktree_create', {
+    home,
+    root,
+    name: finalName,
+    base: startSha,
+    mirrorEnv: Boolean(mirrorEnv),
+  });
+  if (created) return created;
+  fs.mkdirSync(bucketDir, { recursive: true });
   const add = gitExec(['worktree', 'add', '-b', branch, wtPath, startSha], root);
   if (add.code !== 0) {
     throw new Error(`Failed to create git worktree "${finalName}": ${add.err || add.out}`.trim());
@@ -454,6 +465,35 @@ export function preflightManagedWorktree(
       reason: 'git_merge_tree_unsupported',
       note: UNSUPPORTED_MERGE_TREE_NOTE,
     };
+  }
+  // The host supplies the ref label and dirty-file breakdown, not a second merge-tree.
+  if (typeof git !== 'function') {
+    let result;
+    try {
+      result = invokeNativeStateOp('worktree_preflight', {
+        home: path.resolve(braidHomeDir()),
+        root,
+        path: candidate,
+        target: targetHead,
+      });
+    } catch (err) {
+      return { ...withTarget, reason: 'merge_tree_failed', error: err.message };
+    }
+    if (result) {
+      const unsupported = result.status === 'unavailable';
+      return {
+        ...withTarget,
+        ok: true,
+        status: result.status,
+        branch: result.branch,
+        worktree_head: result.worktree_head,
+        target_head: result.target_head,
+        dirty: result.dirty,
+        conflicts: result.conflicts,
+        reason: unsupported ? 'git_merge_tree_unsupported' : null,
+        note: unsupported ? UNSUPPORTED_MERGE_TREE_NOTE : MERGE_TREE_PREFLIGHT_NOTE,
+      };
+    }
   }
   const merge = runGit(['merge-tree', '--write-tree', targetHead, base.worktree_head], root);
   const combined = `${merge.out || ''}\n${merge.err || ''}`;
@@ -834,11 +874,33 @@ export function cleanupManagedWorktree(workspaceRoot, nameOrPath, { force = fals
       };
     }
   }
+  const branch = `braid/${wtName}`;
+  try {
+    const result = invokeNativeStateOp('worktree_plan_cleanup', {
+      home: path.resolve(braidHomeDir()),
+      root,
+      path: candidate,
+      force: Boolean(force),
+      apply: true,
+    });
+    if (result) {
+      if (!result.directory_removed)
+        return { ok: false, error: `Failed to remove worktree "${wtName}".` };
+      return {
+        ok: true,
+        name: wtName,
+        path: candidate,
+        branch,
+        branch_deleted: result.branch_deleted,
+      };
+    }
+  } catch (err) {
+    return { ok: false, error: `Failed to remove worktree "${wtName}": ${err.message}` };
+  }
   const rm = removeWorktreeDirectory(root, candidate, force);
   if (!rm.removed) {
     return { ok: false, error: `Failed to remove worktree "${wtName}": ${rm.lastErr}` };
   }
-  const branch = `braid/${wtName}`;
   const brRes = gitExec(['branch', force ? '-D' : '-d', branch], root);
   return {
     ok: true,

@@ -4,6 +4,7 @@ import { braidHomeDir, workspaceTrajectoryDir } from './config.mjs';
 import { redactSensitiveText } from './guardrails.mjs';
 import { normalizeHostId } from './host-registry.mjs';
 import { repoRoot } from './job-store.mjs';
+import { invokeNativeStateOp } from './native-core.mjs';
 import { atomicJSON } from './stream-worker.mjs';
 import { readTextRetry, withStateLock } from './state-lock.mjs';
 
@@ -231,6 +232,16 @@ export function recordChannelOutcome({
   if (!key || key === '::') return { ok: false, reason: 'invalid_target' };
   const cfg = normalizeCooldownConfig(cooldownConfig);
   const file = routingStatePath();
+  const channel = parseChannelKey(key);
+  const native = invokeNativeStateOp('routing_cooldown', {
+    home: path.dirname(path.resolve(file)),
+    ...channel,
+    status,
+    reason: sanitizeCooldownReason(reason, status),
+    config: cfg,
+    now,
+  });
+  if (native) return native;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let outcome = { ok: true, active: false, cooled_until: 0 };
   withStateLock(`${file}.lock`, () => {
@@ -280,6 +291,13 @@ export function reserveSessionAutoDelegate({
   const key = normalizeSessionKey(sessionKey);
   const limit = Number.isInteger(maxPerSession) ? Math.max(0, maxPerSession) : 3;
   const file = routingStatePath();
+  const native = invokeNativeStateOp('routing_reserve', {
+    home: path.dirname(path.resolve(file)),
+    session: key,
+    limit,
+    now,
+  });
+  if (native) return native;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let outcome;
   withStateLock(`${file}.lock`, () => {
@@ -303,6 +321,12 @@ export function reserveSessionAutoDelegate({
 export function releaseSessionAutoDelegate({ sessionKey = 'default', now = Date.now() } = {}) {
   const key = normalizeSessionKey(sessionKey);
   const file = routingStatePath();
+  const native = invokeNativeStateOp('routing_release', {
+    home: path.dirname(path.resolve(file)),
+    session: key,
+    now,
+  });
+  if (native) return native;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let outcome = { ok: true, count: 0 };
   withStateLock(`${file}.lock`, () => {
@@ -328,6 +352,15 @@ export function resetRoutingState({
   now = Date.now(),
 } = {}) {
   const file = routingStatePath();
+  const native = invokeNativeStateOp('routing_reset', {
+    home: path.dirname(path.resolve(file)),
+    target: target ? String(target) : null,
+    model: typeof model === 'string' ? model : null,
+    sessions: Boolean(sessions),
+    all: Boolean(all),
+    now,
+  });
+  if (native) return native;
   if (!fs.existsSync(file)) {
     return { ok: true, all, sessions_reset: Boolean(all || sessions), removed_cooldowns: 0 };
   }

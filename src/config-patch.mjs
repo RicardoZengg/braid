@@ -1,6 +1,7 @@
 import { AGENT_IDS } from './agent-registry.mjs';
 import { parseFiniteTimeout, parseValidSendTimeout } from './cli-args.mjs';
 import { CONFIGURABLE_AGENT_IDS } from './config-defaults.mjs';
+import { invokeNativeStateOp } from './native-core.mjs';
 
 export const CONFIG_SET_TARGETS = new Set(AGENT_IDS);
 export const CONFIG_AGENT_TARGETS = new Set(CONFIGURABLE_AGENT_IDS);
@@ -751,6 +752,12 @@ function validateUiPref(k, v, previous) {
   if (typeof v !== 'string' && typeof v !== 'boolean') {
     throw new Error(`invalid ui.${k} value`);
   }
+}
+
+// The global writer owns config.json.lock and has already checked the routing
+// revision. Keep the raw draft: sorting routing/UI keys changes that revision.
+export function publishConfigDraft(home, prepared) {
+  return invokeNativeStateOp('config_patch', { home, prepared });
 }
 
 /** Validate and apply one `patchGlobalConfig` payload onto a parsed config object. */
