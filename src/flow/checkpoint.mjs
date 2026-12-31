@@ -224,29 +224,33 @@ function controlCheckpoint(job, root, action, stage, def, { pinned = true } = {}
       return null;
   }
   const scope = { dir, family, source, id: job.id, live: Object.fromEntries(live) };
-  const expected = nativeFlow('checkpoint_read', scope);
-  if (!expected) return null;
   const conflict = {
     ok: false,
     conflict: true,
     error: 'Flow execution changed. Refresh the flow.',
   };
-  if (pinned) {
-    if (!isDeepStrictEqual(expected.job, job)) return conflict;
-  } else if (
-    !sameWorker(expected.job, job) ||
-    expected.job.status !== job.status ||
-    expected.job.workflow?.execution_seq !== job.workflow?.execution_seq ||
-    expected.job.workflow?.phase !== job.workflow?.phase
-  ) {
-    return conflict;
+  const maxAttempts = pinned ? 1 : 4;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const expected = nativeFlow('checkpoint_read', scope);
+    if (!expected) return null;
+    if (pinned) {
+      if (!isDeepStrictEqual(expected.job, job)) return conflict;
+    } else if (
+      !sameWorker(expected.job, job) ||
+      expected.job.status !== job.status ||
+      expected.job.workflow?.execution_seq !== job.workflow?.execution_seq ||
+      expected.job.workflow?.phase !== job.workflow?.phase
+    ) {
+      return conflict;
+    }
+    try {
+      return nativeFlow('checkpoint_control', { ...scope, expected, action, stage });
+    } catch (err) {
+      if (err.category !== 'stale_evidence') throw err;
+      if (attempt + 1 >= maxAttempts) return conflict;
+    }
   }
-  try {
-    return nativeFlow('checkpoint_control', { ...scope, expected, action, stage });
-  } catch (err) {
-    if (err.category === 'stale_evidence') return conflict;
-    throw err;
-  }
+  return conflict;
 }
 
 /**
