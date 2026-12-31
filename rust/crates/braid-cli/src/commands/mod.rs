@@ -1,4 +1,5 @@
 mod admin;
+pub mod bridge;
 mod dispatch;
 mod flow;
 mod flow_inspect;
