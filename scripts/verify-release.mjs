@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// 发布前检查版本回退值以及目标版本的路线图验收项。
+// 发布前检查 Rust 工作区版本、可选的回退值以及目标版本的路线图验收项。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const VERSION_LITERAL = /\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/gu;
+const FILES = ['rust/Cargo.toml'];
 
 /** Prerelease builds may keep the stable `x.y.z` fallback instead of the full tag. */
 export function literalMatchesVersion(literal, version) {
@@ -19,6 +20,12 @@ export function findVersionLiterals(source) {
 export function verifyVersionLiterals(files, version) {
   const errors = [];
   for (const { path: file, source } of files) {
+    if (path.normalize(file) === path.normalize('rust/Cargo.toml')) {
+      const section = source.split(/^\[workspace\.package\]\s*$/mu)[1]?.split(/^\[/mu)[0];
+      const actual = section?.match(/^\s*version\s*=\s*["']([^"']+)["']/mu)?.[1];
+      if (actual !== version) errors.push(`${file} workspace version ${actual} != ${version}`);
+      continue;
+    }
     const literals = findVersionLiterals(source);
     if (literals.length === 0) errors.push(`${file} has no version fallback literal`);
     for (const literal of literals) {
@@ -62,8 +69,6 @@ export function verifyRoadmap(source, version) {
   return errors;
 }
 
-const FILES = ['src/mcp/braid-mcp.mjs', 'src/update-check.mjs'];
-
 function main(
   root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
   fileList = FILES
@@ -80,7 +85,7 @@ function main(
     for (const error of errors) process.stderr.write(`verify-release: ${error}\n`);
     return 1;
   }
-  process.stdout.write(`verify-release: fallback literals match ${version}\n`);
+  process.stdout.write(`verify-release: versions match ${version}\n`);
   return 0;
 }
 

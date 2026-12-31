@@ -38,8 +38,8 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
-      - name: Verify version fallback literals
-        run: node scripts/verify-release.mjs src/mcp/braid-mcp.mjs src/update-check.mjs
+      - name: Verify release version literals and roadmap gate
+        run: node scripts/verify-release.mjs
       - name: Verify tag, manifests, and package contents
         run: |
           node --input-type=module - <<'NODE'
@@ -89,7 +89,8 @@ jobs:
             (file) =>
               file.startsWith('tests/') ||
               file.startsWith('node_modules/') ||
-              file.startsWith('rust/')
+              file.startsWith('rust/') ||
+              file.endsWith('.node')
           );
           if (files.length === 0) fail('npm pack produced an empty file list');
           if (leaked.length > 0) fail(`npm pack leaked: ${leaked.join(', ')}`);
@@ -103,7 +104,7 @@ jobs:
     timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: 1.101.0
-      BRAID_REQUIRE_RUST_NODE: '1'
+      TAG: ${{ inputs.tag || github.ref_name }}
     strategy:
       fail-fast: false
       matrix:
@@ -112,35 +113,40 @@ jobs:
               os: windows-latest,
               platform: win32,
               arch: x64,
-              lib: braid_node.dll,
+              bin: braid.exe,
+              archive: zip,
               full_tests: true,
             }
           - {
               os: macos-latest,
               platform: darwin,
               arch: arm64,
-              lib: libbraid_node.dylib,
+              bin: braid,
+              archive: tar.gz,
               full_tests: true,
             }
           - {
               os: macos-15-intel,
               platform: darwin,
               arch: x64,
-              lib: libbraid_node.dylib,
+              bin: braid,
+              archive: tar.gz,
               full_tests: false,
             }
           - {
               os: ubuntu-latest,
               platform: linux,
               arch: x64,
-              lib: libbraid_node.so,
+              bin: braid,
+              archive: tar.gz,
               full_tests: true,
             }
           - {
               os: ubuntu-24.04-arm,
               platform: linux,
               arch: arm64,
-              lib: libbraid_node.so,
+              bin: braid,
+              archive: tar.gz,
               full_tests: false,
             }
     steps:
@@ -164,48 +170,88 @@ jobs:
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
-          cargo build --release --locked -p braid-node
-      - name: Stage native addon and checksum
+          cargo build --release --locked -p braid-cli --bin braid
+      - name: Stage native binary, standalone archive, and checksums
         shell: bash
         run: |
           node --input-type=module - <<'NODE'
           import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
           import { createHash } from 'node:crypto';
           import fs from 'node:fs';
+          import os from 'node:os';
           import path from 'node:path';
 
-          const targetKey = '${{ matrix.target.platform }}-${{ matrix.target.arch }}';
-          const src = path.join('rust', 'target', 'release', '${{ matrix.target.lib }}');
-          const devDest = path.join('rust', 'target', 'release', 'braid_node.node');
+          const platform = '${{ matrix.target.platform }}';
+          const arch = '${{ matrix.target.arch }}';
+          const binName = '${{ matrix.target.bin }}';
+          const archiveExt = '${{ matrix.target.archive }}';
+          const tag = process.env.TAG || '';
+          assert.ok(tag, 'TAG environment variable is required');
+          const targetKey = `${platform}-${arch}`;
+          const src = path.join('rust', 'target', 'release', binName);
           const stageDir = path.join('dist-native', 'native', targetKey);
-          const stageFile = path.join(stageDir, 'braid_node.node');
+          const stageFile = path.join(stageDir, binName);
+          const archiveDir = path.join('dist-native', 'archives');
+          const archiveName = `braid-${tag}-${targetKey}.${archiveExt}`;
+          const archiveFile = path.join(archiveDir, archiveName);
           const sumDir = path.join('dist-native', 'checksums');
-          fs.copyFileSync(src, devDest);
           fs.mkdirSync(stageDir, { recursive: true });
+          fs.mkdirSync(archiveDir, { recursive: true });
           fs.mkdirSync(sumDir, { recursive: true });
           fs.copyFileSync(src, stageFile);
           const bytes = fs.statSync(stageFile).size;
-          assert.ok(bytes > 0 && bytes <= 8 * 1024 * 1024, `addon: ${bytes} bytes`);
-          const sum = createHash('sha256').update(fs.readFileSync(stageFile)).digest('hex');
+          assert.ok(bytes > 0 && bytes <= 25 * 1024 * 1024, `binary: ${bytes} bytes`);
+
+          const archiveRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-archive-'));
+          try {
+            fs.copyFileSync(stageFile, path.join(archiveRoot, binName));
+            fs.copyFileSync('README.md', path.join(archiveRoot, 'README.md'));
+            fs.copyFileSync('LICENSE', path.join(archiveRoot, 'LICENSE'));
+            if (process.platform === 'win32') {
+              const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+              execFileSync(
+                path.join(systemRoot, 'System32', 'tar.exe'),
+                ['-a', '-c', '-f', path.resolve(archiveFile), '-C', archiveRoot, binName, 'README.md', 'LICENSE'],
+                { stdio: 'inherit' }
+              );
+            } else {
+              execFileSync(
+                'tar',
+                ['-czf', path.resolve(archiveFile), '-C', archiveRoot, binName, 'README.md', 'LICENSE'],
+                { stdio: 'inherit' }
+              );
+            }
+          } finally {
+            fs.rmSync(archiveRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+          }
+
+          const sha256 = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+          const binarySum = sha256(stageFile);
+          const archiveSum = sha256(archiveFile);
+          const archiveBytes = fs.statSync(archiveFile).size;
+          assert.ok(archiveBytes > 0, 'archive is empty');
           fs.writeFileSync(
             path.join(sumDir, `${targetKey}.sha256`),
-            `${sum}  native/${targetKey}/braid_node.node\n`
+            `${binarySum}  native/${targetKey}/${binName}\n` +
+              `${archiveSum}  release-assets/${archiveName}\n`
           );
-          console.log({ targetKey, bytes, sum });
+          console.log({ targetKey, bytes, archiveName, archiveBytes, binarySum, archiveSum });
           NODE
       - run: npm ci
       - run: npm run lint
       - run: npm run format:check
-      - run: node scripts/migration/p6-02-entry-audit.mjs
-      - run: node scripts/migration/p6-03-e2e-and-package.mjs
+      - run: npm run sync:ui
+      - name: Verify standalone native binary in a clean room
+        run: node scripts/verify-clean-room.mjs --bin dist-native/native/${{ matrix.target.platform }}-${{ matrix.target.arch }}/${{ matrix.target.bin }} --skip-pack
       - if: matrix.target.full_tests && matrix.target.platform != 'win32'
         run: node tests/run.mjs --test-concurrency=4 --test-timeout=240000
       - if: matrix.target.full_tests && matrix.target.platform == 'win32'
         run: node tests/run.mjs --test-timeout=240000
-      - name: Upload native addon artifact
+      - name: Upload native binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: braid-node-${{ matrix.target.platform }}-${{ matrix.target.arch }}
+          name: braid-bin-${{ matrix.target.platform }}-${{ matrix.target.arch }}
           retention-days: 7
           if-no-files-found: error
           path: dist-native/
@@ -229,21 +275,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Download all 5 platform native addons
+      - name: Download all 5 platform native binaries
         uses: actions/download-artifact@v4
         with:
-          pattern: braid-node-*
+          pattern: braid-bin-*
           merge-multiple: true
           path: dist-native
-      - name: Assemble fat package native/ directory and verify checksums
+      - name: Assemble native binaries, release archives, and verify checksums
         run: |
           mkdir -p native release-assets
           cp -R dist-native/native/. native/
+          cp -R dist-native/archives/. release-assets/
           cat dist-native/checksums/*.sha256 | sort -k2 > release-assets/SHA256SUMS
           sha256sum -c release-assets/SHA256SUMS
           for target in win32-x64 darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
-            test -f "native/${target}/braid_node.node"
-            cp "native/${target}/braid_node.node" "release-assets/braid_node-${target}.node"
+            if [ "$target" = "win32-x64" ]; then bin=braid.exe; ext=zip; else bin=braid; ext=tar.gz; fi
+            test -f "native/${target}/${bin}"
+            test -f "release-assets/braid-${TAG}-${target}.${ext}"
           done
       - name: Verify assembled tarball contents and offline end-user smoke test
         run: |
@@ -255,11 +303,11 @@ jobs:
           import path from 'node:path';
 
           const expectedNative = [
-            'native/darwin-arm64/braid_node.node',
-            'native/darwin-x64/braid_node.node',
-            'native/linux-arm64/braid_node.node',
-            'native/linux-x64/braid_node.node',
-            'native/win32-x64/braid_node.node',
+            'native/darwin-arm64/braid',
+            'native/darwin-x64/braid',
+            'native/linux-arm64/braid',
+            'native/linux-x64/braid',
+            'native/win32-x64/braid.exe',
           ];
           const packed = JSON.parse(
             execFileSync('npm', ['pack', '--dry-run', '--json'], { encoding: 'utf8' })
@@ -270,41 +318,71 @@ jobs:
             assert.ok(files.includes(rel), `tarball missing ${rel}`);
           }
           assert.ok(
-            !files.some((f) => f.startsWith('rust/') || f.startsWith('tests/') || f.startsWith('node_modules/')),
+            !files.some(
+              (f) =>
+                f.startsWith('rust/') ||
+                f.startsWith('tests/') ||
+                f.startsWith('node_modules/') ||
+                f.endsWith('.node')
+            ),
             'tarball leaked non-runtime files'
           );
 
           const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-release-smoke-'));
-          const [real] = JSON.parse(
-            execFileSync('npm', ['pack', '--json', '--pack-destination', tmp], { encoding: 'utf8' })
-          );
-          const installDir = path.join(tmp, 'install');
-          const repoDir = path.join(tmp, 'repo');
-          const homeDir = path.join(tmp, 'home');
-          fs.mkdirSync(installDir, { recursive: true });
-          fs.mkdirSync(repoDir, { recursive: true });
-          fs.mkdirSync(homeDir, { recursive: true });
-          fs.writeFileSync(path.join(installDir, 'package.json'), '{"private":true}');
-          execFileSync(
-            'npm',
-            ['install', '--prefix', installDir, '--offline', '--ignore-scripts', '--no-save', path.join(tmp, real.filename)],
-            { stdio: 'inherit' }
-          );
-          const bin = path.join(installDir, 'node_modules', '@ricardozengg', 'braid', 'bin', 'braid.mjs');
-          const env = {
-            ...process.env,
-            HOME: homeDir,
-            BRAID_HOME: homeDir,
-            BRAID_CONFIG_DIR: homeDir,
-            BRAID_NO_UPDATE_CHECK: '1',
-          };
-          delete env.BRAID_RUST_NODE_PATH;
-          delete env.BRAID_CORE_BACKEND;
-          const ver = execFileSync(process.execPath, [bin, '--version'], { cwd: repoDir, env, encoding: 'utf8' }).trim();
-          assert.equal(ver, `braid ${real.version}`);
-          const statusOut = execFileSync(process.execPath, [bin, 'status', '--json'], { cwd: repoDir, env, encoding: 'utf8' });
-          assert.ok(statusOut.trim().length > 0);
-          console.log({ tarball: real.filename, size: real.size, unpackedSize: real.unpackedSize, ver });
+          try {
+            const [real] = JSON.parse(
+              execFileSync('npm', ['pack', '--json', '--pack-destination', tmp], { encoding: 'utf8' })
+            );
+            const installDir = path.join(tmp, 'install');
+            const repoDir = path.join(tmp, 'repo');
+            const homeDir = path.join(tmp, 'home');
+            fs.mkdirSync(installDir, { recursive: true });
+            fs.mkdirSync(repoDir, { recursive: true });
+            fs.mkdirSync(homeDir, { recursive: true });
+            fs.writeFileSync(path.join(installDir, 'package.json'), '{"private":true}');
+            execFileSync(
+              'npm',
+              ['install', '--prefix', installDir, '--offline', '--ignore-scripts', '--no-save', path.join(tmp, real.filename)],
+              { stdio: 'inherit' }
+            );
+            const bin = path.join(installDir, 'node_modules', '@ricardozengg', 'braid', 'bin', 'braid.mjs');
+            const missing = path.join(tmp, 'missing-driver');
+            const env = {
+              ...process.env,
+              HOME: homeDir,
+              USERPROFILE: homeDir,
+              BRAID_HOME: homeDir,
+              BRAID_CONFIG_DIR: homeDir,
+              BRAID_NO_UPDATE_CHECK: '1',
+              DSH_HOME: path.join(tmp, 'dsh'),
+              CODEX_HOME: path.join(tmp, 'codex'),
+              GROK_HOME: path.join(tmp, 'grok'),
+              CLAUDE_CONFIG_DIR: path.join(tmp, 'claude'),
+              AGY_BIN: missing,
+              CODEX_BIN: missing,
+              CLAUDE_BIN: missing,
+              DSH_BIN: missing,
+              GROK_BIN: missing,
+            };
+            delete env.BRAID_RUST_NODE_PATH;
+            delete env.BRAID_CORE_BACKEND;
+            execFileSync('git', ['init', '-q'], { cwd: repoDir, stdio: 'inherit' });
+            const ver = execFileSync(process.execPath, [bin, '--version'], { cwd: repoDir, env, encoding: 'utf8' }).trim();
+            assert.equal(ver, `braid ${real.version}`);
+            const statusOut = execFileSync(process.execPath, [bin, 'status', '--json'], { cwd: repoDir, env, encoding: 'utf8' });
+            assert.ok(statusOut.trim().length > 0);
+            const installOut = execFileSync(
+              process.execPath,
+              [bin, 'install', '--host', 'all', '--dry-run', '--json'],
+              { cwd: repoDir, env, encoding: 'utf8' }
+            );
+            const install = JSON.parse(installOut);
+            assert.equal(install.dryRun, true);
+            assert.equal(install.results?.length, 5);
+            console.log({ tarball: real.filename, size: real.size, unpackedSize: real.unpackedSize, ver });
+          } finally {
+            fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+          }
           NODE
       - name: Create or update GitHub Release
         run: |

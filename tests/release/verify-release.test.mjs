@@ -1,10 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   literalMatchesVersion,
   verifyRoadmap,
   verifyVersionLiterals,
 } from '../../scripts/verify-release.mjs';
+
+test('rust/Cargo.toml requires the exact workspace version, not dependency versions', () => {
+  const read = (file) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
+  const { version } = JSON.parse(read('package.json'));
+  const path = 'rust/Cargo.toml';
+  const manifest = { path, source: read(path) };
+  assert.deepEqual(verifyVersionLiterals([manifest], version), []);
+  assert.equal(verifyVersionLiterals([manifest], `${version}-rc.1`).length, 1);
+  const source = `[workspace.package]\n[dependencies.foo]\nversion = "${version}"`;
+  assert.equal(verifyVersionLiterals([{ path, source }], version).length, 1);
+});
+
+test('verify-release CLI defaults to rust/Cargo.toml and the roadmap gate', () => {
+  const script = fileURLToPath(new URL('../../scripts/verify-release.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [script], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /verify-release: versions match /u);
+});
 
 test('release gate limits unchecked items and waivers to the target version', () => {
   const roadmap = [
