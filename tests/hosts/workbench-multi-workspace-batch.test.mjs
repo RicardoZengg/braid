@@ -104,19 +104,21 @@ function createFixture() {
 
 // Multi-turn navigation and thread-wide writes need the same scope as a real host snapshot.
 function withSessionTrees(adapter, { batch = false } = {}) {
-  const withTree = (read) => async (...args) => {
-    const board = await read(...args);
-    if (batch) board.trajectory_id ||= args[0];
-    const jobs = batch
-      ? board.jobs.map((job) => ({
-          trajectory_id: board.trajectory_id,
-          execution_id: `run-${job.id}`,
-          recovery: { revision: `rev-${job.id}`, reasons: [] },
-          ...job,
-        }))
-      : board.jobs;
-    return { ...board, jobs, session_tree: buildSessionTree(jobs) };
-  };
+  const withTree =
+    (read) =>
+    async (...args) => {
+      const board = await read(...args);
+      if (batch) board.trajectory_id ||= args[0];
+      const jobs = batch
+        ? board.jobs.map((job) => ({
+            trajectory_id: board.trajectory_id,
+            execution_id: `run-${job.id}`,
+            recovery: { revision: `rev-${job.id}`, reasons: [] },
+            ...job,
+          }))
+        : board.jobs;
+      return { ...board, jobs, session_tree: buildSessionTree(jobs) };
+    };
   adapter.fetchBoard = withTree(adapter.fetchBoard);
   adapter.fetchTrajectoryJobs = withTree(adapter.fetchTrajectoryJobs);
   return adapter;
@@ -893,9 +895,14 @@ test('the batch bar paints labels up front and deletes per trajectory', async ()
       'batch delete cannot expand a confirmed selection or cancel live jobs'
     );
     for (const { ids, selections } of state.deleteCalls) {
-      assert.deepEqual(selections, ids.map((id) => ({
-        id, executionId: `run-${id}`, recoveryRevision: `rev-${id}`,
-      })));
+      assert.deepEqual(
+        selections,
+        ids.map((id) => ({
+          id,
+          executionId: `run-${id}`,
+          recoveryRevision: `rev-${id}`,
+        }))
+      );
     }
     wb.destroy();
   });
@@ -1339,7 +1346,14 @@ test('P1-07 sidebar: state actions, scroll preservation and cross-window archive
     handoffChoice.click();
     await flushMicrotasks();
     assert.deepEqual(calls.cancel, ['sb-run-1']);
-    assert.deepEqual(calls.restart, [{id:'sb-err-1', trajectoryId:'traj-sync', executionId:'exec-error', recoveryRevision:'rev-error'}]);
+    assert.deepEqual(calls.restart, [
+      {
+        id: 'sb-err-1',
+        trajectoryId: 'traj-sync',
+        executionId: 'exec-error',
+        recoveryRevision: 'rev-error',
+      },
+    ]);
     assert.equal(calls.handoff[0].id, 'sb-err-1');
 
     // Scroll preservation on expand/collapse
@@ -1769,7 +1783,7 @@ test('settings invalidates one trajectory with stale board and checks pending', 
     const { adapter, cloudJob, backendJob } = createFixture();
     backendJob.caller_match = true;
     backendJob.execution_id = 'exec-backend';
-    backendJob.recovery = {revision: 'rev-backend', reasons: []};
+    backendJob.recovery = { revision: 'rev-backend', reasons: [] };
     const wb = BraidBoard.mountWorkbench(container, adapter);
     const side = doc.createElement('div');
     const sidebar = BraidBoard.mount(side, {
@@ -2196,7 +2210,12 @@ test('S3/P12: unverified batch wires Recheck and failed read never confirms', as
       await flushMicrotasks();
       adapter.fetchTrajectoryJobs = async (trajectoryId) => {
         if (fetchMode === 'error') return { ok: false, error: 'read_failed' };
-        return { ok: true, trajectory_id: trajectoryId, partial: fetchMode === 'partial', jobs: [] };
+        return {
+          ok: true,
+          trajectory_id: trajectoryId,
+          partial: fetchMode === 'partial',
+          jobs: [],
+        };
       };
       container.querySelector('[data-action="toggle-batch-select"]').click();
       await flushMicrotasks();

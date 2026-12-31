@@ -483,7 +483,7 @@ test('approval evidence card, redacted MD export, sidecar API, and CLI glue', as
   });
 });
 
-test('Markdown export only copies a matching backend debrief for the active selection', async () => {
+test('Markdown export only copies a matching backend debrief for active selection', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     const copied = [];

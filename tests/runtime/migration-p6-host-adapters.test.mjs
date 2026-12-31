@@ -70,7 +70,7 @@ test(
   }
 );
 
-test('installed MCP hits the package adapter, then refuses a changed version or missing bin even on CLI fallback', async (t) => {
+test('installed MCP hits package adapter and refuses changed version or missing bin', async (t) => {
   const root = sandbox(t);
   const marketplaceRoot = path.join(root, 'market');
   const opts = {

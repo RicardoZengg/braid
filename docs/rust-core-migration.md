@@ -234,9 +234,9 @@ P0 后即可单独做，不以解析提速作为采用理由。快照已有 [Win
 
 ### P6 · 恢复与 Flow，最后切默认值
 
-- [ ] **P6-01** · D · `p6/flow-recovery`（依赖 P5）：接管函数式原语、声明式调度、检查点、审批和恢复；并发恢复只有一个认领者，新旧版本可双向恢复。
-- [ ] **P6-02** · B · `p6/host-adapters`（依赖 P5）：收口 CLI、MCP、宿主、工作台和管理命令；重放 P0-01，核对契约、工作区隔离与 JS 职责。
-- [ ] **P6-03** · 集成线 · `p6/distribution`（依赖 P5）：并行准备三平台构建与分发；P6-01、P6-02 合入后，先验过渡包，再验移除 JS 核心的最终包及版本回滚。
+- [x] **P6-01** · D · `p6/flow-recovery`（依赖 P5）：接管函数式原语、声明式调度、检查点、审批和恢复；并发恢复只有一个认领者，新旧版本可双向恢复。（已合入 `migration/rust-core`，原分支提交 `1182b5f`，合并提交 `76a6131`，91 组对账 0 差异、旧定义哈希字节兼容、1/6 单认领者与双向恢复全过，详见 [p6-01-flow-recovery.md](migration/p6-01-flow-recovery.md)）
+- [x] **P6-02** · B · `p6/host-adapters`（依赖 P5）：收口 CLI、MCP、宿主、工作台和管理命令；重放 P0-01，核对契约、工作区隔离与 JS 职责。（已合入 `migration/rust-core`，原分支提交 `940ba6a`，合并提交 `d652d32`，P0-01 全部 13 面 239 项 `unassigned=0`、5 处旧 UI 旁路已清理且 `drift=0`，详见 [p6-02-host-adapters.md](migration/p6-02-host-adapters.md)）
+- [ ] **P6-03** · 集成线 · `p6/distribution`（依赖 P5）：并行准备三平台构建与分发；P6-01、P6-02 合入后，先验过渡包，再验移除 JS 核心的最终包及版本回滚。（过渡包阶段已合入 `migration/rust-core`，原分支提交 `200c589`，合并提交 `0906aad`，三平台 CI 矩阵、离线 tarball 烟测、5 条端到端场景与真实 `braid_node.node` → JS 无损回滚演练全部通过；最终包移除生产 JS 核心与 macOS/Linux 真机分发审批待确认，详见 [p6-03-distribution.md](migration/p6-03-distribution.md)）
 
 #### P6-01 · 两种 Flow 共用一个执行核心
 
