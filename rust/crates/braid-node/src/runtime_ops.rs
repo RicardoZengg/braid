@@ -222,6 +222,52 @@ fn probe_cache_write(p: &Value) -> ReadResult<Value> {
     Ok(json!({}))
 }
 
+fn win32_process_probe(p: &Value) -> ReadResult<Value> {
+    let identity_only = p["identityOnly"].as_bool().unwrap_or(false);
+    if let Some(raw_pid) = p.get("pid").filter(|v| !v.is_null()) {
+        let pid = raw_pid
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 1)
+            .ok_or(INVALID)?;
+        let born = braid_core::process::windows_process_born(pid).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Unsupported {
+                UNAVAILABLE
+            } else {
+                FAILED
+            }
+        })?;
+        let rows: Vec<Value> = born
+            .into_iter()
+            .map(|b| json!({"pid": pid, "parent": 0, "group": pid, "born": b}))
+            .collect();
+        return Ok(json!({"rows": rows}));
+    }
+    let snapshot = braid_core::process::windows_process_snapshot().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::Unsupported {
+            UNAVAILABLE
+        } else {
+            FAILED
+        }
+    })?;
+    let mut rows = Vec::with_capacity(snapshot.len());
+    for (pid, parent, born) in snapshot {
+        if identity_only {
+            if let Some(b) = born {
+                rows.push(json!({"pid": pid, "parent": 0, "group": pid, "born": b}));
+            }
+        } else {
+            rows.push(json!({
+                "pid": pid,
+                "parent": parent,
+                "group": pid,
+                "born": born.as_deref().unwrap_or("unknown"),
+            }));
+        }
+    }
+    Ok(json!({"rows": rows}))
+}
+
 #[allow(clippy::type_complexity)]
 const RUNTIME_OPS: &[(&str, fn(&Value) -> Result<Value, CoreError>)] = &[
     ("budget_resolve", budget_resolve),
@@ -235,6 +281,7 @@ const RUNTIME_OPS: &[(&str, fn(&Value) -> Result<Value, CoreError>)] = &[
     ("worker_stream_finalize", worker_stream_finalize),
     ("config_load", config_load),
     ("probe_cache_write", probe_cache_write),
+    ("win32_process_probe", win32_process_probe),
 ];
 
 #[napi_derive::napi]
@@ -292,5 +339,22 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&file).unwrap(), data);
         fs::remove_file(file).unwrap();
+        #[cfg(windows)]
+        {
+            let self_pid = std::process::id();
+            let one = invoke(
+                "win32_process_probe",
+                json!({"pid": self_pid, "identityOnly": true}),
+            );
+            assert_eq!(one["ok"], true);
+            let one_rows = one["result"]["rows"].as_array().unwrap();
+            assert_eq!(one_rows.len(), 1);
+            assert_eq!(one_rows[0]["pid"], self_pid);
+            let snap = invoke("win32_process_probe", json!({"identityOnly": false}));
+            assert_eq!(snap["ok"], true);
+            let snap_rows = snap["result"]["rows"].as_array().unwrap();
+            let me = snap_rows.iter().find(|r| r["pid"] == self_pid).unwrap();
+            assert_eq!(me["born"], one_rows[0]["born"]);
+        }
     }
 }

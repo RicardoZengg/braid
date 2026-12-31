@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import { invokeNativeRuntimeOp } from './native-core.mjs';
 import { createProbeQueue, probeDeadline, probeResult, runProbeCommand } from './process-probe.mjs';
 
 export { runProbeCommand };
@@ -148,7 +149,23 @@ export function parseWindowsProcessTable(stdout) {
   return parseWindowsProcessTableDetailed(stdout).rows;
 }
 
+function nativeWindowsProcessRows(pid, identityOnly) {
+  try {
+    const res = invokeNativeRuntimeOp('win32_process_probe', {
+      ...(pid != null ? { pid } : {}),
+      identityOnly: Boolean(identityOnly),
+    });
+    return Array.isArray(res?.rows) ? res.rows : null;
+  } catch {
+    return null;
+  }
+}
+
 export function windowsProcessTable(runner = spawnSync) {
+  if (runner === spawnSync && process.platform === 'win32') {
+    const native = nativeWindowsProcessRows(null, false);
+    if (native) return native;
+  }
   let res;
   const psScript = windowsTableScript;
   try {
@@ -191,6 +208,29 @@ export async function probeWindowsProcessTable(options = {}) {
       source: 'ps',
       reason: rows ? 'completed' : 'probe_failed',
     });
+  }
+  if (!opts.runner && process.platform === 'win32') {
+    const pre = checkDelivery({ status: 'success', source: 'win32', exit_confirmed: true }, common);
+    if (pre.status !== 'success') return pre;
+    const rows = nativeWindowsProcessRows(null, false);
+    if (rows) {
+      let reason = 'completed';
+      if (!rows.length) reason = 'empty_output';
+      else if (indexProcessRows(rows).size < rows.length) reason = 'duplicate_pid';
+      else if (rows.some((row) => row.pid > 1 && identityTicks(row.born) === null)) {
+        reason = 'creation_time_unavailable';
+      }
+      const status = reason === 'completed' ? 'success' : 'partial';
+      return checkDelivery(
+        {
+          ...probeResult(status, common, { source: 'win32', reason, exit_confirmed: true }),
+          rows,
+          malformed_rows: 0,
+          data_lines: rows.length,
+        },
+        common
+      );
+    }
   }
   const run = async (source, command, args) =>
     finalizeTableProbe(await runProbeCommand(command, args, { ...common, source }), common);
@@ -364,6 +404,8 @@ export function tree(pid, rows = processTable()) {
 // microsecond precision so a switch between providers cannot manufacture a reused PID.
 function identityTable(pid) {
   if (process.platform !== 'win32') return processTable();
+  const native = nativeWindowsProcessRows(pid ?? null, true);
+  if (native) return native;
   const script = windowsIdentityScript(pid);
   const res = spawnSync(
     'powershell',
@@ -396,6 +438,24 @@ export async function probeIdentityTable(pid, options = {}) {
       source: 'ps',
       reason: rows?.length ? 'completed' : 'identity_unavailable',
     });
+  }
+  if (!opts.runner && process.platform === 'win32') {
+    const pre = checkDelivery({ status: 'success', source: 'win32', exit_confirmed: true }, common);
+    if (pre.status !== 'success') return pre;
+    const rows = nativeWindowsProcessRows(pid ?? null, true);
+    if (rows) {
+      const status = rows.length ? 'success' : 'partial';
+      const reason = rows.length ? 'completed' : 'identity_unavailable';
+      return checkDelivery(
+        {
+          ...probeResult(status, common, { source: 'win32', reason, exit_confirmed: true }),
+          rows,
+          malformed_rows: 0,
+          data_lines: rows.length,
+        },
+        common
+      );
+    }
   }
   const command = await runProbeCommand(
     'powershell',

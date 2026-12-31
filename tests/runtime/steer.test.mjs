@@ -1023,7 +1023,11 @@ test('interrupted reservations are read-only, require a matching child, and neve
     const started = await check('unknown', 'launch_unverified');
     assert.equal(started.launch_evidence, 'worker_started');
     assert.equal(started.continued_job_id, null);
-    assert.doesNotMatch(JSON.stringify(started), /sensitive|reserved|9876/);
+    // Omit execution_id (random SHA-256 hex) so a coincidental '9876' substring never flakes.
+    assert.doesNotMatch(
+      JSON.stringify({ ...started, execution_id: undefined }),
+      /sensitive|reserved|9876/
+    );
     assert.equal(
       (await executeSteer(scope, { ...request, operationId: 'new' }, options)).reason,
       'operation_busy'

@@ -9,7 +9,7 @@ use std::os::windows::io::OwnedHandle;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
-pub(super) use ffi::probe;
+pub(super) use ffi::{probe, probe_born, snapshot};
 pub(super) const METHOD: &str = "win_job";
 
 fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
@@ -196,6 +196,25 @@ mod ffi {
     const STARTF_USESHOWWINDOW: u32 = 1;
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x20002;
     const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x2000d;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        default_heap_id: usize,
+        module_id: u32,
+        threads: u32,
+        parent_pid: u32,
+        pri_class_base: i32,
+        flags: u32,
+        exe_file: [u16; 260],
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const _: () = assert!(size_of::<ProcessEntry32W>() == 568);
 
     #[repr(C)]
     struct StartupInfoEx {
@@ -284,6 +303,9 @@ mod ffi {
         fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
         fn GetExitCodeProcess(process: isize, code: *mut u32) -> i32;
         fn GetSystemDirectoryW(buffer: *mut u16, len: u32) -> u32;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+        fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
     }
 
     fn check(ok: i32) -> io::Result<()> {
@@ -462,6 +484,74 @@ mod ffi {
             born: Some(stamp),
             linux_start: None,
         })
+    }
+
+    fn born_micros(process: &OwnedHandle) -> io::Result<String> {
+        let (mut born, mut exit, mut kernel, mut user) = (0, 0, 0, 0);
+        let mut utc = [0; 8];
+        // SAFETY: four distinct FILETIMEs and a writable eight-WORD SYSTEMTIME.
+        unsafe {
+            check(GetProcessTimes(
+                process.as_raw_handle(),
+                &mut born,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            ))?;
+            check(FileTimeToSystemTime(&born, &mut utc))?;
+        }
+        let [y, m, _, d, h, min, sec, _] = utc;
+        let micros = (born % 10_000_000) / 10;
+        Ok(format!(
+            "{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}.{micros:06}Z"
+        ))
+    }
+
+    pub(in crate::process) fn probe_born(pid: u32) -> io::Result<Option<String>> {
+        const QUERY_LIMITED_AND_SYNCHRONIZE: u32 = 0x1000 | 0x0010_0000;
+        // SAFETY: non-inheritable, read-only observation. A successful handle is owned once.
+        let handle = unsafe { OpenProcess(QUERY_LIMITED_AND_SYNCHRONIZE, 0, pid) };
+        if handle == 0 {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(87) {
+                Ok(None)
+            } else {
+                Err(e)
+            };
+        }
+        // SAFETY: OpenProcess succeeded above.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle as Handle) };
+        if wait(&handle, 0)?.is_some() {
+            return Ok(None);
+        }
+        born_micros(&handle).map(Some)
+    }
+
+    pub(in crate::process) fn snapshot() -> io::Result<Vec<(u32, u32, Option<String>)>> {
+        // SAFETY: TH32CS_SNAPPROCESS returns an owned handle or INVALID_HANDLE_VALUE.
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw == INVALID_HANDLE_VALUE || raw == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: raw is a valid snapshot handle.
+        let snap = unsafe { OwnedHandle::from_raw_handle(raw as Handle) };
+        // SAFETY: ProcessEntry32W is plain C data; size is set before calling Process32FirstW.
+        let mut entry: ProcessEntry32W = unsafe { zeroed() };
+        entry.size = size_of::<ProcessEntry32W>() as u32;
+        if unsafe { Process32FirstW(snap.as_raw_handle(), &mut entry) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut rows = Vec::new();
+        loop {
+            if entry.pid > 0 {
+                let born = probe_born(entry.pid).ok().flatten();
+                rows.push((entry.pid, entry.parent_pid, born));
+            }
+            if unsafe { Process32NextW(snap.as_raw_handle(), &mut entry) } == 0 {
+                break;
+            }
+        }
+        Ok(rows)
     }
 
     pub(in crate::process) fn probe(pid: u32) -> io::Result<Option<ProcessIdentity>> {

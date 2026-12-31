@@ -191,3 +191,31 @@ impl ManagedProcess {
         self.inner.fail_query = true;
     }
 }
+
+/// Native Windows process creation timestamp (microsecond UTC ISO-8601) without spawning PowerShell.
+pub fn windows_process_born(pid: u32) -> io::Result<Option<String>> {
+    if pid <= 1 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(windows)]
+    {
+        win_job::probe_born(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Native Windows process-table snapshot `(pid, parent_pid, born)` via Toolhelp32 without PowerShell.
+pub fn windows_process_snapshot() -> io::Result<Vec<(u32, u32, Option<String>)>> {
+    #[cfg(windows)]
+    {
+        win_job::snapshot()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
