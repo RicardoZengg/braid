@@ -286,7 +286,7 @@ function normalize(records, root, trajectory) {
   const text = JSON.stringify(records, (key, value) => {
     if (typeof value !== 'string' || !value) return value;
     if (Object.hasOwn(ids, key)) return alias(value, ids[key]);
-    if (key === 'updated_at' || key === 'checked_at') return alias(value, 'TIME');
+    if (key === 'updated_at' || key === 'checked_at') return '<TIME>';
     const safe = value
       .replaceAll(JSON.stringify(root).slice(1, -1), '<TMP_ROOT>')
       .replaceAll(root, '<TMP_ROOT>')
@@ -300,7 +300,7 @@ function normalize(records, root, trajectory) {
       .replace(/("linux_start":\s*")([^"]+)(")/gu, (_, prefix, val, suffix) => {
         return `${prefix}${alias(val, 'START')}${suffix}`;
       })
-      .replace(times, (match, time) => match.replace(time, alias(time, 'TIME')))
+      .replace(times, (match, time) => match.replace(time, '<TIME>'))
       .replaceAll(path.basename(trajectory), '<TRAJ_1>');
     return safe;
   });

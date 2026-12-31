@@ -19,7 +19,7 @@ pub use stream::{Run, Stream, run_streaming};
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CLEANUP: Duration = Duration::from_secs(if cfg!(windows) { 10 } else { 3 });
+const CLEANUP: Duration = Duration::from_secs(10);
 const MAX_EXECUTION: Duration = Duration::from_secs(120 * 60);
 
 fn now() -> Duration {

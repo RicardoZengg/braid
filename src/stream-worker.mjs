@@ -861,7 +861,9 @@ export async function runStreaming(opts) {
   const state = createStreamState();
   state.cleanupTimeoutMs = Number.isFinite(opts.cleanupTimeoutMs)
     ? Math.max(0, opts.cleanupTimeoutMs)
-    : DEFAULT_CANCEL_GRACE_MS;
+    : process.platform === 'win32'
+      ? Math.max(DEFAULT_CANCEL_GRACE_MS, 15_000)
+      : DEFAULT_CANCEL_GRACE_MS;
   state.postCompletionGraceMs = resolvePostCompletionGraceMs(opts);
   state.stallTimeout = opts.stallTimeout ?? job.stall_timeout ?? null;
   state.effort = opts.effort || job.effort || null;

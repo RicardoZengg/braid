@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 
-const TREE_TIMEOUT_MS = 15_000;
+const TREE_TIMEOUT_MS = 25_000;
 const TERMINATION_GRACE_MS = 250;
 
 export function probeDeadline({ timeoutMs, deadlineAt, now = Date.now }, limit = TREE_TIMEOUT_MS) {

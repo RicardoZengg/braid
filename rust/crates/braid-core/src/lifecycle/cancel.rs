@@ -188,7 +188,11 @@ fn register(
     let mut result = Err(error(ErrorCategory::StaleEvidence));
     let mut writing = false;
     let options = lock::LockOptions {
-        timeout: left.min(Duration::from_secs(10)),
+        timeout: if left.is_zero() {
+            Duration::from_secs(5)
+        } else {
+            left.clamp(Duration::from_millis(500), Duration::from_secs(10))
+        },
     };
     // store::transaction is private. Use its lock and store predicates, never write normalized
     // reader defaults back, and never probe the process table while holding state.lock.

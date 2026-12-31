@@ -8,7 +8,7 @@ export { runProbeCommand };
 // Windows OS probes must not inherit the caller's cwd: a lingering handle on the workspace
 // directory makes the job/test teardown fail with EBUSY.
 const probeCwd = () => ({ cwd: os.tmpdir() });
-const DEFAULT_IDENTITY_PROBE_TIMEOUT_MS = 5_000;
+const DEFAULT_IDENTITY_PROBE_TIMEOUT_MS = 15_000;
 
 function normalizeProbeOptions(options, limit) {
   const opts = typeof options === 'function' ? { runner: options } : options || {};
