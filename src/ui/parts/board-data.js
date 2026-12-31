@@ -393,7 +393,15 @@ function createBoardData(ctx) {
   async function executeDelete(jobId, opts) {
     const job = state.jobs.find((j) => j.id === jobId);
     const action = opts?.cancelRunning ? 'cancel' : 'delete';
-    if (!job || recoveryBlock(job, state.details.get(jobId), action, state.boardStale)) return;
+    const blocked = recoveryBlock(job, state.details.get(jobId), action, state.boardStale);
+    if (!job || blocked) {
+      if (blocked && !state.destroyed) {
+        clearInlineDeleteConfirm();
+        state.error = recoveryMessage(blocked, t());
+        ctx.renderAll();
+      }
+      return;
+    }
     const trajectoryId = job.trajectory_id || state.trajectoryId;
     const rev = state.scopeRev;
     if (state.destroyed || !adapter || typeof adapter.deleteJobs !== 'function') return;
@@ -412,7 +420,9 @@ function createBoardData(ctx) {
       } else if (Array.isArray(res.deleted) && res.deleted.length > 0) {
         state.error = '';
       } else if (Array.isArray(res.skipped_running) && res.skipped_running.length > 0) {
-        state.cascadeDeleteId = jobId;
+        const reason = res.skipped_running.find((item) => item?.error)?.error;
+        if (reason && job.status !== 'running') state.error = reason;
+        else state.cascadeDeleteId = jobId;
       }
     } catch (err) {
       if (!state.destroyed && rev === state.scopeRev) {

@@ -750,3 +750,117 @@ test('pid_reused copy renders in Recovery Center and Inspector Steer', async () 
     }
   });
 });
+
+test('collapsed failed and crashed cards delete without pre-loading detail', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const failedJob = {
+      id: 'dsh-failed-1',
+      target: 'dsh',
+      status: 'error',
+      reason: 'target_error',
+      caller_match: true,
+      prompt: 'Failed task with recovery reason',
+      started_at: '2026-12-31T08:00:00Z',
+      finished_at: '2026-12-31T08:01:00Z',
+      trajectory_id: 'traj-fail',
+      execution_id: 'exec-fail-1',
+      recovery: {
+        reasons: ['execution'],
+        verification: 'none',
+        delivery: 'none',
+        blocked: null,
+        revision: 'rev-fail-1',
+      },
+    };
+    const crashedJob = {
+      ...failedJob,
+      id: 'dsh-crashed-1',
+      status: 'crashed',
+      execution_id: 'exec-crash-1',
+      recovery: {
+        reasons: ['worker'],
+        verification: 'none',
+        delivery: 'none',
+        blocked: 'worker_unverified',
+        revision: 'rev-crash-1',
+      },
+    };
+    const failedThread = {
+      ...failedJob,
+      id: 'dsh-failed-thread',
+      thread_size: 2,
+      execution_id: 'exec-thread-1',
+      recovery: {
+        reasons: ['execution'],
+        verification: 'none',
+        delivery: 'none',
+        blocked: null,
+        revision: 'rev-thread-1',
+      },
+    };
+    let currentJobs = [failedJob, crashedJob, failedThread];
+    const deletedPayloads = [];
+    const detailCalls = [];
+    const adapter = {
+      fetchBoard: async () => ({
+        workspace: '/repo',
+        trajectory_id: 'traj-fail',
+        jobs: currentJobs,
+      }),
+      fetchDetail: async (id) => {
+        detailCalls.push(id);
+        return { ok: true, job: currentJobs.find((j) => j.id === id) };
+      },
+      deleteJobs: async (payload) => {
+        deletedPayloads.push(payload);
+        currentJobs = currentJobs.filter((j) => !payload.ids.includes(j.id));
+        return { ok: true, deleted: payload.ids };
+      },
+    };
+    const board = BraidBoard.mount(container, adapter);
+    try {
+      await flushMicrotasks();
+      assert.equal(container.querySelectorAll('.braid-task-card').length, 3);
+
+      // 1. Collapsed failed card: click twice -> confirm & delete without fetching detail.
+      const firstDel = () =>
+        container
+          .querySelectorAll('.braid-task-card')[0]
+          .querySelector('[data-action="card-delete"]');
+      firstDel().click();
+      assert.equal(firstDel().dataset.confirm, 'true');
+      firstDel().click();
+      await flushMicrotasks();
+      assert.deepEqual(deletedPayloads[0], { ids: ['dsh-failed-1'], trajectoryId: 'traj-fail' });
+
+      // 2. Collapsed crashed card with worker_unverified: delegates reconciliation to deleteJobs.
+      const crashDel = () =>
+        container
+          .querySelectorAll('.braid-task-card')[0]
+          .querySelector('[data-action="card-delete"]');
+      crashDel().click();
+      crashDel().click();
+      await flushMicrotasks();
+      assert.deepEqual(deletedPayloads[1], { ids: ['dsh-crashed-1'], trajectoryId: 'traj-fail' });
+
+      // 3. Collapsed multi-turn failed thread: cascade confirm buttons stay enabled and delete.
+      const threadCard = () => container.querySelectorAll('.braid-task-card')[0];
+      threadCard().querySelector('[data-action="card-delete"]').click();
+      const onlyBtn = threadCard().querySelector('.braid-del-btn-secondary');
+      const allBtn = threadCard().querySelector('.braid-del-btn-danger');
+      assert.ok(onlyBtn && allBtn);
+      assert.equal(onlyBtn.disabled, false);
+      assert.equal(allBtn.disabled, false);
+      allBtn.click();
+      await flushMicrotasks();
+      assert.deepEqual(deletedPayloads[2], {
+        ids: ['dsh-failed-thread'],
+        includeThread: true,
+        trajectoryId: 'traj-fail',
+      });
+      assert.deepEqual(detailCalls, []);
+    } finally {
+      board.destroy();
+    }
+  });
+});

@@ -1510,12 +1510,14 @@ if(res&&res.ok===false&&res.message)state.error=res.message;}catch(err){state.er
 }
 function removeJobs(gone){state.jobs=state.jobs.filter((j)=>!gone.has(j.id));for(const id of gone){state.expanded.delete(id);state.details.delete(id);state.expandedBlocks.delete(`${id}:q`);state.expandedBlocks.delete(`${id}:r`);state.expandedEnvelopes.delete(id);state.expandedTraces.delete(id);state.rawReplyMode.delete(id);}
 state.sessionTree=pruneSessionTree(state.sessionTree,state.jobs);}
-async function executeDelete(jobId,opts){const job=state.jobs.find((j)=>j.id===jobId);const action=opts?.cancelRunning?'cancel':'delete';if(!job||recoveryBlock(job,state.details.get(jobId),action,state.boardStale))return;
+async function executeDelete(jobId,opts){const job=state.jobs.find((j)=>j.id===jobId);const action=opts?.cancelRunning?'cancel':'delete';const blocked=recoveryBlock(job,state.details.get(jobId),action,state.boardStale);if(!job||blocked){if(blocked&&!state.destroyed){clearInlineDeleteConfirm();state.error=recoveryMessage(blocked,t());ctx.renderAll();}
+return;
+}
 const trajectoryId=job.trajectory_id||state.trajectoryId;const rev=state.scopeRev;if(state.destroyed||!adapter||typeof adapter.deleteJobs!=='function')return;
 if(state.deletingIds.has(jobId))return;
 clearInlineDeleteConfirm();state.cascadeDeleteId=null;state.deletingIds.add(jobId);ctx.renderCardById(jobId);try{const res=await adapter.deleteJobs({ids:[jobId],...opts,trajectoryId});if(res?.deleted?.length&&Array.isArray(res.deleted))
 patchSharedUi({jobsRemoved:{trajectoryId,ids:new Set(res.deleted)}});if(state.destroyed||rev!==state.scopeRev)return;
-if(!res||res.ok===false){state.error=(res&&(res.error||res.message))||'Failed to delete task.';}else if(Array.isArray(res.deleted)&&res.deleted.length>0){state.error='';}else if(Array.isArray(res.skipped_running)&&res.skipped_running.length>0){state.cascadeDeleteId=jobId;}
+if(!res||res.ok===false){state.error=(res&&(res.error||res.message))||'Failed to delete task.';}else if(Array.isArray(res.deleted)&&res.deleted.length>0){state.error='';}else if(Array.isArray(res.skipped_running)&&res.skipped_running.length>0){const reason=res.skipped_running.find((item)=>item?.error)?.error;if(reason&&job.status!=='running')state.error=reason;else state.cascadeDeleteId=jobId;}
 }catch(err){if(!state.destroyed&&rev===state.scopeRev){state.error=(err&&err.message)||'Failed to delete task.';}
 }finally{if(!state.destroyed&&rev===state.scopeRev){state.deletingIds.delete(jobId);ctx.renderAll();void ctx.refresh({force:true});}
 }
@@ -2455,13 +2457,17 @@ function recoveryBlock(job,detail,action,stale){if(stale||!job||job._ambiguous||
 const summary=job?.recovery;if(action==='restart'&&(!summary||!detail?.recovery?.actions||(job._trajectory_id&&job._trajectory_id!==job.trajectory_id))
 )
 return 'stale_snapshot';
-if(!summary)return null;if(summary.blocked)return summary.blocked;if(!job.execution_id||!job.trajectory_id||!summary.revision)return 'stale_snapshot';
+if(!summary)return null;const allowReconcileDelete=action==='delete'&&job.status!=='running';if(summary.blocked&&!(allowReconcileDelete&&summary.blocked==='worker_unverified'))
+return summary.blocked;if(!job.execution_id||!job.trajectory_id||!summary.revision)return 'stale_snapshot';
 if(action==='cancel'&&job.worker_state==='reused')return 'pid_reused';
 if(action==='cancel'&&job.worker_state!=='matched')return 'worker_unverified';
 if(action==='cancel'&&job.cancel_requested_at)return 'cancel_pending';
-if(!detail&&!summary.reasons?.length)return null;if(!detail?.recovery||!detail.recovery.actions||!matchesRecoveryDetail(job,detail))
+if(!detail&&(!summary.reasons?.length||action==='delete'||action==='archive'))
+return null;if(!detail?.recovery||!detail.recovery.actions||!matchesRecoveryDetail(job,detail))
 return 'stale_snapshot';
-return detail.recovery.blocked||detail.recovery.actions?.[action]||null;}
+const detailBlocked=allowReconcileDelete&&detail.recovery.blocked==='worker_unverified'
+?null
+:detail.recovery.blocked;return detailBlocked||detail.recovery.actions?.[action]||null;}
 function recoveryMessage(code,tr){if(code==='missing_spec')return tr.recoveryMissingSpec;if(code==='delivery')return tr.recoveryGuide(code);if(code==='routing')return tr.recoveryGuide(code);if(code==='stale_snapshot')return tr.recoveryStale;return tr.steerReason(code);}
 function recoveryStateText(job,tr){const{verification,delivery}=job.recovery;const verify={current:tr.verifyPassedBadge,failed:tr.verifyFailedBadge,stale:tr.verifyStaleBadge,none:tr.recoveryNone,}[verification]||tr.recoveryUnknown;return tr.recoveryState(formatStatusWord(job.status,tr),job.has_result,verify,delivery==='none'?tr.recoveryNone:callbackLabel(delivery,tr)
 );}

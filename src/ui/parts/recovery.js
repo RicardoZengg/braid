@@ -157,15 +157,23 @@ function recoveryBlock(job, detail, action, stale) {
   )
     return 'stale_snapshot';
   if (!summary) return null;
-  if (summary.blocked) return summary.blocked;
+  const allowReconcileDelete = action === 'delete' && job.status !== 'running';
+  if (summary.blocked && !(allowReconcileDelete && summary.blocked === 'worker_unverified'))
+    return summary.blocked;
   if (!job.execution_id || !job.trajectory_id || !summary.revision) return 'stale_snapshot';
   if (action === 'cancel' && job.worker_state === 'reused') return 'pid_reused';
   if (action === 'cancel' && job.worker_state !== 'matched') return 'worker_unverified';
   if (action === 'cancel' && job.cancel_requested_at) return 'cancel_pending';
-  if (!detail && !summary.reasons?.length) return null;
+  // Delete/archive never rely on detail.recovery.actions; backend validates state & OS liveness.
+  if (!detail && (!summary.reasons?.length || action === 'delete' || action === 'archive'))
+    return null;
   if (!detail?.recovery || !detail.recovery.actions || !matchesRecoveryDetail(job, detail))
     return 'stale_snapshot';
-  return detail.recovery.blocked || detail.recovery.actions?.[action] || null;
+  const detailBlocked =
+    allowReconcileDelete && detail.recovery.blocked === 'worker_unverified'
+      ? null
+      : detail.recovery.blocked;
+  return detailBlocked || detail.recovery.actions?.[action] || null;
 }
 
 function recoveryMessage(code, tr) {
