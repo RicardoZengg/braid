@@ -5,6 +5,7 @@ import { isSameDirPath } from './config.mjs';
 import { dispatchContinue } from './dispatch-service.mjs';
 import { gitBranch } from './envelope.mjs';
 import { completedExecution, sameWorker, treeCleanupReason } from './job-store.mjs';
+import { invokeNativeDispatchOp } from './native-core.mjs';
 import { createAsyncExitProbe } from './process-tree.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import {
@@ -194,6 +195,10 @@ export async function executeSteer(scope, request, options = {}) {
   if (!result.claimed) return result;
   const { job, root, dir } = ctx;
   try {
+    const receipt =
+      (ctx.dispatch && invokeNativeDispatchOp('steer_execute', ctx.dispatch)) ?? result.receipt;
+    if (receipt.progress !== 'registered' || receipt.method !== ctx.method)
+      return readSteerReceipt(scope, request);
     const fresh = locateSteer(scope, ctx.request);
     if (!fresh.job || !matchesSource(ctx, fresh.job)) return stop(ctx, 'source_changed', true);
     const planProbe = await exitProbe.next({
@@ -201,7 +206,7 @@ export async function executeSteer(scope, request, options = {}) {
     });
     const plan = planFor(fresh, scope, { ...options, probe: planProbe });
     if (!plan.ok) return stop(ctx, plan.reason, true);
-    if (result.receipt.method === 'native') {
+    if (receipt.method === 'native') {
       if (plan.method !== 'native') return stop(ctx, 'method_changed', true);
       return await inject(ctx, options);
     }

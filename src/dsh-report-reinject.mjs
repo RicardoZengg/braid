@@ -1,10 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { braidHomeDir, workspaceTrajectoryDir } from './config.mjs';
 import { stripDeliverableFooter } from './envelope.mjs';
 import { redactSensitiveText } from './guardrails.mjs';
 import { resolveCallbackEventName } from './job-callbacks.mjs';
-import { loadTrajectoryJobs, updateJob, updateTrajectoryState } from './job-store.mjs';
+import { loadTrajectoryJobs, repoRoot, updateJob, updateTrajectoryState } from './job-store.mjs';
+import { invokeNativeDispatchOp } from './native-core.mjs';
 import { excerpt } from './observation.mjs';
 import { trajectoriesRootDir } from './trajectory-manage.mjs';
 
@@ -94,6 +96,23 @@ export function queueDshReportReinject(job, { config = null, root = null, result
   const existing = job.report_reinject;
   // A settled receipt is never overwritten: the same (job, revision, session) delivers once.
   if (existing?.key === key && existing.status !== 'pending') return existing;
+  const now = new Date().toISOString();
+  const legacy = job.workflow && !job.workflow.phase;
+  try {
+    const queued =
+      !legacy &&
+      invokeNativeDispatchOp('dsh_report_queue', {
+        home: braidHomeDir(),
+        root: root || repoRoot(),
+        now,
+        facts: { dshReportReinject: config.dshReportReinject },
+        job,
+        body: buildReportExcerpt(resultText),
+      });
+    if (queued) return queued.key === key ? queued : null;
+  } catch {
+    return null;
+  }
   const receipt = {
     key,
     job_id: job.id,
@@ -101,7 +120,7 @@ export function queueDshReportReinject(job, { config = null, root = null, result
     event: resolveCallbackEventName(job),
     status: 'pending',
     report: buildDshCompletionReport(job, { resultText }),
-    updated_at: new Date().toISOString(),
+    updated_at: now,
   };
   try {
     const saved = updateJob(
@@ -154,25 +173,57 @@ async function deliverReinject({ dir, job, receipt, key, sessions, injectReport 
     return persistReinjectReceipt(dir, job.id, key, 'pending', { reason });
   }
   // 在调用宿主之前持久化占用。中断时无法判断是否已经投递，避免重连后重复写入。
-  const claim = persistReinjectReceipt(dir, job.id, key, 'pending', {
-    status: 'unknown',
-    reason: 'delivery_unconfirmed',
-  });
-  if (!claim) return null;
-  rememberKey(key);
+  const attemptId = randomUUID();
+  const root = job.cwd && repoRoot(job.cwd);
+  let native;
   try {
-    const result = await injector({
-      sessionId: targetSession,
-      session,
-      text: claim.report,
-      key,
-      jobId: job.id,
+    // A sweep may also find legacy receipts or trajectories whose workspace has gone away.
+    const legacy = job.workflow && !job.workflow.phase;
+    if (
+      !legacy &&
+      receipt.key &&
+      root &&
+      path.resolve(dir) === path.resolve(workspaceTrajectoryDir(root))
+    ) {
+      native = invokeNativeDispatchOp('dsh_report_reinject', {
+        home: braidHomeDir(),
+        root,
+        now: new Date().toISOString(),
+        facts: {},
+        job,
+        sessionId: targetSession,
+        attemptId,
+      });
+    }
+  } catch {
+    return null;
+  }
+  let message = native?.send;
+  if (!native) {
+    const claim = persistReinjectReceipt(dir, job.id, key, 'pending', {
+      status: 'unknown',
+      reason: 'delivery_unconfirmed',
     });
+    if (!claim) return null;
+    message = { sessionId: targetSession, text: claim.report, key, jobId: job.id };
+  }
+  rememberKey(key);
+  let failure;
+  try {
+    const result = await injector({ ...message, session });
     if (result === false || result?.ok === false) throw new Error('inject_rejected');
   } catch (err) {
-    const reason = excerpt(redactSensitiveText(err?.message || 'inject_failed'), MAX_REASON_BYTES);
-    return persistReinjectReceipt(dir, job.id, key, 'unknown', { reason: reason.text });
+    failure = excerpt(redactSensitiveText(err?.message || 'inject_failed'), MAX_REASON_BYTES);
   }
+  if (native) {
+    try {
+      const ack = invokeNativeDispatchOp('dsh_report_reinject', { attemptId, reply: !failure });
+      if (!failure) return ack?.receipt ?? null;
+    } catch {
+      return null;
+    }
+  }
+  if (failure) return persistReinjectReceipt(dir, job.id, key, 'unknown', { reason: failure.text });
   return persistReinjectReceipt(dir, job.id, key, 'unknown', {
     status: 'delivered',
     reason: null,

@@ -8,6 +8,7 @@ import { dshSessionStoreStatus } from './drivers/dsh-protocol.mjs';
 import { gitBranch } from './envelope.mjs';
 import { readTail } from './job-diagnostics.mjs';
 import { effortsForTarget } from './model-parsers.mjs';
+import { invokeNativeDispatchOp } from './native-core.mjs';
 import { createWorkerProbe, workerIdentity } from './process-tree.mjs';
 import { isExecutableFile, resolveTargetBinary } from './targets.mjs';
 import { matchesManagedWorktree } from './worktree.mjs';
@@ -17,6 +18,7 @@ import { normalizeHostId } from './host-registry.mjs';
 import { isSafeSessionId } from './host-sessions.mjs';
 import { resolveJobRootCaller } from './session-tree.mjs';
 import {
+  braidHomeDir,
   isAgentEnabled,
   isSameDirPath,
   loadEffectiveConfig,
@@ -48,7 +50,19 @@ const denied = (reason, origin) => ({
 
 // 对外用不含 spec 路径的标识；锁内仍用 sameExecution / sameWorker 核对原记录。
 export function steerExecutionId(job) {
-  return digest([job.id, job.started_at, job.spec_file, job.workflow?.execution_seq ?? 1]);
+  const { id, started_at, spec_file } = job;
+  const execution_seq = job.workflow?.execution_seq ?? 1;
+  if (!Number.isSafeInteger(execution_seq) || execution_seq < 1)
+    return digest([id, started_at, spec_file, execution_seq]);
+  const native = invokeNativeDispatchOp('steer_execution_id', {
+    job: {
+      id: id ?? null,
+      started_at: started_at ?? null,
+      spec_file: spec_file ?? null,
+      workflow: { execution_seq },
+    },
+  });
+  return native?.executionId ?? digest([id, started_at, spec_file, execution_seq]);
 }
 
 const validId = (id) => isSafeSessionId(id) && id === id.trim() && !id.startsWith('-');
@@ -427,6 +441,15 @@ function receiptView(row, claimed = false) {
 }
 
 function released(row) {
+  const native = invokeNativeDispatchOp('steer_execute', {
+    receipt: {
+      progress: row.progress ?? null,
+      no_effect: row.no_effect === true,
+      continued_job_id: row.continued_job_id || null,
+      reserved_job_id: row.reserved_job_id || null,
+    },
+  });
+  if (native) return native.canRetry;
   return (
     row.progress === 'stopped' &&
     row.no_effect === true &&
@@ -631,15 +654,73 @@ function previewId({ job, origin }, scope, request) {
   ]);
 }
 
+function planBeforeClaim(found, scope, request, options) {
+  const plan = planFor(found, scope, options);
+  if (!plan.ok) return plan;
+  const { root, job, origin } = found;
+  // Legacy host IDs may contain ':' or '@', outside the core's filesystem-safe ID alphabet.
+  if ([job.id, job.conversation_id, request.operationId].some((id) => /[:@]/u.test(id))) {
+    if (scope.requirePreview) plan.preview_id = previewId(found, scope, request);
+    return plan;
+  }
+  // launchBarrier has checked the binary, branch and managed worktree for this exact job.
+  found.dispatch = {
+    home: braidHomeDir(),
+    root,
+    now: new Date().toISOString(),
+    entry: scope.entry === 'workbench' ? 'control' : 'cli',
+    request: {
+      jobId: job.id,
+      operationId: request.operationId,
+      trajectoryId: origin.trajectory_id,
+      executionId: origin.execution_id,
+      prompt: request.prompt,
+    },
+    facts: {
+      canSteer: scope.canSteer,
+      host: scope.host ?? null,
+      sessionId: scope.sessionId ?? null,
+      global: scope.global ?? null,
+      readonly: scope.readonly ?? null,
+      restricted: scope.restricted ?? null,
+      requirePreview: Boolean(scope.requirePreview),
+      maxPromptBytes: scope.maxPromptBytes ?? MAX_INLINE_BYTES,
+      branch: job.branch ?? job.worktree_branch ?? null,
+      worktreeMatch: Boolean(job.worktree_path),
+      available: [job.target],
+      nativeSteer:
+        plan.method === 'native'
+          ? { verified: true, requestId: true, acknowledgement: true, receiptQuery: true }
+          : null,
+    },
+  };
+  let native;
+  try {
+    native = invokeNativeDispatchOp('steer_preview', found.dispatch);
+  } catch (error) {
+    if (error.category === 'corrupt_state') return denied('state_unavailable');
+    if (error.category === 'not_found') return denied('stale_execution', origin);
+    if (error.category === 'unauthorized') return denied('forbidden');
+    // Injected process snapshots and concurrent claims are resolved by the locked recheck.
+    if (error.category !== 'stale_evidence') throw error;
+  }
+  if (!native) {
+    if (scope.requirePreview) plan.preview_id = previewId(found, scope, request);
+    return plan;
+  }
+  if (native.method !== plan.method || native.worker_id !== plan.worker_id)
+    return denied('stale_execution', origin);
+  if (!scope.requirePreview) delete native.preview_id;
+  return native;
+}
+
 export function previewSteer(scope, request, options = {}) {
   const found = locateSteer(scope, request);
   if (!found.job) return found;
   const prior = history(found, request, false, options.probe);
   if (prior?.receipt)
     return { ...denied('operation_exists', found.origin), receipt: prior.receipt };
-  const plan = prior || planFor(found, scope, options);
-  if (plan.ok && scope.requirePreview) plan.preview_id = previewId(found, scope, request);
-  return plan;
+  return prior || planBeforeClaim(found, scope, request, options);
 }
 
 // 仅登记。进程、Git、配置探测全部在锁外；重放和拒绝均不提交 state.json。
@@ -677,11 +758,11 @@ function register(found, scope, request, options) {
   if (prior) return prior;
   const { job, origin, dir } = found;
   if (!request.executionId) return denied('selection_required', origin);
-  const plan = planFor(found, scope, options);
+  const plan = planBeforeClaim(found, scope, request, options);
   if (!plan.ok) return plan;
   if (plan.interrupts && request.confirmedWorkerId !== plan.worker_id)
     return denied('interrupt_confirmation_required', origin);
-  if (scope.requirePreview && request.previewId !== previewId(found, scope, request))
+  if (scope.requirePreview && request.previewId !== plan.preview_id)
     return denied('stale_snapshot', origin);
   const now = new Date().toISOString();
   const row = {

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { die, readTaskPrompt } from '../cli-args.mjs';
 import { repoRoot } from '../job-store.mjs';
+import { invokeNativeDispatchOp } from '../native-core.mjs';
 import { previewSteer, readSteerReceipt } from '../steer.mjs';
 import { executeSteer, steerRoots } from '../steer-runtime.mjs';
 
@@ -65,8 +66,13 @@ export async function cmdSteer(opts) {
     );
   else process.stdout.write(`${planText(result)}\n`);
   if (!result.ok) process.exitCode = 1;
-  else if (r && !opts.receipt && !['continued', 'injected'].includes(r.progress))
-    process.exitCode = r.progress === 'stopped' ? 3 : 2;
+  else if (r && !opts.receipt) {
+    const native = invokeNativeDispatchOp('steer_execute', { receipt: r });
+    const code =
+      native?.exitCode ??
+      (['continued', 'injected'].includes(r.progress) ? 0 : r.progress === 'stopped' ? 3 : 2);
+    if (code) process.exitCode = code;
+  }
 }
 
 function planText(plan) {
