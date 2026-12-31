@@ -58,8 +58,9 @@ fn signal_is_opt_in_and_followed_by_an_independent_exit_barrier() {
             &tmp.0,
             "worker",
             &WaitOptions {
+                events: Some(&rx),
                 cancel_on_signal: true,
-                ..opts
+                ..WaitOptions::new(DurationSpec::Infinite)
             },
         )
         .unwrap();

@@ -662,17 +662,18 @@ mod tests {
 
     #[test]
     fn state_transactions_preserve_execution_and_quota() {
-        let dir = option_env!("CARGO_TARGET_TMPDIR")
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!(
-                "braid-state-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"));
+        fs::create_dir_all(&base).unwrap();
+        let dir = base.join(format!(
+            "braid-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         assert_eq!(
             invoke("state_read", json!({"dir":dir}))["result"]["state"],
             json!({"jobs":[],"sessions":{}})

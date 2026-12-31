@@ -17,6 +17,9 @@ fn next_version() -> u64 {
     NEXT_VERSION.fetch_add(1, Ordering::Relaxed)
 }
 
+#[cfg(not(unix))]
+const HEAD_PREFIX: usize = 512;
+
 struct Stamp {
     size: u64,
     modified: SystemTime,
@@ -27,6 +30,10 @@ struct Stamp {
     #[cfg(not(unix))]
     created: Option<SystemTime>,
     #[cfg(not(unix))]
+    head_len: usize,
+    #[cfg(not(unix))]
+    head: [u8; HEAD_PREFIX],
+    #[cfg(not(unix))]
     fingerprint: u64,
 }
 
@@ -35,21 +42,26 @@ impl Stamp {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         // Stable Rust on Windows exposes creation/write FILETIMEs but not
-        // file_index/change_time. Sample both ends without caching raw content.
+        // file_index/change_time. Sample both ends without caching raw content,
+        // and keep a small head prefix so NTFS creation-time tunneling on
+        // rename+create rotation still invalidates append resumption.
         #[cfg(not(unix))]
-        let fingerprint = {
+        let (head_len, head, fingerprint) = {
             use std::hash::{DefaultHasher, Hasher};
             let mut h = DefaultHasher::new();
             let mut bytes = [0; 2048];
             let n = meta.len().min(2048) as usize;
             _file.read_exact(&mut bytes[..n])?;
+            let head_len = n.min(HEAD_PREFIX);
+            let mut head = [0; HEAD_PREFIX];
+            head[..head_len].copy_from_slice(&bytes[..head_len]);
             h.write(&bytes[..n]);
             if meta.len() > 2048 {
                 _file.seek(SeekFrom::Start(meta.len() - 2048))?;
                 _file.read_exact(&mut bytes)?;
                 h.write(&bytes);
             }
-            h.finish()
+            (head_len, head, h.finish())
         };
         Ok(Self {
             size: meta.len(),
@@ -61,6 +73,10 @@ impl Stamp {
             #[cfg(not(unix))]
             created: meta.created().ok(),
             #[cfg(not(unix))]
+            head_len,
+            #[cfg(not(unix))]
+            head,
+            #[cfg(not(unix))]
             fingerprint,
         })
     }
@@ -71,9 +87,12 @@ impl Stamp {
             self.changed != prior.changed,
         );
         #[cfg(not(unix))]
-        // As in P1, growth on the same file means append, not a rewrite.
+        // Verify head prefix across growth so NTFS creation-time tunneling on
+        // rename+create rotation does not masquerade as an append.
         let (same, changed) = (
-            self.created == prior.created,
+            self.created == prior.created
+                && self.head_len >= prior.head_len
+                && self.head[..prior.head_len] == prior.head[..prior.head_len],
             self.fingerprint != prior.fingerprint,
         );
         same && (self.size > prior.size
