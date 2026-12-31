@@ -3,10 +3,12 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JOB_EXIT_CODES } from './cli-args.mjs';
+import { braidHomeDir } from './config.mjs';
 import { isHttpUrl } from './config-patch.mjs';
 import { stripDeliverableFooter } from './envelope.mjs';
 import { redactSensitiveText } from './guardrails.mjs';
 import { loadState, updateJob, updateState } from './job-store.mjs';
+import { invokeNativeDispatchOp } from './native-core.mjs';
 import {
   buildDelegationShellEnv,
   resolveShellOption,
@@ -116,18 +118,27 @@ export function callbackRetryReason(job, config, kind, { expectedAttemptId = nul
   if (selected !== 'webhook' && selected !== 'command') return 'invalid_kind';
   const receipt = (job?.callback_receipts || []).find((item) => item?.kind === selected);
   if (!receipt) return 'missing_receipt';
+  const { events, webhookUrl, command } = resolveCallbackTargets(config?.callbacks);
+  const target = selected === 'webhook' ? webhookUrl : command;
+  const fingerprint =
+    target &&
+    callbackTargetFingerprint(selected, target, {
+      webhookIdempotent: config?.callbacks?.webhookIdempotent === true,
+    });
+  const native = invokeNativeDispatchOp('callback_dispatch', {
+    job,
+    kind: selected,
+    attemptId: expectedAttemptId,
+    policy: { events, fingerprints: { [selected]: fingerprint } },
+  });
+  if (native) return native.reason;
   if (receipt.status === 'unknown' || receipt.outcome_unknown) return 'outcome_unknown';
   if (receipt.status === 'pending') return 'in_flight';
   if (receipt.status !== 'failed') return 'not_failed';
   if (!sameExecution(job, receipt)) return 'execution_changed';
   if (expectedAttemptId && receipt.attempt_id !== expectedAttemptId) return 'execution_changed';
-  const { events, webhookUrl, command } = resolveCallbackTargets(config?.callbacks);
   if (!events.includes(resolveCallbackEventName(job))) return 'config_changed';
-  const target = selected === 'webhook' ? webhookUrl : command;
   if (!target) return 'config_changed';
-  const fingerprint = callbackTargetFingerprint(selected, target, {
-    webhookIdempotent: config?.callbacks?.webhookIdempotent === true,
-  });
   if (!receipt.target_fingerprint || receipt.target_fingerprint !== fingerprint)
     return 'config_changed';
   return null;
@@ -368,7 +379,7 @@ function claimCallbacks(
   }, root);
 }
 
-function saveReceipt(root, receipt) {
+function saveReceipt(root, receipt, expected = 'pending') {
   if (!root) return;
   try {
     updateJob(
@@ -377,7 +388,7 @@ function saveReceipt(root, receipt) {
         if (!sameExecution(current, receipt)) return;
         const pending = current.callback_receipts?.find((item) => item.kind === receipt.kind);
         if (
-          pending?.status === 'pending' &&
+          pending?.status === expected &&
           pending.attempt_id &&
           pending.attempt_id === receipt.attempt_id
         )
@@ -386,6 +397,40 @@ function saveReceipt(root, receipt) {
       root
     );
   } catch {}
+}
+
+// Resume the native claim with a transport outcome, not another dispatch. Only the
+// idempotent webhook policy can request a second send, with the same key.
+async function deliverClaim(start, { job, root, attemptId, callbacks, fetchImpl, spawnImpl }) {
+  let step = start;
+  let result;
+  while (step.send) {
+    const { payload, timeoutMs, idempotencyKey } = step.send;
+    const options = { payload, event: payload.event, timeoutMs };
+    result =
+      callbacks.command && start.kind === 'command'
+        ? await deliverCommand({ ...options, command: callbacks.command, job, spawnImpl })
+        : await deliverWebhook({
+            ...options,
+            url: callbacks.webhookUrl,
+            fetchImpl,
+            idempotencyKey,
+          });
+    try {
+      step = invokeNativeDispatchOp('callback_dispatch', { attemptId, reply: result });
+      if (!step) return [];
+    } catch {
+      // The worker may already have resumed or been recovered. Never resend a lost ACK.
+      return [];
+    }
+  }
+  const { receipt } = step;
+  if (result.error && result.error !== receipt.error) {
+    receipt.error = result.error;
+    saveReceipt(root, receipt, receipt.status);
+  }
+  logCallbackFailures([receipt]);
+  return [receipt];
 }
 
 /**
@@ -417,6 +462,52 @@ export async function dispatchJobCallbacks(
   if (!kinds.length) return [];
   const timeoutMs = clampTimeoutMs(cfg.timeoutMs);
   const payload = buildCallbackPayload(job, { resultText });
+  if (retryKind && callbackRetryReason(job, config, retryKind, { expectedAttemptId })) return [];
+  // Multi-channel claims and custom authorization must remain atomic under the host lock.
+  // Legacy staged snapshots may lack the phase required by the core's state decoder.
+  const staged = job.workflow;
+  const legacy = staged && (!staged.phase || staged.stages?.some((stage) => !stage.phase));
+  if (root && !authorize && !legacy && kinds.length === 1) {
+    const kind = kinds[0];
+    const attemptId = randomUUID();
+    const retryOf = retryKind && job.callback_receipts.find((r) => r.kind === kind)?.attempt_id;
+    const callbacks = {
+      events,
+      command,
+      webhookUrl,
+      timeoutMs,
+      webhookIdempotent: cfg.webhookIdempotent === true,
+    };
+    let start;
+    try {
+      start = invokeNativeDispatchOp('callback_dispatch', {
+        home: braidHomeDir(),
+        root,
+        now: new Date().toISOString(),
+        facts: { callbacks },
+        job,
+        kind,
+        attemptId,
+        retryOf: retryOf ?? null,
+        body: payload.summary,
+      });
+    } catch (error) {
+      // A pruned job can still deliver its first, untracked callback. Retries need evidence.
+      if (error.category !== 'not_found' || retryKind || error.effect !== 'not_applied') return [];
+    }
+    if (start)
+      return deliverClaim(
+        { ...start, kind },
+        {
+          job,
+          root,
+          attemptId,
+          callbacks,
+          fetchImpl,
+          spawnImpl,
+        }
+      );
+  }
   const targetFingerprints = {
     ...(webhookUrl && {
       webhook: callbackTargetFingerprint('webhook', webhookUrl, {
@@ -425,7 +516,6 @@ export async function dispatchJobCallbacks(
     }),
     ...(command && { command: callbackTargetFingerprint('command', command) }),
   };
-  if (retryKind && callbackRetryReason(job, config, retryKind, { expectedAttemptId })) return [];
   const pending = claimCallbacks(
     root,
     job,

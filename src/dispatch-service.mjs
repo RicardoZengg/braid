@@ -1,20 +1,33 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { MAX_INLINE_BYTES, parseValidSendTimeout } from './cli-args.mjs';
 import { resolveDshSessionIsolation } from './drivers/dsh-protocol.mjs';
 import { getDriver } from './drivers/index.mjs';
+import { gitBranch } from './envelope.mjs';
 import {
   jobLaunchContinuity,
   liveJobStatus,
   loadState,
+  makeJobId,
   repoRoot,
   resolveJob,
   treeCleanupReason,
 } from './job-store.mjs';
 import { launchDetachedJob } from './job-worker.mjs';
-import { loadEffectiveConfig, resolveEffectivePermissions } from './targets.mjs';
+import { invokeNativeDispatchOp, resolveCoreBackend } from './native-core.mjs';
+import { resolveEffectiveRoutingDepth } from './routing-state.mjs';
+import {
+  assertAgentEnabled,
+  braidHomeDir,
+  loadEffectiveConfig,
+  resolveEffectivePermissions,
+  resolveJobModelAndEffort,
+  resolveTargetBinary,
+} from './targets.mjs';
 import {
   cleanupManagedWorktree,
   createManagedWorktree,
+  matchesManagedWorktree,
   resolveWorktreeAnchoredCwd,
 } from './worktree.mjs';
 
@@ -124,6 +137,85 @@ function buildSendLaunchOpts(
   };
 }
 
+function launchPlanned(action, root, launch, options) {
+  if (resolveCoreBackend() === 'js') return launchDetachedJob(launch);
+  const { target, followupSource: source, worktreeMeta: tree } = launch;
+  const facts = {
+    available: resolveTargetBinary(target) ? [target] : [],
+    routingDepth: resolveEffectiveRoutingDepth(0, process.env),
+    host: launch.callerHost ?? null,
+    sessionId: launch.callerSessionId ?? null,
+    sessionTitle: launch.callerSessionTitle ?? null,
+  };
+  if (source?.branch || source?.worktree_branch) facts.branch = gitBranch(root) ?? null;
+  if (source?.worktree_path)
+    facts.worktreeMatch = matchesManagedWorktree(root, source.worktree_branch);
+  if (tree) facts.worktree = { name: tree.name, path: tree.path, branch: tree.branch };
+  const payload = {
+    action,
+    entry: source?.flow_id || source?.workflow_task ? 'flow' : 'cli',
+    id: makeJobId(target),
+    home: braidHomeDir(),
+    root,
+    now: new Date().toISOString(),
+    facts,
+    request: {
+      to: target,
+      ...(source && { id: source.id }),
+      ...(tree && { worktree: tree.name, baseCommit: tree.base_commit ?? null }),
+      cwd: path.resolve(tree ? options.cwd || root : launch.cwd),
+      prompt: launch.prompt ?? null,
+      readonly: launch.readonly,
+      raw: Boolean(launch.raw),
+      ...(options.unrestricted ? { unrestricted: true } : { permissions: launch.permissions }),
+      model: launch.model ?? null,
+      effort: launch.effort ?? null,
+      timeout: launch.timeout,
+      stallTimeout: launch.stallTimeout ?? null,
+      verifyCmd: launch.verifyCmd ?? null,
+    },
+  };
+  // Routed sends carry the resolved session (including null) and no raw-mode override.
+  const isolated = action === 'send' && (tree || launch.readonly);
+  const routed = isolated && Object.hasOwn(options, 'callerSessionId') && !('raw' in options);
+  let plan;
+  try {
+    plan = routed
+      ? invokeNativeDispatchOp('dispatch_auto_plan', { ...payload, reserved: true })
+      : invokeNativeDispatchOp('dispatch_plan', payload);
+  } catch (err) {
+    // Pre-P5 snapshots can have no stored prompt or a sentinel pid. Host reservations
+    // still validate their original execution and any competing steer before launch.
+    if (source && (source.pid === -1 || (action === 'restart' && !launch.prompt))) {
+      return launchDetachedJob(launch);
+    }
+    if (launch.steer && err.category === 'stale_evidence' && err.effect === 'not_applied') {
+      return launchDetachedJob(launch);
+    }
+    // Preserve the public driver diagnostics instead of surfacing an opaque policy category.
+    const { config } = loadEffectiveConfig({
+      workspaceRoot: root,
+      explicitConfigPath: launch.explicitConfigPath,
+    });
+    assertAgentEnabled(config, target);
+    resolveJobModelAndEffort({ ...launch, driver: getDriver(target), config });
+    if (!facts.available.length) return launchDetachedJob(launch);
+    throw err;
+  }
+  if (!plan) return launchDetachedJob(launch);
+  const { spec } = plan;
+  return launchDetachedJob({
+    ...launch,
+    jobId: spec.id,
+    target: spec.target,
+    prompt: spec.prompt,
+    readonly: spec.readonly,
+    permissions: spec.permissions,
+    timeout: spec.timeout,
+    conversationId: spec.conversation_id,
+  });
+}
+
 export function dispatchSend(options = {}) {
   const driver = validateSendOptions(options);
   const invokeCwd = options.cwd || options.workspaceRoot || process.cwd();
@@ -148,7 +240,9 @@ export function dispatchSend(options = {}) {
 
   let record;
   try {
-    record = launchDetachedJob(
+    record = launchPlanned(
+      'send',
+      root,
       buildSendLaunchOpts(options, {
         driverId: driver.id,
         config,
@@ -156,7 +250,8 @@ export function dispatchSend(options = {}) {
         timeout,
         worktreeMeta: anchored.worktreeMeta,
         cwd: anchored.cwd,
-      })
+      }),
+      options
     );
   } catch (err) {
     // Validation/binary failures must not leak the worktree we just created.
@@ -277,8 +372,11 @@ export function dispatchContinue(options = {}) {
   const targetCwd = resolveExistingJobCwd(prev, jobRoot);
   const prompt = typeof options.readPrompt === 'function' ? options.readPrompt() : options.prompt;
   const timeout = parseValidSendTimeout(options.timeout || prev.timeout);
-  const record = launchDetachedJob(
-    buildContinueLaunchOpts(prev, options, { prompt, targetCwd, timeout })
+  const record = launchPlanned(
+    'continue',
+    jobRoot,
+    buildContinueLaunchOpts(prev, options, { prompt, targetCwd, timeout }),
+    options
   );
   return {
     record,
@@ -321,23 +419,28 @@ export function dispatchRestart(options = {}) {
   const targetCwd = resolveExistingJobCwd(prev, jobRoot, spec.cwd);
   const resolvedTimeout = parseValidSendTimeout(timeout || spec.timeout);
   const readonly = Boolean(spec.readonly);
-  const record = launchDetachedJob({
-    target: spec.target,
-    prompt: spec.prompt,
-    readonly,
-    permissions: permissions || spec.permissions || null,
-    explicitConfigPath,
-    raw: spec.raw,
-    model,
-    effort,
-    prior: buildRestartPrior(prev, spec),
-    timeout: resolvedTimeout,
-    stallTimeout: options.stallTimeout ?? spec.stall_timeout,
-    restartedFrom: prev.id,
-    followupSource: prev,
-    cwd: targetCwd,
-    ...jobLaunchContinuity(spec, { readonly }),
-  });
+  const record = launchPlanned(
+    'restart',
+    jobRoot,
+    {
+      target: spec.target,
+      prompt: spec.prompt,
+      readonly,
+      permissions: permissions || spec.permissions || null,
+      explicitConfigPath,
+      raw: spec.raw,
+      model,
+      effort,
+      prior: buildRestartPrior(prev, spec),
+      timeout: resolvedTimeout,
+      stallTimeout: options.stallTimeout ?? spec.stall_timeout,
+      restartedFrom: prev.id,
+      followupSource: prev,
+      cwd: targetCwd,
+      ...jobLaunchContinuity(spec, { readonly }),
+    },
+    options
+  );
   return {
     record,
     prev,

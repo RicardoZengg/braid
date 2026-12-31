@@ -1,8 +1,11 @@
 import { spawn } from 'node:child_process';
+import { isAbsolute } from 'node:path';
 import { getDriver } from '../drivers/index.mjs';
+import { invokeNativeDispatchOp } from '../native-core.mjs';
 import {
   assertAgentEnabled,
   buildSpawnCommand,
+  isExecutableFile,
   loadEffectiveConfig,
   resolveEffectivePermissions,
   resolveTargetBinary,
@@ -10,6 +13,7 @@ import {
 import {
   DEFAULT_ASK_TIMEOUT,
   DEFAULT_CANCEL_GRACE_MS,
+  MAX_BACKGROUND_MS,
   die,
   durationToMs,
   parseFiniteTimeout,
@@ -200,6 +204,44 @@ function runForegroundChild(
   spawnCmd,
   { cwd, stdinText, driverId, timeout, timeoutMs, env = null }
 ) {
+  // Synchronous native capture cannot forward POSIX SIGTERM. Node wrappers may leave
+  // detached pipe holders alive, unlike a Windows Job which terminates all descendants.
+  const budget = timeoutMs + ASK_TIMEOUT_GRACE_MS;
+  const capture =
+    process.platform === 'win32' &&
+    process.arch === 'x64' &&
+    isAbsolute(spawnCmd.cmd) &&
+    spawnCmd.cmd !== process.execPath &&
+    !spawnCmd.windowsVerbatimArguments &&
+    budget <= MAX_BACKGROUND_MS &&
+    isExecutableFile(spawnCmd.cmd);
+  const native = invokeNativeDispatchOp('ask_timeout_and_run', {
+    timeout: capture ? `${budget}ms` : timeout,
+    ...(capture && {
+      program: spawnCmd.cmd,
+      args: spawnCmd.args,
+      cwd,
+      readonly: true,
+      stdinText: stdinText ?? null,
+      env: Object.fromEntries(Object.entries(env ?? {}).filter(([k, v]) => process.env[k] !== v)),
+    }),
+  });
+  if (capture && native) {
+    if (native.launchError) die(`failed to launch ${driverId}: ${native.launchError}`);
+    if (native.stop) {
+      if (!native.cleanup?.confirmed)
+        process.stderr.write(
+          `braid warning: process-tree cleanup unconfirmed (${native.cleanup?.reason}).\n`
+        );
+      if (native.stop === 'timeout') die(`ask timed out after ${timeout}`);
+      if (native.stop === 'output_limit')
+        die(`ask output exceeded maxBuffer (${ASK_MAX_BUFFER_BYTES} bytes)`);
+      if (native.stop === 'input_closed')
+        die(`failed to write prompt to ${driverId}: stdin did not finish writing before exit`);
+      die('ask stdout error: stream error');
+    }
+    return native;
+  }
   return new Promise((resolve) => {
     const hasStdin = stdinText !== null && stdinText !== undefined;
     let child;
@@ -312,7 +354,8 @@ function runForegroundChild(
     }
 
     process.on('SIGTERM', onSigterm);
-    cancelExecTimer = scheduleDeadline(timeoutMs + ASK_TIMEOUT_GRACE_MS, () => {
+    const deadline = (native?.timeoutMs ?? timeoutMs) + ASK_TIMEOUT_GRACE_MS;
+    cancelExecTimer = scheduleDeadline(deadline, () => {
       fail(`ask timed out after ${timeout}`);
     });
   });
