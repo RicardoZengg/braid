@@ -1,9 +1,8 @@
 import path from 'node:path';
-import { listAllTrajectories, resolveTrajectoryWorkspaceById } from '../src/job-manage.mjs';
 
 // Global actions that still read or write ONE workspace: sessionless Workbench/Settings must
 // resolve the active workspace instead of leaking the daemon `process.cwd()`.
-const WORKSPACE_SCOPED_GLOBAL_ACTIONS = new Set([
+const GLOBAL_ACTIONS = new Set([
   'trajectories:list',
   'trajectory:delete',
   'models',
@@ -14,6 +13,12 @@ const WORKSPACE_SCOPED_GLOBAL_ACTIONS = new Set([
   'doctor',
   'usage',
   'worktree:preflight',
+  'worktree:list',
+  'config',
+  'open-config',
+  'routing:reset',
+  'update:check',
+  'update:apply',
 ]);
 
 export function resolveSessionCwd(ctx, agent) {
@@ -85,7 +90,7 @@ export function sessionUpdatedAt(sess) {
 
 /**
  * Sessionless fallback (DSH left sidebar `main` slot passes no `sessionId`): resolve the most
- * recently updated live session cwd, then the sandbox workspace root, then the newest trajectory.
+ * recently updated live session cwd, then the sandbox workspace root. Only Rust reads trajectories.
  * Returns the resolved session id too, so the client can pin reads/writes to it.
  */
 export function resolveLatestWorkspaceCwd(ctx) {
@@ -107,53 +112,40 @@ export function resolveLatestWorkspaceCwd(ctx) {
     if (best) return { cwd: best, sessionId: bestId || null };
   }
   const policyCwd = normalizeAbsoluteCwd(ctx?.get?.('sandboxPolicy')?.workspaceRoot);
-  if (policyCwd) return { cwd: policyCwd, sessionId: null };
-  try {
-    const trajs = listAllTrajectories();
-    const newest = [...trajs].sort((a, b) =>
-      String(b.last_activity_at || '').localeCompare(String(a.last_activity_at || ''))
-    )[0];
-    if (newest?.id) {
-      return { cwd: resolveTrajectoryWorkspaceById(newest.id) || null, sessionId: null };
-    }
-  } catch {
-    /* no trajectory storage yet */
-  }
-  return { cwd: null, sessionId: null };
+  return { cwd: policyCwd, sessionId: null };
 }
 
-export async function resolveGlobalActionCwd(connCtx, action, sessionId, payload) {
-  const fromSession = sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null;
-  if (fromSession || !WORKSPACE_SCOPED_GLOBAL_ACTIONS.has(action)) return fromSession;
-  const trajId = String(payload?.trajectoryId || '').trim();
-  return (
-    (trajId ? resolveTrajectoryWorkspaceById(trajId) : null) ||
-    resolveLatestWorkspaceCwd(connCtx).cwd ||
-    null
-  );
-}
+const FALLBACK_READS = new Set(['list', 'detail', 'diff', 'export-markdown', 'handoff-summary']);
 
-// Same session-isolation rules as `/api/braid/ctl`: never stream another session's workspace.
-export async function resolveEventsStreamWorkspace(connCtx, url) {
-  const trajectoryId = String(url.searchParams.get('trajectoryId') || '').trim();
-  if (trajectoryId) {
-    const trajCwd = resolveTrajectoryWorkspaceById(trajectoryId);
-    if (!trajCwd) return { ok: false, status: 404, error: 'Unknown or invalid trajectoryId.' };
-    return { ok: true, workspace: trajCwd };
+// Never resolve a write against a moving "latest" workspace. Pins are validated by the sidecar.
+export async function resolveControlScope(ctx, payload, newestWorkspace) {
+  const { action, sessionId, trajectoryId } = payload;
+  const global = GLOBAL_ACTIONS.has(action);
+  const cwd = sessionId ? await resolveRecordedSessionCwd(ctx, sessionId) : null;
+  if (sessionId && !cwd && (!global || action === 'worktree:preflight')) {
+    return { status: 404, error: 'Unknown or unresolvable DSH session.' };
   }
-  const sessionId = String(url.searchParams.get('sessionId') || '').trim();
-  if (sessionId) {
-    const cwd = await resolveRecordedSessionCwd(connCtx, sessionId);
-    if (!cwd) return { ok: false, status: 404, error: 'Unknown or unresolvable DSH session.' };
-    return { ok: true, workspace: cwd };
+  if (
+    action === 'send' &&
+    !trajectoryId &&
+    typeof payload.workspace === 'string' &&
+    payload.workspace.trim()
+  ) {
+    const explicit = normalizeAbsoluteCwd(payload.workspace);
+    return explicit
+      ? { cwd: explicit }
+      : { status: 400, error: 'Enter an absolute workspace path.' };
   }
-  const fallbackLatest = url.searchParams.get('fallbackLatest');
-  if (fallbackLatest !== '1' && fallbackLatest !== 'true') {
-    return { ok: false, status: 400, error: 'Missing sessionId.' };
+  if (cwd || (trajectoryId && action !== 'trajectory:delete')) return { cwd };
+  if (!global && payload.fallbackLatest !== true)
+    return { status: 400, error: 'Missing sessionId.' };
+  if (!global && !FALLBACK_READS.has(action)) {
+    return { status: 400, error: 'Mutating actions need a sessionId or trajectoryId.' };
   }
-  const fallback = resolveLatestWorkspaceCwd(connCtx);
-  if (!fallback.cwd) {
-    return { ok: false, status: 404, error: 'Unknown or unresolvable DSH session.' };
-  }
-  return { ok: true, workspace: fallback.cwd };
+  const latest = resolveLatestWorkspaceCwd(ctx);
+  return {
+    cwd: latest.cwd || (await newestWorkspace()),
+    fallback: !global,
+    resolved: latest.sessionId,
+  };
 }

@@ -128,7 +128,7 @@ pub(super) fn authorize(ctx: &mut Control) -> Result<(), Rejection> {
     if matches.next().is_some() {
         return Err(stale());
     }
-    let facts = json!({"host":"agy","sessionId":ctx.session,"global":ctx.session.is_none()});
+    let facts = ctx.caller();
     let mut scope = dispatch::Scope::new(&home(), &ctx.workspace, &timestamp(), facts)
         .map_err(|_| reject("state_unavailable"))?;
     scope.entry = dispatch::Entry::Control;

@@ -51,6 +51,23 @@ impl Response {
 }
 
 impl Server {
+    fn dsh() -> Self {
+        Self::start("0", |cmd, _| {
+            cmd.env("BRAID_SIDECAR_HOST", "dsh")
+                .env("ANTIGRAVITY_CONVERSATION_ID", "unrelated")
+                .env("ANTIGRAVITY_SIDECAR_UI_TOKEN", "test-only");
+        })
+    }
+
+    fn dsh_post(&self, route: &str, payload: Value) -> Response {
+        self.request(
+            "POST",
+            route,
+            "X-Sidecar-Token: test-only\r\n",
+            &payload.to_string(),
+        )
+    }
+
     fn post(&self, route: &str, payload: Value) -> Response {
         self.request(
             "POST",
@@ -117,6 +134,7 @@ impl Server {
         .stdout(Stdio::piped());
         for key in [
             "BRAID_CONFIG",
+            "BRAID_SIDECAR_HOST",
             "BRAID_UI_STRICT_READ_AUTH",
             "BRAID_UI_ALLOWED_HOSTS",
             "ANTIGRAVITY_LS_ADDRESS",
@@ -536,6 +554,132 @@ fn settings_targets_describe_installation_separately_from_the_model_picker() {
     assert_eq!(
         update["update"]["install_mode"],
         settings["update"]["install_mode"]
+    );
+}
+
+#[test]
+fn dsh_reports_claim_once_and_settle_only_the_matching_attempt() {
+    let s = Server::dsh();
+    let tid = s.seed();
+    let dir = s.trajectory();
+    let path = dir.join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for id in ["one", "two"] {
+        state["jobs"].as_array_mut().unwrap().push(
+            json!({"id":id,"target":"codex","status":"done",
+            "caller_host":"dsh","caller_session_id":"chat","cwd":s.root.join("repo"),
+            "started_at":"2026-01-01T00:00:00.000Z","finished_at":"2026-01-01T00:01:00.000Z"}),
+        );
+    }
+    fs::write(&path, state.to_string()).unwrap();
+    for job in &state["jobs"].as_array().unwrap()[2..] {
+        braid_core::store::claims::queue_reinject(&dir, job, "result", "2026-01-01T00:02:00.000Z")
+            .unwrap();
+    }
+    let claim = "/api/dsh/reports/claim";
+    let ack = "/api/dsh/reports/ack";
+    let scope = json!({"trajectoryId":tid,"sessions":{"chat":true}});
+    assert_eq!(s.post(claim, scope.clone()).status, 401);
+    let missing = s
+        .dsh_post(claim, json!({"trajectoryId":tid,"sessions":{}}))
+        .json();
+    assert_eq!(missing["pending"], 2);
+    let first = s.dsh_post(claim, scope.clone()).json();
+    assert_eq!(first["send"]["sessionId"], "chat");
+    assert_eq!(first["send"]["text"], "result");
+    let second = s.dsh_post(claim, scope.clone()).json();
+    assert_eq!(second["send"]["jobId"], "two");
+    assert!(s.dsh_post(claim, scope.clone()).json()["send"].is_null());
+    let ack_one = json!({"attemptId":first["attemptId"],"delivered":true});
+    assert_eq!(s.post(ack, ack_one.clone()).status, 401);
+    assert_eq!(s.dsh_post(ack, ack_one.clone()).status, 200);
+    assert_eq!(s.dsh_post(ack, ack_one).status, 409);
+    assert_eq!(
+        s.dsh_post(
+            ack,
+            json!({"attemptId":second["attemptId"],"delivered":false})
+        )
+        .status,
+        200
+    );
+    assert!(s.dsh_post(claim, scope).json()["send"].is_null());
+    let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["jobs"][2]["report_reinject"]["status"], "delivered");
+    assert_eq!(saved["jobs"][3]["report_reinject"]["status"], "unknown");
+    assert!(saved["jobs"][3]["report_reinject"]["settled_at"].is_string());
+}
+
+#[test]
+fn dsh_sync_requires_a_trusted_missing_session_and_never_accepts_deletion_ids() {
+    let route = "/api/dsh/sync_deleted";
+    let agy = Server::start("0", |_, _| {});
+    assert_eq!(agy.post(route, json!({})).status, 404);
+    let s = Server::dsh();
+    let tid = s.seed();
+    let path = s.trajectory().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for id in ["live", "unknown", "deleted"] {
+        state["jobs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":id,"target":"codex","status":"done",
+            "caller_host":"dsh","caller_session_id":id,"archived_at":"2026-01-03T00:00:00.000Z"}));
+    }
+    fs::write(&path, state.to_string()).unwrap();
+    let scope = json!({"trajectoryId":tid,"liveSessionIds":["live"],"ids":["agy-one"]});
+    assert_eq!(s.post(route, scope.clone()).status, 401);
+    let first = s.dsh_post(route, scope).json();
+    assert_eq!(first["probe"], "unknown");
+    let second = s
+        .dsh_post(
+            route,
+            json!({"attemptId":first["attemptId"],"fact":{"stat":"empty","live":false}}),
+        )
+        .json();
+    assert_eq!(second["probe"], "deleted");
+    let ack =
+        json!({"attemptId":second["attemptId"],"fact":{"stat":"ENOENT","live":false,"list":true}});
+    assert_eq!(
+        s.dsh_post(route, ack.clone()).json()["deleted"],
+        json!(["deleted"])
+    );
+    assert_eq!(s.dsh_post(route, ack).status, 409);
+    let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        saved["jobs"].as_array().unwrap(),
+        &state["jobs"].as_array().unwrap()[..4]
+    );
+}
+
+#[test]
+fn trusted_dsh_board_uses_host_titles_and_never_inherits_agy_identity() {
+    let s = Server::dsh();
+    let tid = s.seed();
+    let path = s.trajectory().join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["jobs"][1]["caller_host"] = "dsh".into();
+    state["jobs"][1]["caller_session_id"] = "chat".into();
+    fs::write(path, state.to_string()).unwrap();
+    let mut body = json!({"action":"list","trajectoryId":tid,"host":"agy","callerHost":"agy",
+        "sessionId":"chat","conversationId":"unrelated","liveTitles":{"dsh:chat":"实时标题"}});
+    let board = s.dsh_post("/api/ctl", body.clone()).json();
+    assert_eq!(board["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(board["jobs"][0]["id"], "codex-two");
+    assert_eq!(board["jobs"][0]["caller_match"], true);
+    assert_eq!(board["session_titles"]["chat"], "实时标题");
+    body["action"] = "trajectories:list".into();
+    assert_eq!(
+        s.dsh_post("/api/ctl", body).json()["trajectories"][0]["total"],
+        1
+    );
+    assert_eq!(s.request("GET", "/api/board", "", "").status, 401);
+    assert_eq!(
+        s.dsh_post(
+            "/api/ctl",
+            json!({"action":"detail","id":"agy-one","trajectoryId":tid})
+        )
+        .status,
+        404
     );
 }
 

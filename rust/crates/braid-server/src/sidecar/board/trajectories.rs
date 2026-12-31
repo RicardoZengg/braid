@@ -96,7 +96,8 @@ fn inventory(dir: &Path) -> (u64, Vec<String>) {
     (cached.unwrap_or(bytes), extras)
 }
 
-fn summary(dir: &Path, active: &Path, engine: &Engine<'_>) -> Option<Value> {
+fn summary(dir: &Path, ctx: &Control, engine: &Engine<'_>) -> Option<Value> {
+    let active = &ctx.workspace;
     let id = name(dir);
     let file = dir.join("state.json");
     if id.starts_with('.') || file.is_symlink() || !file.is_file() || dir.join("jobs").is_symlink()
@@ -116,7 +117,7 @@ fn summary(dir: &Path, active: &Path, engine: &Engine<'_>) -> Option<Value> {
         let view = artifacts::inspect(dir, job);
         let status = text(&view["status"]);
         running |= status == "running";
-        if !host_probes::is_job_visible_to_host(job, Some("agy")) {
+        if !host_probes::is_job_visible_to_host(job, Some(ctx.host)) {
             continue;
         }
         let key = match status {
@@ -195,7 +196,7 @@ pub(super) fn all(ctx: &Control) -> Value {
     if !dir.is_symlink() {
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
             if entry.file_type().is_ok_and(|t| t.is_dir())
-                && let Some(item) = summary(&entry.path(), &ctx.workspace, &engine)
+                && let Some(item) = summary(&entry.path(), ctx, &engine)
             {
                 items.push(item);
             }

@@ -150,7 +150,7 @@ fn scope(ctx: &Control, root: &Path, target: &str, prior: &Value) -> Result<Scop
         .filter(|p| !p.is_empty())
         .and_then(|p| std::path::absolute(p).ok());
     let mut facts = json!({
-        "host":"agy", "sessionId":ctx.session, "global":ctx.session.as_deref().is_none_or(str::is_empty),
+        "host":ctx.host, "sessionId":ctx.session, "global":ctx.session.is_none(),
         "available":binary.as_ref().map(|_| [target]), "binary":binary,
         "explicitConfigPath":paths.explicit,
         "routingDepth":env::var("BRAID_ROUTING_DEPTH").ok().and_then(|s|s.parse::<u64>().ok()),

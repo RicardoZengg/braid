@@ -66,7 +66,7 @@ fn owner_id(job: &Value) -> String {
 
 fn authorized(ctx: &Control, job: &Value) -> bool {
     let (host, sid) = owner(job);
-    host.as_deref() == Some("agy")
+    host.as_deref() == Some(ctx.host)
         && ctx
             .session
             .as_deref()

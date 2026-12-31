@@ -66,19 +66,23 @@ fn settings_get(ctx: &super::Control) -> super::Reply {
         "enabled_agents": enabled_agents(&loaded.config),
         "config_path": config_path(),
     });
-    body["update"] = update_snapshot(&read_json(&super::home().join("update-check.json")), true);
+    body["update"] = update_snapshot(
+        &read_json(&super::home().join("update-check.json")),
+        true,
+        ctx.host,
+    );
     if ctx.payload["includeTargets"] == true {
         body["targets"] = catalog::targets();
     }
     Ok(body)
 }
 
-fn update_snapshot(cache: &Value, skipped: bool) -> Value {
+fn update_snapshot(cache: &Value, skipped: bool, host: &str) -> Value {
     let current = env!("CARGO_PKG_VERSION");
     let latest = cache["latestVersion"]
         .as_str()
         .or_else(|| cache["latest_version"].as_str());
-    let mode = install_mode(latest);
+    let mode = install_mode(latest, host);
     json!({
         "ok": cache["error"].is_null(),
         "current_version": current,
@@ -377,6 +381,10 @@ fn trajectory_dirs(ctx: &super::Control, all: bool) -> Vec<PathBuf> {
     if !all {
         return super::family(&ctx.workspace);
     }
+    all_trajectories()
+}
+
+pub(super) fn all_trajectories() -> Vec<PathBuf> {
     let root = super::home().join("trajectories");
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
@@ -479,15 +487,13 @@ fn valid_version(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
-fn install_mode(latest: Option<&str>) -> Value {
+fn install_mode(latest: Option<&str>, host: &str) -> Value {
     let exe = env::current_exe().unwrap_or_default();
     let root = exe
         .ancestors()
         .find(|candidate| candidate.join(".git").exists())
         .or_else(|| exe.parent())
         .unwrap_or_else(|| Path::new("."));
-    // The sidecar is always hosted by Antigravity, never by a payload-selected host.
-    let host = "agy";
     let (mode, downgrade_reason, command) = if root.join(".git").exists() {
         (
             "local-git",
@@ -514,7 +520,7 @@ fn install_mode(latest: Option<&str>) -> Value {
     })
 }
 
-fn update_check() -> super::Reply {
+fn update_check(host: &str) -> super::Reply {
     let mut cache = read_json(&super::home().join("update-check.json"));
     let current = env!("CARGO_PKG_VERSION");
     let offline = env::var("BRAID_NO_UPDATE_CHECK")
@@ -551,7 +557,7 @@ fn update_check() -> super::Reply {
             }
         }
     }
-    let mut update = update_snapshot(&cache, offline);
+    let mut update = update_snapshot(&cache, offline, host);
     update["reason"] = json!(offline.then_some("disabled"));
     Ok(json!({"ok":true,"update":update}))
 }
@@ -566,7 +572,7 @@ fn update_apply(ctx: &super::Control) -> super::Reply {
     let Some(version) = latest.filter(|v| valid_version(v)) else {
         return Ok(json!({"ok":false,"applied":false,"error":"Invalid target version."}));
     };
-    let mode = install_mode(Some(version));
+    let mode = install_mode(Some(version), ctx.host);
     let running = trajectory_dirs(ctx, true)
         .into_iter()
         .filter_map(|dir| reader::state::load_state(&dir).ok())
@@ -608,7 +614,7 @@ pub(super) fn execute(ctx: &super::Control) -> super::Reply {
         "doctor" => doctor(ctx),
         "usage" => usage(ctx),
         "open-config" => open_config(ctx),
-        "update:check" => update_check(),
+        "update:check" => update_check(ctx.host),
         "update:apply" => update_apply(ctx),
         _ => Err(super::fail(
             400,

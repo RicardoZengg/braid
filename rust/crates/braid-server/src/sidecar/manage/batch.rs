@@ -335,7 +335,7 @@ pub(super) fn apply(ctx: &Control) -> Reply {
             state::load_state(dir).map_err(|_| fail(409, "Cannot verify trajectory state."))?;
         for job in list(&state["jobs"]) {
             let id = text(&job["id"]);
-            if owners.contains_key(id) {
+            if !ctx.accessible(job) || owners.contains_key(id) {
                 continue;
             }
             owners.insert(id.to_owned(), (index, entries.len()));
