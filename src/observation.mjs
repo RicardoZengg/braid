@@ -1,6 +1,7 @@
 import { redactSensitiveText } from './guardrails.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { normalizeUsageTokens } from './context-window.mjs';
+import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
 import {
   boundPendingDecision,
   parseDecisionBlock,
@@ -32,6 +33,18 @@ export const LIVE_STATES = new Set([
 const RESUME_STATES = new Set(['thinking', 'tool_running', 'responding', 'done']);
 
 export const bytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+
+// Keep the host's single identity probe. Sidecar inspection may explicitly clear optional fields.
+export function queryInspectedJob(operation, job, view, facts = {}, compact = false) {
+  if (resolveCoreBackend() === 'js' || !job?.id || !job.target || !view.status) return null;
+  const record = { ...job, ...view };
+  for (const key of Object.keys(record)) if (record[key] === undefined) delete record[key];
+  return invokeNativeReadonlyQuery(operation, {
+    job: record,
+    facts: { worker_check: record.worker_check ?? null, ...facts },
+    ...(compact && { compact: true }),
+  });
+}
 
 /** Seconds since `lastEventAt`, or `null` when the timestamp is missing or unparseable. */
 export function heartbeatAgeSeconds(lastEventAt, now = Date.now()) {

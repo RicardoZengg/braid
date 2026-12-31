@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { gitBranch, sh } from './envelope.mjs';
 import { gitHeadSha, readGitDiff } from './flow/git-delta.mjs';
+import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
 import {
   loadTrajectoryJobs,
   normalizeWorkspaceDeltaPath,
@@ -30,7 +31,7 @@ function loadFamilyJobMap(workspace, trajectoryId) {
   const allJobs = [];
   for (const entry of resolveFamilyTrajectories(workspace)) {
     if (trajectoryId && path.basename(entry.trajectory_dir) !== trajectoryId) continue;
-    for (const job of loadTrajectoryJobs(entry.trajectory_dir)) {
+    for (const job of loadTrajectoryJobs(entry.trajectory_dir, { strict: true })) {
       if (!job?.id || byId.has(job.id)) continue;
       byId.set(job.id, { job, entry });
       allJobs.push(job);
@@ -43,7 +44,7 @@ function loadFamilyJobMap(workspace, trajectoryId) {
 function loadTrajectoryJobMap(trajectoryDir, workspaceRoot) {
   const byId = new Map();
   const allJobs = [];
-  for (const job of loadTrajectoryJobs(trajectoryDir)) {
+  for (const job of loadTrajectoryJobs(trajectoryDir, { strict: true })) {
     if (!job?.id || byId.has(job.id)) continue;
     byId.set(job.id, {
       job,
@@ -250,9 +251,10 @@ function resolveBranchBase(root) {
   });
   if (originHead.code === 0 && originHead.out) {
     const ref = originHead.out.replace(/^refs\/remotes\//u, '');
-    if (resolveCommit(root, ref)) {
+    const sha = resolveCommit(root, ref);
+    if (sha) {
       const mergeBase = mergeBaseFor(root, ref);
-      if (mergeBase) return { baseRef: ref, mergeBase };
+      if (mergeBase) return { baseRef: ref, mergeBase, head: sha };
     }
   }
   for (const ref of ['origin/main', 'origin/master', 'main', 'master']) {
@@ -262,7 +264,7 @@ function resolveBranchBase(root) {
     // can anchor a branch diff.
     if (!ref.startsWith('origin/') && currentHead && sha === currentHead) continue;
     const mergeBase = mergeBaseFor(root, ref);
-    if (mergeBase) return { baseRef: ref, mergeBase };
+    if (mergeBase) return { baseRef: ref, mergeBase, head: sha };
   }
   return null;
 }
@@ -295,10 +297,26 @@ function emptyBranchDiff(root, job, isGit) {
   };
 }
 
+// Git and bounded, regular-file-only untracked previews stay on the host.
+function nativeDiff(job, mode, facts, diff = '', truncated = false) {
+  if (resolveCoreBackend() === 'js' || !job.target || !job.status) return null;
+  const result = invokeNativeReadonlyQuery('query.diff', {
+    row: { job },
+    mode,
+    facts: { ...facts, [`${mode}_diff`]: diff },
+  });
+  if (result && truncated) result.truncated = true;
+  return result;
+}
+
 function readBranchModeDiff(root, job) {
   const isGit = isGitWorkTree(root);
   const base = resolveBranchBase(root);
-  if (!base) return emptyBranchDiff(root, job, isGit);
+  const branch = job.branch || gitBranch(root) || null;
+  if (!base)
+    return (
+      nativeDiff(job, 'branch', { is_git: isGit, branch }) ?? emptyBranchDiff(root, job, isGit)
+    );
   let diff = readBoundedGitDiff(root, [base.mergeBase]);
   const initialStats = parseUnifiedDiffStats(diff);
   const covered = new Set(initialStats.fileStats.map((file) => file.path));
@@ -309,10 +327,23 @@ function readBranchModeDiff(root, job) {
     diff = appended.diff;
     truncated = appended.truncated;
   }
+  const native = nativeDiff(
+    job,
+    'branch',
+    {
+      is_git: isGit,
+      branch,
+      origin_head: base.baseRef,
+      refs: { [base.baseRef]: { head: base.head, merge_base: base.mergeBase } },
+    },
+    diff,
+    truncated
+  );
+  if (native) return native;
   const parsed = parseUnifiedDiffStats(diff);
   return {
     is_git: isGit,
-    branch: job.branch || gitBranch(root) || null,
+    branch,
     base_ref: base.baseRef,
     merge_base: base.mergeBase,
     base_head: base.mergeBase,
@@ -347,18 +378,24 @@ function readTurnModeDiff(root, job) {
   const isGit = isGitWorkTree(root);
   const baseHead = job.base_head ? String(job.base_head).trim() : '';
   const endHead = job.end_head ? String(job.end_head).trim() : '';
-  if (!baseHead || !endHead) {
-    return emptyTurnDiff(job, isGit, 'missing_commit_range');
-  }
-  if (!commitExists(root, baseHead) || !commitExists(root, endHead)) {
-    return emptyTurnDiff(job, isGit, 'commit_not_found');
-  }
-  if (baseHead === endHead) return emptyTurnDiff(job, isGit, 'no_commits_in_turn');
-  const diff = readBoundedGitDiff(root, [`${baseHead}..${endHead}`]);
+  const valid = baseHead && endHead && commitExists(root, baseHead) && commitExists(root, endHead);
+  const available = valid && baseHead !== endHead;
+  const diff = available ? readBoundedGitDiff(root, [`${baseHead}..${endHead}`]) : '';
+  const branch = job.branch || (available && gitBranch(root)) || null;
+  const native = nativeDiff(
+    { ...job, base_head: baseHead || null, end_head: endHead || null },
+    'turn',
+    { is_git: isGit, branch, commits: valid ? [baseHead, endHead] : [] },
+    diff
+  );
+  if (native) return native;
+  if (!baseHead || !endHead) return emptyTurnDiff(job, isGit, 'missing_commit_range');
+  if (!valid) return emptyTurnDiff(job, isGit, 'commit_not_found');
+  if (!available) return emptyTurnDiff(job, isGit, 'no_commits_in_turn');
   const parsed = parseUnifiedDiffStats(diff);
   return {
     is_git: isGit,
-    branch: job.branch || gitBranch(root) || null,
+    branch,
     base_head: baseHead,
     end_head: endHead,
     diff_scope: 'turn_commit_range',
@@ -404,19 +441,19 @@ export function readJobWorkspaceDiff(
   if (diffMode === 'branch') {
     return {
       ok: true,
+      diff_mode: 'branch',
+      ...readBranchModeDiff(root, job),
       workspace,
       job_id: job.id,
-      diff_mode: 'branch',
       end_head: job.end_head || null,
-      ...readBranchModeDiff(root, job),
     };
   }
   if (diffMode === 'turn') {
     return {
       ok: true,
+      ...readTurnModeDiff(root, job),
       workspace,
       job_id: job.id,
-      ...readTurnModeDiff(root, job),
       diff_mode: 'turn',
       end_head: job.end_head || null,
     };
@@ -441,6 +478,20 @@ export function readJobWorkspaceDiff(
     diff = appended.diff;
     truncated = appended.truncated;
   }
+  const native = nativeDiff(
+    { ...job, workspace_delta: files },
+    'workspace',
+    {
+      workspace,
+      root,
+      branch,
+      head: liveHead,
+      commits: baseHead ? [baseHead] : [],
+    },
+    diff,
+    truncated
+  );
+  if (native) return native;
   const parsed = parseUnifiedDiffStats(diff);
   return {
     ok: true,

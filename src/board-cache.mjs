@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
+import { braidHomeDir, enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
+import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
 import { stripDeliverableFooter } from './envelope.mjs';
 import { readJobEventTimeline } from './job-events-stream.mjs';
 import {
@@ -34,16 +36,30 @@ const STATUS_LINE_RE = /^status\s*:/iu;
 const FOOTER_LINE_RE =
   /^\s*(?:-{3,}\s*$|\[braid\s+(?:workspace\s+delta|verification|flow\s+profile|warning)\b)/iu;
 
+export function readWorkspaceConfig(root) {
+  if (resolveCoreBackend() !== 'js' && root && path.isAbsolute(root)) {
+    const paths = { root, home: braidHomeDir() };
+    if (!process.env.BRAID_HOME && !process.env.BRAID_CONFIG_DIR) {
+      paths.legacy = path.join(os.homedir(), '.config', 'braid', 'config.json');
+    }
+    if (process.env.BRAID_CONFIG) paths.explicit = path.resolve(process.env.BRAID_CONFIG);
+    const result = invokeNativeReadonlyQuery('policy.effective', paths);
+    if (result) return result.config;
+  }
+  return loadEffectiveConfig({ workspaceRoot: root }).config;
+}
+
 export function readBoardPreferences(workspace) {
   try {
-    const { config } = loadEffectiveConfig({ workspaceRoot: workspace });
+    const config = readWorkspaceConfig(workspace);
     const { groupThreads, notifyOnFinish, soundOnFinish, palette, theme, showSecondaryAgents } =
       config.ui;
     return {
       enabled_agents: enabledAgentsMap(config),
       ui: { groupThreads, notifyOnFinish, soundOnFinish, palette, theme, showSecondaryAgents },
     };
-  } catch {
+  } catch (error) {
+    if (error?.category) throw error;
     return { enabled_agents: enabledAgentsMap(null) };
   }
 }
@@ -463,19 +479,31 @@ export function buildIncrementalJobDetail({
   progress,
   eventsFile,
   requestedOffset,
+  rawJob,
 }) {
   const timeline = readJobEventTimeline(eventsFile, { byteOffset: requestedOffset });
-  let shrank = false;
+  let size = null;
   try {
-    shrank = fs.statSync(eventsFile).size < requestedOffset;
+    size = fs.statSync(eventsFile).size;
   } catch {}
+  if (rawJob && resolveCoreBackend() !== 'js') {
+    const result = invokeNativeReadonlyQuery('query.detail', {
+      workspace,
+      trajectory: item.trajectory_id,
+      now: new Date().toISOString(),
+      entries: [{ job: rawJob, inspection: { status: item.status }, events_size: size }],
+      detail: { id: jobId, since_offset: requestedOffset, timeline_only: true },
+    });
+    // Keep the host's byte-offset timeline and compact, already redacted live projection.
+    if (result) return { ...result, job: item, progress, timeline };
+  }
   return {
     ok: true,
     workspace,
     job_id: jobId,
     incremental: true,
     // A rotated/shrunk events file or a settled job needs one full snapshot from the client.
-    full_refresh_required: shrank || item.status !== 'running',
+    full_refresh_required: (size !== null && size < requestedOffset) || item.status !== 'running',
     job: item,
     progress,
     timeline,

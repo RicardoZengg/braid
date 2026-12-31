@@ -15,7 +15,8 @@ import {
   isJobVisibleToHost,
   resolveHostSessions,
 } from './host-sessions.mjs';
-import { liveJobStatus, loadTrajectoryJobs } from './job-store.mjs';
+import { inspectJob, liveJobStatus, loadTrajectoryJobs } from './job-store.mjs';
+import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
 import { recoveryScope } from './recovery.mjs';
 import { createWorkerProbe } from './process-tree.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
@@ -171,6 +172,89 @@ export function listWorkspaceBoard(
     const titles = resolveHostSessions(cached.refs, { liveTitles, currentHost });
     if (boardDigest(titles) === cached.titles) return { not_modified: true, etag: cached.etag };
   }
+  const now = new Date().toISOString();
+  const native =
+    resolveCoreBackend() !== 'js'
+      ? invokeNativeReadonlyQuery('query.board', {
+          workspace,
+          now,
+          trajectory: primaryDir ? path.basename(primaryDir) : null,
+          session_id: normalizedCaller,
+          project,
+          preferences: prefs,
+          entries: visible.map((row) => {
+            const { job, entry } = row;
+            row.inspection = inspectJob(job, probe);
+            const { status, worker_check = null } = row.inspection;
+            return { job, trajectory: entry.trajectory_dir, inspection: { status, worker_check } };
+          }),
+        })
+      : null;
+  const grouped = native ? nativeGroups(native.jobs, visible) : groupBoardJobs(visible, probe);
+  const jobs = grouped.map(({ job, entry, snapshot, counts, inspection }) => {
+    const item = readBoardSummary(snapshot, () =>
+      buildBoardJobItem(
+        job,
+        normalizedCaller,
+        entry,
+        probe,
+        staleBusyThresholdMs,
+        snapshot,
+        inspection
+      )
+    );
+    item.recovery.blocked ||= recoveryScope(job, currentHost, normalizedCaller);
+    return { ...item, ...counts };
+  });
+  // Host titles, live recovery scopes and locale ordering are part of the public ETag.
+  jobs.sort(compareBoardJobs);
+  const refs = extractSessionRefsFromJobs(jobs);
+  const resolved = resolveHostSessions(refs, { liveTitles, currentHost });
+  const sessionTree = buildSessionTree(jobs, {
+    hostSessionsByKey: resolved.byKey,
+    currentSessionId: normalizedCaller,
+    currentHost,
+    sessionNotes,
+  });
+  const board = {
+    workspace,
+    // Pins sessionless workbench mutations to the workspace this list was rendered for.
+    trajectory_id: primaryDir ? path.basename(primaryDir) : null,
+    project,
+    caller_session_id: normalizedCaller,
+    ...prefs,
+    updated_at: now,
+    session_titles: resolved.flat,
+    host_sessions: resolved.byKey,
+    session_notes: sessionNotes,
+    session_tree: sessionTree,
+    jobs,
+  };
+  const etag = computeBoardEtag(board);
+  if (version && visible.every(({ snapshot }) => snapshot.valid)) {
+    boardVersions.set(version, { etag, refs, titles: boardDigest(resolved) });
+    if (boardVersions.size > 32) boardVersions.delete(boardVersions.keys().next().value);
+  }
+  return { ...board, etag };
+}
+
+function nativeGroups(jobs, visible) {
+  const rows = new Map(
+    visible.map((row) => [JSON.stringify([row.entry.trajectory_dir, row.job.id]), row])
+  );
+  return jobs.map(
+    ({ trajectory_id, id, thread_size, flow_child_count, waiting_approval_count }) => ({
+      ...rows.get(JSON.stringify([trajectory_id, id])),
+      counts: {
+        thread_size,
+        flow_child_count,
+        ...(waiting_approval_count != null && { waiting_approval_count }),
+      },
+    })
+  );
+}
+
+function groupBoardJobs(visible, probe) {
   const rawJobs = visible.map(({ job }) => job);
   const byId = new Map();
   for (const job of rawJobs) byId.set(job.id, byId.has(job.id) ? null : job);
@@ -207,50 +291,13 @@ export function listWorkspaceBoard(
   }
   const threadSizes = new Map();
   for (const [dir, jobs] of turns) threadSizes.set(dir, buildThreadSizeIndex(jobs));
-  const jobs = familyEntries.map(({ job, entry, snapshot }) => {
-    const item = readBoardSummary(snapshot, () =>
-      buildBoardJobItem(job, normalizedCaller, entry, probe, staleBusyThresholdMs, snapshot)
-    );
-    item.recovery.blocked ||= recoveryScope(job, currentHost, normalizedCaller);
-    return {
-      ...item,
-      // Family rows (sibling worktree or nested repo) stay operable from the parent board.
-      thread_size: threadSizes.get(entry.trajectory_dir).get(job.id) || 1,
-      ...(flowCounts.get(job) || { flow_child_count: 0 }),
-    };
-  });
-  jobs.sort(compareBoardJobs);
-  const refs = extractSessionRefsFromJobs(jobs);
-  const resolved = resolveHostSessions(refs, {
-    liveTitles,
-    currentHost,
-  });
-  const sessionTree = buildSessionTree(jobs, {
-    hostSessionsByKey: resolved.byKey,
-    currentSessionId: normalizedCaller,
-    currentHost,
-    sessionNotes,
-  });
-  const board = {
-    workspace,
-    // Pins sessionless workbench mutations to the workspace this list was rendered for.
-    trajectory_id: primaryDir ? path.basename(primaryDir) : null,
-    project,
-    caller_session_id: normalizedCaller,
-    ...prefs,
-    updated_at: new Date().toISOString(),
-    session_titles: resolved.flat,
-    host_sessions: resolved.byKey,
-    session_notes: sessionNotes,
-    session_tree: sessionTree,
-    jobs,
-  };
-  const etag = computeBoardEtag(board);
-  if (version && visible.every(({ snapshot }) => snapshot.valid)) {
-    boardVersions.set(version, { etag, refs, titles: boardDigest(resolved) });
-    if (boardVersions.size > 32) boardVersions.delete(boardVersions.keys().next().value);
-  }
-  return { ...board, etag };
+  return familyEntries.map((row) => ({
+    ...row,
+    counts: {
+      thread_size: threadSizes.get(row.entry.trajectory_dir).get(row.job.id) || 1,
+      ...(flowCounts.get(row.job) || { flow_child_count: 0 }),
+    },
+  }));
 }
 
 const cancelFail = (id, status, message, extra) => ({

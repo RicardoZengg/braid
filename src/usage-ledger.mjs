@@ -1,6 +1,7 @@
 import { getAgentSpec } from './agent-registry.mjs';
 import { listAllTrajectories } from './job-manage.mjs';
 import { loadTrajectoryJobs, repoRoot } from './job-store.mjs';
+import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import { resolveBoardWorkspace } from './sidebar-state.mjs';
 
@@ -59,13 +60,13 @@ function collectJobsForLedger(workspace, allWorkspaces) {
   };
   if (allWorkspaces) {
     for (const traj of listAllTrajectories({ activeWorkspace: workspace || null })) {
-      for (const j of loadTrajectoryJobs(traj.trajectory_dir)) pushJob(j);
+      for (const j of loadTrajectoryJobs(traj.trajectory_dir, { strict: true })) pushJob(j);
     }
     return jobs;
   }
   const root = repoRoot(resolveBoardWorkspace(workspace || process.cwd()));
   for (const entry of resolveFamilyTrajectories(root)) {
-    for (const j of loadTrajectoryJobs(entry.trajectory_dir)) pushJob(j);
+    for (const j of loadTrajectoryJobs(entry.trajectory_dir, { strict: true })) pushJob(j);
   }
   return jobs;
 }
@@ -93,8 +94,20 @@ function addToBucket(bucket, norm) {
 export function collectUsageLedger({ workspace = null, allWorkspaces = false, days = 30 } = {}) {
   const parsedDays = Number(days);
   const windowDays = Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : null;
-  const cutoffMs = windowDays ? Date.now() - windowDays * DAY_MS : 0;
+  const now = Date.now();
   const jobs = collectJobsForLedger(workspace, allWorkspaces);
+  if (resolveCoreBackend() !== 'js' && (allWorkspaces || workspace)) {
+    // Family membership has already been checked; a worktree's cwd is not the ledger scope.
+    const result = invokeNativeReadonlyQuery('query.usage', {
+      jobs: allWorkspaces ? jobs : jobs.map((job) => ({ ...job, workspace })),
+      ...(allWorkspaces ? {} : { workspace }),
+      all: Boolean(allWorkspaces),
+      days: windowDays ?? 0,
+      now: new Date(now).toISOString(),
+    });
+    if (result) return result;
+  }
+  const cutoffMs = windowDays ? now - windowDays * DAY_MS : 0;
   const totals = createEmptyTotals();
   const byTarget = {};
 

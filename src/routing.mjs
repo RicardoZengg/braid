@@ -15,6 +15,7 @@ import {
   resolveAgyModel,
 } from './drivers/agy-protocol.mjs';
 import { detectSensitiveMatches, redactSensitiveText } from './guardrails.mjs';
+import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
 import {
   readRoutingState,
   releaseSessionAutoDelegate,
@@ -278,7 +279,8 @@ function keepLocalResult({
 export function evaluateRoute(request = {}, deps = {}) {
   const req = request && typeof request === 'object' && !Array.isArray(request) ? request : {};
   const session = resolveRoutingSession(req, deps.env);
-  return evaluateSessionRoute(req, deps, session);
+  const evaluation = evaluatePolicy(req, deps, session, resolveCoreBackend() !== 'js');
+  return { ...evaluation, session_scope: session.scope };
 }
 
 function evaluateSessionRoute(req, deps, session) {
@@ -286,7 +288,7 @@ function evaluateSessionRoute(req, deps, session) {
   return { ...evaluation, session_scope: session.scope };
 }
 
-function evaluatePolicy(req, deps, session) {
+function evaluatePolicy(req, deps, session, preview = false) {
   const workspaceRoot = req.cwd ? String(req.cwd) : process.cwd();
   const cwd = resolveRouteCwd(req.cwd);
   const config = deps.config ?? loadEffectiveConfig({ workspaceRoot }).config;
@@ -347,34 +349,76 @@ function evaluatePolicy(req, deps, session) {
   const isolationReq = collectIsolationRequirement(req, scenarioCfg);
   const requiredIsolation = isolationLabel(isolationReq);
 
+  // Only previews use the bridge. Never forward process.env, binary paths or callback config.
+  const nativePreview = (specs = {}, available = [], isGitRepo = false) => {
+    if (!preview) return null;
+    const { routing, defaults = {}, mappings = {}, agents = {}, ui = {} } = config;
+    const agentSpecs = Object.fromEntries(
+      Object.entries(specs).map(([id, spec]) => [
+        id,
+        {
+          capabilities: spec?.capabilities ?? {},
+          defaults: spec?.defaults ?? {},
+        },
+      ])
+    );
+    const request = Object.fromEntries(Object.entries(req).filter(([, v]) => v !== undefined));
+    const facts = {
+      cwd,
+      now,
+      agentSpecs,
+      targetOrder: Object.keys(specs),
+      available,
+      isGitRepo,
+      config: { routing: routing ?? {}, defaults, mappings, agents, ui },
+      routingState: routingState(),
+      workspaceKey: session.scope === 'host_workspace' ? session.key.split(':')[1] : '',
+      env: {
+        BRAID_ROUTING_DEPTH: effectiveDepth,
+        BRAID_CALLER_HOST: session.host ?? null,
+        BRAID_CALLER_SESSION_ID: session.id,
+      },
+    };
+    const result = invokeNativeReadonlyQuery('policy.route', { request, facts });
+    // A preview must never relax the host's sensitive-input boundary.
+    if (result && redaction.has_secrets && !result.redaction.has_secrets) return null;
+    return result;
+  };
+
   if (effectiveMode === 'off') {
-    return keepLocalResult({
-      mode: effectiveMode,
-      scenario,
-      callerHost: normalizedCallerHost,
-      requiredIsolation,
-      matchedRules: ['mode:off'],
-      redaction,
-      routingDepth: effectiveDepth,
-      sessionBudget,
-      summary: 'Routing is disabled (mode: off); keep work local.',
-    });
+    return (
+      nativePreview() ??
+      keepLocalResult({
+        mode: effectiveMode,
+        scenario,
+        callerHost: normalizedCallerHost,
+        requiredIsolation,
+        matchedRules: ['mode:off'],
+        redaction,
+        routingDepth: effectiveDepth,
+        sessionBudget,
+        summary: 'Routing is disabled (mode: off); keep work local.',
+      })
+    );
   }
 
   if (effectiveMode === 'auto_safe' && effectiveDepth >= 1) {
-    return keepLocalResult({
-      mode: effectiveMode,
-      scenario,
-      callerHost: normalizedCallerHost,
-      requiredIsolation,
-      matchedRules: ['nested_depth_locked'],
-      redaction,
-      routingDepth: effectiveDepth,
-      sessionBudget,
-      summary:
-        `Auto-safe dispatch is locked at nested routing depth ${effectiveDepth}; ` +
-        'keep work local.',
-    });
+    return (
+      nativePreview() ??
+      keepLocalResult({
+        mode: effectiveMode,
+        scenario,
+        callerHost: normalizedCallerHost,
+        requiredIsolation,
+        matchedRules: ['nested_depth_locked'],
+        redaction,
+        routingDepth: effectiveDepth,
+        sessionBudget,
+        summary:
+          `Auto-safe dispatch is locked at nested routing depth ${effectiveDepth}; ` +
+          'keep work local.',
+      })
+    );
   }
 
   const matchedRules = [];
@@ -401,6 +445,13 @@ function evaluatePolicy(req, deps, session) {
     }
   }
   if (matchedRules.length > 0) {
+    const native = nativePreview();
+    if (
+      native &&
+      native.decision === 'keep_local' &&
+      matchedRules.every((rule) => native.matched_rules.includes(rule))
+    )
+      return native;
     return keepLocalResult({
       mode: effectiveMode,
       scenario,
@@ -445,6 +496,16 @@ function evaluatePolicy(req, deps, session) {
         ? configCandidatesRaw
         : Object.keys(agentSpecs);
   const chain = buildCandidateChain(rawChain, agentSpecs);
+  const native = preview
+    ? nativePreview(
+        agentSpecs,
+        chain
+          .filter(({ target, known }) => known && resolveBinary(target))
+          .map(({ target }) => target),
+        gitRepo
+      )
+    : null;
+  if (native && !deps.onCandidate) return native;
   const allowList = normalizeTargetList(scenarioCfg.allow);
   const denyList = normalizeTargetList(scenarioCfg.deny);
   const explicitNamed = new Set([
@@ -494,6 +555,7 @@ function evaluatePolicy(req, deps, session) {
     }
     const channels = resolveRouteChannel(id, rawModel, effort, config, effectiveEffort, reasons);
     deps.onCandidate?.({ target: id, model: channels[0], effort });
+    if (native) continue;
     let cooledUntil = null;
     if (cooldownEnabled) {
       const cooldownMap = routingState().cooldowns || {};
@@ -544,6 +606,7 @@ function evaluatePolicy(req, deps, session) {
     });
   }
 
+  if (native) return native;
   const autoSafeWhitelisted =
     (normalizeRoutingStringList(routing.autoSafeScenarios) || []).includes(scenario) ||
     scenarioCfg.autoSafe === true ||
