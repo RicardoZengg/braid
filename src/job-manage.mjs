@@ -20,6 +20,7 @@ import {
   refreshJobs,
   liveJobStatus,
   loadTrajectoryJobs,
+  nativeCleanup,
   repoRoot,
   sameTargetExecution,
   treeCleanupReason,
@@ -27,6 +28,7 @@ import {
   updateState,
   updateTrajectoryState,
 } from './job-store.mjs';
+import { invokeNativeStateOp } from './native-core.mjs';
 import { createAsyncExitProbe, createWorkerProbe } from './process-tree.mjs';
 import { deriveProjectKey } from './session-tree.mjs';
 import {
@@ -247,6 +249,16 @@ export async function deleteWorkspaceJobs(
       const kept = [];
       const gone = [];
       const activeFlows = collectActiveFlowIds(state.jobs);
+      // Revalidate the expanded, authorized set against the locked snapshot.
+      // Keep the host's positive exit evidence for jobs just canceled/probed.
+      const candidates = state.jobs.filter((j) => idSet.has(j.id));
+      const plan = nativeCleanup(
+        'job_delete',
+        trajectoryDir || workspaceStateDir(root),
+        candidates,
+        { ids: [...idSet], dryRun: true }
+      );
+      const eligible = plan && new Set(plan.matched_ids);
       for (const job of state.jobs || []) {
         if (!idSet.has(job.id)) {
           kept.push(job);
@@ -263,6 +275,11 @@ export async function deleteWorkspaceJobs(
           (authorize && !(cancelRunning && prior.status === 'running') && !authorize(job)) ||
           (prior.status !== 'running' && !unchanged) ||
           (check && !unchanged) ||
+          (eligible &&
+            !eligible.has(job.id) &&
+            !check &&
+            !cancelRunning &&
+            job.status !== 'running') ||
           status === 'running' ||
           activeFlows.has(job.id) ||
           activeFlows.has(job.workflow_task?.flow_id) ||
@@ -359,6 +376,18 @@ export function archiveWorkspaceJobs(
       return { changed, skipped: skippedInState };
     };
     try {
+      const expected = allJobs.filter((job) => idSet.has(job.id));
+      const native = invokeNativeStateOp('job_archive', {
+        dir: path.resolve(trajectoryDir || workspaceStateDir(root)),
+        expected,
+        stamp,
+      });
+      if (native) {
+        updated.push(...native.updated);
+        for (const { id } of expected)
+          if (!native.updated.includes(id)) skipped.push({ id, reason: 'already_at_target' });
+        continue;
+      }
       const result = trajectoryDir
         ? updateTrajectoryState(trajectoryDir, mutate)
         : updateState(mutate, root);

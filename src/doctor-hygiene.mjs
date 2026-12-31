@@ -8,13 +8,16 @@ import {
   isJobProtectedFromPrune,
   liveJobStatus,
   loadState,
+  nativeCleanup,
   pidAlive,
   repoRoot,
   retryArtifactCleanup,
   updateState,
 } from './job-store.mjs';
+import { invokeNativeStateOp } from './native-core.mjs';
 import {
   deleteTrajectoryById,
+  inspectTrajectoryDeletion,
   inspectTrajectorySummaryMeta,
   pruneEmptyTrajectories,
   readTrajectoryStateStrict,
@@ -153,8 +156,8 @@ function fixDeadRepoIndexes(dryRun) {
   return report;
 }
 
-function fixStaleStateLocks(root, dryRun) {
-  const report = { matched: [], removed: [] };
+function staleStateLocks(root) {
+  const locks = [];
   const candidates = new Set([path.basename(workspaceTrajectoryDir(root))]);
   const dir = trajectoriesRootDir();
   if (fs.existsSync(dir)) {
@@ -166,16 +169,25 @@ function fixStaleStateLocks(root, dryRun) {
     const safe = resolveSafeTrajectoryDir(id);
     if (!safe.ok) continue;
     const lock = inspectStaleStateLock(safe.trajDir);
-    if (!lock.present || !lock.stale || !(lock.owner_pid > 1) || pidAlive(lock.owner_pid)) {
-      continue;
-    }
-    const lockPath = path.join(safe.trajDir, 'state.lock');
+    if (lock.stale)
+      locks.push({ path: path.join(safe.trajDir, 'state.lock'), owner_pid: lock.owner_pid });
+  }
+  return locks;
+}
+
+function fixStaleStateLocks(locks, plan, dryRun) {
+  const report = { matched: [], removed: [] };
+  const allowed = plan && new Set(plan.stale_locks);
+  for (const lock of locks) {
+    const lockPath = lock.path;
+    if ((allowed && !allowed.has(lockPath)) || pidAlive(lock.owner_pid)) continue;
     try {
+      if (!fs.lstatSync(lockPath).isDirectory()) continue;
       const owners = fs.readdirSync(lockPath);
       const [owner] = owners;
       if (owners.length !== 1 || !owner.startsWith(`owner-${lock.owner_pid}-`)) continue;
       if (!fs.lstatSync(path.join(lockPath, owner)).isFile()) continue;
-      report.matched.push({ path: lockPath, owner_pid: lock.owner_pid });
+      report.matched.push(lock);
       if (!dryRun) {
         fs.unlinkSync(path.join(lockPath, owner));
         fs.rmdirSync(lockPath);
@@ -205,14 +217,25 @@ function inspectDoctorTrajectory(id, root) {
   return { ...meta, reason };
 }
 
-function fixEmptyTrajectories(root, dryRun) {
+function fixEmptyTrajectories(root, dryRun, plan) {
   const report = { matched: [], removed: [], skipped: [] };
   const dir = trajectoriesRootDir();
   if (!fs.existsSync(dir)) return report;
+  const allowed = plan && new Set(plan.empty_trajectories);
+  const reasons = new Map(plan?.skipped.map(({ id, reason }) => [id, reason]));
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     const id = entry.name;
     const check = inspectDoctorTrajectory(id, root);
+    if (!check.reason && allowed && !allowed.has(id)) {
+      check.reason = reasons.get(id) || 'concurrent_change';
+      if (
+        check.reason === 'read_error' &&
+        !check.workspace_root &&
+        inspectTrajectoryDeletion(id, { activeWorkspace: root }).can_delete
+      )
+        check.reason = null;
+    }
     if (check.reason) {
       report.skipped.push({ id, ...check });
       continue;
@@ -252,11 +275,20 @@ function fixJobArtifacts(dryRun) {
 
 export function applyDoctorFixes(workspaceRoot = process.cwd(), { dryRun = false } = {}) {
   const root = repoRoot(workspaceRoot);
+  const locks = staleStateLocks(root);
+  const planFixes = () =>
+    invokeNativeStateOp('doctor_fix_plan', {
+      home: path.resolve(braidHomeDir()),
+      active: path.resolve(root),
+      deadPids: locks.map((lock) => lock.owner_pid),
+    });
+  let plan = planFixes();
   // Order matters: dead locks first (they block empty-trajectory deletion), then the
   // trajectories, then repo-index entries that point at the deleted dirs.
-  const staleLocks = fixStaleStateLocks(root, Boolean(dryRun));
+  const staleLocks = fixStaleStateLocks(locks, plan, Boolean(dryRun));
   const jobArtifacts = fixJobArtifacts(Boolean(dryRun));
-  const emptyTrajectories = fixEmptyTrajectories(root, Boolean(dryRun));
+  if (plan && (staleLocks.removed.length || jobArtifacts.removed.length)) plan = planFixes();
+  const emptyTrajectories = fixEmptyTrajectories(root, Boolean(dryRun), plan);
   const deadRepoIndexes = fixDeadRepoIndexes(Boolean(dryRun));
   return {
     ok: true,
@@ -300,14 +332,27 @@ export function pruneExpiredJobs(
     };
   }
   const root = repoRoot(workspaceRoot);
-  const cutoffMs = Date.now() - ms;
+  const now = Date.now();
+  const cutoffMs = now - ms;
   const cutoffIso = new Date(cutoffMs).toISOString();
-  const matched = [];
+  let matched = [];
   let protectedCount = 0;
 
   const evalList = (jobs) => {
-    matched.length = 0;
-    protectedCount = 0;
+    // On apply we already own state.lock. Publish the native selection and its
+    // artifact identities together via updateState, without taking a second lock.
+    if (jobs?.length) {
+      const plan = nativeCleanup('retention_prune', workspaceTrajectoryDir(root), jobs, {
+        olderThanMs: ms,
+        now,
+        dryRun: true,
+      });
+      if (plan) {
+        matched = plan.matched_ids;
+        protectedCount = plan.protected_count;
+        return;
+      }
+    }
     const activeFlowIds = collectActiveFlowIds(jobs);
     for (const j of jobs || []) {
       if (isJobProtectedFromPrune(j, activeFlowIds)) {
@@ -315,7 +360,7 @@ export function pruneExpiredJobs(
         continue;
       }
       const ts = Date.parse(j.finished_at || j.started_at || '') || 0;
-      if (ts > 0 && ts < cutoffMs) matched.push(j);
+      if (ts > 0 && ts < cutoffMs) matched.push(j.id);
     }
   };
 
@@ -326,7 +371,7 @@ export function pruneExpiredJobs(
       dry_run: true,
       workspace: root,
       cutoff_iso: cutoffIso,
-      matched_ids: matched.map((j) => j.id),
+      matched_ids: matched,
       deleted_ids: [],
       protected_count: protectedCount,
     };
@@ -335,7 +380,7 @@ export function pruneExpiredJobs(
   let deletedIds = [];
   updateState((state) => {
     evalList(state.jobs);
-    const dropSet = new Set(matched.map((j) => j.id));
+    const dropSet = new Set(matched);
     if (dropSet.size === 0) return;
     state.jobs = (state.jobs || []).filter((j) => !dropSet.has(j.id));
     deletedIds = [...dropSet];

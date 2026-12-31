@@ -16,6 +16,7 @@ import {
 } from './host-sessions.mjs';
 import { deleteWorkspaceJobs, listAllTrajectories } from './job-manage.mjs';
 import { liveJobStatus, loadTrajectoryJobs } from './job-store.mjs';
+import { invokeNativeStateOp } from './native-core.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import { resolveJobRootCaller } from './session-tree.mjs';
 
@@ -66,7 +67,14 @@ export function createAgyDeletedProbe({
       try {
         code = JSON.parse(text)?.code ?? null;
       } catch {}
-      return code === 'not_found' || text.includes('not_found');
+      const body = code === 'not_found' ? code : text;
+      return (
+        invokeNativeStateOp('host_sync_reconcile', {
+          host: 'agy',
+          session: sessionId,
+          fact: { status: res.status, body },
+        })?.deleted ?? body.includes('not_found')
+      );
     } catch {
       return false;
     }
@@ -96,6 +104,20 @@ export function createDshDeletedProbe(connCtx) {
         failure = err;
       }
       if (stored) return false;
+      const fact = {
+        list: typeof persistence.list === 'function',
+        stored_count: persistence.sessions?.size || 0,
+        live_count: liveSessions?.size || 0,
+        live: false,
+        stat: failure ? (failure.code === 'ENOENT' ? 'ENOENT' : 'error') : 'empty',
+        message: String(failure?.message || ''),
+      };
+      const native = invokeNativeStateOp('host_sync_reconcile', {
+        host: 'dsh',
+        session: sessionId,
+        fact,
+      });
+      if (native) return native.deleted;
       if (!failure) return persistenceTrusted(persistence, liveSessions);
       const message = String(failure?.message || '').toLowerCase();
       const missing =
@@ -124,6 +146,7 @@ export function createCodexDeletedProbe({ codexHome = null, databaseSync = undef
       const dbPaths = listCodexStateDbs(home);
       if (dbPaths.length === 0) return false;
       let trustedCount = 0;
+      const databases = [];
       for (const dbPath of dbPaths) {
         let db;
         try {
@@ -132,8 +155,10 @@ export function createCodexDeletedProbe({ codexHome = null, databaseSync = undef
           if (!Array.isArray(columns) || !columns.some((column) => column?.name === 'id')) {
             return false;
           }
-          if (db.prepare('SELECT 1 FROM threads LIMIT 1').get()) trustedCount += 1;
+          const hasRows = Boolean(db.prepare('SELECT 1 FROM threads LIMIT 1').get());
+          if (hasRows) trustedCount += 1;
           if (db.prepare('SELECT 1 FROM threads WHERE id = ? LIMIT 1').get(sessionId)) return false;
+          databases.push({ readable: true, has_id: true, has_rows: hasRows, contains: false });
         } catch {
           return false;
         } finally {
@@ -144,6 +169,16 @@ export function createCodexDeletedProbe({ codexHome = null, databaseSync = undef
       }
       if (trustedCount === 0) return false;
       const rollout = hasCodexRolloutFile(sessionId, home);
+      const native = invokeNativeStateOp('host_sync_reconcile', {
+        host: 'codex',
+        session: sessionId,
+        fact: {
+          databases,
+          rollout_exists: Boolean(rollout.exists),
+          rollout_error: Boolean(rollout.error),
+        },
+      });
+      if (native) return native.deleted;
       return !rollout.exists && !rollout.error;
     } catch {
       return false;
@@ -230,7 +265,7 @@ function collectSessionGroups(targets, host) {
       if (jobHost !== host || sessionId === CLI_SESSION_KEY) continue;
       if (!isSafeSessionId(sessionId)) continue;
       const key = `${trajDir}\n${sessionId}`;
-      if (!groups.has(key)) groups.set(key, { target, sessionId, ids: [] });
+      if (!groups.has(key)) groups.set(key, { target, host, sessionId, ids: [] });
       groups.get(key).ids.push(job.id);
     }
   }
@@ -274,6 +309,11 @@ async function resolveDeletedSessions(groups, host, options, nowMs) {
     probes += 1;
     verdicts.set(group.sessionId, await probeSession(cacheKey, group.sessionId, options, nowMs));
   }
+  const native = invokeNativeStateOp('host_sync_reconcile', {
+    host,
+    verdicts: [...verdicts].filter(([, gone]) => gone),
+  });
+  if (native) return new Set(native.sessions);
   const deleted = new Set();
   for (const [sessionId, gone] of verdicts) {
     if (gone) deleted.add(sessionId);
@@ -286,16 +326,26 @@ async function deleteSessionJobs(groups, deletedSessions) {
   for (const group of groups.values()) {
     if (!deletedSessions.has(group.sessionId)) continue;
     const trajDir = group.target.trajectory_dir;
-    if (!byTrajectory.has(trajDir)) byTrajectory.set(trajDir, { target: group.target, ids: [] });
+    if (!byTrajectory.has(trajDir)) {
+      byTrajectory.set(trajDir, { target: group.target, host: group.host, ids: [] });
+    }
     byTrajectory.get(trajDir).ids.push(...group.ids);
   }
   const deleted = [];
-  for (const [trajDir, { target, ids }] of byTrajectory) {
+  for (const [trajDir, { target, host, ids }] of byTrajectory) {
     const res = await deleteWorkspaceJobs(target.workspace_root || null, {
       ids,
       includeThread: true,
       cancelRunning: false,
       trajectoryDir: trajDir,
+      authorize(job) {
+        const caller = resolveJobRootCaller(job);
+        return (
+          caller.host === host &&
+          deletedSessions.has(caller.sessionId) &&
+          isPruneAllowedForTarget(target)
+        );
+      },
     });
     if (Array.isArray(res?.deleted)) deleted.push(...res.deleted);
   }
@@ -309,7 +359,11 @@ async function runReconcile(host, options, nowMs) {
   if (groups.size === 0) return { ok: true, deleted: [], sessions: [] };
   const sessions = await resolveDeletedSessions(groups, host, options, nowMs);
   if (sessions.size === 0) return { ok: true, deleted: [], sessions: [] };
-  return { ok: true, deleted: await deleteSessionJobs(groups, sessions), sessions: [...sessions] };
+  return {
+    ok: true,
+    deleted: await deleteSessionJobs(groups, sessions),
+    sessions: [...sessions],
+  };
 }
 
 /**

@@ -1,9 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { braidHomeDir, realpathNative, workspaceTrajectoryDir } from './config.mjs';
-import { collectActiveFlowIds, liveJobStatus, settleArtifacts } from './job-store.mjs';
+import {
+  collectActiveFlowIds,
+  liveJobStatus,
+  retryArtifactCleanup,
+  settleArtifacts,
+} from './job-store.mjs';
+import { invokeNativeStateOp, resolveCoreBackend } from './native-core.mjs';
 import { lookupWorkspaceRootInRepoIndex, removeTrajectoryFromRepoIndex } from './repo-family.mjs';
-import { readTextRetry, withStateLock } from './state-lock.mjs';
+import { readTextRetry, withStateLock, withStoreLock } from './state-lock.mjs';
 
 const SAFE_TRAJ_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}$/u;
 
@@ -304,12 +310,105 @@ export function inspectTrajectorySummaryMeta(trajDir, stateRes, activeWorkspace 
   };
 }
 
+// A malformed sibling index can block native root lookup for an unbound legacy
+// state. Distinguish this case from an I/O error; never waive an unreadable file.
+function hasMalformedRepoIndex() {
+  const dir = path.join(braidHomeDir(), 'repo-index');
+  let malformed = false;
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const raw = readTextRetry(path.join(dir, entry.name));
+      try {
+        JSON.parse(raw);
+      } catch {
+        malformed = true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return malformed;
+}
+
+function bareLegacyState(trajDir, state, locked = false) {
+  return (
+    state?.jobs.length === 0 &&
+    !state.workspace_root &&
+    !state.pending_artifacts?.length &&
+    fs
+      .readdirSync(trajDir)
+      .every((name) => name === 'state.json' || (locked && name === 'state.lock'))
+  );
+}
+
+function nativeTrajectory(safe, activeWorkspace, includeExtras, dryRun) {
+  if (resolveCoreBackend() === 'js') return null;
+  const { id, trajDir } = safe;
+  const payload = {
+    home: path.resolve(braidHomeDir()),
+    name: id,
+    active: path.resolve(activeWorkspace || process.cwd()),
+    includeExtras: Boolean(includeExtras),
+  };
+  const stateRes = readTrajectoryStateStrict(trajDir);
+  const check = evaluateDeletionSafety({
+    id,
+    trajDir,
+    stateRes,
+    extras: scanTrajectoryExtras(trajDir),
+    activeWorkspace,
+    includeExtras,
+  });
+  if (
+    !dryRun &&
+    check.ok &&
+    stateRes.state.pending_artifacts?.length &&
+    !fs.existsSync(path.join(trajDir, 'state.lock'))
+  ) {
+    retryArtifactCleanup(trajDir);
+  }
+  const plan = invokeNativeStateOp('trajectory_delete_plan', payload);
+  if (!plan) return null;
+  if (!check.ok) return check;
+  if (
+    plan.reason_code === 'read_error' &&
+    !check.workspace_root &&
+    bareLegacyState(trajDir, stateRes.state) &&
+    hasMalformedRepoIndex()
+  ) {
+    return check;
+  }
+  if (plan.can_delete && dryRun) return check;
+  const result = plan.can_delete
+    ? invokeNativeStateOp('trajectory_delete', payload, { mode: 'rust' })
+    : plan;
+  if (result.deleted) return deletedTrajectory(check);
+  const reason = result.reason_code || 'delete_failed';
+  return {
+    ...check,
+    ok: false,
+    can_delete: false,
+    status:
+      reason === 'not_found' || reason === 'no_state'
+        ? 404
+        : reason === 'delete_failed'
+          ? 500
+          : 409,
+    reason_code: reason,
+    error: `Cannot remove trajectory "${id}": ${reason}.`,
+    ...(result.quarantine ? { partial: true, quarantine: result.quarantine } : {}),
+  };
+}
+
 export function inspectTrajectoryDeletion(
   trajectoryId,
   { activeWorkspace = null, includeExtras = false } = {}
 ) {
   const safe = resolveSafeTrajectoryDir(trajectoryId);
   if (!safe.ok) return { ...safe, can_delete: false, reason_code: safe.code };
+  const native = nativeTrajectory(safe, activeWorkspace, includeExtras, true);
+  if (native) return native;
   const lockPath = path.join(safe.trajDir, 'state.lock');
   return withStateLock(lockPath, () =>
     evaluateDeletionSafety({
@@ -333,8 +432,23 @@ export function deleteTrajectoryById(
   let quarantined = null;
   let inspection;
   try {
-    inspection = withStateLock(path.join(trajDir, 'state.lock'), () => {
+    const native = nativeTrajectory(safe, activeWorkspace, includeExtras, dryRun);
+    if (native && (dryRun || !native.can_delete || native.deleted)) {
+      return { deleted: false, dry_run: Boolean(dryRun), ...native };
+    }
+    // Only the bare legacy case needs the host's per-index check under the native lock.
+    const lock = native ? withStoreLock : withStateLock;
+    inspection = lock(path.join(trajDir, 'state.lock'), () => {
       const stateRes = readTrajectoryStateStrict(trajDir);
+      if (native && !bareLegacyState(trajDir, stateRes.state, true)) {
+        return {
+          ok: false,
+          status: 409,
+          can_delete: false,
+          reason_code: 'concurrent_change',
+          error: 'Trajectory changed during deletion; refusing to remove it.',
+        };
+      }
       if (
         !dryRun &&
         stateRes.ok &&
@@ -409,6 +523,11 @@ export function deleteTrajectoryById(
       error: err?.message || `Failed to remove trajectory "${inspection.id}".`,
     };
   }
+  return deletedTrajectory(inspection);
+}
+
+function deletedTrajectory(inspection) {
+  const trajDir = inspection.trajectory_dir;
   const indexRemoved = removeTrajectoryFromRepoIndex(trajDir);
   return {
     ok: true,
