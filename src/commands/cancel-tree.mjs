@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import { invokeNativeRuntimeOp, resolveCoreBackend } from '../native-core.mjs';
 import { workspaceTrajectoryDir } from '../config.mjs';
 import {
   applyWorkerExit,
@@ -113,9 +115,11 @@ export function requestSafeJobCancellation(id, root, opts = {}) {
     prior.status === 'running' || (prior.cancel_requested_at && !workerGone(prior.worker_check))
       ? probe(prior)
       : prior.worker_check;
-  let changed = false;
+  let changed = opts.registered?.has(id) ?? false;
   let job = prior;
-  if (prior.status === 'running') {
+  // Native registration has already checked and written the entire tree. Only a confirmed
+  // worker exit still needs the host's locked sidecar/receipt settlement.
+  if (prior.status === 'running' && (!opts.registered || workerGone(check))) {
     let error;
     updateTrajectoryState(
       dir,
@@ -329,8 +333,42 @@ export async function settleFlowDescendants(
 }
 
 export function cancelJobTree(id, root, opts = {}) {
+  return cancelWithProbe(id, root, opts, opts.probe || createWorkerProbe(opts));
+}
+
+function registerTree(id, root, dir, opts) {
+  if (resolveCoreBackend() === 'js') return null;
+  // Never substitute OS evidence for an injected probe, clock, signal or authorization hook.
+  if (Object.keys(opts).some((key) => !['trajectoryDir', 'expected', 'waitMs'].includes(key))) {
+    return null;
+  }
+  const expected = opts.expected ?? readJob(dir, id);
+  if (!expected || expected.id !== id) return null;
+  const dirs = new Set([path.resolve(dir)]);
+  if (!opts.trajectoryDir) {
+    for (const entry of resolveFamilyTrajectories(root))
+      dirs.add(path.resolve(entry.trajectory_dir));
+  }
+  try {
+    return invokeNativeRuntimeOp('cancel_tree', { dirs: [...dirs], expected });
+  } catch (err) {
+    // Legacy layouts and contended locks may need the JS transaction. Never replay a marker
+    // if any part of the tree could already have been committed.
+    if (
+      err.effect === 'not_applied' &&
+      ['invalid_input', 'corrupt_state', 'execution_failed', 'not_found'].includes(err.category)
+    )
+      return null;
+    throw err;
+  }
+}
+
+function cancelWithProbe(id, root, opts, probe) {
   const dir = opts.trajectoryDir || workspaceTrajectoryDir(root);
-  const probe = opts.probe || createWorkerProbe(opts);
+  const registration = registerTree(id, root, dir, opts);
+  if (registration) {
+    opts = { ...opts, registered: new Set(registration.requested), expected: registration.job };
+  }
   let res = requestAndSignal(id, root, { ...opts, probe, trajectoryDir: dir });
   if (!res.ok) return res;
   if (
@@ -467,7 +505,7 @@ export async function cancelAndWait(id, root, opts = {}) {
       };
   }
   const deadline = now() + Math.max(0, waitMs);
-  let res = cancelJobTree(id, root, { ...opts, probe: initialProbe });
+  let res = cancelWithProbe(id, root, opts, initialProbe);
   const initial = res;
   // 已写入终态的清理失败无法通过轮询 PID 修复。仍有 worker 或目标待核实时才继续等待。
   while (res.ok && res.remaining.some((item) => !item.id.endsWith(':tree')) && now() < deadline) {
@@ -480,7 +518,7 @@ export async function cancelAndWait(id, root, opts = {}) {
         jobs = [cur, ...descendants.map((d) => d.job)].filter(Boolean);
       } catch {}
       const probe = await exitProbe.next({ jobs, deadlineAt: deadline });
-      res = cancelJobTree(id, root, { ...opts, probe, expected: res.job });
+      res = cancelWithProbe(id, root, { ...opts, expected: res.job }, probe);
       continue;
     }
     // 写入取消标记后原快照必然变化。只观察同一执行退出，不再提交或发送信号。

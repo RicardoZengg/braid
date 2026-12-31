@@ -1,4 +1,5 @@
 import { die, JOB_EXIT_CODES } from './cli-args.mjs';
+import { invokeNativeRuntimeOp } from './native-core.mjs';
 import { writeSettledJobResponse } from './job-diagnostics.mjs';
 import {
   currentExecution,
@@ -17,6 +18,7 @@ import {
   createWaitProbe,
   DEFAULT_WAIT_IDENTITY_RECHECK_MS,
   jobWatchPaths,
+  readWaitSnapshot,
   watchWait,
 } from './watch-wait.mjs';
 
@@ -34,6 +36,10 @@ export function collectUniqueWaitIds(opts) {
   const raw = [];
   if (opts.id) raw.push(opts.id);
   if (Array.isArray(opts._)) raw.push(...opts._);
+  const native = invokeNativeRuntimeOp('wait_ids_and_exit', {
+    ids: raw.map((token) => String(token || '')),
+  });
+  if (native) return native.ids;
   const seen = new Set();
   const ids = [];
   for (const token of raw) {
@@ -46,6 +52,10 @@ export function collectUniqueWaitIds(opts) {
 }
 
 export function computeBatchExitCode(statuses) {
+  const native = invokeNativeRuntimeOp('wait_ids_and_exit', {
+    statuses: Array.from(statuses, String),
+  });
+  if (native) return native.exitCode;
   let worstCode = 0;
   let worstSeverity = -1;
   for (const status of statuses) {
@@ -255,8 +265,15 @@ function buildEarlyExitHint(earlyExit, pendingIds) {
     : `${running} Handle the trigger job(s) first.`;
 }
 
-function readBatchEntries(ids, rootsById, defaultRoot, probe, missingMessage, previous) {
+function readBatchEntries(ids, rootsById, defaultRoot, probe, missingMessage, previous, options) {
+  const roots = new Set(rootsById.values());
+  const root = roots.size ? roots.values().next().value : defaultRoot;
+  const snapshot = roots.size <= 1 && readWaitSnapshot(root, { ids, ...options });
   const stateByRoot = new Map();
+  if (snapshot && snapshot.jobs.length === ids.length) {
+    stateByRoot.set(root, snapshot.jobs);
+    for (const id of ids) rootsById.set(id, root);
+  }
   const jobsForRoot = (targetRoot) => {
     if (!stateByRoot.has(targetRoot)) stateByRoot.set(targetRoot, loadState(targetRoot).jobs || []);
     return stateByRoot.get(targetRoot);
@@ -306,13 +323,16 @@ export async function waitForBatchJobs(
 ) {
   const rootsById = new Map();
   const workerProbe = createWaitProbe({ identityRecheckMs });
+  const options = { failFast, stallMs: stallMs ?? null };
   const readInitial = () =>
     readBatchEntries(
       ids,
       rootsById,
       root,
       workerProbe,
-      (id) => `no job "${id}" in this repository`
+      (id) => `no job "${id}" in this repository`,
+      null,
+      options
     );
   const readActive = (previous) =>
     readBatchEntries(
@@ -321,7 +341,8 @@ export async function waitForBatchJobs(
       root,
       workerProbe,
       (id) => `job record "${id}" disappeared from state.json`,
-      previous
+      previous,
+      options
     );
 
   let entries = readInitial();

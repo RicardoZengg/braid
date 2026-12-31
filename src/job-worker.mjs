@@ -29,6 +29,7 @@ import {
   resolveTargetBinary,
 } from './targets.mjs';
 import { die, resolveSendBudgetMs } from './cli-args.mjs';
+import { invokeNativeRuntimeOp, resolveCoreBackend } from './native-core.mjs';
 import { buildDelegationShellEnv, resolveWindowsGitBash } from './win-shell.mjs';
 import {
   finishJob,
@@ -374,7 +375,7 @@ async function finalizeCompletedWorkerJob({
   const current = captureGitBaseline(spec.cwd);
   const porcelainDelta = computePorcelainDelta(gitBaseline.statusMap, current.statusMap);
   const delta = mergeDeltaEntries(porcelainDelta, collectGitFiles(spec.cwd, gitBaseline, current));
-  const verification = spec.verify_cmd
+  const verified = spec.verify_cmd
     ? runWorkspaceVerification({ command: spec.verify_cmd, cwd: spec.cwd })
     : null;
   const { deliverable: baseDeliverable, hasWarnings: baseWarnings } = appendWorkspaceDeltaReport(
@@ -383,10 +384,15 @@ async function finalizeCompletedWorkerJob({
     delta,
     Boolean(runResult.observationWarnings?.length)
   );
+  const plan = invokeNativeRuntimeOp('worker_finalize_plan', {
+    verification: verified,
+    warnings: baseWarnings,
+  });
+  const verification = plan?.verification ?? verified;
   const deliverable = verification
     ? `${baseDeliverable}${formatVerificationFooter(verification)}`
     : baseDeliverable;
-  const hasWarnings = baseWarnings || Boolean(verification && !verification.ok);
+  const hasWarnings = plan?.warnings ?? (baseWarnings || Boolean(verification && !verification.ok));
   logWorkerCompletion(driver, spec, runResult, started);
 
   // Verification can commit or change branches after the target's delta was captured.
@@ -426,6 +432,22 @@ async function finalizeCompletedWorkerJob({
 
 // 探测在锁外完成。普通任务没有独立的 execution_seq，锁内还要比较本轮启动记录。
 export function updateWorkerExecution(worker, fields, root) {
+  if (worker.target && fields.target_pid && resolveCoreBackend() !== 'js') {
+    try {
+      const result = invokeNativeRuntimeOp('worker_record_target', {
+        dir: path.resolve(workspaceStateDir(root)),
+        expected: worker,
+        fields,
+      });
+      if (result) {
+        if (result.accepted) Object.assign(worker, result.job);
+        return result.accepted;
+      }
+    } catch (err) {
+      // Older trajectories may lack the fields required by the strict store decoder.
+      if (err.category !== 'corrupt_state' || err.effect !== 'not_applied') throw err;
+    }
+  }
   const accepted = updateTrajectoryState(
     workspaceStateDir(root),
     (state) => {
@@ -502,6 +524,10 @@ export async function cmdWorker(jobId) {
   await runWorkerLifecycle(jobId, {
     async onError({ error, spec }) {
       const reason = error?.reason || error?.message || 'target_error';
+      if (error?.message) {
+        const plan = invokeNativeRuntimeOp('worker_finalize_plan', { error: error.message });
+        if (plan) error.message = plan.error;
+      }
       if (reason === 'canceled') return;
       let cooldownConfig = null;
       try {
@@ -575,6 +601,10 @@ export async function cmdWorker(jobId) {
       const spawnCmd = buildSpawnCommand(spec.binary, inv.args, process.platform, env, cwd);
       const rememberSession = (convId) => rememberWorkerSession(job, driver.id, convId, root);
 
+      const execution = invokeNativeRuntimeOp('budget_resolve', {
+        kind: 'execution',
+        raw: spec.timeout ?? null,
+      });
       const runResult = await runStreaming({
         driver,
         binary: spawnCmd.cmd,
@@ -584,7 +614,10 @@ export async function cmdWorker(jobId) {
         cwd,
         env,
         job,
-        budget: resolveSendBudgetMs(spec.timeout),
+        budget:
+          execution?.kind === 'infinite'
+            ? null
+            : (execution?.ms ?? resolveSendBudgetMs(spec.timeout)),
         stallTimeout: job.stall_timeout,
         effort: spec.effort || job.effort,
         signal,
