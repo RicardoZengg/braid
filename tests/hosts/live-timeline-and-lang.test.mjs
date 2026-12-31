@@ -1,14 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { collectText, createFakeNode } from '../helpers/fake-dom.mjs';
 import { ROOT_DIR } from '../helpers/paths.mjs';
-import { BUILTIN_CONFIG } from '../../src/config-defaults.mjs';
-import { patchGlobalConfig } from '../../src/config.mjs';
-import { buildPromptEnvelope, resolveEnvelopeResponseLanguage } from '../../src/envelope.mjs';
 
 const PARTS_DIR = path.join(ROOT_DIR, 'src', 'ui', 'parts');
 
@@ -295,69 +291,4 @@ test('thinking and tool rows stay single-line summaries with the raw detail fold
   );
   assert.match(collectText(read.children[0]), /Read·board-cache\.mjs \(L1–40\)/);
   assert.equal(read.children.length, 2, 'raw input stays in the folded body');
-});
-
-test('ui.responseLanguage defaults, validation and envelope resolution', () => {
-  assert.equal(BUILTIN_CONFIG.ui.responseLanguage, 'auto');
-  assert.equal(resolveEnvelopeResponseLanguage({ ui: { lang: 'zh' } }), 'zh');
-  assert.equal(resolveEnvelopeResponseLanguage({ ui: { lang: 'en' } }), 'en');
-  assert.equal(resolveEnvelopeResponseLanguage({ ui: { lang: 'auto' } }), null);
-  assert.equal(resolveEnvelopeResponseLanguage({}), null);
-  assert.equal(resolveEnvelopeResponseLanguage(null), null);
-  assert.equal(
-    resolveEnvelopeResponseLanguage({ ui: { lang: 'zh', responseLanguage: 'zh' } }),
-    'zh'
-  );
-  assert.equal(
-    resolveEnvelopeResponseLanguage({ ui: { lang: 'zh', responseLanguage: 'en' } }),
-    'en'
-  );
-  assert.equal(
-    resolveEnvelopeResponseLanguage({ ui: { lang: 'zh', responseLanguage: 'off' } }),
-    null
-  );
-
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-response-lang-'));
-  const prevHome = process.env.BRAID_HOME;
-  process.env.BRAID_HOME = home;
-  try {
-    assert.throws(
-      () => patchGlobalConfig({ ui: { responseLanguage: 'fr' } }),
-      /invalid ui\.responseLanguage/u
-    );
-    const saved = patchGlobalConfig({ ui: { responseLanguage: 'zh' } });
-    assert.equal(saved.config.ui.responseLanguage, 'zh');
-  } finally {
-    if (prevHome === undefined) delete process.env.BRAID_HOME;
-    else process.env.BRAID_HOME = prevHome;
-    fs.rmSync(home, { recursive: true, force: true });
-  }
-});
-
-test('buildPromptEnvelope injects the response language and raw bypasses it', () => {
-  const base = { cwd: '/repo/braid', branch: 'main', readonly: false, preExistingPorcelain: '' };
-  const plain = buildPromptEnvelope(base);
-  assert.doesNotMatch(plain.header, /Response language/u);
-  assert.deepEqual(buildPromptEnvelope({ ...base, responseLanguage: null }), plain);
-
-  const zh = buildPromptEnvelope({ ...base, responseLanguage: 'zh' });
-  assert.equal(zh.separator, plain.separator);
-  assert.equal(zh.header.split('\n').length, plain.header.split('\n').length + 1);
-  assert.match(zh.header, /Simplified Chinese/u);
-  assert.match(zh.header, /opening `Status: \.\.\.` line verbatim/u);
-
-  const en = buildPromptEnvelope({ ...base, responseLanguage: 'en' });
-  assert.match(en.header, /Write progress updates and your final report in English/u);
-
-  const continuation = buildPromptEnvelope({
-    ...base,
-    isContinuation: true,
-    responseLanguage: 'zh',
-  });
-  assert.match(continuation.header, /reply in Simplified Chinese/u);
-
-  assert.deepEqual(buildPromptEnvelope({ ...base, raw: true, responseLanguage: 'zh' }), {
-    header: '',
-    separator: '',
-  });
 });

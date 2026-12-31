@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { apply as applyDshPlugin } from '../../dsh/index.mjs';
-import { workspaceTrajectoryDir } from '../../src/config.mjs';
-import { cancelBoardJob } from '../../src/sidebar-state.mjs';
+import { workspaceTrajectoryDir } from '../../src/workspace-paths.mjs';
+import { cancelBoardJob } from '../helpers/native.mjs';
 import { ROOT_DIR } from '../helpers/paths.mjs';
 import {
   cancelTarget,

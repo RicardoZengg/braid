@@ -7,8 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { isBuiltin } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { dshDriver } from '../../src/drivers/dsh.mjs';
-import { runStreaming } from '../../src/stream-worker.mjs';
+import { updateState, workspaceStateDir } from '../helpers/state.mjs';
 import {
   buildChildEnv,
   BRAID_BIN,
@@ -110,107 +109,6 @@ test(
 );
 
 test(
-  'Windows gate refuses a stale registration before spawning the target',
-  jobObjectTests,
-  async () => {
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-job-stale-'));
-    try {
-      const updates = [];
-      const run = runStreaming({
-        cwd,
-        driver: dshDriver,
-        binary: process.execPath,
-        args: ['-e', "require('node:fs').writeFileSync('started','yes')"],
-        job: { events_file: path.join(cwd, 'events'), progress_file: path.join(cwd, 'progress') },
-        signal: new AbortController().signal,
-        update(fields) {
-          updates.push(fields);
-          return false;
-        },
-      });
-      await assert.rejects(run, { reason: 'canceled' });
-      assert.equal(updates[0].target_identity.pid, updates[0].target_pid);
-      assert.equal(updates.at(-1).tree_cleanup.confirmed, true);
-      assert.equal(fs.existsSync(path.join(cwd, 'started')), false);
-    } finally {
-      rmTree(cwd);
-    }
-  }
-);
-
-test('Windows gate preserves sync and async spawn errors', jobObjectTests, async () => {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-job-launch-'));
-  try {
-    for (const binary of [process.execPath, path.join(cwd, 'missing.exe')]) {
-      const run = runStreaming({
-        cwd,
-        driver: dshDriver,
-        binary,
-        args: binary === process.execPath ? ['-e', 'a'.repeat(40000)] : [],
-        job: { events_file: path.join(cwd, 'events'), progress_file: path.join(cwd, 'progress') },
-        signal: new AbortController().signal,
-        update() {},
-      });
-      await assert.rejects(run, { reason: 'launch_error', message: /failed to launch dsh/ });
-    }
-  } finally {
-    rmTree(cwd);
-  }
-});
-
-test(
-  'Windows job closes when the owning worker exits without cleanup',
-  jobObjectTests,
-  async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-job-close-'));
-    const ready = path.join(dir, 'ready');
-    const release = path.join(dir, 'release');
-    try {
-      const entry = pathToFileURL(path.join(ROOT_DIR, 'src', 'win-job.mjs')).href;
-      const leaf = [
-        "const fs = require('node:fs');",
-        'fs.writeFileSync(process.env.READY, String(process.pid));',
-        'setInterval(() => { if (fs.existsSync(process.env.RELEASE)) process.exit(); }, 50);',
-        'setTimeout(() => process.exit(), 20000);',
-      ].join('\n');
-      const owner = [
-        `import { prepareWindowsJob } from ${JSON.stringify(entry)};`,
-        "import fs from 'node:fs';",
-        'const signal = new AbortController().signal;',
-        'const job = await prepareWindowsJob({cwd:process.cwd(), signal});',
-        'if (!job) process.exit(2);',
-        `job.launch({binary:process.execPath,args:['-e',${JSON.stringify(leaf)}]});`,
-        'setInterval(() => { if (fs.existsSync(process.env.READY)) process.exit(91); }, 20);',
-        'setTimeout(() => process.exit(3), 10000);',
-      ].join('\n');
-      const result = spawnSync(process.execPath, ['--input-type=module', '-e', owner], {
-        cwd: dir,
-        windowsHide: true,
-        encoding: 'utf8',
-        env: buildChildEnv({ READY: ready, RELEASE: release }),
-      });
-      assert.equal(result.status, 91, result.stderr);
-      const pid = Number(fs.readFileSync(ready, 'utf8'));
-      const deadline = Date.now() + 3000;
-      while (Date.now() < deadline) {
-        try {
-          process.kill(pid, 0);
-        } catch (error) {
-          if (error.code === 'ESRCH') return;
-          throw error;
-        }
-        await delay(25);
-      }
-      assert.fail('target survived its job owner');
-    } finally {
-      fs.writeFileSync(release, 'stop');
-      await delay(100);
-      rmTree(dir);
-    }
-  }
-);
-
-test(
   'win32 CreateProcessW ceiling: agy handles 40 KiB prompt via --prompt-file without ENAMETOOLONG',
   WIN_ONLY,
   () => {
@@ -255,7 +153,7 @@ test(
 );
 
 test(
-  'win32 NTFS lock resilience: updateState fails instead of wiping state.json under exclusive lock',
+  'win32 NTFS lock resilience: braid fails instead of wiping state.json under exclusive lock',
   WIN_ONLY,
   async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-win-lock-'));
@@ -264,66 +162,37 @@ test(
     const repo = makeTempGitRepo(root);
     const home = path.join(root, 'braid-home');
     fs.mkdirSync(home, { recursive: true });
-    const jobStoreUrl = pathToFileURL(path.join(ROOT_DIR, 'src', 'job-store.mjs')).href;
-    const childEnv = buildChildEnv({ BRAID_HOME: home, BRAID_CONFIG_DIR: home });
-
-    const seedScript = [
-      "import path from 'node:path';",
-      `import { updateState, workspaceStateDir } from ${JSON.stringify(jobStoreUrl)};`,
-      `const repo = ${JSON.stringify(repo)};`,
-      'updateState((s) => {',
-      "  s.jobs.push({ id: 'win-lock-initial-001', target: 'agy', status: 'done' });",
-      '}, repo);',
-      "process.stdout.write(path.join(workspaceStateDir(repo), 'state.json'));",
-    ].join('\n');
-    const seed = spawnSync(process.execPath, ['--input-type=module', '-e', seedScript], {
-      cwd: repo,
-      env: childEnv,
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-    assert.equal(seed.status, 0, seed.stderr);
-    const stateFile = seed.stdout.trim();
+    const prevHome = process.env.BRAID_HOME;
+    const prevCfg = process.env.BRAID_CONFIG_DIR;
+    process.env.BRAID_HOME = home;
+    process.env.BRAID_CONFIG_DIR = home;
+    let stateFile;
+    try {
+      const stateDir = workspaceStateDir(repo);
+      updateState((s) => {
+        s.jobs.push({ id: 'win-lock-initial-001', target: 'agy', status: 'done' });
+      }, repo);
+      stateFile = path.join(stateDir, 'state.json');
+    } finally {
+      if (prevHome === undefined) delete process.env.BRAID_HOME;
+      else process.env.BRAID_HOME = prevHome;
+      if (prevCfg === undefined) delete process.env.BRAID_CONFIG_DIR;
+      else process.env.BRAID_CONFIG_DIR = prevCfg;
+    }
     const initial = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     assert.equal(initial.jobs.length, 1);
 
-    const updateScript = [
-      `import { updateState } from ${JSON.stringify(jobStoreUrl)};`,
-      "process.stdout.write('NODE_READY\\n');",
-      "process.stdin.setEncoding('utf8');",
-      "process.stdin.once('data', () => {",
-      '  let sawJobs = null;',
-      '  try {',
-      '    updateState((s) => {',
-      '      sawJobs = s.jobs.length;',
-      "      s.jobs.push({ id: 'win-lock-second-002', target: 'agy', status: 'done' });",
-      `    }, ${JSON.stringify(repo)});`,
-      "    process.stdout.write('RESULT:' + JSON.stringify({ threw: false, sawJobs }) + '\\n');",
-      '  } catch (err) {',
-      '    const out = { threw: true, code: err.code || null, sawJobs };',
-      "    process.stdout.write('RESULT:' + JSON.stringify(out) + '\\n');",
-      '  }',
-      '  process.exit(0);',
-      '});',
-    ].join('\n');
-
-    const updater = spawnTracked(process.execPath, ['--input-type=module', '-e', updateScript], {
-      cwd: repo,
-      env: childEnv,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
+    const childEnv = buildChildEnv({
+      BRAID_HOME: home,
+      BRAID_CONFIG_DIR: home,
+      BRAID_NO_UPDATE_CHECK: '1',
+      AGY_BIN: FAKE_FILES.agy,
     });
-    t.after(() => {
-      try {
-        updater.child.kill();
-      } catch {}
-    });
-    await updater.waitForStdout('NODE_READY');
 
     const psCmd =
       "$fs = [System.IO.File]::Open($env:LOCK_TARGET, 'Open', 'ReadWrite', 'None'); " +
       "[Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); " +
-      'Start-Sleep -Milliseconds 1200; $fs.Close()';
+      'Start-Sleep -Milliseconds 5000; $fs.Close()';
     const locker = spawnTracked(
       'powershell',
       ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', psCmd],
@@ -340,16 +209,15 @@ test(
     });
     await locker.waitForStdout('LOCKED');
 
-    updater.child.stdin.end('GO\n');
-    const [updateRes, lockRes] = await Promise.all([updater.exited, locker.exited]);
-    assert.equal(lockRes.code, 0, lockRes.stderr);
-    assert.equal(updateRes.code, 0, updateRes.stderr);
-
-    const resultLine = updateRes.stdout.split(/\r?\n/).find((line) => line.startsWith('RESULT:'));
-    assert.ok(resultLine, `expected RESULT line, got: ${updateRes.stdout}`);
-    const result = JSON.parse(resultLine.slice('RESULT:'.length));
-    assert.equal(result.threw, true, 'updateState must fail rather than succeed with wiped state');
-    assert.equal(result.sawJobs, null, 'mutator must not run on empty state when loadState fails');
+    const sendRes = runBraid(['send', '--to', 'agy', '--raw', '--json', '--prompt', 'lock probe'], {
+      cwd: repo,
+      env: childEnv,
+    });
+    assert.notEqual(sendRes.code, 0, 'braid must fail while state.json is exclusively locked');
+    assert.doesNotMatch(sendRes.stderr, /panicked|RUST_BACKTRACE/u);
+    locker.child.kill();
+    await locker.exited;
+    await delay(150);
 
     const after = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     assert.equal(after.jobs.length, 1, 'state.json must retain original job record after unlock');

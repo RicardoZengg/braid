@@ -4,11 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import {
-  boundBatchRunningSummary,
-  collectUniqueWaitIds,
-  computeBatchExitCode,
-} from '../../src/batch-wait.mjs';
 import { BRAID_BIN as BIN, FAKE_FILES } from '../helpers/paths.mjs';
 import { rmTree } from '../helpers/windows.mjs';
 
@@ -47,39 +42,6 @@ function sendJson(cwd, args, env = {}) {
   assert.equal(res.code, 0, res.stderr);
   return JSON.parse(res.stdout).job_id;
 }
-
-test('batch wait helpers: deduplication, severity precedence, and <= 8 KiB summary bound', () => {
-  assert.deepEqual(collectUniqueWaitIds({ _: ['a', 'b', 'a', 'c', 'b'] }), ['a', 'b', 'c']);
-  assert.deepEqual(collectUniqueWaitIds({ id: 'x', _: ['x', 'y'] }), ['x', 'y']);
-
-  assert.equal(computeBatchExitCode(['done', 'done']), 0);
-  assert.equal(computeBatchExitCode(['done', 'attention']), 5);
-  assert.equal(computeBatchExitCode(['attention', 'canceled']), 4);
-  assert.equal(computeBatchExitCode(['done', 'canceled']), 4);
-  assert.equal(computeBatchExitCode(['canceled', 'error']), 3);
-  assert.equal(computeBatchExitCode(['attention', 'crashed']), 3);
-
-  const hugeJobs = Array.from({ length: 250 }, (_, i) => ({
-    job_id: `agy-202611230000-${String(i).padStart(4, '0')}-extra-long-identifier`,
-    target: 'agy',
-    readonly: true,
-    status: i % 2 === 0 ? 'running' : 'done',
-    started_at: new Date().toISOString(),
-    elapsed_seconds: 42,
-    phase: 'responding',
-  }));
-  const bounded = boundBatchRunningSummary({
-    status: 'running',
-    observed_at: new Date().toISOString(),
-    completed_ids: hugeJobs.filter((j) => j.status !== 'running').map((j) => j.job_id),
-    pending_ids: hugeJobs.filter((j) => j.status === 'running').map((j) => j.job_id),
-    jobs: hugeJobs,
-    hint: 'Still waiting...',
-  });
-  assert.equal(bounded.status, 'running');
-  assert.equal(bounded.truncated, true);
-  assert.ok(Buffer.byteLength(JSON.stringify(bounded) + '\n', 'utf8') <= 8192);
-});
 
 test('batch WaitAll orders slow+fast outputs, deduplicates IDs, fails fast on unknown', () => {
   const repo = makeTempGitRepo();

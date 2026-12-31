@@ -15,8 +15,12 @@ import {
   saveWorkflowCheckpoint,
 } from '../../src/flow/checkpoint.mjs';
 import { buildStagedSummaryMarkdown } from '../../src/flow/staged-runner.mjs';
-import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
+import { loadState, updateState, workspaceStateDir } from '../helpers/state.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { BRAID_BIN } from '../helpers/paths.mjs';
+
+const braidInHome = (args, options = {}) =>
+  runBraidInHome(args, { ...options, env: { BRAID_BIN, ...options.env } });
 
 function saveFlowJob(repo, id, overrides = {}) {
   const dir = path.join(workspaceStateDir(repo), 'jobs');
@@ -292,7 +296,7 @@ test('flow cancel cancels a paused workflow and rejects stale writes', async () 
     workflow.waiting_stage = 's2';
     saveFlowJob(repo, 'flow-paused', { status: 'attention', reason: 'waiting_approval', workflow });
 
-    const res = runBraidInHome(['flow', 'cancel', 'flow-paused', '--json'], { cwd: repo, home });
+    const res = braidInHome(['flow', 'cancel', 'flow-paused', '--json'], { cwd: repo, home });
     assert.equal(res.code, 0, res.stderr);
     const parsed = JSON.parse(res.stdout);
     assert.equal(parsed.ok, true);
@@ -319,7 +323,7 @@ test('flow cancel cancels a paused workflow and rejects stale writes', async () 
       s.phase = 'done';
     });
     saveFlowJob(repo, 'flow-done', { status: 'done', pid: null, workflow: doneWf });
-    const doneCancel = runBraidInHome(['flow', 'cancel', 'flow-done', '--json'], {
+    const doneCancel = braidInHome(['flow', 'cancel', 'flow-done', '--json'], {
       cwd: repo,
       home,
     });
@@ -345,7 +349,7 @@ test('braid flow cancel stops a running flow and its live child job', async () =
         "prompt: 'hang now' }] }],\n" +
         '};\n'
     );
-    const started = runBraidInHome(['flow', flowPath, '--json', '--prompt', 'cancel demo'], {
+    const started = braidInHome(['flow', flowPath, '--json', '--prompt', 'cancel demo'], {
       cwd: repo,
       home,
       env: { FAKE_CODEX_HANG: '1' },
@@ -365,7 +369,7 @@ test('braid flow cancel stops a running flow and its live child job', async () =
     assert.ok(child, 'the hanging child job should be dispatched');
     const seqBefore = flow.workflow.execution_seq;
 
-    const res = runBraidInHome(['flow', 'cancel', flowId, '--json'], { cwd: repo, home });
+    const res = braidInHome(['flow', 'cancel', flowId, '--json'], { cwd: repo, home });
     assert.equal(res.code, 0, res.stderr);
     assert.equal(JSON.parse(res.stdout).was_running, true);
 
@@ -460,12 +464,12 @@ test('braid flow rerun --from re-executes downstream and preserves upstream outp
         '};\n'
     );
 
-    const started = runBraidInHome(['flow', flowPath, '--json', '--prompt', 'rerun demo'], {
+    const started = braidInHome(['flow', flowPath, '--json', '--prompt', 'rerun demo'], {
       cwd: repo,
       home,
     });
     const flowId = JSON.parse(started.stdout).flow_id;
-    const waited = runBraidInHome(['wait', flowId, '--timeout', '90s'], { cwd: repo, home });
+    const waited = braidInHome(['wait', flowId, '--timeout', '90s'], { cwd: repo, home });
     assert.equal(waited.code, 0, waited.stderr);
 
     let flow = loadState(repo).jobs.find((j) => j.id === flowId);
@@ -475,7 +479,7 @@ test('braid flow rerun --from re-executes downstream and preserves upstream outp
     assert.ok(s1JobId && s2JobId);
     assert.equal(fs.readFileSync(path.join(repo, '.s1-count'), 'utf8'), '1');
 
-    const rerun = runBraidInHome(['flow', 'rerun', flowId, '--from', 's2', '--wait'], {
+    const rerun = braidInHome(['flow', 'rerun', flowId, '--from', 's2', '--wait'], {
       cwd: repo,
       home,
     });

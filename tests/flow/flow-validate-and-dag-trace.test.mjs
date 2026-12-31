@@ -10,8 +10,12 @@ import {
   renderTraceMarkdown,
 } from '../../src/flow/trace-render.mjs';
 import { traceFilePath } from '../../src/flow/trace.mjs';
-import { loadState, updateState } from '../../src/job-store.mjs';
+import { loadState, updateState } from '../helpers/state.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { BRAID_BIN } from '../helpers/paths.mjs';
+
+const braidInHome = (args, options = {}) =>
+  runBraidInHome(args, { ...options, env: { BRAID_BIN, ...options.env } });
 
 const task = (key, target = 'codex', extra = {}) => ({
   key,
@@ -53,7 +57,7 @@ test('braid flow validate passes a staged DAG + retry flow and writes zero jobs'
     writeStaged(repo, 'dagflow', validWorkflow);
     const before = loadState(repo).jobs.length;
 
-    const json = runBraidInHome(['flow', 'validate', 'dagflow', '--json'], { cwd: repo, home });
+    const json = braidInHome(['flow', 'validate', 'dagflow', '--json'], { cwd: repo, home });
     assert.equal(json.code, 0, json.stderr);
     const data = JSON.parse(json.stdout);
     assert.equal(data.ok, true);
@@ -68,7 +72,7 @@ test('braid flow validate passes a staged DAG + retry flow and writes zero jobs'
     assert.match(data.mermaid, /onFail/u);
     assert.match(data.mermaid, /retry \(<=2\)/u);
 
-    const text = runBraidInHome(['flow', 'validate', 'dagflow'], { cwd: repo, home });
+    const text = braidInHome(['flow', 'validate', 'dagflow'], { cwd: repo, home });
     assert.equal(text.code, 0, text.stderr);
     assert.match(text.stdout, /Flow dagflow \(staged\): VALID/u);
     assert.match(text.stdout, /Definition hash:/u);
@@ -120,7 +124,7 @@ test('braid flow validate rejects invalid workflows with structured error codes'
     ];
     for (const c of cases) {
       writeStaged(repo, c.name, c.workflow);
-      const res = runBraidInHome(['flow', 'validate', c.name, '--json'], { cwd: repo, home });
+      const res = braidInHome(['flow', 'validate', c.name, '--json'], { cwd: repo, home });
       assert.notEqual(res.code, 0, `${c.name} should fail`);
       const data = JSON.parse(res.stdout);
       assert.equal(data.ok, false, c.name);
@@ -134,7 +138,7 @@ test('braid flow validate rejects invalid workflows with structured error codes'
     const cfgFile = path.join(repo, '.braid', 'config.json');
     fs.writeFileSync(cfgFile, JSON.stringify({ agents: { codex: { enabled: false } } }));
     try {
-      const res = runBraidInHome(['flow', 'validate', 'disabled', '--json'], { cwd: repo, home });
+      const res = braidInHome(['flow', 'validate', 'disabled', '--json'], { cwd: repo, home });
       assert.notEqual(res.code, 0);
       const data = JSON.parse(res.stdout);
       assert.ok(data.errors.some((e) => e.code === 'target_disabled' && e.target === 'codex'));
@@ -160,7 +164,7 @@ test('braid flow validate imports a functional flow without invoking its runner'
         '};',
       ].join('\n')
     );
-    const res = runBraidInHome(['flow', 'validate', 'func', '--json'], { cwd: repo, home });
+    const res = braidInHome(['flow', 'validate', 'func', '--json'], { cwd: repo, home });
     assert.equal(res.code, 0, res.stderr);
     const data = JSON.parse(res.stdout);
     assert.equal(data.ok, true);
@@ -319,7 +323,7 @@ test('braid flow trace renders the staged DAG from job.workflow', async () => {
       })
     );
 
-    const md = runBraidInHome(['flow', 'trace', id, '--markdown'], { cwd: repo, home });
+    const md = braidInHome(['flow', 'trace', id, '--markdown'], { cwd: repo, home });
     assert.equal(md.code, 0, md.stderr);
     assert.match(md.stdout, /flowchart TD/u);
     assert.match(md.stdout, /SKIPPED/u);
@@ -327,7 +331,7 @@ test('braid flow trace renders the staged DAG from job.workflow', async () => {
     assert.match(md.stdout, /retry \(3 rounds\)/u);
     assert.match(md.stdout, /\(r3\)/u);
 
-    const text = runBraidInHome(['flow', 'trace', id], { cwd: repo, home });
+    const text = braidInHome(['flow', 'trace', id], { cwd: repo, home });
     assert.equal(text.code, 0, text.stderr);
     assert.match(text.stdout, /Fallback recovery: gamma -> omega/u);
     assert.match(text.stdout, /skip: when_unmet/u);

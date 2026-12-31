@@ -3,9 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { workspaceTrajectoryDir } from '../../src/config.mjs';
-import { registerRepoTrajectory } from '../../src/repo-family.mjs';
-import { startSidecarServer } from '../../src/sidecar/server.mjs';
+import { workspaceTrajectoryDir } from '../helpers/state.mjs';
+import { startSidecarServer } from '../helpers/sidecar.mjs';
 import { withTempWorkspace } from '../helpers/sidebar.mjs';
 
 // BUG-17: a trajectory dir whose id no longer matches workspaceTrajectoryDir(cwd)
@@ -30,12 +29,29 @@ function writeLegacyTrajectory(home, repo) {
 }
 
 async function withSidecar(fn) {
-  const sidecar = await startSidecarServer({ port: 0, quiet: true });
+  const sidecar = await startSidecarServer({ port: 0 });
   try {
     await fn(sidecar);
   } finally {
     await sidecar.close();
   }
+}
+
+async function withTempHome(fn) {
+  return withTempWorkspace(async ({ repo, home }) => {
+    const savedCfg = process.env.BRAID_CONFIG_DIR;
+    const savedHome = process.env.BRAID_HOME;
+    process.env.BRAID_HOME = home;
+    process.env.BRAID_CONFIG_DIR = home;
+    try {
+      return await fn({ repo, home });
+    } finally {
+      if (savedHome === undefined) delete process.env.BRAID_HOME;
+      else process.env.BRAID_HOME = savedHome;
+      if (savedCfg === undefined) delete process.env.BRAID_CONFIG_DIR;
+      else process.env.BRAID_CONFIG_DIR = savedCfg;
+    }
+  });
 }
 
 function postJson(url, body) {
@@ -111,7 +127,7 @@ function createSseReader(response) {
 }
 
 test('Sidecar host session wins for GET and POST without a workspace fallback', async () => {
-  await withTempWorkspace(async ({ repo, home }) => {
+  await withTempHome(async ({ repo, home }) => {
     const { trajDir, job } = writeLegacyTrajectory(home, repo);
     job.caller_host = 'agy';
     job.caller_session_id = 'host-session';
@@ -143,7 +159,7 @@ test('Sidecar host session wins for GET and POST without a workspace fallback', 
 });
 
 test('BUG-17 legacy trajectory serves detail/export/archive/delete', async () => {
-  await withTempWorkspace(async ({ repo, home }) => {
+  await withTempHome(async ({ repo, home }) => {
     const { trajDir } = writeLegacyTrajectory(home, repo);
     await withSidecar(async ({ url }) => {
       const q = `trajectoryId=legacy-hash-drift`;
@@ -186,7 +202,7 @@ test('BUG-17 legacy trajectory serves detail/export/archive/delete', async () =>
 test('B9 legacy trajectory without root or cwd never adopts the daemon cwd', async () => {
   const savedCwd = process.cwd();
   const nonGit = fs.mkdtempSync(path.join(nonGitTempRoot(), 'braid-nongit-'));
-  await withTempWorkspace(async ({ repo, home }) => {
+  await withTempHome(async ({ repo, home }) => {
     const trajDir = path.join(home, 'trajectories', 'legacy-no-cwd');
     fs.mkdirSync(path.join(trajDir, 'jobs'), { recursive: true });
     fs.writeFileSync(
@@ -251,7 +267,7 @@ test('B9 legacy trajectory without root or cwd never adopts the daemon cwd', asy
 });
 
 test('W2-3 /api/events rejects an unknown trajectoryId with 404 instead of streaming', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempHome(async ({ repo }) => {
     await withSidecar(async ({ url }) => {
       const res = await fetch(`${url}/api/events?trajectoryId=does-not-exist`);
       assert.equal(res.status, 404);
@@ -282,7 +298,7 @@ test('W2-3 /api/events rejects an unknown trajectoryId with 404 instead of strea
 });
 
 test('W2-3 config:set rejects a missing value instead of persisting "undefined"', async () => {
-  await withTempWorkspace(async ({ home }) => {
+  await withTempHome(async ({ home }) => {
     await withSidecar(async ({ url }) => {
       for (const payload of [
         { target: 'codex', key: 'model' },
@@ -304,7 +320,7 @@ function nonGitTempRoot() {
 }
 
 test('B4 deleting a watched trajectory releases the fs.watch handles first', async () => {
-  await withTempWorkspace(async ({ repo, home }) => {
+  await withTempHome(async ({ repo, home }) => {
     initGitCommit(repo);
     const wtPath = path.join(home, 'watched-worktree');
     const added = spawnSync('git', ['worktree', 'add', '-b', 'braid/watched', wtPath], {
@@ -314,7 +330,6 @@ test('B4 deleting a watched trajectory releases the fs.watch handles first', asy
     });
     assert.equal(added.status, 0, added.stderr || 'git worktree add failed');
     const sibling = fs.realpathSync.native(wtPath);
-    assert.ok(registerRepoTrajectory(sibling), 'sibling worktree should register');
     const siblingTraj = workspaceTrajectoryDir(sibling);
     fs.mkdirSync(path.join(siblingTraj, 'jobs'), { recursive: true });
     fs.writeFileSync(path.join(siblingTraj, 'state.json'), '{"jobs":[],"sessions":{}}\n');

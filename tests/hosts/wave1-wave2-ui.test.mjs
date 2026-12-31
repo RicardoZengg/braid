@@ -4,10 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 import { runBraidInHome, withTempWorkspaces } from '../helpers/sidebar.mjs';
-import { readBoardJobDetail } from '../../src/sidebar-state.mjs';
-import { buildSessionTree } from '../../src/session-tree.mjs';
-import { startSidecarServer } from '../../src/sidecar/server.mjs';
-import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
+import { readBoardJobDetail } from '../helpers/native.mjs';
+import { startSidecarServer } from '../helpers/sidecar.mjs';
+import { loadState, updateState, workspaceStateDir } from '../helpers/state.mjs';
 import { parseCliArgs } from '../../src/cli-args.mjs';
 
 const ALL_ENABLED = { agy: true, codex: true, claude: true, dsh: true, grok: true, flow: true };
@@ -237,6 +236,34 @@ test('batch archive works in Workbench/Settings and Settings shows DSH drift', a
       execution_id: `run-${job.id}`,
       recovery: { revision: `rev-${job.id}`, reasons: [] },
     }));
+    const sessionTree = {
+      sessions: [
+        {
+          key: '__legacy__',
+          kind: 'legacy',
+          host: null,
+          session_id: null,
+          title: null,
+          title_source: 'none',
+          is_current: false,
+          latest_at: '2026-12-06T01:02:00Z',
+          threads: jobs.map((job) => ({
+            thread_key: `job:${job.id}`,
+            trajectory_id: 'proj-1',
+            head_job_id: job.id,
+            turn_ids: [job.id],
+            target: job.target,
+            status: job.status,
+            needs_attention: false,
+            archived: false,
+            prompt_preview: `Task ${job.id}`,
+            latest_at: job.started_at,
+            turn_count: 1,
+          })),
+        },
+      ],
+      stats: { archived: 0 },
+    };
     const adapter = {
       host: 'agy',
       getInitialState: () => ({ workspaceLabel: '/repo' }),
@@ -245,7 +272,7 @@ test('batch archive works in Workbench/Settings and Settings shows DSH drift', a
         trajectory_id: 'proj-1',
         enabled_agents: ALL_ENABLED,
         jobs,
-        session_tree: buildSessionTree(jobs),
+        session_tree: sessionTree,
       }),
       fetchDetail: async (id) => ({
         ok: true,
@@ -333,8 +360,10 @@ function seedApprovalAndHandoffRepo(repo) {
   const jobsDir = path.join(stateDir, 'jobs');
   fs.mkdirSync(jobsDir, { recursive: true });
   const srcResult = path.join(jobsDir, 'agy-1.result.md');
+  const handoffResult = path.join(jobsDir, 'codex-2.result.md');
   const childResult = path.join(jobsDir, 'codex-plan.result.md');
   fs.writeFileSync(srcResult, 'Found root cause with token ghp_123456789012345678901234567890\n');
+  fs.writeFileSync(handoffResult, 'Handoff reply with token ghp_123456789012345678901234567890\n');
   fs.writeFileSync(childResult, 'Plan complete: patch src/foo.mjs and run tests.\n');
   const nowMs = Date.now();
   const at = (offsetMs) => new Date(nowMs - offsetMs).toISOString();
@@ -357,7 +386,7 @@ function seedApprovalAndHandoffRepo(repo) {
         handed_off_from: 'agy-1',
         started_at: at(170_000),
         finished_at: at(110_000),
-        result_file: srcResult,
+        result_file: handoffResult,
       },
       {
         id: 'codex-plan',
@@ -383,6 +412,7 @@ function seedApprovalAndHandoffRepo(repo) {
         workflow: {
           phase: 'waiting_approval',
           waiting_stage: 'fix',
+          waiting_stages: ['fix'],
           stages: [
             { key: 'plan', title: 'Plan & Diagnose', phase: 'done' },
             { key: 'fix', title: 'Apply Fix', phase: 'waiting_approval', requires_approval: true },
@@ -414,7 +444,7 @@ test('approval evidence card, redacted MD export, sidecar API, and CLI glue', as
     const wfDetail = readBoardJobDetail(repo, 'flow-wf-1');
     assert.equal(wfDetail.ok, true);
     assert.equal(wfDetail.workflow_approval_evidence.previous_stage.key, 'plan');
-    assert.deepEqual(wfDetail.workflow_approval_evidence.changed_files, ['src/foo.mjs']);
+    assert.deepEqual(wfDetail.workflow_approval_evidence.changed_files, ['M  src/foo.mjs']);
     assert.equal(wfDetail.workflow_approval_evidence.verifications[0].ok, true);
 
     // 2. Verify Sidecar /api/export-markdown redacts secrets
@@ -423,7 +453,6 @@ test('approval evidence card, redacted MD export, sidecar API, and CLI glue', as
       port: 0,
       token: 'tok',
       workspaceFallback: repo,
-      quiet: true,
     });
     try {
       const res = await fetch(`${server.url}/api/export-markdown?id=codex-2`, {

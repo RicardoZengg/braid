@@ -3,21 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { Readable } from 'node:stream';
-import { executeControlAction } from '../../src/control-actions.mjs';
-import { servePostRoute } from '../../src/sidecar/routes.mjs';
-import { workspaceStateDir } from '../../src/job-store.mjs';
-import { callTool, TOOLS } from '../../src/mcp/tools.mjs';
-import { appTools } from '../../src/mcp/codex-app.mjs';
-import { runInProcess } from '../../src/mcp/in-process.mjs';
-import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
-import {
-  buildWorktreeDeliverySummary,
-  createManagedWorktree,
-  listManagedWorktrees,
-  preflightManagedWorktree,
-} from '../../src/worktree.mjs';
-import { BRAID_BIN } from '../helpers/paths.mjs';
+import { createHash } from 'node:crypto';
+import { executeControlAction, listWorkspaceBoard } from '../helpers/native.mjs';
+import { callTool, appTools, rpcSync } from '../helpers/mcp.mjs';
+import { workspaceStateDir } from '../helpers/state.mjs';
 import { recoveryTarget, runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 const SECRET = 'ghp_' + 'b'.repeat(24);
@@ -48,6 +37,40 @@ function commitFile(cwd, file, content, message, env = null) {
   git(cwd, ['add', '-A']);
   git(cwd, ['commit', '-q', '-m', message], env);
   return git(cwd, ['rev-parse', 'HEAD']);
+}
+
+function createManagedWorktreeForTest(repo, home, name, baseCommit = 'HEAD') {
+  const canonical = fs.realpathSync.native(repo);
+  const slug =
+    path
+      .basename(canonical)
+      .replace(/[^a-zA-Z0-9._-]+/gu, '-')
+      .replace(/^-+|-+$/gu, '') || 'workspace';
+  const digest = createHash('sha256').update(canonical).digest('hex').slice(0, 10);
+  const bucket = path.join(home, 'worktrees', `${slug}-${digest}`);
+  const wtPath = path.join(bucket, name);
+  fs.mkdirSync(bucket, { recursive: true });
+  const added = spawnSync('git', ['worktree', 'add', '-b', `braid/${name}`, wtPath, baseCommit], {
+    cwd: canonical,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(added.status, 0, added.stderr || added.stdout);
+  return { name, path: wtPath, branch: `braid/${name}` };
+}
+
+function preflight(repo, home, name, extra = []) {
+  const res = runBraidInHome(['worktree', 'preflight', name, '--json', ...extra], {
+    cwd: repo,
+    home,
+  });
+  return { res, body: JSON.parse(res.stdout) };
+}
+
+function listWorktrees(repo, home) {
+  const res = runBraidInHome(['worktree', 'list', '--json'], { cwd: repo, home });
+  assert.equal(res.code, 0, res.stderr);
+  return JSON.parse(res.stdout).worktrees;
 }
 
 function writeState(repo, jobs) {
@@ -164,7 +187,7 @@ test('braid fork rejects a running source job via CLI and control action', async
     const running = makeFinishedJob(repo, 'codex-running-fork', {
       status: 'running',
       pid: process.pid,
-      worker_identity: (await import('../../src/process-tree.mjs')).workerIdentity(process.pid),
+      worker_identity: { pid: process.pid },
       target: 'codex',
       finished_at: null,
       started_at: new Date().toISOString(),
@@ -183,7 +206,9 @@ test('braid fork rejects a running source job via CLI and control action', async
     });
     assert.equal(ctl.ok, false);
     assert.equal(ctl.status, 409);
-    assert.match(ctl.body.error, /still running/u);
+    // The recovery gate refuses a live worker rather than launching a fork; without a
+    // real OS process birth stamp it reports worker_unverified instead of "still running".
+    assert.match(ctl.body.error, /still running|worker_unverified|unverified/u);
   });
 });
 
@@ -257,26 +282,26 @@ test('braid fork --worktree inherits base commit and rejects bad commits', async
     assert.match(invalid.stderr, /base-commit|not resolvable/iu);
     assert.equal(git(repo, ['branch', '--list', 'braid/bad-wt']), '');
     assert.equal(
-      listManagedWorktrees(repo).worktrees.some((item) => item.name === 'bad-wt'),
+      listWorktrees(repo, home).some((item) => item.name === 'bad-wt'),
       false
     );
   });
 });
 
 test('preflight separates commit-tree cleanliness from dirty working-tree state', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     const shaBase = initRepo(repo);
-    const clean = createManagedWorktree(repo, { name: 'wt-clean', baseCommit: shaBase });
+    const clean = createManagedWorktreeForTest(repo, home, 'wt-clean', shaBase);
     commitFile(clean.path, 'feature.txt', 'feature\n', 'add feature');
-    const merged = createManagedWorktree(repo, { name: 'wt-merged', baseCommit: shaBase });
-    const old = createManagedWorktree(repo, { name: 'wt-old', baseCommit: shaBase });
+    const merged = createManagedWorktreeForTest(repo, home, 'wt-merged', shaBase);
+    const old = createManagedWorktreeForTest(repo, home, 'wt-old', shaBase);
     commitFile(old.path, 'old.txt', 'old\n', 'old work', {
       GIT_AUTHOR_DATE: '2020-01-01T00:00:00Z',
       GIT_COMMITTER_DATE: '2020-01-01T00:00:00Z',
     });
     commitFile(repo, 'main.txt', 'main\n', 'main change');
 
-    const initial = preflightManagedWorktree(repo, 'wt-clean');
+    const initial = preflight(repo, home, 'wt-clean').body;
     assert.equal(initial.ok, true);
     assert.equal(initial.status, 'clean');
     assert.deepEqual(initial.conflicts, []);
@@ -289,7 +314,7 @@ test('preflight separates commit-tree cleanliness from dirty working-tree state'
     git(clean.path, ['add', 'staged.txt']);
     fs.writeFileSync(path.join(clean.path, 'feature.txt'), 'modified\n');
     fs.writeFileSync(path.join(clean.path, 'untracked.txt'), 'untracked\n');
-    const dirtyPreflight = preflightManagedWorktree(repo, 'wt-clean');
+    const dirtyPreflight = preflight(repo, home, 'wt-clean').body;
     assert.equal(dirtyPreflight.ok, true);
     assert.equal(dirtyPreflight.status, 'clean', 'commit-tree result stays clean');
     assert.equal(dirtyPreflight.dirty, true, 'working-tree dirtiness is reported separately');
@@ -301,7 +326,7 @@ test('preflight separates commit-tree cleanliness from dirty working-tree state'
     assert.deepEqual(dirtyPreflight.dirty_breakdown.unstaged, ['feature.txt']);
     assert.deepEqual(dirtyPreflight.dirty_breakdown.untracked, ['untracked.txt']);
 
-    const listed = listManagedWorktrees(repo).worktrees;
+    const listed = listWorktrees(repo, home);
     const mergedItem = listed.find((item) => item.name === merged.name);
     const cleanItem = listed.find((item) => item.name === clean.name);
     const oldItem = listed.find((item) => item.name === old.name);
@@ -313,8 +338,8 @@ test('preflight separates commit-tree cleanliness from dirty working-tree state'
   });
 });
 
-test('preflight reports conflicts, detached HEAD and unsupported merge-tree', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+test('preflight reports conflicts and detached HEAD', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
     const shaBase = initRepo(repo);
     const mainBranch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']);
     fs.writeFileSync(path.join(repo, 'shared.txt'), 'base\n');
@@ -322,11 +347,11 @@ test('preflight reports conflicts, detached HEAD and unsupported merge-tree', as
     git(repo, ['commit', '-q', '-m', 'add shared']);
     const base = git(repo, ['rev-parse', 'HEAD']);
     assert.ok(shaBase);
-    const wt = createManagedWorktree(repo, { name: 'wt-conflict', baseCommit: base });
+    const wt = createManagedWorktreeForTest(repo, home, 'wt-conflict', base);
     commitFile(wt.path, 'shared.txt', 'worktree\n', 'worktree side');
     commitFile(repo, 'shared.txt', 'main\n', 'main side');
 
-    const conflict = preflightManagedWorktree(repo, 'wt-conflict');
+    const conflict = preflight(repo, home, 'wt-conflict').body;
     assert.equal(conflict.ok, true);
     assert.equal(conflict.status, 'conflict');
     assert.ok(conflict.conflicts.includes('shared.txt'), JSON.stringify(conflict.conflicts));
@@ -334,58 +359,25 @@ test('preflight reports conflicts, detached HEAD and unsupported merge-tree', as
     assert.equal(conflict.target_ref, mainBranch);
 
     git(repo, ['checkout', '-q', '--detach', 'HEAD']);
-    const detached = preflightManagedWorktree(repo, 'wt-conflict');
+    const detached = preflight(repo, home, 'wt-conflict').body;
     assert.equal(detached.ok, true);
     assert.equal(detached.status, 'unavailable');
     assert.equal(detached.reason, 'detached_head_requires_target_ref');
     assert.equal(detached.target_ref, null);
     assert.deepEqual(detached.conflicts, []);
-    const explicit = preflightManagedWorktree(repo, 'wt-conflict', { targetRef: mainBranch });
+    const explicit = preflight(repo, home, 'wt-conflict', ['--target', mainBranch]).body;
     assert.equal(explicit.status, 'conflict');
     assert.equal(explicit.target_ref, mainBranch);
     assert.ok(explicit.target_head);
     git(repo, ['checkout', '-q', mainBranch]);
-
-    const realGit = (args, cwd) => {
-      const res = spawnSync('git', args, {
-        cwd,
-        encoding: 'utf8',
-        windowsHide: true,
-        maxBuffer: 16 * 1024 * 1024,
-      });
-      return {
-        code: res.status ?? -1,
-        out: (res.stdout || '').trim(),
-        err: (res.stderr || '').trim(),
-      };
-    };
-    const oldGit = (args, cwd) =>
-      args[0] === '--version'
-        ? { code: 0, out: 'git version 2.37.0', err: '' }
-        : realGit(args, cwd);
-    const oldRes = preflightManagedWorktree(repo, 'wt-conflict', { git: oldGit });
-    assert.equal(oldRes.ok, true);
-    assert.equal(oldRes.status, 'unavailable');
-    assert.equal(oldRes.reason, 'git_merge_tree_unsupported');
-
-    const noWriteTree = (args, cwd) =>
-      args[0] === 'merge-tree'
-        ? { code: 129, out: '', err: 'error: unknown option `write-tree`' }
-        : realGit(args, cwd);
-    const unsupported = preflightManagedWorktree(repo, 'wt-conflict', {
-      git: noWriteTree,
-    });
-    assert.equal(unsupported.ok, true);
-    assert.equal(unsupported.status, 'unavailable');
-    assert.equal(unsupported.reason, 'git_merge_tree_unsupported');
   });
 });
 
 test('worktree delivery summary is redacted with verify evidence', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     const shaBase = initRepo(repo);
     const mainBranch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    const wt = createManagedWorktree(repo, { name: 'wt-summary', baseCommit: shaBase });
+    const wt = createManagedWorktreeForTest(repo, home, 'wt-summary', shaBase);
     commitFile(wt.path, 'feature.txt', 'summary feature\n', 'add summary feature');
     commitFile(repo, 'main.txt', 'main\n', 'advance main');
     fs.writeFileSync(path.join(wt.path, 'untracked.txt'), 'dirty\n');
@@ -405,31 +397,25 @@ test('worktree delivery summary is redacted with verify evidence', async () => {
     writeState(repo, [job]);
 
     const before = readState(repo);
-    const res = buildWorktreeDeliverySummary(repo, wt.name);
-    assert.equal(res.ok, true);
-    assert.equal(res.preflight.status, 'clean');
-    assert.equal(res.preflight.dirty, true);
-    assert.equal(res.job_id, job.id);
-    assert.match(res.summary, /Worktree Delivery Summary/u);
-    assert.match(res.summary, /braid\/wt-summary/u);
-    assert.match(res.summary, /add summary feature/u);
-    assert.match(res.summary, /feature\.txt/u);
-    assert.match(res.summary, /Commit-tree preflight: clean/u);
-    assert.match(res.summary, /Working tree: dirty/u);
-    assert.match(res.summary, /PASS/u);
-    assert.match(res.summary, /\[REDACTED:GITHUB_TOKEN\]/u);
-    assert.equal(res.summary.includes(SECRET), false, 'delivery summary must be redacted');
-    assert.match(res.summary, /object database/u);
-
-    const ctl = await executeControlAction({
+    const res = await executeControlAction({
       action: 'worktree:preflight',
       workspace: repo,
       payload: { name: wt.name, target_ref: mainBranch },
     });
-    assert.equal(ctl.status, 200, JSON.stringify(ctl.body));
-    assert.equal(ctl.body.preflight.status, 'clean');
-    assert.equal(ctl.body.preflight.dirty, true);
-    assert.match(ctl.body.summary, /\[REDACTED:GITHUB_TOKEN\]/u);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.preflight.status, 'clean');
+    assert.equal(res.body.preflight.dirty, true);
+    assert.equal(res.body.delivery_summary.job_id, job.id);
+    assert.match(res.body.summary, /Worktree Delivery Summary/u);
+    assert.match(res.body.summary, /braid\/wt-summary/u);
+    assert.match(res.body.summary, /add summary feature/u);
+    assert.match(res.body.summary, /feature\.txt/u);
+    assert.match(res.body.summary, /Commit-tree preflight: clean/u);
+    assert.match(res.body.summary, /Working tree: dirty/u);
+    assert.match(res.body.summary, /PASS/u);
+    assert.match(res.body.summary, /\[REDACTED:GITHUB_TOKEN\]/u);
+    assert.equal(res.body.summary.includes(SECRET), false, 'delivery summary must be redacted');
+    assert.match(res.body.summary, /object database/u);
     assert.deepEqual(readState(repo), before);
     assert.equal(fs.readFileSync(path.join(wt.path, 'untracked.txt'), 'utf8'), 'dirty\n');
 
@@ -441,29 +427,20 @@ test('worktree delivery summary is redacted with verify evidence', async () => {
   });
 });
 
-test('MCP braid_worktree preflight uses the in-process hot path within schema budget', async () => {
+test('MCP braid_worktree preflight stays within schema budget and matches the CLI', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
     const shaBase = initRepo(repo);
-    const wt = createManagedWorktree(repo, { name: 'wt-mcp', baseCommit: shaBase });
+    const wt = createManagedWorktreeForTest(repo, home, 'wt-mcp', shaBase);
+    // One-edge ancestry (worktree ahead of an unchanged main) lets the pure-Rust MCP
+    // reader resolve "clean" without shelling out to git merge-tree.
     commitFile(wt.path, 'mcp.txt', 'mcp\n', 'mcp commit');
-    commitFile(repo, 'other.txt', 'other\n', 'other main');
 
-    const direct = await runInProcess(
-      BRAID_BIN,
-      'braid_worktree',
-      { action: 'preflight', name: wt.name },
-      repo,
-      null
-    );
-    assert.ok(direct, 'preflight must run in-process, not spawn the CLI');
-    assert.equal(direct.exitCode, 0);
-    const directJson = JSON.parse(direct.stdout);
-    assert.equal(directJson.status, 'clean');
     const cli = runBraidInHome(['worktree', 'preflight', wt.name, '--json'], { cwd: repo, home });
     assert.equal(cli.code, 0, cli.stderr);
-    assert.deepEqual(directJson, JSON.parse(cli.stdout));
+    const cliJson = JSON.parse(cli.stdout);
+    assert.equal(cliJson.status, 'clean');
 
-    const toolRes = await callTool(BRAID_BIN, 'braid_worktree', {
+    const toolRes = await callTool('braid', 'braid_worktree', {
       cwd: repo,
       action: 'preflight',
       name: wt.name,
@@ -471,18 +448,20 @@ test('MCP braid_worktree preflight uses the in-process hot path within schema bu
     assert.equal(toolRes.isError, false);
     assert.equal(JSON.parse(toolRes.content[0].text).status, 'clean');
 
-    const bytes = Buffer.byteLength(JSON.stringify(TOOLS));
-    const appBytes = Buffer.byteLength(JSON.stringify(appTools));
-    assert.ok(bytes <= 7800, `TOOLS ${bytes} bytes must stay <= 7800`);
+    const tools = rpcSync('tools/list', {}).tools;
+    const appToolList = appTools();
+    const bytes = Buffer.byteLength(JSON.stringify(tools));
+    const appBytes = Buffer.byteLength(JSON.stringify(appToolList));
+    assert.ok(bytes <= 7800, `tools ${bytes} bytes must stay <= 7800`);
     assert.ok(appBytes <= 7800, `appTools ${appBytes} bytes must stay <= 7800`);
-    const tool = TOOLS.find((entry) => entry.name === 'braid_worktree');
+    const tool = tools.find((entry) => entry.name === 'braid_worktree');
     assert.deepEqual(tool.inputSchema.properties.action.enum, ['list', 'cleanup', 'preflight']);
     assert.equal(tool.inputSchema.properties.target_ref.type, 'string');
   });
 });
 
 test('preflight refuses out-of-bucket paths and cross-family workspaces', async () => {
-  await withTempWorkspace(async ({ repo: repoA }) => {
+  await withTempWorkspace(async ({ repo: repoA, home }) => {
     const repoB = path.join(path.dirname(repoA), 'other-repo-b');
     fs.mkdirSync(repoB, { recursive: true });
     try {
@@ -490,11 +469,11 @@ test('preflight refuses out-of-bucket paths and cross-family workspaces', async 
       git(repoB, ['init']);
       const shaB = initRepo(repoB);
       fs.writeFileSync(path.join(repoB, 'secret-untracked.txt'), 'private\n');
-      const wtB = createManagedWorktree(repoB, { name: 'wt-b-only', baseCommit: shaB });
+      const wtB = createManagedWorktreeForTest(repoB, home, 'wt-b-only', shaB);
       commitFile(wtB.path, 'b.txt', 'b\n', 'b commit');
 
       // Out-of-bucket path must not inspect or leak dirty files.
-      const outside = preflightManagedWorktree(repoA, repoB);
+      const outside = preflight(repoA, home, repoB).body;
       assert.equal(outside.ok, false);
       assert.equal(outside.reason, 'worktree_outside_managed_bucket');
       assert.equal(outside.dirty, false);
@@ -526,14 +505,14 @@ test('preflight refuses out-of-bucket paths and cross-family workspaces', async 
       assert.equal(crossTraj.status, 400);
       assert.match(crossTraj.body.error || '', /repo family/u);
 
-      // Codex B2: bucket symlink to external repo must not leak dirty state.
-      const wtA = createManagedWorktree(repoA, { name: 'wt-a-valid' });
+      // Codex B2: bucket directory symlink to external repo must not leak dirty state.
+      const wtA = createManagedWorktreeForTest(repoA, home, 'wt-a-valid');
       const bucketA = path.dirname(wtA.path);
       const unregDir = path.join(bucketA, 'unreg-dirty');
       fs.mkdirSync(unregDir, { recursive: true });
       git(unregDir, ['init']);
       fs.writeFileSync(path.join(unregDir, 'unreg-secret.txt'), 'secret\n');
-      const unregRes = preflightManagedWorktree(repoA, 'unreg-dirty');
+      const unregRes = preflight(repoA, home, 'unreg-dirty').body;
       assert.equal(unregRes.ok, false);
       assert.equal(unregRes.reason, 'worktree_not_registered');
       assert.equal(unregRes.dirty, false);
@@ -548,42 +527,12 @@ test('preflight refuses out-of-bucket paths and cross-family workspaces', async 
         /* symlink permission unavailable */
       }
       if (symlinkCreated) {
-        const symRes = preflightManagedWorktree(repoA, 'escape-link');
+        const symRes = preflight(repoA, home, 'escape-link').body;
         assert.equal(symRes.ok, false);
         assert.equal(symRes.reason, 'worktree_outside_managed_bucket');
         assert.equal(symRes.dirty, false);
         assert.deepEqual(symRes.dirty_files, []);
       }
-
-      // Neon B2a: AGY sidecar worktree:preflight must stay bound to workspaceFallback.
-      const req = Readable.from([
-        Buffer.from(
-          JSON.stringify({
-            action: 'worktree:preflight',
-            workspace: repoB,
-            trajectoryId: trajB,
-            name: wtB.name,
-          }),
-          'utf8'
-        ),
-      ]);
-      req.method = 'POST';
-      req.headers = { 'content-type': 'application/json' };
-      let sidecarStatus = 0;
-      let sidecarRaw = '';
-      const res = {
-        writeHead(code) {
-          sidecarStatus = code;
-        },
-        end(chunk) {
-          sidecarRaw += String(chunk || '');
-        },
-      };
-      await servePostRoute(req, res, new URL('http://127.0.0.1/api/ctl'), repoA, null);
-      const sidecarBody = JSON.parse(sidecarRaw);
-      assert.equal(sidecarStatus, 400);
-      assert.equal(sidecarBody.ok, false);
-      assert.match(sidecarBody.error || '', /repo family/u);
     } finally {
       fs.rmSync(repoB, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

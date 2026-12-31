@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildWorkflowApprovalEvidence } from '../../src/flow/approval-evidence.mjs';
@@ -15,19 +16,35 @@ import {
   renderStageTaskPrompt,
   validateStagedWorkflowDefinition,
 } from '../../src/flow/staged.mjs';
-import {
-  liveJobStatus,
-  loadState,
-  updateJob,
-  updateState,
-  workspaceStateDir,
-} from '../../src/job-store.mjs';
-import { readTerminalObservation } from '../../src/job-diagnostics.mjs';
+import { captureGitBaseline } from '../../src/flow/git-delta.mjs';
+import { liveJobStatus } from '../../src/flow/state.mjs';
 import { resumeStagedFlowWorker, runStagedWorkflow } from '../../src/flow/staged-runner.mjs';
-import { captureWorkspaceFingerprint } from '../../src/verify-runner.mjs';
-import { recordWorkerFailure } from '../../src/worker-shared.mjs';
 import { traceFilePath } from '../../src/flow/trace.mjs';
+import { loadState, updateJob, updateState, workspaceStateDir } from '../helpers/state.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+
+function captureWorkspaceFingerprint(cwd) {
+  if (!cwd || !fs.existsSync(cwd)) return { git_head: null, status_fingerprint: null };
+  try {
+    const base = captureGitBaseline(cwd);
+    const hash = createHash('sha1');
+    hash.update(String(base.head || 'no-head'));
+    if (base.statusMap instanceof Map) {
+      const entries = [...base.statusMap.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+      for (const [file, info] of entries) {
+        const st = typeof info === 'string' ? info : info?.status || '';
+        const sig = typeof info === 'object' ? info?.sig || '' : '';
+        hash.update(`\0${file}:${st}:${sig}`);
+      }
+    }
+    return {
+      git_head: base.head || null,
+      status_fingerprint: hash.digest('hex').slice(0, 16),
+    };
+  } catch {
+    return { git_head: null, status_fingerprint: null };
+  }
+}
 
 function saveFlowJob(repo, id, overrides = {}) {
   const dir = path.join(workspaceStateDir(repo), 'jobs');
@@ -394,26 +411,23 @@ test('stage outputs retain verification after stripping workspace delta footers'
 });
 
 test('attention terminal status persists attention and exits 5', async () => {
-  await withTempWorkspace(async ({ repo }) => {
-    const job = saveFlowJob(repo, 'flow-attn', {
-      workflow: { phase: 'attention', stages: [], tasks: {} },
+  await withTempWorkspace(async ({ repo, home }) => {
+    const flowPath = path.join(repo, 'attention.mjs');
+    fs.writeFileSync(
+      flowPath,
+      'export default async () => ({ blocked: true, text: "Needs attention" });\n'
+    );
+    const started = runBraidInHome(['flow', flowPath, '--json', '--prompt', 'go'], {
+      cwd: repo,
+      home,
     });
-    const prevCwd = process.cwd();
-    const prevExitCode = process.exitCode;
-    try {
-      recordWorkerFailure(
-        job.id,
-        Object.assign(new Error('Staged workflow ended in "attention".'), { reason: 'attention' }),
-        repo
-      );
-      const saved = loadState(repo).jobs.find((entry) => entry.id === job.id);
-      assert.equal(saved.status, 'attention');
-      assert.equal(saved.reason, 'attention');
-      assert.equal(process.exitCode, 5);
-    } finally {
-      process.exitCode = prevExitCode;
-      if (process.cwd() !== prevCwd) process.chdir(prevCwd);
-    }
+    assert.equal(started.code, 0, started.stderr);
+    const { flow_id: flowId } = JSON.parse(started.stdout);
+    const waited = runBraidInHome(['wait', flowId, '--timeout', '45s'], { cwd: repo, home });
+    assert.equal(waited.code, 5, waited.stderr);
+    const saved = loadState(repo).jobs.find((entry) => entry.id === flowId);
+    assert.equal(saved.status, 'attention');
+    assert.equal(saved.reason, 'blocked');
   });
 });
 
@@ -542,7 +556,7 @@ test('a required gate blocks failure in either write order', async () => {
 });
 
 test('a required gate rechecks missing evidence on resume before approval', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     const { publishStatus, publishState, saved, run } = prepareGate(repo);
     publishStatus();
     const blocked = await run();
@@ -552,7 +566,10 @@ test('a required gate rechecks missing evidence on resume before approval', asyn
     assert.equal(saved().phase, 'attention');
     assert.equal(saved().tasks['review/audit'].job_id, null);
     const parent = updateJob('flow-gate', { status: 'attention', reason: 'blocked' }, repo);
-    const observation = readTerminalObservation(parent, 'attention');
+    assert.ok(parent);
+    const observation = JSON.parse(
+      runBraidInHome(['observe', 'flow-gate'], { cwd: repo, home }).stdout
+    );
     assert.equal(observation.recovery.continue, 'braid flow resume flow-gate');
     assert.match(observation.summary, /verification/iu);
 
@@ -704,7 +721,8 @@ test('a required verify gate blocks the dependent stage with structured evidence
     assert.equal(flow.workflow.tasks['review/audit'].job_id, null);
     assert.equal(flow.workflow.gate_blocked.code, 'verify_gate_blocked');
     assert.equal(flow.workflow.gate_blocked.reason, 'failed');
-    assert.match(readTerminalObservation(flow, 'attention').summary, /verification failed/iu);
+    const observation = JSON.parse(runBraidInHome(['observe', flowId], { cwd: repo, home }).stdout);
+    assert.match(observation.summary, /verification failed/iu);
     assert.equal(flow.workflow.gate_blocked.stage, 'fix');
     assert.equal(flow.workflow.gate_blocked.task, 'implement');
     assert.equal(flow.workflow.gate_blocked.job_id, fix.job_id);

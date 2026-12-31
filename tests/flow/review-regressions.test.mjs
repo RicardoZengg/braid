@@ -3,16 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { buildRedactedMarkdownExport } from '../../src/export-markdown.mjs';
 import { buildWorkflowApprovalEvidence } from '../../src/flow/approval-evidence.mjs';
-import { recoveryEvidence } from '../../src/recovery.mjs';
 import { ensureWorkflowCheckpoint } from '../../src/flow/checkpoint.mjs';
 import { validateStagedWorkflowDefinition } from '../../src/flow/staged.mjs';
 import { runStagedWorkflow } from '../../src/flow/staged-runner.mjs';
 import { loadFlowTrace } from '../../src/flow/trace.mjs';
-import { archiveWorkspaceJobs, deleteWorkspaceJobs } from '../../src/job-manage.mjs';
-import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
-import { buildSessionTree, buildThreadSizeIndex } from '../../src/session-tree.mjs';
+import { updateState, workspaceStateDir } from '../helpers/state.mjs';
+import { executeControlAction, listWorkspaceBoard } from '../helpers/native.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 test('approval evidence follows hard gates through skipped stages', () => {
@@ -36,8 +33,9 @@ test('approval evidence follows hard gates through skipped stages', () => {
   };
   function evidence() {
     const approvals = buildWorkflowApprovalEvidence(flow, [{ job: child }]);
-    const item = { recovery: { reasons: [] }, status: 'attention' };
-    const { blocked_stages } = recoveryEvidence(flow, item, null, [flow], null, approvals);
+    const blocked_stages = (approvals?.approvals || [])
+      .filter(({ verify_gate_blocked }) => verify_gate_blocked)
+      .map(({ waiting_stage }) => waiting_stage.key);
     return { blocked_stages, dependencies: approvals.approvals[0].dependencies };
   }
   const required = evidence();
@@ -130,6 +128,7 @@ test('BUG-02 & BUG-03 staged workflow with worktree + approval retains full trac
 test('BUG-06 restarted_from recovery clears attention and threads archive/delete', async () => {
   await withTempWorkspace(async ({ repo }) => {
     const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000).toISOString();
+    const oneDayAgo = new Date(Date.now() - 86_400_000).toISOString();
     const jobA = {
       id: 'codex-r1',
       target: 'codex',
@@ -145,25 +144,37 @@ test('BUG-06 restarted_from recovery clears attention and threads archive/delete
       status: 'done',
       restarted_from: 'codex-r1',
       cwd: repo,
-      started_at: twoDaysAgo,
-      finished_at: twoDaysAgo,
+      started_at: oneDayAgo,
+      finished_at: oneDayAgo,
     };
     updateState((s) => s.jobs.push(jobA, jobB), repo);
 
-    const sizes = buildThreadSizeIndex([jobA, jobB]);
-    assert.equal(sizes.get('codex-r2'), 2);
-    const tree = buildSessionTree([jobA, jobB]);
+    const tree = listWorkspaceBoard(repo).session_tree;
     const thread = tree.sessions
       .flatMap((s) => s.threads)
       .find((t) => t.head_job_id === 'codex-r2');
     assert.ok(thread, 'restarted pair must form one thread');
+    assert.equal(thread.turn_count, 2);
     assert.equal(thread.needs_attention, false, 'recovered head must clear needs_attention');
 
-    const arch = archiveWorkspaceJobs(repo, { ids: ['codex-r2'], includeThread: true });
-    assert.deepEqual(arch.updated.sort(), ['codex-r1', 'codex-r2']);
+    const trajectoryDir = workspaceStateDir(repo);
+    const arch = await executeControlAction({
+      action: 'archive',
+      workspace: repo,
+      trajectoryDir,
+      payload: { ids: ['codex-r2'], includeThread: true },
+    });
+    assert.equal(arch.status, 200, JSON.stringify(arch.body));
+    assert.deepEqual(arch.body.updated.sort(), ['codex-r1', 'codex-r2']);
 
-    const del = await deleteWorkspaceJobs(repo, { ids: ['codex-r2'], includeThread: true });
-    assert.deepEqual(del.deleted.sort(), ['codex-r1', 'codex-r2']);
+    const del = await executeControlAction({
+      action: 'delete',
+      workspace: repo,
+      trajectoryDir,
+      payload: { ids: ['codex-r2'], includeThread: true },
+    });
+    assert.equal(del.status, 200, JSON.stringify(del.body));
+    assert.deepEqual(del.body.deleted.sort(), ['codex-r1', 'codex-r2']);
   });
 });
 
@@ -209,7 +220,7 @@ test('BUG-09 staged workflow does not churn state.json during idle child wait', 
 });
 
 test('BUG-13 approval evidence redacts PEM across cap and export hides abs path', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     const dir = path.join(workspaceStateDir(repo), 'jobs');
     const resultFile = path.join(dir, 'secret-child.result.md');
     const pem =
@@ -257,9 +268,12 @@ test('BUG-13 approval evidence redacts PEM across cap and export hides abs path'
     assert.deepEqual(task.changed_files, ['src/app.mjs']);
 
     updateState((s) => s.jobs.push(child), repo);
-    const md = buildRedactedMarkdownExport(repo, 'codex-sec');
-    assert.equal(md.ok, true);
-    assert.equal(md.markdown.includes(child.worktree_path), false);
-    assert.match(md.markdown, /- Worktree: secret-wt/u);
+    const md = runBraidInHome(['result', 'codex-sec', '--markdown', '--redact'], {
+      cwd: repo,
+      home,
+    });
+    assert.equal(md.code, 0, md.stderr);
+    assert.equal(md.stdout.includes(child.worktree_path), false);
+    assert.match(md.stdout, /- Worktree: secret-wt/u);
   });
 });

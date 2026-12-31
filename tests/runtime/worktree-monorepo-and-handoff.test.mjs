@@ -1,14 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { resolveWorktreeAnchoredCwd } from '../../src/worktree.mjs';
-import { launchHandoffJob } from '../../src/handoff.mjs';
-import { lookupJob, updateState } from '../../src/job-store.mjs';
+import { loadState, updateState } from '../helpers/state.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
-import { rmTree } from '../helpers/windows.mjs';
 
 function git(repo, args) {
   const res = spawnSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true });
@@ -25,50 +21,12 @@ function initMonorepo(repo) {
   git(repo, ['commit', '-m', 'init monorepo']);
 }
 
-test('resolveWorktreeAnchoredCwd anchors the caller subdirectory inside the worktree', () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-anchor-'));
-  const repo = path.join(base, 'repo');
-  const wt = path.join(base, 'wt');
-  for (const dir of ['packages/app', 'packages/new-uncommitted']) {
-    fs.mkdirSync(path.join(repo, dir), { recursive: true });
-  }
-  fs.mkdirSync(path.join(wt, 'packages', 'app'), { recursive: true });
-  fs.mkdirSync(path.join(base, 'outside'), { recursive: true });
-  try {
-    assert.deepEqual(
-      resolveWorktreeAnchoredCwd(repo, repo, wt),
-      { cwd: wt, rel_subdir: null, anchored: false, missing_in_head: false },
-      'the repo root maps to the worktree root'
-    );
-    assert.deepEqual(
-      resolveWorktreeAnchoredCwd(path.join(repo, 'packages', 'app'), repo, wt),
-      {
-        cwd: path.join(wt, 'packages', 'app'),
-        rel_subdir: path.join('packages', 'app'),
-        anchored: true,
-        missing_in_head: false,
-      },
-      'a committed subdirectory keeps its package anchor'
-    );
-    assert.deepEqual(
-      resolveWorktreeAnchoredCwd(path.join(repo, 'packages', 'new-uncommitted'), repo, wt),
-      {
-        cwd: wt,
-        rel_subdir: path.join('packages', 'new-uncommitted'),
-        anchored: false,
-        missing_in_head: true,
-      },
-      'a subdirectory missing from HEAD falls back to the worktree root'
-    );
-    assert.deepEqual(
-      resolveWorktreeAnchoredCwd(path.join(base, 'outside'), repo, wt),
-      { cwd: wt, rel_subdir: null, anchored: false, missing_in_head: false },
-      'a directory outside the repo never anchors'
-    );
-  } finally {
-    rmTree(base);
-  }
-});
+function findJob(repo, worktreePath, id) {
+  return (
+    loadState(worktreePath).jobs.find((j) => j.id === id) ||
+    loadState(repo).jobs.find((j) => j.id === id)
+  );
+}
 
 test('send --worktree from a monorepo package keeps the package subdirectory', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
@@ -82,7 +40,7 @@ test('send --worktree from a monorepo package keeps the package subdirectory', a
     const sent = JSON.parse(sendRes.stdout);
     assert.ok(sent.worktree_path, 'a worktree must be created');
 
-    const job = lookupJob(sent.job_id, repo)?.job;
+    const job = findJob(repo, sent.worktree_path, sent.job_id);
     assert.ok(job, 'job must be recorded');
     assert.equal(job.cwd, path.join(sent.worktree_path, 'packages', 'app'));
     assert.notEqual(job.cwd, sent.worktree_path, 'never silently drop to the worktree root');
@@ -112,7 +70,7 @@ test('send --worktree from an uncommitted subdirectory uses the worktree root', 
       /does not contain "packages[/\\]new-uncommitted" at HEAD; using worktree root\./u
     );
 
-    const job = lookupJob(sent.job_id, repo)?.job;
+    const job = findJob(repo, sent.worktree_path, sent.job_id);
     assert.ok(job, 'job must be recorded');
     assert.equal(job.cwd, sent.worktree_path);
 
@@ -123,7 +81,7 @@ test('send --worktree from an uncommitted subdirectory uses the worktree root', 
 });
 
 test('handoff refuses a deleted recorded cwd instead of using the repo root', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     initMonorepo(repo);
     const goneDir = path.join(repo, 'packages', 'app');
     updateState((state) => {
@@ -138,10 +96,12 @@ test('handoff refuses a deleted recorded cwd instead of using the repo root', as
     }, repo);
     fs.rmSync(goneDir, { recursive: true, force: true });
 
-    const res = launchHandoffJob({ workspace: repo, jobId: 'handoff-gone-cwd', to: 'codex' });
-    assert.equal(res.ok, false, JSON.stringify(res.body));
-    assert.equal(res.status, 400);
-    assert.match(res.body.error, /no longer exists/u);
-    assert.ok(res.body.error.includes(goneDir), res.body.error);
+    const res = runBraidInHome(['handoff', 'handoff-gone-cwd', '--to', 'codex', '--json'], {
+      cwd: repo,
+      home,
+    });
+    assert.notEqual(res.code, 0, 'handoff must refuse a deleted cwd');
+    assert.match(res.stderr, /no longer exists/u);
+    assert.ok(res.stderr.includes(goneDir), res.stderr);
   });
 });

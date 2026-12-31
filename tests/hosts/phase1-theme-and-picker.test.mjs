@@ -10,10 +10,54 @@ import {
   flushMicrotasks,
   withFakeBoardEnv,
 } from '../helpers/fake-dom.mjs';
-import { executeControlAction } from '../../src/control-actions.mjs';
+import { executeControlAction } from '../helpers/native.mjs';
 import { withTempWorkspaces } from '../helpers/sidebar.mjs';
-import { applyConfigPatch } from '../../src/config-patch.mjs';
-import { readAppResource } from '../../src/mcp/codex-app.mjs';
+import { readAppResource } from '../helpers/mcp.mjs';
+
+// withFakeBoardEnv replaces global setTimeout; keep the real timer for host I/O.
+const realSetTimeout = globalThis.setTimeout;
+
+async function waitFor(check, message = 'UI condition', timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await flushMicrotasks();
+    if (check()) return;
+    await new Promise((resolve) => realSetTimeout(resolve, 10));
+  }
+  assert.fail(`Timed out waiting for ${message}`);
+}
+
+async function withIsolatedWorkspaces(count, fn) {
+  const prevCfg = process.env.BRAID_CONFIG_DIR;
+  return withTempWorkspaces(count, async (ctx) => {
+    process.env.BRAID_CONFIG_DIR = ctx.home;
+    try {
+      return await fn(ctx);
+    } finally {
+      if (prevCfg === undefined) delete process.env.BRAID_CONFIG_DIR;
+      else process.env.BRAID_CONFIG_DIR = prevCfg;
+    }
+  });
+}
+
+async function withIsolatedHome(fn) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-phase1-home-'));
+  const prev = {
+    BRAID_HOME: process.env.BRAID_HOME,
+    BRAID_CONFIG_DIR: process.env.BRAID_CONFIG_DIR,
+  };
+  process.env.BRAID_HOME = tmp;
+  process.env.BRAID_CONFIG_DIR = tmp;
+  try {
+    return await fn({ home: tmp });
+  } finally {
+    if (prev.BRAID_HOME === undefined) delete process.env.BRAID_HOME;
+    else process.env.BRAID_HOME = prev.BRAID_HOME;
+    if (prev.BRAID_CONFIG_DIR === undefined) delete process.env.BRAID_CONFIG_DIR;
+    else process.env.BRAID_CONFIG_DIR = prev.BRAID_CONFIG_DIR;
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+}
 
 function setupThemeGlobals(doc, { prefersDark = false } = {}) {
   const html = createFakeNode('html');
@@ -188,7 +232,9 @@ test('theme sync: DSH dark attr, manual override, and palette-only prefs', async
 });
 
 test('Codex iframe host-context-changed syncs theme live and keeps overrides', async () => {
-  const html = readAppResource('ui://braid/global').contents[0].text;
+  const html = await withIsolatedHome(
+    async () => readAppResource('ui://braid/global').contents[0].text
+  );
   const scriptMatch = /<script>([\s\S]*)<\/script>/u.exec(html);
   assert.ok(scriptMatch, 'expected inline script in codex app html');
   const marker = '// MCP Apps 的 iframe 脚本';
@@ -519,38 +565,58 @@ test('v1.6 settings: default shows only AGY/DSH/Codex and the toggle opts in', a
   });
 });
 
-test('v1.6 config: ui.showSecondaryAgents accepts booleans only', () => {
-  const next = applyConfigPatch({}, { ui: { showSecondaryAgents: true } });
-  assert.equal(next.ui.showSecondaryAgents, true);
-  assert.throws(
-    () => applyConfigPatch({}, { ui: { showSecondaryAgents: 'yes' } }),
-    /invalid ui\.showSecondaryAgents \(expected boolean\)/
-  );
-  assert.throws(
-    () => applyConfigPatch({}, { ui: { showSecondaryAgents: 1 } }),
-    /invalid ui\.showSecondaryAgents \(expected boolean\)/
-  );
+test('v1.6 config: ui.showSecondaryAgents accepts booleans only', async () => {
+  await withIsolatedWorkspaces(1, async ({ repos: [workspace] }) => {
+    const patch = (ui) =>
+      executeControlAction({
+        action: 'settings:patch',
+        workspace,
+        payload: { patch: { ui } },
+      });
+    const next = await patch({ showSecondaryAgents: true });
+    assert.equal(next.status, 200);
+    assert.equal(next.body.config.ui.showSecondaryAgents, true);
+    for (const bad of ['yes', 1]) {
+      const res = await patch({ showSecondaryAgents: bad });
+      assert.equal(res.status, 400, `showSecondaryAgents=${JSON.stringify(bad)} must be rejected`);
+      assert.equal(res.ok, false);
+    }
+  });
 });
 
 test('display orders reject unsafe values and merge one model list per config layer', async () => {
-  for (const ui of [
-    { agentOrder: 'codex' },
-    { agentOrder: [false] },
-    { agentOrder: ['unknown'] },
-    { agentOrder: [] },
-    { modelOrder: null },
-    { modelOrder: [] },
-    { modelOrder: { unknown: ['ok'] } },
-    { modelOrder: { codex: null } },
-    { modelOrder: { codex: [' '] } },
-    { modelOrder: { codex: [123] } },
-    { modelOrder: { codex: ['__proto__'] } },
-    { modelOrder: { constructor: ['ok'] } },
-    JSON.parse('{"modelOrder":{"__proto__":["ok"]}}'),
-  ])
-    assert.throws(() => applyConfigPatch({}, { ui }), /invalid ui/);
+  await withIsolatedWorkspaces(1, async ({ repos: [workspace], home }) => {
+    for (const ui of [
+      { agentOrder: 'codex' },
+      { agentOrder: [false] },
+      { agentOrder: ['unknown'] },
+      { agentOrder: [] },
+      { modelOrder: null },
+      { modelOrder: [] },
+      { modelOrder: { unknown: ['ok'] } },
+      { modelOrder: { codex: null } },
+      { modelOrder: { codex: [' '] } },
+      { modelOrder: { codex: [123] } },
+      { modelOrder: { codex: ['__proto__'] } },
+      { modelOrder: { constructor: ['ok'] } },
+      JSON.parse('{"modelOrder":{"__proto__":["ok"]}}'),
+    ]) {
+      const res = await executeControlAction({
+        action: 'settings:patch',
+        workspace,
+        payload: { patch: { ui } },
+      });
+      assert.equal(res.status, 400, `invalid ui patch must be rejected: ${JSON.stringify(ui)}`);
+      assert.equal(res.ok, false);
+    }
+    assert.equal(
+      fs.existsSync(path.join(home, 'config.json')),
+      false,
+      'rejected patches must not create config.json'
+    );
+  });
 
-  await withTempWorkspaces(2, async ({ repos, home }) => {
+  await withIsolatedWorkspaces(2, async ({ repos, home }) => {
     const [first, second] = repos;
     const local = { ui: { modelOrder: { dsh: ['local'], codex: [false] } } };
     const file = path.join(first, 'braid.config.json');
@@ -727,7 +793,7 @@ test('serial order writes roll back to the last success and expire stale retries
 });
 
 test('a fresh settings read retires a failed retry only when its saved order changed', async () => {
-  await withTempWorkspaces(1, async ({ repos: [workspace] }) => {
+  await withIsolatedWorkspaces(1, async ({ repos: [workspace] }) => {
     const patch = (ui) =>
       executeControlAction({ action: 'settings:patch', workspace, payload: { patch: { ui } } });
     const read = async () =>
@@ -735,27 +801,39 @@ test('a fresh settings read retires a failed retry only when its saved order cha
     await patch({ agentOrder: ['agy', 'codex', 'dsh'] });
     await withFakeBoardEnv(async ({ BraidBoard, container }) => {
       let attempts = 0;
+      let reads = 0;
       const panel = BraidBoard.mountSettings(container, {
-        getSettings: async () => ({ ...(await read()), targets: {} }),
+        getSettings: async () => {
+          const res = await read();
+          reads += 1;
+          return { ...res, targets: {} };
+        },
         patchSettings: async ({ ui }) => {
           if (++attempts === 1) throw new Error('offline');
           return (await patch(ui)).body;
         },
       });
       await flushMicrotasks();
+      await waitFor(
+        () => reads >= 1 && !container.querySelector('.braid-order-handle')?.disabled,
+        'initial settings load'
+      );
       moveHandle(container, 'codex', 'ArrowUp');
-      await flushMicrotasks();
+      await waitFor(() => container.querySelector('.braid-order-retry'), 'failed order retry');
       await patch({ theme: 'dark' });
       panel.refresh();
-      await flushMicrotasks();
+      await waitFor(
+        () => reads >= 2 && container.querySelector('.braid-order-retry'),
+        'settings refresh'
+      );
       const retry = container.querySelector('.braid-order-retry');
       assert.ok(retry);
       const latest = ['dsh', 'agy', 'codex'];
       await patch({ agentOrder: latest });
       panel.refresh();
-      await flushMicrotasks();
+      await waitFor(() => reads >= 3, 'second settings refresh');
       retry.click();
-      await flushMicrotasks();
+      await waitFor(() => container.querySelector('.braid-order-retry') === null, 'retired retry');
       assert.equal(attempts, 1);
       assert.equal(container.querySelector('.braid-order-retry'), null);
       assert.equal(container.querySelector('.braid-set-agent-card').dataset.agentId, 'dsh');

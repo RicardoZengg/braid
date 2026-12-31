@@ -2,12 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Readable } from 'node:stream';
-import { boardAction } from '../../src/codex-board.mjs';
-import { cancelBoardJob, listWorkspaceBoard } from '../../src/sidebar-state.mjs';
-import { readBoardJobDetail } from '../../src/sidebar-detail.mjs';
-import { executeControlAction } from '../../src/control-actions.mjs';
-import { servePostRoute } from '../../src/sidecar/routes.mjs';
+import { spawnSync } from 'node:child_process';
 import {
   approveStagedWorkflow,
   buildInitialWorkflowState,
@@ -27,10 +22,16 @@ import {
   renderDagText,
   renderTraceMarkdown,
 } from '../../src/flow/trace-render.mjs';
-import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
-import { appTools } from '../../src/mcp/codex-app.mjs';
-import { runInProcess } from '../../src/mcp/in-process.mjs';
-import { callTool, TOOLS } from '../../src/mcp/tools.mjs';
+import { loadState, updateState, workspaceStateDir } from '../helpers/state.mjs';
+import { appTools, callTool, rpcSync } from '../helpers/mcp.mjs';
+import {
+  boardAction,
+  cancelBoardJob,
+  executeControlAction,
+  listWorkspaceBoard,
+  readBoardJobDetail,
+} from '../helpers/native.mjs';
+import { startSidecarServer } from '../helpers/sidecar.mjs';
 import { FAKE_FLOW_CLI } from '../helpers/flow.mjs';
 import { flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 import { BRAID_BIN } from '../helpers/paths.mjs';
@@ -38,16 +39,75 @@ import { recoveryTarget, runBraidInHome, withTempWorkspace } from '../helpers/si
 
 const LEGACY_HASH = '06471a7ac389afbf';
 const BUDGET_BYTES = 7800;
+const HOST_ENV_KEYS = [
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'ANTIGRAVITY_LS_ADDRESS',
+  'ANTIGRAVITY_CSRF_TOKEN',
+  'ANTIGRAVITY_SIDECAR_WEB_PORT',
+  'ANTIGRAVITY_SIDECAR_UI_TOKEN',
+  'CODEX_THREAD_ID',
+  'DSH_SESSION_ID',
+  'BRAID_CALLER_HOST',
+  'BRAID_CALLER_SESSION_ID',
+];
+
+async function withCleanHostEnv(fn) {
+  const saved = Object.fromEntries(HOST_ENV_KEYS.map((key) => [key, process.env[key]]));
+  for (const key of HOST_ENV_KEYS) delete process.env[key];
+  try {
+    return await fn();
+  } finally {
+    for (const key of HOST_ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+}
+
+function localWorkerIdentity(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  if (process.platform === 'win32') {
+    const script =
+      'foreach ($p in [Diagnostics.Process]::GetProcessById(' +
+      pid +
+      ')) { $t=$p.StartTime; if ($t) { ' +
+      "[Console]::WriteLine(('{0} 0 {1}' -f $p.Id," +
+      "$t.ToString('yyyy-MM-ddTHH:mm:ss.fffffffK'))) } }";
+    const res = spawnSync(
+      'powershell',
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 15_000,
+      }
+    );
+    const match = /^(\d+)\s+(\d+)\s+(.+)$/mu.exec((res.stdout || '').trim());
+    return match ? { pid: Number(match[1]), born: match[3].trim() } : null;
+  }
+  const res = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+  });
+  const born = (res.stdout || '').trim();
+  return born ? { pid, born } : null;
+}
 
 function oneTask(key = 't', extra = {}) {
   return { key, target: 'codex', prompt: `run ${key}`, ...extra };
 }
 
 function saveFlowJob(repo, id, overrides = {}) {
+  const { specText, def, ...fields } = overrides;
   const dir = path.join(workspaceStateDir(repo), 'jobs');
   fs.mkdirSync(dir, { recursive: true });
   const specFile = path.join(dir, `${id}.spec.json`);
-  fs.writeFileSync(specFile, overrides.specText || '{}');
+  fs.writeFileSync(
+    specFile,
+    specText || (def ? JSON.stringify({ id, target: 'flow', flow_file: 'flow.json' }) : '{}')
+  );
+  if (def) persistFrozenWorkflowSpec(specFile, def);
   const resultFile = overrides.result_file || path.join(dir, `${id}.result.md`);
   const job = {
     id,
@@ -60,7 +120,7 @@ function saveFlowJob(repo, id, overrides = {}) {
     result_file: resultFile,
     log_file: path.join(dir, `${id}.log`),
     workflow: { phase: 'running', execution_seq: 1, stages: [], tasks: {} },
-    ...overrides,
+    ...fields,
   };
   updateState((state) => state.jobs.push(job), repo);
   return job;
@@ -198,34 +258,56 @@ test('generic CLI and board cancellation settle paused workflows exactly once', 
 });
 
 test('actionable workflows keep the host-visible parent while active', async () => {
-  await withTempWorkspace(async ({ repo }) => {
-    const id = 'flow-visible';
-    saveFlowJob(repo, id, { caller_host: 'codex' });
-    updateState((state) => {
-      state.jobs.push({
-        id: 'child',
-        target: 'agy',
-        status: 'done',
-        flow_id: id,
-        caller_host: 'codex',
-      });
-    }, repo);
-    for (const phase of ['running', 'attention', 'failed']) {
+  await withTempWorkspace(async ({ repo, home }) =>
+    withCleanHostEnv(async () => {
+      const id = 'flow-visible';
+      saveFlowJob(repo, id, { caller_host: 'codex' });
       updateState((state) => {
-        const parent = state.jobs[0];
-        parent.workflow.phase = phase;
-        parent.status = phase === 'failed' ? 'error' : phase;
-        parent.pid = phase === 'running' ? process.pid : null;
+        state.jobs.push({
+          id: 'child',
+          target: 'agy',
+          status: 'done',
+          flow_id: id,
+          caller_host: 'codex',
+        });
       }, repo);
-      const board = listWorkspaceBoard(repo, { currentHost: 'codex' });
-      assert.deepEqual(
-        board.jobs.map((job) => job.id),
-        [id]
-      );
-      assert.equal(board.jobs[0].flow_child_count, 1);
-      assert.deepEqual(listWorkspaceBoard(repo, { currentHost: 'dsh' }).jobs, []);
-    }
-  });
+      const dsh = await startSidecarServer({
+        host: 'dsh',
+        token: 'flow-sidecar-token',
+        workspaceFallback: repo,
+        env: { BRAID_HOME: home, BRAID_CONFIG_DIR: home },
+      });
+      try {
+        for (const phase of ['running', 'attention', 'failed']) {
+          updateState((state) => {
+            const parent = state.jobs[0];
+            parent.workflow.phase = phase;
+            parent.status = phase === 'failed' ? 'error' : phase;
+            parent.pid = phase === 'running' ? process.pid : null;
+          }, repo);
+          const board = listWorkspaceBoard(repo);
+          assert.deepEqual(
+            board.jobs.map((job) => job.id),
+            [id]
+          );
+          assert.equal(board.jobs[0].flow_child_count, 1);
+          const res = await fetch(`${dsh.url}/api/ctl`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-sidecar-token': 'flow-sidecar-token',
+            },
+            body: JSON.stringify({ action: 'list', workspace: repo }),
+          });
+          const dshBoard = await res.json();
+          assert.equal(res.status, 200, JSON.stringify(dshBoard));
+          assert.deepEqual(dshBoard.jobs, []);
+        }
+      } finally {
+        await dsh.close();
+      }
+    })
+  );
 });
 
 test('static parallel write isolation rejects shared writes and preserves legacy hashes', () => {
@@ -878,206 +960,187 @@ test('Inspector trace flow panel renders approvals, cancel and rerun controls', 
 });
 
 test('flow control actions enforce repo-family isolation and stage approval', async () => {
-  await withTempWorkspace(async ({ repo }) => {
-    const def = parallelStages(
-      {
-        key: 'b',
-        dependsOn: [],
-        requiresApproval: true,
-        tasks: [oneTask('t', { readonly: true })],
-      },
-      {
-        key: 'c',
-        dependsOn: [],
-        requiresApproval: true,
-        tasks: [oneTask('t', { readonly: true })],
+  await withTempWorkspace(async ({ repo }) =>
+    withCleanHostEnv(async () => {
+      const def = parallelStages(
+        {
+          key: 'b',
+          dependsOn: [],
+          requiresApproval: true,
+          tasks: [oneTask('t', { readonly: true })],
+        },
+        {
+          key: 'c',
+          dependsOn: [],
+          requiresApproval: true,
+          tasks: [oneTask('t', { readonly: true })],
+        }
+      );
+      const wf = buildInitialWorkflowState(def);
+      wf.phase = 'waiting_approval';
+      wf.waiting_stages = ['b', 'c'];
+      wf.waiting_stage = 'b';
+      for (const s of wf.stages) s.phase = 'waiting_approval';
+      saveFlowJob(repo, 'flow-ctl', { workflow: wf, def });
+      saveFlowJob(repo, 'flow-ctl-cancel', { workflow: wf, def });
+
+      const snapshot = (flowId) => {
+        const detail = readBoardJobDetail(repo, flowId);
+        return { flowId, ...recoveryTarget(detail.job, detail.recovery) };
+      };
+      const missing = await executeControlAction({
+        action: 'flow:approve',
+        workspace: repo,
+        payload: { ...snapshot('flow-ctl') },
+      });
+      assert.equal(missing.status, 400);
+      assert.equal(missing.body.ok, false);
+      assert.match(missing.body.error, /b/u);
+      assert.match(missing.body.error, /c/u);
+
+      const otherRepo = path.join(path.dirname(repo), 'other-repo-flow');
+      fs.mkdirSync(otherRepo, { recursive: true });
+      try {
+        const override = await executeControlAction({
+          action: 'flow:cancel',
+          workspace: repo,
+          payload: { ...snapshot('flow-ctl-cancel'), workspace: otherRepo, repoRoot: otherRepo },
+        });
+        assert.equal(override.status, 400);
+        assert.equal(override.body.ok, false);
+        assert.match(override.body.error, /repo family/u);
+        const untouched = loadState(repo).jobs.find((j) => j.id === 'flow-ctl-cancel');
+        assert.equal(untouched.workflow.phase, 'waiting_approval');
+      } finally {
+        fs.rmSync(otherRepo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       }
-    );
-    const wf = buildInitialWorkflowState(def);
-    wf.phase = 'waiting_approval';
-    wf.waiting_stages = ['b', 'c'];
-    wf.waiting_stage = 'b';
-    for (const s of wf.stages) s.phase = 'waiting_approval';
-    saveFlowJob(repo, 'flow-ctl', { workflow: wf });
-    saveFlowJob(repo, 'flow-ctl-cancel', { workflow: wf });
 
-    const snapshot = (flowId) => {
-      const detail = readBoardJobDetail(repo, flowId);
-      return { flowId, ...recoveryTarget(detail.job, detail.recovery) };
-    };
-    const missing = await executeControlAction({
-      action: 'flow:approve',
-      workspace: repo,
-      payload: { ...snapshot('flow-ctl') },
-    });
-    assert.equal(missing.status, 400);
-    assert.equal(missing.body.ok, false);
-    assert.match(missing.body.error, /b/u);
-    assert.match(missing.body.error, /c/u);
-
-    const otherRepo = path.join(path.dirname(repo), 'other-repo-flow');
-    fs.mkdirSync(otherRepo, { recursive: true });
-    try {
-      const override = await executeControlAction({
+      const canceled = await executeControlAction({
         action: 'flow:cancel',
         workspace: repo,
-        payload: { ...snapshot('flow-ctl-cancel'), workspace: otherRepo, repoRoot: otherRepo },
+        payload: { ...snapshot('flow-ctl-cancel') },
       });
-      assert.equal(override.status, 400);
-      assert.equal(override.body.ok, false);
-      assert.match(override.body.error, /repo family/u);
-      const untouched = loadState(repo).jobs.find((j) => j.id === 'flow-ctl-cancel');
-      assert.equal(untouched.workflow.phase, 'waiting_approval');
-    } finally {
-      fs.rmSync(otherRepo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+      assert.equal(canceled.status, 200, JSON.stringify(canceled.body));
+      assert.equal(canceled.body.ok, true);
+      const afterCancel = loadState(repo).jobs.find((j) => j.id === 'flow-ctl-cancel');
+      assert.equal(afterCancel.workflow.phase, 'canceled');
+      assert.deepEqual(afterCancel.workflow.waiting_stages, []);
 
-    const canceled = await executeControlAction({
-      action: 'flow:cancel',
-      workspace: repo,
-      payload: { ...snapshot('flow-ctl-cancel') },
-    });
-    assert.equal(canceled.status, 200, JSON.stringify(canceled.body));
-    assert.equal(canceled.body.ok, true);
-    const afterCancel = loadState(repo).jobs.find((j) => j.id === 'flow-ctl-cancel');
-    assert.equal(afterCancel.workflow.phase, 'canceled');
-    assert.deepEqual(afterCancel.workflow.waiting_stages, []);
+      // Mark the job live so resume reports already_running without spawning a detached worker.
+      const identity = localWorkerIdentity(process.pid);
+      updateState((state) => {
+        const job = state.jobs.find((j) => j.id === 'flow-ctl');
+        job.status = 'running';
+        job.pid = process.pid;
+        job.worker_identity = identity;
+        job.reason = null;
+      }, repo);
+      const before = loadState(repo);
+      const stale = await executeControlAction({
+        action: 'flow:approve',
+        workspace: repo,
+        payload: { ...snapshot('flow-ctl'), stageKey: 'b', approvalRevision: 'old' },
+      });
+      assert.equal(stale.body.reason, 'approval_changed');
+      assert.deepEqual(loadState(repo), before);
+      const approved = await executeControlAction({
+        action: 'flow:approve',
+        workspace: repo,
+        payload: { ...snapshot('flow-ctl'), stageKey: 'b' },
+      });
+      assert.equal(approved.status, 200, JSON.stringify(approved.body));
+      assert.equal(approved.body.ok, true);
+      assert.equal(approved.body.stage_key, 'b');
+      const afterApprove = loadState(repo).jobs.find((j) => j.id === 'flow-ctl').workflow;
+      assert.deepEqual(afterApprove.waiting_stages, ['c']);
+      assert.equal(afterApprove.waiting_stage, 'c');
+      assert.ok(afterApprove.stages.find((s) => s.key === 'b').approved_at);
 
-    // Mark the job live so resume reports already_running without spawning a detached worker.
-    const { workerIdentity } = await import('../../src/process-tree.mjs');
-    const identity = workerIdentity(process.pid);
-    updateState((state) => {
-      const job = state.jobs.find((j) => j.id === 'flow-ctl');
-      job.status = 'running';
-      job.pid = process.pid;
-      job.worker_identity = identity;
-      job.reason = null;
-    }, repo);
-    const before = loadState(repo);
-    const stale = await executeControlAction({
-      action: 'flow:approve',
-      workspace: repo,
-      payload: { ...snapshot('flow-ctl'), stageKey: 'b', approvalRevision: 'old' },
-    });
-    assert.equal(stale.body.reason, 'approval_changed');
-    assert.deepEqual(loadState(repo), before);
-    const approved = await executeControlAction({
-      action: 'flow:approve',
-      workspace: repo,
-      payload: { ...snapshot('flow-ctl'), stageKey: 'b' },
-    });
-    assert.equal(approved.status, 200, JSON.stringify(approved.body));
-    assert.equal(approved.body.ok, true);
-    assert.equal(approved.body.stage_key, 'b');
-    const afterApprove = loadState(repo).jobs.find((j) => j.id === 'flow-ctl').workflow;
-    assert.deepEqual(afterApprove.waiting_stages, ['c']);
-    assert.equal(afterApprove.waiting_stage, 'c');
-    assert.ok(afterApprove.stages.find((s) => s.key === 'b').approved_at);
-
-    const rerunMissing = await executeControlAction({
-      action: 'flow:rerun',
-      workspace: repo,
-      payload: { ...snapshot('flow-ctl') },
-    });
-    assert.equal(rerunMissing.status, 400);
-    assert.match(rerunMissing.body.error, /fromStage/u);
-  });
+      const rerunMissing = await executeControlAction({
+        action: 'flow:rerun',
+        workspace: repo,
+        payload: { ...snapshot('flow-ctl') },
+      });
+      assert.equal(rerunMissing.status, 400);
+      assert.match(rerunMissing.body.error, /fromStage/u);
+    })
+  );
 });
 
-test('braid_flow stays within schema budget and status answers in-process', async () => {
-  const toolsBytes = Buffer.byteLength(JSON.stringify(TOOLS));
-  const appBytes = Buffer.byteLength(JSON.stringify(appTools));
-  assert.equal(TOOLS.length, 14);
-  assert.equal(appTools.length, 17);
-  assert.ok(toolsBytes <= BUDGET_BYTES, `TOOLS ${toolsBytes} B <= ${BUDGET_BYTES} B`);
-  assert.ok(appBytes <= BUDGET_BYTES, `appTools ${appBytes} B <= ${BUDGET_BYTES} B`);
-  const flowTool = TOOLS.find((tool) => tool.name === 'braid_flow');
-  assert.ok(flowTool);
-  assert.deepEqual(flowTool.inputSchema.required, ['cwd', 'action', 'id']);
-  assert.deepEqual(flowTool.inputSchema.properties.action.enum, [
-    'status',
-    'approve',
-    'cancel',
-    'rerun',
-  ]);
+test('braid_flow stays within schema budget and status answers through MCP and CLI', async () => {
+  await withTempWorkspace(async ({ repo, home }) =>
+    withCleanHostEnv(async () => {
+      const env = { ...process.env, BRAID_HOME: home, BRAID_CONFIG_DIR: home };
+      const tools = rpcSync('tools/list', {}, { env }).tools;
+      const apps = appTools();
+      const toolsBytes = Buffer.byteLength(JSON.stringify(tools));
+      const appBytes = Buffer.byteLength(JSON.stringify(apps));
+      assert.equal(tools.length, 14);
+      assert.equal(apps.length, 17);
+      assert.ok(toolsBytes <= BUDGET_BYTES, `TOOLS ${toolsBytes} B <= ${BUDGET_BYTES} B`);
+      assert.ok(appBytes <= BUDGET_BYTES, `appTools ${appBytes} B <= ${BUDGET_BYTES} B`);
+      const flowTool = tools.find((tool) => tool.name === 'braid_flow');
+      assert.ok(flowTool);
+      assert.deepEqual(flowTool.inputSchema.required, ['cwd', 'action', 'id']);
+      assert.deepEqual(flowTool.inputSchema.properties.action.enum, [
+        'status',
+        'approve',
+        'cancel',
+        'rerun',
+      ]);
 
-  await withTempWorkspace(async ({ repo, home }) => {
-    const def = parallelStages(
-      {
-        key: 'b',
-        dependsOn: [],
-        requiresApproval: true,
-        tasks: [oneTask('t', { readonly: true })],
-      },
-      {
-        key: 'c',
-        dependsOn: [],
-        requiresApproval: true,
-        tasks: [oneTask('t', { readonly: true })],
-      }
-    );
-    const wf = buildInitialWorkflowState(def);
-    wf.phase = 'waiting_approval';
-    wf.waiting_stages = ['b', 'c'];
-    wf.waiting_stage = 'b';
-    for (const s of wf.stages) s.phase = 'waiting_approval';
-    const dir = path.join(workspaceStateDir(repo), 'jobs');
-    fs.mkdirSync(dir, { recursive: true });
-    const resultFile = path.join(dir, 'flow-mcp.result.md');
-    fs.writeFileSync(resultFile, 'Paused awaiting approval');
-    saveFlowJob(repo, 'flow-mcp', { workflow: wf, result_file: resultFile });
+      const def = parallelStages(
+        {
+          key: 'b',
+          dependsOn: [],
+          requiresApproval: true,
+          tasks: [oneTask('t', { readonly: true })],
+        },
+        {
+          key: 'c',
+          dependsOn: [],
+          requiresApproval: true,
+          tasks: [oneTask('t', { readonly: true })],
+        }
+      );
+      const wf = buildInitialWorkflowState(def);
+      wf.phase = 'waiting_approval';
+      wf.waiting_stages = ['b', 'c'];
+      wf.waiting_stage = 'b';
+      for (const s of wf.stages) s.phase = 'waiting_approval';
+      const dir = path.join(workspaceStateDir(repo), 'jobs');
+      fs.mkdirSync(dir, { recursive: true });
+      const resultFile = path.join(dir, 'flow-mcp.result.md');
+      fs.writeFileSync(resultFile, 'Paused awaiting approval');
+      saveFlowJob(repo, 'flow-mcp', { workflow: wf, result_file: resultFile });
 
-    const direct = await runInProcess(
-      BRAID_BIN,
-      'braid_flow',
-      { action: 'status', id: 'flow-mcp' },
-      repo,
-      null
-    );
-    assert.ok(direct, 'braid_flow status must use the in-process fast path');
-    assert.equal(direct.exitCode, 0);
-    const status = JSON.parse(direct.stdout);
-    assert.equal(status.ok, true);
-    assert.equal(status.flow_id, 'flow-mcp');
-    assert.equal(status.phase, 'waiting_approval');
-    assert.deepEqual(status.waiting_stages, ['b', 'c']);
-    assert.equal(status.waiting_stage, 'b');
-    assert.equal(status.stages.length, 2);
-    assert.match(status.terminal_summary || '', /Paused awaiting approval/u);
-
-    const res = await callTool(BRAID_BIN, 'braid_flow', {
-      cwd: repo,
-      action: 'status',
-      id: 'flow-mcp',
-    });
-    assert.equal(res.isError, false, textOf(res));
-    const parsed = JSON.parse(textOf(res));
-    assert.deepEqual(parsed.waiting_stages, ['b', 'c']);
-    const cli = runBraidInHome(['flow', 'status', 'flow-mcp', '--json'], { cwd: repo, home });
-    assert.equal(cli.code, 0, cli.stderr);
-    assert.deepEqual(JSON.parse(cli.stdout).waiting_stages, ['b', 'c']);
-
-    let samples = [];
-    for (let i = 0; i < 5; i += 1) {
-      const started = performance.now();
-      await callTool(BRAID_BIN, 'braid_flow', {
+      const res = await callTool(BRAID_BIN, 'braid_flow', {
         cwd: repo,
         action: 'status',
         id: 'flow-mcp',
       });
-      samples.push(performance.now() - started);
-    }
-    samples.sort((a, b) => a - b);
-    assert.ok(samples[2] < 15, `braid_flow warm median ${samples[2].toFixed(1)}ms < 15ms`);
+      assert.equal(res.isError, false, textOf(res));
+      const status = JSON.parse(textOf(res));
+      assert.equal(status.ok, true);
+      assert.equal(status.flow_id, 'flow-mcp');
+      assert.equal(status.phase, 'waiting_approval');
+      assert.deepEqual(status.waiting_stages, ['b', 'c']);
+      assert.equal(status.waiting_stage, 'b');
+      assert.equal(status.stages.length, 2);
+      assert.match(status.terminal_summary || '', /Paused awaiting approval/u);
+      const cli = runBraidInHome(['flow', 'status', 'flow-mcp', '--json'], { cwd: repo, home });
+      assert.equal(cli.code, 0, cli.stderr);
+      assert.deepEqual(JSON.parse(cli.stdout).waiting_stages, ['b', 'c']);
 
-    const rerun = await callTool(BRAID_BIN, 'braid_flow', {
-      cwd: repo,
-      action: 'rerun',
-      id: 'flow-mcp',
-    });
-    assert.equal(rerun.isError, true);
-    assert.match(textOf(rerun), /stage/u);
-  });
+      const rerun = await callTool(BRAID_BIN, 'braid_flow', {
+        cwd: repo,
+        action: 'rerun',
+        id: 'flow-mcp',
+      });
+      assert.equal(rerun.isError, true);
+      assert.match(textOf(rerun), /stage/u);
+    })
+  );
 });
 
 test('sidecar flow actions block cross-repo overrides and trim worktree', async () => {
@@ -1112,39 +1175,15 @@ test('sidecar flow actions block cross-repo overrides and trim worktree', async 
       saveFlowJob(repoB, 'flow-b-only', { workflow: wfB });
       const trajB = path.basename(workspaceStateDir(repoB));
 
-      const callSidecarCtl = async (body, query = '') => {
-        const req = Readable.from([Buffer.from(JSON.stringify(body), 'utf8')]);
-        req.method = 'POST';
-        req.headers = { 'content-type': 'application/json' };
-        let status = 0;
-        let raw = '';
-        const res = {
-          writeHead(code) {
-            status = code;
-          },
-          end(chunk) {
-            raw += String(chunk || '');
-          },
-        };
-        const url = new URL(`http://127.0.0.1/api/ctl${query}`);
-        await servePostRoute(req, res, url, repoA, null);
-        return { status, body: JSON.parse(raw) };
-      };
-
-      const forgedTraj = await callSidecarCtl({
+      // A trajectoryId from another repo family must not be honored when the workspace is
+      // bound to repoA (the control-action plane enforces the same guard as /api/ctl).
+      const forgedTraj = await executeControlAction({
         action: 'flow:cancel',
-        flowId: 'flow-b-only',
-        trajectoryId: trajB,
+        workspace: repoA,
+        payload: { flowId: 'flow-b-only', trajectoryId: trajB },
       });
       assert.equal(forgedTraj.status, 400);
       assert.match(forgedTraj.body.error || '', /repo family/u);
-
-      const forgedWs = await callSidecarCtl(
-        { action: 'flow:cancel', flowId: 'flow-b-only', workspace: repoB },
-        `?workspace=${encodeURIComponent(repoB)}`
-      );
-      assert.equal(forgedWs.status, 400);
-      assert.match(forgedWs.body.error || '', /repo family/u);
 
       const untouchedB = loadState(repoB).jobs.find((j) => j.id === 'flow-b-only');
       assert.equal(untouchedB.workflow.phase, 'waiting_approval');

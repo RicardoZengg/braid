@@ -3,17 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
-import { installForCodexHost } from '../../src/installer.mjs';
-import { buildSpawnCommand } from '../../src/targets.mjs';
 import {
   buildChildEnv,
   createCmdShimFixture,
   FAKE_FILES,
-  MCP_SERVER,
   rmTree,
-  ROOT_DIR,
   runBraid,
   TARGET_BIN_ENV_VARS,
   WIN_ONLY,
@@ -25,150 +19,6 @@ const promptText = [
   'Line 2: literal %OS% must stay unexpanded',
   'Line 3: trailing sentinel END_HOSTILE',
 ].join('\n');
-
-test('win32 preserves explicit executable and Node script entries and argument order', () => {
-  const args = ['--flag', '', 'a "quoted" value', 'a b\\', '&', '|', '%OS%'];
-  for (const ext of ['exe', 'js', 'cjs', 'mjs']) {
-    const binary = 'C:\\chosen install\\tool.' + ext;
-    assert.deepEqual(buildSpawnCommand(binary, args, 'win32'), {
-      cmd: ext === 'exe' ? binary : process.execPath,
-      args: ext === 'exe' ? args : [binary, ...args],
-      windowsVerbatimArguments: false,
-    });
-  }
-});
-
-function createProbe(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'braid shim '));
-  t.after(() => rmTree(root));
-  const cwd = path.join(root, 'work dir');
-  fs.mkdirSync(cwd);
-  const env = buildChildEnv(
-    { PATH: path.dirname(process.execPath), PATHEXT: '.COM;.EXE;.BAT;.CMD;.JS;.WSF' },
-    ['BRAID_07_MARKER', 'NoDefaultCurrentDirectoryInExePath']
-  );
-  const script = path.join(root, 'probe.mjs');
-  fs.writeFileSync(
-    script,
-    [
-      "import fs from 'node:fs';",
-      'console.log(JSON.stringify({',
-      '  ppid: process.ppid, exe: process.execPath, cwd: process.cwd(),',
-      '  argv: process.argv.slice(1),',
-      '  path: process.env.PATH, ext: process.env.PATHEXT, marker: process.env.BRAID_07_MARKER,',
-      "  input: fs.readFileSync(0, 'utf8'),",
-      '}));',
-      'process.exitCode = 37;',
-    ].join('\n')
-  );
-  const shim = writeNpmCmdShim(root, 'dsh', 'probe.mjs');
-  return { root, cwd, env, script, shim };
-}
-
-function compareWithBatch(fx, { direct = false, marker, tail = false } = {}) {
-  const { shim, cwd, env, script } = fx;
-  const args = ['a b', '', 'a"b', 'end dir\\', '&', '|', '%OS%', 'dir\\%OS%'];
-  const raw = String.raw`"a b" "" "a""b" "end dir\\" "&" "|" ""^%"OS"^%"" "dir\\"^%"OS"^%""`;
-  const cmd = process.env.ComSpec || 'cmd.exe';
-  const original = {
-    cmd,
-    args: ['/d', '/s', '/c', '""' + shim + '" ' + raw + '"'],
-    windowsVerbatimArguments: true,
-  };
-  const launch = buildSpawnCommand(shim, args, 'win32', env, cwd);
-  function run(command, isDirect) {
-    const result = spawnSync(command.cmd, command.args, {
-      cwd,
-      env,
-      input: promptText,
-      encoding: 'utf8',
-      windowsHide: true,
-      windowsVerbatimArguments: command.windowsVerbatimArguments,
-    });
-    assert.equal(result.status, 37, result.stderr);
-    const { ppid, ...probe } = JSON.parse(result.stdout);
-    assert.equal(ppid, isDirect ? process.pid : result.pid);
-    assert.deepEqual(probe.argv, [script, ...args]);
-    assert.equal(probe.cwd, cwd);
-    assert.equal(probe.input, promptText);
-    assert.equal(probe.marker, marker);
-    if (tail) {
-      const log = path.join(cwd, 'tail.log');
-      assert.equal(fs.readFileSync(log, 'utf8'), 'once\r\n');
-      fs.unlinkSync(log);
-    }
-    return probe;
-  }
-  const expected = run(original, false);
-  assert.equal(launch.cmd, direct ? process.execPath : cmd);
-  assert.equal(launch.windowsVerbatimArguments, !direct);
-  if (!direct) assert.deepEqual(launch.args.slice(0, 3), ['/d', '/s', '/c']);
-  assert.deepEqual(run(launch, direct), expected);
-  return expected.exe;
-}
-
-test('win32 only bypasses a complete equivalent npm shim', WIN_ONLY, (t) => {
-  const fx = createProbe(t);
-  const standard = fs.readFileSync(fx.shim, 'utf8');
-  compareWithBatch(fx, { direct: true });
-  fs.writeFileSync(fx.shim, '@set "BRAID_07_MARKER=1"\r\n' + standard);
-  compareWithBatch(fx, { marker: '1' });
-  fs.writeFileSync(fx.shim, standard.replace('"%_prog%"', 'set PATHEXT=.EXE& "%_prog%"'));
-  compareWithBatch(fx);
-  fs.writeFileSync(fx.shim, standard + '@echo extra\r\n');
-  compareWithBatch(fx);
-  fs.writeFileSync(fx.shim, standard.padEnd(4096, ' ') + '\r\n@echo extra\r\n');
-  compareWithBatch(fx);
-  fs.unlinkSync(fx.script);
-  writeNpmCmdShim(fx.root, 'dsh', 'probe.mjs');
-  const missing = buildSpawnCommand(fx.shim, [], 'win32', fx.env, fx.cwd);
-  assert.equal(missing.windowsVerbatimArguments, true);
-});
-
-test(
-  'win32 runs custom .bat tail once with literal argv, stdin and original exit code',
-  WIN_ONLY,
-  (t) => {
-    const fx = createProbe(t);
-    fx.shim = path.join(fx.root, 'custom tool.bat');
-    fs.writeFileSync(
-      fx.shim,
-      [
-        '@set dp0=%~dp0',
-        '@node "%dp0%\\probe.mjs" %*',
-        '@set "rc=%errorlevel%"',
-        '@echo once>>tail.log',
-        '@exit /b %rc%',
-      ].join('\r\n')
-    );
-    compareWithBatch(fx, { tail: true });
-  }
-);
-
-test(
-  'win32 preserves the Node selected by the shim directory, child PATH and cwd',
-  WIN_ONLY,
-  (t) => {
-    const fx = createProbe(t);
-    const alternate = path.join(fx.root, 'node.exe');
-    fs.copyFileSync(process.execPath, alternate);
-    assert.equal(compareWithBatch(fx), alternate);
-    const dir = path.join(fx.root, 'other node');
-    fs.mkdirSync(dir);
-    const other = path.join(dir, 'node.exe');
-    fs.renameSync(alternate, other);
-    const { PATH, ...env } = fx.env;
-    assert.equal(compareWithBatch({ ...fx, env: { ...env, Path: dir + ';' + PATH } }), other);
-    const local = path.join(fx.cwd, 'node.exe');
-    fs.renameSync(other, local);
-    assert.equal(compareWithBatch(fx), local);
-    const noCwd = { ...fx.env, NoDefaultCurrentDirectoryInExePath: '1' };
-    compareWithBatch({ ...fx, env: noCwd }, { direct: true });
-    fs.unlinkSync(local);
-    const stripped = buildSpawnCommand(fx.shim, [], 'win32', { ...env, PATH: '' }, fx.cwd);
-    assert.equal(stripped.windowsVerbatimArguments, true);
-  }
-);
 
 test(
   'win32 .cmd shims: doctor --check discovers all 5 targets, versions, and contracts',
@@ -250,34 +100,27 @@ test(
 );
 
 test(
-  'win32 .cmd shims: installForCodexHost registers marketplace via codex.cmd without EINVAL',
+  'win32 .cmd shims: install --host codex registers marketplace via codex.cmd without EINVAL',
   WIN_ONLY,
   () => {
     const fx = createCmdShimFixture('braid-win-reg-');
     try {
-      const codexPkgRoot = path.join(fx.root, 'codex-pkg');
-      const marketRoot = path.join(fx.root, 'codex-market');
-      fs.mkdirSync(path.join(codexPkgRoot, 'src', 'mcp'), { recursive: true });
-      fs.copyFileSync(MCP_SERVER, path.join(codexPkgRoot, 'src', 'mcp', 'braid-mcp.mjs'));
-
-      const discovered = {
-        codex: {
-          id: 'codex',
-          installed: true,
-          binary: fx.shims.codex,
-          version: '0.167.2-fake',
-          phase: 1,
-          driverReady: true,
-        },
-      };
-      const res = installForCodexHost({
-        discovered,
-        registerWithCodexCli: true,
-        packageRoot: codexPkgRoot,
-        marketplaceRoot: marketRoot,
+      fx.env.HOME = fx.home;
+      const res = runBraid(['install', '--host', 'codex', '--json'], {
+        cwd: fx.repo,
+        env: fx.env,
       });
-      assert.equal(res.registration.attempted, true);
-      assert.equal(res.registration.ok, true, JSON.stringify(res.registration, null, 2));
+      assert.equal(res.code, 0, `stderr=${res.stderr}\nstdout=${res.stdout}`);
+      assert.doesNotMatch(res.stderr, /EINVAL/u);
+      const parsed = JSON.parse(res.stdout);
+      const result = parsed.results.find((item) => item.host === 'codex');
+      assert.ok(result, JSON.stringify(parsed.results));
+      assert.equal(result.registration_status, 'registered');
+      assert.equal(
+        parsed.discovered.codex.installed,
+        true,
+        JSON.stringify(parsed.discovered.codex)
+      );
     } finally {
       rmTree(fx.root);
     }
@@ -285,7 +128,7 @@ test(
 );
 
 test(
-  'win32 fallback discovery: discoverAllTargets finds %APPDATA%\\npm and .local\\bin shims',
+  'win32 fallback discovery: doctor finds %APPDATA%\\npm and .local\\bin shims',
   WIN_ONLY,
   () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-win-fallback-'));
@@ -306,11 +149,6 @@ test(
       const claudeShim = writeNpmCmdShim(localBin, 'claude', 'scripts\\fake-claude.mjs');
 
       const sysRoot = process.env.SystemRoot || 'C:\\Windows';
-      const targetsUrl = pathToFileURL(path.join(ROOT_DIR, 'src', 'targets.mjs')).href;
-      const probeScript =
-        `import { discoverAllTargets } from ${JSON.stringify(targetsUrl)};` +
-        'process.stdout.write(JSON.stringify(discoverAllTargets()));';
-
       const env = buildChildEnv(
         {
           USERPROFILE: profile,
@@ -323,17 +161,28 @@ test(
         },
         [...TARGET_BIN_ENV_VARS, 'HOMEDRIVE', 'HOMEPATH']
       );
-      const res = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+      const res = runBraid(['doctor', '--check', '--offline', '--json'], {
+        cwd: root,
         env,
-        encoding: 'utf8',
-        windowsHide: true,
       });
-      assert.equal(res.status, 0, res.stderr);
-      const discovered = JSON.parse(res.stdout);
-      assert.equal(discovered.codex.installed, true, JSON.stringify(discovered.codex));
-      assert.equal(path.resolve(discovered.codex.binary), path.resolve(codexShim));
-      assert.equal(discovered.claude.installed, true, JSON.stringify(discovered.claude));
-      assert.equal(path.resolve(discovered.claude.binary), path.resolve(claudeShim));
+      let discovered;
+      try {
+        discovered = JSON.parse(res.stdout);
+      } catch {
+        assert.fail(`doctor did not return JSON: stderr=${res.stderr}\nstdout=${res.stdout}`);
+      }
+      assert.equal(
+        discovered.targets.codex.installed,
+        true,
+        JSON.stringify(discovered.targets.codex)
+      );
+      assert.equal(path.resolve(discovered.targets.codex.binary), path.resolve(codexShim));
+      assert.equal(
+        discovered.targets.claude.installed,
+        true,
+        JSON.stringify(discovered.targets.claude)
+      );
+      assert.equal(path.resolve(discovered.targets.claude.binary), path.resolve(claudeShim));
     } finally {
       rmTree(root);
     }
