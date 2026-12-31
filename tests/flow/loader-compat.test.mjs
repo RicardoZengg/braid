@@ -44,7 +44,7 @@ test('braid and @ricardozengg/braid resolve to the same CLI entrypoint', async (
   }
 });
 
-test('release workflow verifies versions, tests 3 platforms, and gates npm publish', () => {
+test('release workflow verifies versions, builds 5 native CLIs, and gates npm publish', () => {
   const workflowPath = path.join(ROOT_DIR, '.github', 'workflows', 'release.yml');
   assert.equal(fs.existsSync(workflowPath), true);
   const yml = fs.readFileSync(workflowPath, 'utf8');
@@ -64,13 +64,12 @@ test('release workflow verifies versions, tests 3 platforms, and gates npm publi
     '.grok-plugin/plugin.json',
     'dsh/package.json',
     'rust/Cargo.toml',
-    'src/mcp/braid-mcp.mjs',
-    'src/update-check.mjs',
   ];
   for (const location of versionLocations) {
     assert.ok(yml.includes(location), `release workflow must verify ${location}`);
   }
   assert.match(yml, /does not match package\.json/u);
+  assert.match(yml, /node scripts\/verify-release\.mjs\s*$/mu);
   assert.match(yml, /execFileSync\('npm', \['pack', '--dry-run', '--json'\]/u);
   assert.match(yml, /@ricardozengg\/braid/u);
 
@@ -81,12 +80,19 @@ test('release workflow verifies versions, tests 3 platforms, and gates npm publi
     'macos-15-intel',
     'windows-latest',
   ]) {
-    assert.ok(yml.includes(osName), `release workflow must build/test on ${osName}`);
+    assert.ok(yml.includes(`os: ${osName}`), `release workflow must build/test on ${osName}`);
   }
+  assert.match(yml, /cargo build --release --locked -p braid-cli --bin braid/u);
+  assert.match(yml, /node scripts\/verify-clean-room\.mjs --bin .* --skip-pack/u);
+  assert.match(yml, /pattern: braid-bin-\*/u);
+  assert.match(yml, /sha256sum -c .*SHA256SUMS/u);
+  assert.doesNotMatch(yml, /braid_node\.node|BRAID_REQUIRE_RUST_NODE|scripts\/migration\/p6-/u);
+  assert.doesNotMatch(yml, /src\/mcp\/braid-mcp\.mjs|src\/update-check\.mjs/u);
   assert.match(yml, /node tests\/run\.mjs --test-concurrency=4 --test-timeout=240000/u);
+  assert.match(yml, /node tests\/run\.mjs --test-timeout=240000/u);
 
   assert.match(yml, /gh release view "\$TAG"/u);
-  assert.match(yml, /gh release create "\$TAG"/u);
+  assert.match(yml, /gh release create "\$TAG" release-assets\/\*/u);
   assert.match(yml, /--generate-notes/u);
   assert.match(yml, /secrets\.NPM_TOKEN/u);
   assert.match(yml, /npm publish --access public/u);
