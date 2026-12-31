@@ -46,6 +46,7 @@ fn print_installer_result(value: &Value, json_output: bool) {
     if json_output {
         println!("{value:#}");
     } else if value["results"].is_array() {
+        let mut next_steps = Vec::new();
         println!("braid installer");
         for result in list(&value["results"]) {
             let host = text(&result["host"]);
@@ -60,10 +61,26 @@ fn print_installer_result(value: &Value, json_output: bool) {
                     }
                 );
             } else {
-                println!("  {host}: {status}");
+                let label = if status == "prepared" {
+                    "prepared (dry-run)"
+                } else {
+                    status
+                };
+                println!("  {host}:\n    registration: {label}");
             }
-            if let Some(next) = result["next_command"].as_str() {
-                println!("    next: {next}");
+            if matches!(status, "manual" | "failed")
+                && let Some(next) = result["next_command"].as_str()
+            {
+                next_steps.push((host, next, result["registration_error"].as_str()));
+            }
+        }
+        if !next_steps.is_empty() {
+            println!("\n--- Next step commands (registration not complete) ---");
+            for (host, cmd, err) in next_steps {
+                println!("  {host}: {cmd}");
+                if let Some(reason) = err {
+                    println!("    reason: {reason}");
+                }
             }
         }
     } else {

@@ -471,8 +471,21 @@ fn projection_preserves_extensions_and_rejects_corruption() {
             ErrorCategory::CorruptState
         );
     }
+    {
+        let mut legacy = original.clone();
+        legacy["jobs"][0]["pid"] = json!(0);
+        put(&file, legacy);
+        assert!(load_state(&dir.0).unwrap()["jobs"][0]["pid"].is_null());
+
+        let mut bad_running = original.clone();
+        bad_running["jobs"][1]["pid"] = json!(0);
+        put(&file, bad_running);
+        assert_eq!(
+            load_state(&dir.0).unwrap_err().category,
+            ErrorCategory::CorruptState
+        );
+    }
     for (field, value) in [
-        ("pid", json!(0)),
         ("status", json!("invalid")),
         ("worker_identity", json!({"pid":9007199254740992u64})),
         ("started_at", json!("2025-02-29T00:00:00Z")),

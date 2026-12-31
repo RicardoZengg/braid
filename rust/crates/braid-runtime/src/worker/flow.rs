@@ -5,6 +5,7 @@ use braid_core::{
     CoreError, DurationSpec, dispatch,
     flow::{FlowResult, checkpoint::Store, staged::Definition},
     lifecycle, lock, observation,
+    process::ProcessIdentity,
     reader::{state, workspace},
     retention::worktree::ManagedRepo,
     store::jobs,
@@ -46,7 +47,11 @@ fn transfer(ctx: &JobContext, pid: u32) -> io::Result<bool> {
             return Ok(None);
         };
         job["pid"] = pid.into();
-        job["worker_identity"] = Value::Null;
+        job["worker_identity"] = ProcessIdentity::probe(pid)
+            .ok()
+            .flatten()
+            .map(|id| json!(id))
+            .unwrap_or(Value::Null);
         Ok(Some(()))
     })
     .map(|receipt| receipt.is_some())

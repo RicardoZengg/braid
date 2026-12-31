@@ -6,9 +6,7 @@ mod spawn;
 pub(super) mod verification;
 
 use super::{flow_inspect, lifecycle::wait_single};
-use crate::{
-    Args, CliResult, js_fallback, new_id, paths, root, spawn_worker, timestamp, trajectory,
-};
+use crate::{Args, CliResult, new_id, paths, root, spawn_worker, timestamp, trajectory};
 use braid_core::{
     flow::staged::Definition,
     lifecycle,
@@ -85,15 +83,8 @@ fn attribution(id: &str) -> Value {
 
 fn launch(a: &Args, resolved: Value, root: &Path) -> CliResult {
     let file = Path::new(text(&resolved["filePath"]));
-    if file
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mjs"))
-    {
-        // Leave stdin untouched for the ESM host, including `--stdin`.
-        return js_fallback::run(a);
-    }
     if !file.extension().is_some_and(|ext| {
-        ["json", "yml", "yaml"]
+        ["mjs", "json", "yml", "yaml"]
             .iter()
             .any(|s| ext.eq_ignore_ascii_case(s))
     }) {

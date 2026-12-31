@@ -195,7 +195,15 @@ async function resolveOrchestrateOwnerIdentity(ctx, ownerPid) {
     ctx.ownerIdentityResolved = true;
     return null;
   }
-  const pending = workerIdentityAsync(ownerPid)
+  const pending = Promise.resolve()
+    .then(() => {
+      try {
+        return nativeFlow('owner_identity', { pid: ownerPid });
+      } catch {
+        return null;
+      }
+    })
+    .then((identity) => (hasOwnerIdentity(identity) ? identity : workerIdentityAsync(ownerPid)))
     .then((identity) => {
       ctx.ownerIdentityResolved = true;
       if (hasOwnerIdentity(identity)) ctx.ownerIdentity = identity;
@@ -304,7 +312,7 @@ export async function orchestrate(prompt, opts = {}) {
           workers: workerMap,
           lead: functionalAgent(lead),
         },
-        { jobsDir, ownerPid, ownerIdentity: ownerPid === process.pid ? null : ownerIdentity }
+        { jobsDir, ownerPid, ownerIdentity }
       )
     : null;
   try {

@@ -120,7 +120,7 @@ const windowsIdentityScript = (pid) =>
     ? '[Diagnostics.Process]::GetProcessById(' + pid + ')'
     : '[Diagnostics.Process]::GetProcesses()') +
   ') { $t=$p.StartTime; if ($t) { ' +
-  "[Console]::WriteLine(('{0} 0 {1}' -f $p.Id,$t.ToString('yyyy-MM-ddTHH:mm:ss.ffffffK'))) } }";
+  "[Console]::WriteLine(('{0} 0 {1}' -f $p.Id,$t.ToString('yyyy-MM-ddTHH:mm:ss.fffffffK'))) } }";
 
 export function signalGroup(pid, signal, runner = spawnSync, platform = process.platform) {
   if (!Number.isInteger(pid) || pid <= 1) return;

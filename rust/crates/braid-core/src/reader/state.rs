@@ -108,7 +108,10 @@ fn dates(record: &Value, keys: &[&str]) -> ReadResult<()> {
 }
 
 fn workflow(w: &mut Value) -> ReadResult<()> {
-    require(nonempty(&w["phase"]))?;
+    require(w.is_object())?;
+    if !w["phase"].is_null() {
+        require(nonempty(&w["phase"]))?;
+    }
     dates(w, &["resume_claimed_at"])?;
     let mut pending = Vec::new();
     if let Some(stages) = w.get("stages") {

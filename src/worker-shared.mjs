@@ -10,6 +10,7 @@ import { resolveBraidBinPath } from './installer-templates.mjs';
 import { isNativeWorkerEnabled, resolveNativeBraidBin } from './native-bin.mjs';
 import { dispatchJobCallbacks } from './job-callbacks.mjs';
 import { gitHeadSha } from './flow/git-delta.mjs';
+import { nativeFlow } from './flow/native.mjs';
 import {
   diagnosticPacket,
   classifyFailureCertainty,
@@ -292,7 +293,15 @@ export async function waitForJobRecord(jobId, root, timeoutMs = 10000) {
 
 export async function publishWorkerStartup(jobId, root, prior) {
   // A worker reading its own launch record confirms the dispatcher's birth stamp by its PID.
-  const identity = prior?.worker_identity || (await workerIdentityAsync(process.pid));
+  let nativeIdentity = null;
+  if (!prior?.worker_identity) {
+    try {
+      const probed = nativeFlow('owner_identity', { pid: process.pid });
+      if (probed?.pid === process.pid && probed?.born) nativeIdentity = probed;
+    } catch {}
+  }
+  const identity =
+    prior?.worker_identity || nativeIdentity || (await workerIdentityAsync(process.pid));
   let startup;
   updateJob(
     jobId,

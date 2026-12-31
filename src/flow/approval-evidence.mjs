@@ -23,7 +23,7 @@ const MAX_EXCERPT_BYTES = 280;
 const MAX_TASK_FILES = 12;
 const MAX_TOTAL_FILES = 25;
 
-function readTaskSummaryExcerpt(tState, job) {
+function readTaskSummaryRaw(tState, job) {
   let raw = '';
   if (tState?.result_ref) {
     try {
@@ -36,11 +36,13 @@ function readTaskSummaryExcerpt(tState, job) {
       raw = stripDeliverableFooter(readTextRetry(job.result_file));
     } catch {}
   }
-  // Redact BEFORE excerpting: a PEM block or token straddling the byte cap would otherwise
-  // leave its raw prefix in the evidence.
-  const clean = redactSensitiveText(String(raw || ''))
+  return redactSensitiveText(String(raw || ''))
     .replace(/\s+/gu, ' ')
     .trim();
+}
+
+function readTaskSummaryExcerpt(tState, job) {
+  const clean = readTaskSummaryRaw(tState, job);
   return clean ? excerpt(clean, MAX_EXCERPT_BYTES).text : '';
 }
 
@@ -168,7 +170,7 @@ function nativeEvidence(rawJob, gates, byId, freshnessMemo, probe) {
       workspace_delta: paths,
     });
     const stage = (outputs[task.stage_key] ??= Object.create(null));
-    stage[task.task_key] = readTaskSummaryExcerpt(task, child);
+    stage[task.task_key] = readTaskSummaryRaw(task, child);
   }
   const native = nativeFlow('approval_evidence', {
     source,

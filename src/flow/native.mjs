@@ -81,7 +81,11 @@ function exchange(bin, frame) {
 function request(kind, operation, input, options) {
   const bin = resolveNativeBraidBin();
   if (!bin) {
-    throw failure('Cannot find braid _bridge; set BRAID_BIN_NATIVE.', 'capability_unavailable', 'not_applied');
+    throw failure(
+      'Cannot find braid _bridge; set BRAID_BIN_NATIVE.',
+      'capability_unavailable',
+      'not_applied'
+    );
   }
   const payload = JSON.parse(JSON.stringify(input));
   const frame = `${encodeCoreJson({ version, kind, operation, payload })}\n`;
@@ -108,13 +112,25 @@ function request(kind, operation, input, options) {
   }
   if (response?.version !== version) throw failure('Incompatible braid _bridge version.');
   const { ok, result, error, reasons, evidenceVersion } = response;
-  if (ok === false && CORE_ERROR_CATEGORIES.includes(error?.category) && CORE_EFFECT_STATES.includes(error.effect)) {
+  if (
+    ok === false &&
+    CORE_ERROR_CATEGORIES.includes(error?.category) &&
+    CORE_EFFECT_STATES.includes(error.effect)
+  ) {
     throw failure(error.category, error.category, error.effect);
   }
-  if (ok !== true || error !== undefined || !result || typeof result !== 'object' ||
-      Array.isArray(result) || !Array.isArray(reasons) || !reasons.every((r) => typeof r === 'string') ||
-      !(evidenceVersion === null || typeof evidenceVersion === 'string') ||
-      Buffer.byteLength(line) > MAX_RESULT + 1024) {
+  const validReasons = Array.isArray(reasons) && reasons.every((r) => typeof r === 'string');
+  const validEvidence = evidenceVersion === null || typeof evidenceVersion === 'string';
+  if (
+    ok !== true ||
+    error !== undefined ||
+    !result ||
+    typeof result !== 'object' ||
+    Array.isArray(result) ||
+    !validReasons ||
+    !validEvidence ||
+    Buffer.byteLength(line) > MAX_RESULT + 1024
+  ) {
     throw failure('Invalid braid _bridge response.');
   }
   return result;
@@ -132,7 +148,9 @@ export function dispatchTurn({ env, ...turn }) {
 }
 
 export function braidHomeDir() {
-  return process.env.BRAID_HOME || process.env.BRAID_CONFIG_DIR || path.join(os.homedir(), '.braid');
+  return (
+    process.env.BRAID_HOME || process.env.BRAID_CONFIG_DIR || path.join(os.homedir(), '.braid')
+  );
 }
 
 export function workspace(cwd = process.cwd()) {

@@ -216,7 +216,8 @@ fn resolve_in(loader: &Loader<'_>, raw: &str) -> Result<Value, String> {
             .extension()
             .is_some_and(|e| FORMATS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
     {
-        let path = loader.workspace.join(raw);
+        let joined = loader.workspace.join(raw);
+        let path = std::path::absolute(&joined).unwrap_or(joined);
         let file = if path.is_dir() {
             entry(&path).ok_or_else(|| {
                 format!("Flow directory \"{}\" is missing flow.mjs.", path.display())

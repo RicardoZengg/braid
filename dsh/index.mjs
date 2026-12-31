@@ -124,7 +124,7 @@ function rpcResult(stdout) {
   return response.result;
 }
 
-// Cordis discovers tools synchronously. Calls use separate stdio sessions so caller facts never mix.
+// Cordis discovers tools synchronously. Separate stdio sessions keep caller facts isolated.
 function listTools() {
   const stdout = execFileSync(nativeBinary(), ['mcp'], {
     windowsHide: true,
