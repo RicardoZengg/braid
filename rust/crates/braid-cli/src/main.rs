@@ -1,37 +1,50 @@
 //! Single native `braid` binary entrypoint.
 
-use std::env;
+mod args;
+mod commands;
+mod context;
+mod error;
+mod js_fallback;
+use args::Args;
+use braid_core::{MAX_JS_SAFE_INTEGER, process, reader};
+use context::*;
+use error::{CliError, CliResult};
 use std::process::ExitCode;
 
-fn run() -> Result<i32, braid_runtime::worker::RuntimeError> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--version" | "-v") => {
-            println!("braid {}", env!("CARGO_PKG_VERSION"));
-            Ok(0)
-        }
-        Some("_worker") => {
-            let job_id = args.get(1).ok_or_else(|| {
-                braid_runtime::worker::RuntimeError::new(1, "braid _worker: missing <job-id>")
-            })?;
-            braid_runtime::worker::cmd_worker(job_id)
-        }
-        Some("_flow_worker") => {
-            let flow_id = args.get(1).ok_or_else(|| {
-                braid_runtime::worker::RuntimeError::new(1, "braid _flow_worker: missing <flow-id>")
-            })?;
-            braid_runtime::worker::cmd_flow_worker(flow_id)
-        }
-        Some("ask") => braid_runtime::worker::cmd_ask(&args[1..]),
-        Some(other) => Err(braid_runtime::worker::RuntimeError::new(
-            1,
-            format!("braid error: unsupported native subcommand \"{other}\" (R1 skeleton)"),
-        )),
-        None => Err(braid_runtime::worker::RuntimeError::new(
-            1,
-            "braid error: missing command",
-        )),
+// Keep wire identity, dates, secret filtering and ordered JSON identical to the store.
+#[path = "../../braid-core/src/store/digest.rs"]
+mod digest;
+#[allow(dead_code, reason = "read-only presentation needs no Order::push")]
+#[path = "../../braid-core/src/store/order.rs"]
+mod order;
+#[allow(dead_code, reason = "only the shared redactor is needed")]
+#[path = "../../braid-core/src/observation/redaction.rs"]
+mod redaction;
+#[allow(dead_code, reason = "the lifecycle adapter parses its own budgets")]
+#[path = "../../braid-core/src/observation/time.rs"]
+mod time;
+use digest::hash as sha256;
+use time::epoch;
+
+fn text(v: &serde_json::Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+fn redact(input: &str) -> String {
+    redaction::redact(input, false)
+}
+
+fn run() -> CliResult {
+    let a = Args::parse(std::env::args().skip(1).collect())?;
+    if a.flag("version") {
+        println!("braid {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
     }
+    if a.cmd.is_empty() || a.cmd == "help" || a.flag("help") {
+        args::help();
+        return Ok(0);
+    }
+    commands::run(&a)
 }
 
 fn main() -> ExitCode {
@@ -39,7 +52,7 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(err) => {
             if !err.message.is_empty() {
-                eprintln!("{}", err.message);
+                eprintln!("braid error: {err}");
             }
             ExitCode::from(u8::try_from(err.exit_code).unwrap_or(1))
         }
