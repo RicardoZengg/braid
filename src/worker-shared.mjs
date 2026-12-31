@@ -7,6 +7,7 @@ import { loadEffectiveConfig } from './config.mjs';
 import { queueDshReportReinject } from './dsh-report-reinject.mjs';
 import { hostSupportsReinject } from './host-registry.mjs';
 import { resolveBraidBinPath } from './installer-templates.mjs';
+import { isNativeWorkerEnabled, resolveNativeBraidBin } from './native-bin.mjs';
 import { dispatchJobCallbacks } from './job-callbacks.mjs';
 import { gitHeadSha } from './flow/git-delta.mjs';
 import {
@@ -43,7 +44,14 @@ export function buildJobArtifactPaths(jobsDir, id) {
 export function spawnDetachedWorkerProcess(id, cwd, logFile, subcmd = '_worker') {
   const logFd = fs.openSync(logFile, 'a');
   try {
-    const child = spawn(process.execPath, [resolveBraidBinPath(), subcmd, id], {
+    const nativeBin =
+      isNativeWorkerEnabled() && (subcmd === '_worker' || subcmd === '_flow_worker')
+        ? resolveNativeBraidBin()
+        : null;
+    const [cmd, args] = nativeBin
+      ? [nativeBin, [subcmd, id]]
+      : [process.execPath, [resolveBraidBinPath(), subcmd, id]];
+    const child = spawn(cmd, args, {
       cwd,
       env: process.env,
       detached: true,
