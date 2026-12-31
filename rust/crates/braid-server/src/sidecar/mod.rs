@@ -1,10 +1,11 @@
-//! Native Antigravity HTTP/SSE Sidecar server (`braid sidecar`) and 39 control actions.
+//! Native loopback HTTP/SSE sidecar. Only the launcher selects the host.
 
 mod admin;
 mod assets;
 mod board;
 mod context;
 mod dispatch;
+mod dsh;
 mod inspect;
 mod manage;
 mod order;
@@ -106,10 +107,12 @@ fn fail(code: u16, msg: impl Into<String>) -> (u16, Value) {
 }
 
 struct App {
+    host: &'static str,
     security: security::Guard,
     assets: assets::Cache,
     hub: sse::Hub,
     sessions: sessions::Sessions,
+    callbacks: dsh::Callbacks,
     fallback: String,
 }
 
@@ -169,14 +172,30 @@ async fn shutdown() {
 }
 
 async fn serve(args: &[String]) -> io::Result<()> {
+    let host = match option(args, "--host")
+        .or_else(|| env::var("BRAID_SIDECAR_HOST").ok())
+        .as_deref()
+    {
+        None if !args.iter().any(|arg| arg == "--host") => "agy",
+        Some("agy") => "agy",
+        Some("dsh") => "dsh",
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected --host agy|dsh",
+            ));
+        }
+    };
     let listener = bind(requested_port(args)).await?;
     let port = listener.local_addr()?.port();
     let hub = sse::Hub::default();
     let app = Arc::new(App {
-        security: security::Guard::new(port),
+        host,
+        security: security::Guard::new(port, host)?,
         assets: assets::Cache::default(),
         hub: hub.clone(),
         sessions: sessions::Sessions::default(),
+        callbacks: dsh::Callbacks::default(),
         fallback: option(args, "--workspace").unwrap_or_default(),
     });
     let router = Router::new().fallback(handle).with_state(app);

@@ -104,7 +104,7 @@ pub(super) fn execute(ctx: &Control) -> Reply {
         let state =
             state::load_state(dir).map_err(|_| fail(500, "Could not read trajectory state."))?;
         for job in list(&state["jobs"]) {
-            if !seen.insert(text(&job["id"]).to_owned()) {
+            if !ctx.accessible(job) || !seen.insert(text(&job["id"]).to_owned()) {
                 continue;
             }
             if ctx.action == "export-markdown" {

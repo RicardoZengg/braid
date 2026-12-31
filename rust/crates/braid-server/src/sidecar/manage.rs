@@ -14,7 +14,7 @@ fn list(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-fn safe_dir(dir: &Path) -> bool {
+pub(super) fn safe_dir(dir: &Path) -> bool {
     dir.parent()
         .is_some_and(|parent| parent == home().join("trajectories") && !parent.is_symlink())
         && !dir.is_symlink()
@@ -23,7 +23,7 @@ fn safe_dir(dir: &Path) -> bool {
 }
 
 fn scope(ctx: &Control) -> Result<dispatch::Scope, (u16, Value)> {
-    let facts = json!({"host":"agy", "sessionId":ctx.session, "global":ctx.session.is_none()});
+    let facts = ctx.caller();
     let mut scope = dispatch::Scope::new(&home(), &ctx.workspace, &timestamp(), facts)
         .map_err(|_| fail(409, "Cannot verify control workspace."))?;
     scope.entry = dispatch::Entry::Control;

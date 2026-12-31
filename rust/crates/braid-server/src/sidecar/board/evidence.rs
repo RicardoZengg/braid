@@ -9,13 +9,15 @@ use braid_runtime::{delivery::callbacks::callback_target_fingerprint, drivers, t
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, path::Path};
 
-fn forbidden(job: &Value, session: Option<&str>) -> bool {
+fn forbidden(job: &Value, ctx: &Control) -> bool {
     let root = job["root_caller"]["session_id"]
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| text(&job["caller_session_id"]));
-    !host_probes::is_job_visible_to_host(job, Some("agy"))
-        || session
+    !host_probes::is_job_visible_to_host(job, Some(ctx.host))
+        || ctx
+            .session
+            .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty() && s != root.trim())
 }
@@ -248,7 +250,7 @@ pub(super) fn populate(ctx: &Control, rows: &mut [Value], index: usize) {
     if !inspection["cancel_requested_at"].is_null() {
         facts["cancel_marker"] = inspection["cancel_requested_at"].clone();
     }
-    if forbidden(job, ctx.session.as_deref()) {
+    if forbidden(job, ctx) {
         facts["scope"] = "forbidden".into();
     }
     facts["descendants"] = Value::Array(descendants(rows, text(&job["id"])));

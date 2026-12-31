@@ -2,6 +2,7 @@ use super::*;
 
 fn control(session: &str) -> Control {
     Control {
+        host: "agy",
         action: "detail".into(),
         workspace: Default::default(),
         pinned: None,

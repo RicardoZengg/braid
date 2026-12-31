@@ -66,7 +66,7 @@ fn matches_digest(provided: &str, expected: &str) -> bool {
 }
 
 impl Guard {
-    pub(super) fn new(port: u16) -> Self {
+    pub(super) fn new(port: u16, host: &str) -> std::io::Result<Self> {
         let extra = env::var("BRAID_UI_ALLOWED_HOSTS")
             .unwrap_or_default()
             .split(',')
@@ -77,12 +77,18 @@ impl Guard {
             .ok()
             .filter(|s| !s.is_empty())
             .map(|s| hash(s.as_bytes()));
-        Self {
+        if host == "dsh" && expected.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "DSH requires a sidecar token",
+            ));
+        }
+        Ok(Self {
             port,
             extra,
             expected,
-            strict: env::var("BRAID_UI_STRICT_READ_AUTH").as_deref() == Ok("1"),
-        }
+            strict: host == "dsh" || env::var("BRAID_UI_STRICT_READ_AUTH").as_deref() == Ok("1"),
+        })
     }
 
     fn extra(&self, name: &str) -> bool {

@@ -1,6 +1,6 @@
 //! Stale-while-revalidate AGY titles and positive-evidence-only session pruning.
 
-use super::{home, sse::Hub, text};
+use super::{Control, home, sse::Hub, text};
 use braid_runtime::{
     delivery::{file_ids::identities, http_agent},
     host_probes::{HostProbe, SyncOptions, SyncScope, sync_deleted_host_sessions},
@@ -9,7 +9,6 @@ use serde_json::{Map, Value, json};
 use std::{
     env,
     net::SocketAddr,
-    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -119,13 +118,15 @@ impl Sessions {
         }
     }
 
-    pub(super) async fn load(
-        &self,
-        workspace: &Path,
-        pinned: Option<&Path>,
-        all: bool,
-        hub: &Hub,
-    ) -> Value {
+    pub(super) async fn load(&self, ctx: &Control, hub: &Hub) -> Value {
+        if ctx.host == "dsh" {
+            let mut titles = ctx.payload["liveTitles"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            titles.retain(|key, value| key.starts_with("dsh:") && value.is_string());
+            return Value::Object(titles);
+        }
         let Some(server) = LanguageServer::from_env() else {
             return json!({});
         };
@@ -144,8 +145,9 @@ impl Sessions {
             let _ = timeout(Duration::from_millis(150), ready).await;
         }
         let Snapshot { titles, live } = self.cache.lock().unwrap().snapshot.clone();
-        let workspace = workspace.to_owned();
-        let pinned = pinned.map(Path::to_owned);
+        let workspace = ctx.workspace.clone();
+        let pinned = ctx.pinned.clone();
+        let all = ctx.action == "trajectories:list";
         let hub = hub.clone();
         spawn_blocking(move || {
             let scope = if all {

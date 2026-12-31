@@ -17,6 +17,7 @@ pub(super) type Reply = Result<Value, (u16, Value)>;
 
 #[derive(Clone)]
 pub(super) struct Control {
+    pub host: &'static str,
     pub action: String,
     pub workspace: PathBuf,
     pub pinned: Option<PathBuf>,
@@ -34,6 +35,16 @@ fn first<'a>(values: impl IntoIterator<Item = &'a str>) -> &'a str {
 }
 
 impl Control {
+    pub fn caller(&self) -> Value {
+        json!({"host":self.host,"sessionId":self.session,"global":self.session.is_none()})
+    }
+
+    // AGY historically allows opening a foreign job read-only; DSH does not.
+    pub fn accessible(&self, job: &Value) -> bool {
+        self.host == "agy"
+            || braid_runtime::host_probes::is_job_visible_to_host(job, Some(self.host))
+    }
+
     pub fn id(&self) -> &str {
         let p = &self.payload;
         if self.action.starts_with("flow:") {
@@ -123,7 +134,7 @@ struct Input {
 }
 
 impl Input {
-    fn prepare(self) -> Result<Control, (u16, Value)> {
+    fn prepare(self, host: &'static str) -> Result<Control, (u16, Value)> {
         let Self {
             mut action,
             mut payload,
@@ -143,6 +154,12 @@ impl Input {
         }
         let act = action.as_str();
         let steer = matches!(act, "steer" | "steer:preview" | "steer:receipt");
+        // Cordis resolves the session workspace separately from the UI payload.
+        let fallback = if host == "dsh" && !query_ws.is_empty() {
+            query_ws.clone()
+        } else {
+            fallback
+        };
         let bound = recovery::required(act)
             || matches!(act, "worktree:cleanup" | "worktree:preflight")
             || (act == "delete"
@@ -152,7 +169,11 @@ impl Input {
         if bound && text(&payload["workspace"]).is_empty() && !query_ws.is_empty() {
             payload["workspace"] = query_ws.clone().into();
         }
-        let requested = first([text(&payload["workspace"]), &query_ws, &fallback]);
+        let requested = if host == "dsh" && act != "send" && !fallback.is_empty() {
+            &fallback
+        } else {
+            first([text(&payload["workspace"]), &query_ws, &fallback])
+        };
         let mismatch = || (409, json!({"ok":false,"reason":"workspace_mismatch"}));
         let (workspace, pinned) = if act == "trajectory:delete" {
             // Deletion compares against the active workspace, not the target's workspace.
@@ -177,6 +198,15 @@ impl Input {
                 || (dir.is_some() && act != "steer:receipt")
             {
                 return Err(mismatch());
+            }
+            if host == "dsh"
+                && !fallback.is_empty()
+                && !root(&fallback).is_some_and(|base| same_family(&base, &ws))
+            {
+                return Err(fail(
+                    400,
+                    "trajectoryId does not belong to the workspace repo family.",
+                ));
             }
             let ws = if fallback.is_empty() {
                 ws
@@ -221,15 +251,21 @@ impl Input {
                 }
             }
         }
-        let host = env::var("ANTIGRAVITY_CONVERSATION_ID").unwrap_or_default();
-        let session = first([
-            &host,
-            text(&payload["conversationId"]),
-            text(&payload["sessionId"]),
-            &conversation,
-        ]);
+        let agy_id;
+        let session = if host == "dsh" {
+            text(&payload["sessionId"]).trim()
+        } else {
+            agy_id = env::var("ANTIGRAVITY_CONVERSATION_ID").unwrap_or_default();
+            first([
+                &agy_id,
+                text(&payload["conversationId"]),
+                text(&payload["sessionId"]),
+                &conversation,
+            ])
+        };
         let session = (!session.is_empty()).then(|| session.to_owned());
         Ok(Control {
+            host,
             action,
             workspace,
             pinned,
@@ -279,6 +315,21 @@ fn global(action: &str) -> bool {
             | "update:check"
             | "update:apply"
     )
+}
+
+pub(super) async fn json_body(req: Request) -> Reply {
+    let bytes = to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| fail(400, "Request body too large"))?;
+    let body: Value = if bytes.trim_ascii().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| fail(400, "Invalid JSON body"))?
+    };
+    if !body.is_object() {
+        return Err(fail(400, "Request body must be a JSON object."));
+    }
+    Ok(body)
 }
 
 async fn input(
@@ -345,17 +396,7 @@ async fn input(
         if req.method() != Method::POST {
             return Err(fail(405, "Method Not Allowed"));
         }
-        let bytes = to_bytes(req.into_body(), 64 * 1024)
-            .await
-            .map_err(|_| fail(400, "Request body too large"))?;
-        let mut body: Value = if bytes.trim_ascii().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_slice(&bytes).map_err(|_| fail(400, "Invalid JSON body"))?
-        };
-        if !body.is_object() {
-            return Err(fail(400, "Request body must be a JSON object."));
-        }
+        let mut body = json_body(req).await?;
         input.action = if action.is_empty() {
             text(&body["action"]).trim().into()
         } else {
@@ -379,22 +420,15 @@ async fn input(
 
 async fn run(app: Arc<App>, input: Input) -> Reply {
     let failed = |_| fail(500, "Internal server error");
-    let mut ctx = spawn_blocking(move || input.prepare())
+    let host = app.host;
+    let mut ctx = spawn_blocking(move || input.prepare(host))
         .await
         .map_err(failed)??;
     if matches!(
         ctx.action.as_str(),
         "list" | "trajectory:jobs" | "trajectories:list"
     ) {
-        ctx.titles = app
-            .sessions
-            .load(
-                &ctx.workspace,
-                ctx.pinned.as_deref(),
-                ctx.action == "trajectories:list",
-                &app.hub,
-            )
-            .await;
+        ctx.titles = app.sessions.load(&ctx, &app.hub).await;
     }
     spawn_blocking(move || ctx.execute(&app.hub))
         .await
@@ -402,6 +436,13 @@ async fn run(app: Arc<App>, input: Input) -> Reply {
 }
 
 pub(super) async fn route(app: Arc<App>, req: Request, query: Vec<(String, String)>) -> Response {
+    // Host callbacks are not control actions: a browser payload cannot select these routes.
+    if app.host == "dsh" && req.uri().path().starts_with("/api/dsh/") {
+        return match super::dsh::route(app, req).await {
+            Ok(body) => json_response(200, body),
+            Err((code, body)) => json_response(code, body),
+        };
+    }
     let board = req.method() == Method::GET && req.uri().path() == "/api/board";
     let input = match input(req, query, app.fallback.clone()).await {
         Ok(i) => i,

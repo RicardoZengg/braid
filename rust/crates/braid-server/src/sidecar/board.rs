@@ -101,7 +101,7 @@ fn notes_from(dir: &Path, notes: &mut Value) {
     }
 }
 
-fn host_sessions(rows: &[Value], titles: &Value) -> Value {
+fn host_sessions(rows: &[Value], ctx: &Control) -> Value {
     let mut refs = vec![];
     for row in rows {
         let mut caller = json!({});
@@ -122,8 +122,8 @@ fn host_sessions(rows: &[Value], titles: &Value) -> Value {
         refs.extend(host_probes::extract_session_refs_from_jobs(&[caller]));
     }
     let opts = ResolveSessionsOpts {
-        live_titles: serde_json::from_value(titles.clone()).unwrap_or_default(),
-        current_host: Some("agy".into()),
+        live_titles: serde_json::from_value(ctx.titles.clone()).unwrap_or_default(),
+        current_host: Some(ctx.host.into()),
         ..Default::default()
     };
     let mut sessions = json!({});
@@ -227,7 +227,8 @@ fn collect(ctx: &Control, detail: bool) -> Reply {
         }
         for (i, job) in jobs.iter().enumerate() {
             if text(&job["id"]).is_empty()
-                || (!detail && !host_probes::is_job_visible_to_host(job, Some("agy")))
+                || ((!detail || ctx.host == "dsh")
+                    && !host_probes::is_job_visible_to_host(job, Some(ctx.host)))
             {
                 continue;
             }
@@ -264,11 +265,11 @@ fn board(ctx: &Control) -> Reply {
     for row in rows.iter_mut() {
         hydrate(row, 4096);
     }
-    let sessions = host_sessions(rows, &ctx.titles);
+    let sessions = host_sessions(rows, ctx);
     query["host_sessions"] = sessions;
     query["project"] = project(&ctx.workspace);
     query["preferences"] = preferences(&ctx.workspace);
-    query["caller_host"] = "agy".into();
+    query["caller_host"] = ctx.host.into();
 
     // Never reuse liveness evidence. Settled inputs include scope, host titles and artifact data.
     static VERSIONS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
@@ -414,7 +415,7 @@ pub(super) fn detail(ctx: &Control) -> Reply {
         && artifacts::file_path(&dir, &row["job"]["result_file"])
             .and_then(|p| fs::metadata(p).ok())
             .is_some_and(|m| m.len() > cap);
-    let foreign = !host_probes::is_job_visible_to_host(&row["job"], Some("agy"));
+    let foreign = !host_probes::is_job_visible_to_host(&row["job"], Some(ctx.host));
     query["detail"] = json!({"id":id,"trajectory_id":tid,"execution_id":p["executionId"],"since_offset":offset,"timeline_only":incremental,"full":full});
     query["now"] = timestamp().into();
     let mut out = BoardIndex::default()

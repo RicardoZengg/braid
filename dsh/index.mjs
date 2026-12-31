@@ -1,41 +1,47 @@
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { callTool, TOOLS } from '../src/mcp/tools.mjs';
-import { CONFIGURABLE_AGENT_IDS, isAgentEnabled, loadEffectiveConfig } from '../src/config.mjs';
-import {
-  executeControlAction,
-  isSteerAction,
-  GLOBAL_CONTROL_ACTIONS,
-  resolveControlWorkspace,
-} from '../src/control-actions.mjs';
-import { hasTrajectoryById, resolveTrajectoryDirById } from '../src/job-manage.mjs';
-import { repoRoot } from '../src/job-store.mjs';
-import { isInSameRepoFamily } from '../src/repo-family.mjs';
-import { createDshDeletedProbe, reconcileDeletedHostSessions } from '../src/host-session-sync.mjs';
-import { reconcileDshReportReinject, watchDshReportReinject } from '../src/dsh-report-reinject.mjs';
-import { createSidecarSseHub } from '../src/sidecar/sse.mjs';
 import {
   collectLiveDshTitles,
   extractDshSessionTitle,
   normalizeAbsoluteCwd,
-  resolveEventsStreamWorkspace,
-  resolveGlobalActionCwd,
-  resolveLatestWorkspaceCwd,
-  resolveRecordedSessionCwd,
+  resolveControlScope,
   resolveSessionCwd,
   resolveSessionId,
 } from './session-resolve.mjs';
 
 const DSH_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(DSH_DIR, '..');
-const BRAID_BIN = path.join(REPO_ROOT, 'bin', 'braid.mjs');
 const SKILLS_ROOT = path.join(REPO_ROOT, 'skills');
 const PROVIDER_NAME = 'braid';
 const BUNDLED_SKILL_RANK = 600;
-const AGENT_ID_SET = new Set(CONFIGURABLE_AGENT_IDS);
 
 export const name = 'braid';
+
+function nativeBinary() {
+  const override = process.env.BRAID_BIN_NATIVE?.trim();
+  const file = process.platform === 'win32' ? 'braid.exe' : 'braid';
+  const candidates = override
+    ? [path.resolve(override)]
+    : [
+        path.join(REPO_ROOT, 'native', `${process.platform}-${process.arch}`, file),
+        path.join(REPO_ROOT, 'rust', 'target', 'release', file),
+        path.join(REPO_ROOT, 'rust', 'target', 'debug', file),
+      ];
+  const binary = candidates.find((p) => fs.statSync(p, { throwIfNoEntry: false })?.isFile());
+  if (!binary) throw new Error('Native braid binary not found. Set BRAID_BIN_NATIVE.');
+  return binary;
+}
+
+function braidHome() {
+  return path.resolve(
+    process.env.BRAID_HOME || process.env.BRAID_CONFIG_DIR || path.join(os.homedir(), '.braid')
+  );
+}
 
 function parseSkillMarkdown(raw, fallbackName) {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/u.exec(raw);
@@ -67,15 +73,10 @@ function hydrateSkillBody(body, skillDir) {
 
 function readGlobalConfigSafe() {
   try {
-    return loadEffectiveConfig().config;
+    return JSON.parse(fs.readFileSync(path.join(braidHome(), 'config.json'), 'utf8'));
   } catch {
     return null;
   }
-}
-
-function skillTargetId(entryName) {
-  const bare = entryName.startsWith('braid-') ? entryName.slice('braid-'.length) : entryName;
-  return AGENT_ID_SET.has(bare) ? bare : null;
 }
 
 function loadSkillCandidates() {
@@ -84,8 +85,8 @@ function loadSkillCandidates() {
   const candidates = [];
   for (const entry of fs.readdirSync(SKILLS_ROOT, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    const targetId = skillTargetId(entry.name);
-    if (targetId && !isAgentEnabled(cfg, targetId)) continue;
+    const targetId = entry.name.replace(/^braid-/u, '');
+    if (targetId !== 'jobs' && cfg?.agents?.[targetId]?.enabled === false) continue;
     const skillDir = path.join(SKILLS_ROOT, entry.name);
     const skillFile = path.join(skillDir, 'SKILL.md');
     if (!fs.existsSync(skillFile)) continue;
@@ -110,6 +111,53 @@ function loadSkillCandidates() {
     } catch {}
   }
   return candidates;
+}
+
+function rpc(method, params) {
+  return JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n';
+}
+
+function rpcResult(stdout) {
+  const response = JSON.parse(stdout);
+  if (response.error) throw new Error(response.error.message);
+  if (response.id !== 1 || !response.result) throw new Error('Invalid braid mcp response.');
+  return response.result;
+}
+
+// Cordis discovers tools synchronously. Calls use separate stdio sessions so caller facts never mix.
+function listTools() {
+  const stdout = execFileSync(nativeBinary(), ['mcp'], {
+    windowsHide: true,
+    input: rpc('tools/list', {}),
+    encoding: 'utf8',
+    stdio: 'pipe',
+    timeout: 5000,
+  });
+  return rpcResult(stdout).tools;
+}
+
+async function callTool(name, args, sessionId, title, signal) {
+  const input = rpc('tools/call', { name, arguments: args });
+  const options = {
+    windowsHide: true,
+    signal,
+    maxBuffer: 16 * 1024 * 1024,
+    env: {
+      ...process.env,
+      BRAID_CALLER_HOST: 'dsh',
+      BRAID_CALLER_SESSION_ID: sessionId || '',
+      BRAID_CALLER_SESSION_TITLE: title || '',
+    },
+  };
+  const stdout = await new Promise((resolve, reject) => {
+    const child = execFile(nativeBinary(), ['mcp'], options, (err, output) => {
+      if (err) reject(new Error('Native braid mcp call failed.'));
+      else resolve(output);
+    });
+    child.stdin.on('error', reject);
+    child.stdin.end(input);
+  });
+  return rpcResult(stdout);
 }
 
 function buildDshToolParameters(inputSchema) {
@@ -148,17 +196,15 @@ function registerBraidTool(toolCtx, toolDef) {
         };
       }
       const sessionId = resolveSessionId(exec?.agent);
-      const sessionTitle = extractDshSessionTitle(
-        exec?.agent?.session || (sessionId ? toolCtx.get?.('sessions')?.get?.(sessionId) : null)
-      );
-      const env = {
-        BRAID_CALLER_HOST: 'dsh',
-        ...(sessionId ? { BRAID_CALLER_SESSION_ID: sessionId } : {}),
-        ...(sessionTitle ? { BRAID_CALLER_SESSION_TITLE: sessionTitle } : {}),
-      };
-      const res = await callTool(BRAID_BIN, toolDef.name, { ...args, cwd }, { env });
-      const text = res.content?.map((c) => c.text).join('\n') || '';
-      return { ok: !res.isError, output: text };
+      const title =
+        extractDshSessionTitle(exec?.agent?.session) ||
+        extractDshSessionTitle(toolCtx.get?.('sessions')?.get?.(sessionId));
+      try {
+        const res = await callTool(toolDef.name, { ...args, cwd }, sessionId, title, exec?.signal);
+        return { ok: !res.isError, output: res.content?.map((c) => c.text).join('\n') || '' };
+      } catch (err) {
+        return { ok: false, output: `Error: ${err.message}` };
+      }
     },
   });
 }
@@ -177,342 +223,290 @@ function parseCtlInput(rawInput) {
   return { ok: true, payload: { action, id: rest.join(' ') } };
 }
 
-function ctlJsonResponse(kind, body) {
-  return { kind, text: JSON.stringify(body) };
-}
+function createSidecar() {
+  let child;
+  let ready;
+  let disposed = false;
 
-async function runCtlAction(
-  cwd,
-  sessionId,
-  payload,
-  liveTitles = {},
-  trajectoryDir = null,
-  connCtx = null
-) {
-  const action = String(payload?.action || 'list').trim();
-  if (connCtx) {
-    await syncDeletedSessions(connCtx, cwd, action);
-    if (!(action === 'detail' && payload.executionId))
-      await reinjectFinishedReports(connCtx, cwd, action, trajectoryDir);
-  }
-  return executeControlAction({
-    action,
-    workspace: cwd,
-    trajectoryDir,
-    sessionId,
-    steerAccess:
-      isSteerAction(action) && (sessionId || (connCtx && payload.trajectoryId))
-        ? { canSteer: true, global: !sessionId }
-        : null,
-    payload: payload || {},
-    liveTitles,
-    currentHost: 'dsh',
-  });
-}
-
-// A finished DSH delegation must land back in its own conversation exactly once, and a broken
-// host API must never fail the board read that triggered the sweep.
-async function reinjectFinishedReports(connCtx, cwd, action, trajectoryDir) {
-  if (action !== 'list' && action !== 'detail') return;
-  try {
-    await reconcileDshReportReinject({ connCtx, workspace: cwd, trajectoryDir });
-  } catch {}
-}
-
-// A deleted DSH conversation takes its delegated history (archived turns included) with it, but
-// the sweep is best-effort: a broken probe must never fail the read that triggered it.
-async function syncDeletedSessions(connCtx, cwd, action) {
-  if (action !== 'list' && action !== 'trajectories:list') return;
-  try {
-    await reconcileDeletedHostSessions({
-      host: 'dsh',
-      workspace: cwd,
-      allWorkspaces: action === 'trajectories:list',
-      liveSessionIds: connCtx.get?.('sessions'),
-      probeDeleted: createDshDeletedProbe(connCtx),
+  function start() {
+    const token = randomBytes(32).toString('hex');
+    const proc = spawn(nativeBinary(), ['sidecar', '--host', 'dsh', '--port', '0'], {
+      env: { ...process.env, ANTIGRAVITY_SIDECAR_UI_TOKEN: token },
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
     });
-  } catch {}
+    child = proc;
+    const stop = () => proc.kill();
+    process.once('exit', stop);
+    return new Promise((resolve, reject) => {
+      const lines = createInterface({ input: proc.stdout });
+      const fail = () => {
+        clearTimeout(timer);
+        process.off('exit', stop);
+        if (child === proc) child = ready = null;
+        reject(new Error('Native sidecar unavailable.'));
+      };
+      const timer = setTimeout(() => {
+        stop();
+        fail();
+      }, 10000);
+      proc.once('error', fail);
+      proc.once('exit', fail);
+      lines.on('line', (line) => {
+        const match = /^\[sidecar\] listening on 127\.0\.0\.1:(\d{1,5})$/u.exec(line);
+        if (!match || Number(match[1]) < 1024 || Number(match[1]) > 65535) return;
+        clearTimeout(timer);
+        lines.close();
+        proc.unref();
+        proc.stdout.unref?.();
+        resolve({ base: `http://127.0.0.1:${match[1]}`, token });
+      });
+    });
+  }
+
+  async function request(route, body, signal) {
+    if (disposed) throw new Error('Sidecar disposed.');
+    const { base, token } = await (ready ??= start());
+    if (disposed) throw new Error('Sidecar disposed.');
+    return fetch(base + route, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'x-sidecar-token': token, 'content-type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      redirect: 'error',
+      signal,
+    });
+  }
+
+  async function post(route, body) {
+    const res = await request(route, body, AbortSignal.timeout(65000));
+    if (!res.ok) throw new Error('Sidecar host request failed.');
+    return res.json();
+  }
+
+  return {
+    request,
+    post,
+    async newestWorkspace() {
+      const data = await post('/api/ctl', { action: 'trajectories:list' });
+      return normalizeAbsoluteCwd(data.trajectories[0]?.workspace_root);
+    },
+    dispose() {
+      disposed = true;
+      child?.kill();
+    },
+  };
 }
 
-async function dispatchCtlAction(cwd, sessionId, payload) {
-  const res = await runCtlAction(cwd, sessionId, payload);
-  return ctlJsonResponse(res.ok ? 'success' : 'error', res.body);
-}
-
-function ctlHttpJson(body, status = 200) {
+function ctlJson(body, status = 200) {
   return Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
 }
 
-const PUSH_CONTROL_ACTIONS = new Set([
-  'send',
-  'cancel',
-  'delete',
-  'archive',
-  'steer',
-  'continue',
-  'restart',
-  'handoff',
-  'fork',
-  'flow:approve',
-  'flow:cancel',
-  'flow:rerun',
-  'callback:retry',
-  'worktree:cleanup',
-  'session:note',
-]);
-
-// Actions that change one workspace's jobs. `fallbackLatest` resolves a different workspace on
-// every request, so these must carry an explicit sessionId or the pinned trajectoryId instead.
-const WORKSPACE_WRITE_ACTIONS = new Set([
-  'send',
-  'cancel',
-  'delete',
-  'archive',
-  'steer',
-  'continue',
-  'restart',
-  'handoff',
-  'fork',
-  'flow:approve',
-  'flow:cancel',
-  'flow:rerun',
-  'callback:retry',
-  'worktree:cleanup',
-]);
-
-// DSH UI refreshes instantly from `/api/braid/events` instead of polling after each mutation.
-function pushControlChange(sseHub, cwd, action, res, { before = null, trajectoryDir = null } = {}) {
-  if (!res.ok || (action === 'steer' && !res.body.claimed)) return;
-  if (action === 'trajectory:delete') {
-    if (res.body?.trajectory_dir) sseHub.releaseDirWatcher(res.body.trajectory_dir);
-    // Only clients on the deleted trajectory's repo family need to refresh.
-    const dirKeys =
-      before?.ok && before.workspace
-        ? sseHub.resolveFamilyDirKeys(before.workspace)
-        : [res.body?.trajectory_dir].filter(Boolean);
-    sseHub.notifyTrajectoriesChanged('trajectory:delete', { dirKeys });
-    return;
+async function syncDeleted(ctx, sidecar, scope) {
+  const persistence = ctx.get?.('sessionPersistence');
+  if (typeof persistence?.stat !== 'function') return;
+  const sessions = ctx.get?.('sessions');
+  const route = '/api/dsh/sync_deleted';
+  let next = await sidecar.post(route, {
+    ...scope,
+    liveSessionIds: [...(sessions?.keys?.() ?? [])],
+  });
+  while (next.probe) {
+    const id = next.probe;
+    const fact = { list: typeof persistence.list === 'function' };
+    try {
+      fact.stat = (await persistence.stat(id)) ? 'present' : 'empty';
+    } catch (err) {
+      fact.stat = err?.code === 'ENOENT' ? 'ENOENT' : 'error';
+      if (/not[_ ]found/iu.test(err?.message)) fact.message = 'not_found';
+    }
+    fact.live = Boolean(sessions?.has?.(id) || sessions?.get?.(id));
+    fact.stored_count = persistence.sessions?.size || 0;
+    fact.live_count = sessions?.size || 0;
+    next = await sidecar.post(route, { attemptId: next.attemptId, fact });
   }
-  if (['settings:patch', 'config', 'routing:reset'].includes(action)) {
-    sseHub.notifyTrajectoriesChanged(action);
-    return;
-  }
-  if (!PUSH_CONTROL_ACTIONS.has(action)) return;
-  if (cwd) sseHub.notifyWorkspace(cwd, action);
-  else if (trajectoryDir) sseHub.notifyTrajectoriesChanged(action, { dirKeys: [trajectoryDir] });
-  else sseHub.notifyTrajectoriesChanged(action);
 }
 
-async function handleGlobalCtlAction(connCtx, sseHub, action, sessionId, payload) {
-  if (action === 'worktree:preflight' && sessionId) {
-    const bound = await resolveRecordedSessionCwd(connCtx, sessionId);
-    if (!bound) {
-      return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
+function injector(sessions, session) {
+  for (const method of ['injectMessage', 'appendMessage', 'inject', 'append']) {
+    if (typeof session?.[method] === 'function') return session[method].bind(session);
+  }
+  if (session && typeof sessions?.injectMessage === 'function')
+    return sessions.injectMessage.bind(sessions);
+  return null;
+}
+
+async function deliverReports(ctx, sidecar, scope) {
+  const sessions = ctx.get?.('sessions');
+  const available = Object.create(null);
+  for (const [id, session] of sessions?.entries?.() ?? []) {
+    available[id] = Boolean(injector(sessions, session));
+  }
+  let next = await sidecar.post('/api/dsh/reports/claim', { ...scope, sessions: available });
+  while (next.send) {
+    let delivered = false;
+    try {
+      const session = sessions.get(next.send.sessionId);
+      const inject = injector(sessions, session);
+      if (inject) {
+        const result = await inject({ ...next.send, session });
+        delivered = result !== false && result?.ok !== false;
+      }
+    } catch {}
+    next = await sidecar.post('/api/dsh/reports/ack', { attemptId: next.attemptId, delivered });
+  }
+  return next.pending;
+}
+
+// A wake-up file carries no report data. Rust selects and claims work on connect and on changes.
+function watchReports(ctx, sidecar) {
+  const marker = path.join(braidHome(), '.dsh-report');
+  let retry;
+  let disposed = false;
+  async function sweep(attempt = 0) {
+    if (disposed) return;
+    clearTimeout(retry);
+    try {
+      if (!(await deliverReports(ctx, sidecar, { allWorkspaces: true }))) return;
+    } catch {}
+    if (!disposed && attempt < 6) {
+      retry = setTimeout(() => sweep(attempt + 1), Math.min(60000, 2000 * 2 ** attempt)).unref();
     }
   }
-  const cwd = await resolveGlobalActionCwd(connCtx, action, sessionId, payload);
-  const liveTitles = action === 'trajectories:list' ? collectLiveDshTitles(connCtx) : {};
-  const trajId = String(payload?.trajectoryId || payload?.id || '').trim();
-  const deleting = action === 'trajectory:delete' && trajId && !payload?.dryRun;
-  const before = deleting
-    ? resolveControlWorkspace({ workspace: cwd, trajectoryId: trajId })
-    : null;
-  // Windows refuses to rename a watched directory, so release the watcher BEFORE deleting and
-  // restore it when the deletion is refused. The deleted dir is not the isolated control dir.
-  const targetDir = deleting ? resolveTrajectoryDirById(trajId) : null;
-  if (targetDir) sseHub.releaseDirWatcher(targetDir);
-  let res;
-  try {
-    res = await runCtlAction(cwd, sessionId || null, payload, liveTitles, null, connCtx);
-  } catch (err) {
-    if (targetDir) sseHub.ensureDirWatchers(targetDir);
-    throw err;
-  }
-  if (!res.ok && targetDir) sseHub.ensureDirWatchers(targetDir);
-  pushControlChange(sseHub, cwd, action, res, { before });
-  return ctlHttpJson(res.body, res.status);
+  const wake = (stat) => {
+    if (stat.nlink) void sweep();
+  };
+  fs.watchFile(marker, { persistent: false, interval: 250 }, wake);
+  if (fs.existsSync(marker)) void sweep();
+  return () => {
+    disposed = true;
+    clearTimeout(retry);
+    fs.unwatchFile(marker, wake);
+  };
 }
 
-async function handleBraidCtlFetch(connCtx, sseHub, req) {
+async function control(ctx, sidecar, payload, cwd, signal) {
+  const { action, sessionId } = payload;
+  const titles = collectLiveDshTitles(ctx);
+  const route = '/api/ctl?' + new URLSearchParams(cwd ? { workspace: cwd } : {});
+  return sidecar.request(
+    route,
+    {
+      ...payload,
+      callerSessionTitle: titles[`dsh:${sessionId}`],
+      liveTitles: ['list', 'trajectory:jobs', 'trajectories:list'].includes(action)
+        ? titles
+        : undefined,
+    },
+    signal
+  );
+}
+
+async function handleBraidCtlFetch(ctx, sidecar, req) {
   let payload;
   try {
     payload = await req.json();
   } catch {
-    return ctlHttpJson({ ok: false, error: 'Invalid JSON request body.' }, 400);
+    return ctlJson({ ok: false, error: 'Invalid JSON request body.' }, 400);
   }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return ctlHttpJson({ ok: false, error: 'Request body must be a JSON object.' }, 400);
+    return ctlJson({ ok: false, error: 'Request body must be a JSON object.' }, 400);
   }
-  const action = String(payload.action || 'list').trim();
-  const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
-  if (GLOBAL_CONTROL_ACTIONS.has(action)) {
-    return handleGlobalCtlAction(connCtx, sseHub, action, sessionId, payload);
-  }
-  const liveTitles = collectLiveDshTitles(connCtx);
-  const isFamilyBound =
-    action === 'flow:approve' ||
-    action === 'flow:cancel' ||
-    action === 'flow:rerun' ||
-    action === 'worktree:cleanup';
-  if (isFamilyBound && sessionId) {
-    const boundWorkspace = await resolveRecordedSessionCwd(connCtx, sessionId);
-    if (!boundWorkspace) {
-      return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
-    }
-    const res = await runCtlAction(boundWorkspace, sessionId, payload, liveTitles, null, connCtx);
-    pushControlChange(sseHub, boundWorkspace, action, res);
-    return ctlHttpJson(res.body, res.status);
-  }
-  if (typeof payload.trajectoryId === 'string' && payload.trajectoryId.trim()) {
-    const trajId = payload.trajectoryId.trim();
-    const boundWorkspace = sessionId ? await resolveRecordedSessionCwd(connCtx, sessionId) : null;
-    if (sessionId && !boundWorkspace) {
-      return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
-    }
-    // Legacy dirs may have `workspace_root: null`; resolveControlWorkspace then pins the dir.
-    const resolved = resolveControlWorkspace({
-      workspace: boundWorkspace,
-      trajectoryId: trajId,
-      action,
+  const action = (payload.action = String(payload.action || 'list').trim());
+  payload.sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
+  const trajectoryId = typeof payload.trajectoryId === 'string' ? payload.trajectoryId.trim() : '';
+  payload.trajectoryId = trajectoryId;
+  const scope = await resolveControlScope(ctx, payload, sidecar.newestWorkspace);
+  if (scope.error) return ctlJson({ ok: false, error: scope.error }, scope.status);
+  if (scope.fallback && !scope.cwd) {
+    return ctlJson({
+      ok: true,
+      workspace: '',
+      jobs: [],
+      session_titles: {},
+      resolved_session_id: null,
     });
-    if (!resolved.ok) {
-      if (action === 'trajectory:jobs' && hasTrajectoryById(trajId)) {
-        return ctlHttpJson({ ok: true, workspace: '', jobs: [], session_titles: {} }, 200);
-      }
-      return ctlHttpJson({ ok: false, error: resolved.error }, 404);
-    }
-    if (
-      boundWorkspace &&
-      resolved.workspace &&
-      (action === 'fork' || isSteerAction(action) || payload.recoveryRevision) &&
-      !isInSameRepoFamily(boundWorkspace, repoRoot(boundWorkspace), repoRoot(resolved.workspace))
-    ) {
-      return ctlHttpJson(
-        { ok: false, error: 'trajectoryId does not belong to the workspace repo family.' },
-        400
-      );
-    }
-    const res = await runCtlAction(
-      resolved.workspace,
-      sessionId || null,
-      payload,
-      liveTitles,
-      resolved.trajectoryDir,
-      connCtx
+  }
+  const target = trajectoryId ? { trajectoryId } : { workspace: scope.cwd };
+  // Unavailable Cordis APIs must not break the board read that triggered reconciliation.
+  if (action === 'list' || action === 'trajectories:list') {
+    await syncDeleted(ctx, sidecar, action === 'list' ? target : { allWorkspaces: true }).catch(
+      () => {}
     );
-    pushControlChange(sseHub, resolved.workspace, action, res, {
-      trajectoryDir: resolved.trajectoryDir,
-    });
-    return ctlHttpJson(res.body, res.status);
   }
-  if (!sessionId) {
-    const workspaceRaw = typeof payload.workspace === 'string' ? payload.workspace.trim() : '';
-    if (workspaceRaw && action === 'send') {
-      const explicitWorkspace = normalizeAbsoluteCwd(workspaceRaw);
-      if (!explicitWorkspace) {
-        return ctlHttpJson({ ok: false, error: 'Enter an absolute workspace path.' }, 400);
-      }
-      const res = await runCtlAction(explicitWorkspace, null, payload, liveTitles, null, connCtx);
-      pushControlChange(sseHub, explicitWorkspace, action, res);
-      return ctlHttpJson(res.body, res.status);
-    }
-    return handleSessionlessCtl(connCtx, sseHub, action, payload, liveTitles);
+  if (action === 'list' || (action === 'detail' && !payload.executionId)) {
+    await deliverReports(ctx, sidecar, target).catch(() => {});
   }
-  const cwd = await resolveRecordedSessionCwd(connCtx, sessionId);
-  if (!cwd) {
-    return ctlHttpJson({ ok: false, error: 'Unknown or unresolvable DSH session.' }, 404);
-  }
-  const workspaceRaw = typeof payload.workspace === 'string' ? payload.workspace.trim() : '';
-  if (action === 'send' && workspaceRaw) {
-    const explicitWorkspace = normalizeAbsoluteCwd(workspaceRaw);
-    if (!explicitWorkspace) {
-      return ctlHttpJson({ ok: false, error: 'Enter an absolute workspace path.' }, 400);
-    }
-    const res = await runCtlAction(
-      explicitWorkspace,
-      sessionId,
-      payload,
-      liveTitles,
-      null,
-      connCtx
-    );
-    pushControlChange(sseHub, explicitWorkspace, action, res);
-    return ctlHttpJson(res.body, res.status);
-  }
-  const res = await runCtlAction(cwd, sessionId, payload, liveTitles, null, connCtx);
-  pushControlChange(sseHub, cwd, action, res);
-  return ctlHttpJson(res.body, res.status);
+  const res = await control(ctx, sidecar, payload, scope.cwd, req.signal);
+  if (action !== 'list' || !scope.fallback || !res.ok) return res;
+  return ctlJson({ ...(await res.json()), resolved_session_id: scope.resolved });
 }
 
-// `fallbackLatest` resolves the newest live session; the resolved id is echoed so the client can
-// pin subsequent reads/writes instead of re-resolving "latest" on every request.
-async function handleSessionlessCtl(connCtx, sseHub, action, payload, liveTitles) {
-  if (payload.fallbackLatest !== true) {
-    return ctlHttpJson({ ok: false, error: 'Missing sessionId.' }, 400);
-  }
-  if (WORKSPACE_WRITE_ACTIONS.has(action) || isSteerAction(action)) {
-    return ctlHttpJson(
-      { ok: false, error: 'Mutating actions need a sessionId or trajectoryId.' },
-      400
-    );
-  }
-  const fallback = resolveLatestWorkspaceCwd(connCtx);
-  if (!fallback.cwd) {
-    return ctlHttpJson(
-      { ok: true, workspace: '', jobs: [], session_titles: {}, resolved_session_id: null },
-      200
-    );
-  }
-  const res = await runCtlAction(fallback.cwd, null, payload, liveTitles, null, connCtx);
-  if (action === 'list' && res.ok) {
-    res.body = { ...res.body, resolved_session_id: fallback.sessionId || null };
-  }
-  pushControlChange(sseHub, fallback.cwd, action, res);
-  return ctlHttpJson(res.body, res.status);
-}
-
-async function handleBraidEventsFetch(connCtx, sseHub, req) {
-  const url = new URL(req.url || '/api/braid/events', 'http://127.0.0.1');
-  const clientId = String(url.searchParams.get('clientId') || '').trim() || null;
-  const resolved = await resolveEventsStreamWorkspace(connCtx, url);
-  if (!resolved.ok) return ctlHttpJson({ ok: false, error: resolved.error }, resolved.status);
-  return sseHub.createWebStreamResponse({
-    workspace: resolved.workspace,
-    clientId,
-    signal: req.signal,
+async function handleBraidEventsFetch(ctx, sidecar, req) {
+  const params = new URL(req.url, 'http://127.0.0.1').searchParams;
+  const trajectoryId = params.get('trajectoryId')?.trim();
+  const scope = await resolveControlScope(
+    ctx,
+    {
+      action: 'list',
+      trajectoryId,
+      sessionId: params.get('sessionId')?.trim(),
+      fallbackLatest: ['1', 'true'].includes(params.get('fallbackLatest')),
+    },
+    sidecar.newestWorkspace
+  );
+  if (scope.error) return ctlJson({ ok: false, error: scope.error }, scope.status);
+  if (!trajectoryId && !scope.cwd)
+    return ctlJson({ ok: false, error: 'Unknown DSH session.' }, 404);
+  const query = new URLSearchParams(trajectoryId ? { trajectoryId } : { workspace: scope.cwd });
+  if (params.has('clientId')) query.set('clientId', params.get('clientId'));
+  const res = await sidecar.request(`/api/events?${query}`, null, req.signal);
+  if (!res.ok) return res;
+  const reader = res.body.getReader();
+  const stream = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { value, done } = await reader.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } catch (err) {
+        if (!req.signal.aborted) throw err;
+        controller.close();
+      }
+    },
+    cancel: () => reader.cancel(),
   });
+  return new Response(stream, { headers: res.headers });
 }
 
-function registerBraidCtlApi(connCtx) {
-  const fetchApi = connCtx.connection?.fetch;
-  if (typeof fetchApi?.register !== 'function') {
-    connCtx.effect?.(() => watchDshReportReinject(connCtx), 'braid: report reinjection');
-    return;
-  }
-  const sseHub = createSidecarSseHub({ maxClients: 2, evictOldest: true });
-  connCtx.effect(() => {
-    const disposeCtl = fetchApi.register({
+function registerBraidCtlApi(ctx, sidecar) {
+  const api = ctx.connection?.fetch;
+  ctx.effect(() => {
+    const proxy = (handler) => (req) =>
+      handler(ctx, sidecar, req).catch(() =>
+        ctlJson({ ok: false, error: 'Native braid sidecar unavailable.' }, 503)
+      );
+    const ctl = api?.register?.({
       path: '/api/braid/ctl',
       methods: ['POST'],
       requestBody: 'buffered',
-      fetch: (req) => handleBraidCtlFetch(connCtx, sseHub, req),
+      fetch: proxy(handleBraidCtlFetch),
     });
-    const disposeEvents = fetchApi.register({
+    const events = api?.register?.({
       path: '/api/braid/events',
       methods: ['GET'],
-      fetch: (req) => handleBraidEventsFetch(connCtx, sseHub, req),
+      fetch: proxy(handleBraidEventsFetch),
     });
-    const disposeReports = watchDshReportReinject(connCtx);
+    const stop = watchReports(ctx, sidecar);
     return () => {
-      disposeReports();
-      disposeCtl?.();
-      disposeEvents?.();
-      sseHub.close();
+      stop();
+      sidecar.dispose();
+      ctl?.();
+      events?.();
     };
   }, 'braid: sidebar control API');
 }
 
-function registerBraidCtlCommand(cmdCtx) {
+function registerBraidCtlCommand(cmdCtx, connected) {
   cmdCtx.commands.register({
     name: 'braid-ctl',
     description: 'Query or cancel Braid workspace delegation jobs for the sidebar UI',
@@ -538,8 +532,24 @@ function registerBraidCtlCommand(cmdCtx) {
           text: JSON.stringify({ ok: false, error: parsed.error }),
         };
       }
-      const sessionId = resolveSessionId(agent);
-      return dispatchCtlAction(cwd, sessionId, parsed.payload);
+      const active = connected();
+      const sidecar = active || createSidecar();
+      try {
+        const res = await control(
+          cmdCtx,
+          sidecar,
+          { ...parsed.payload, sessionId: resolveSessionId(agent) },
+          cwd
+        );
+        return { kind: res.ok ? 'success' : 'error', text: await res.text() };
+      } catch {
+        return {
+          kind: 'error',
+          text: JSON.stringify({ ok: false, error: 'Native braid sidecar unavailable.' }),
+        };
+      } finally {
+        if (!active) sidecar.dispose();
+      }
     },
   });
 }
@@ -572,17 +582,19 @@ export function apply(ctx) {
   });
 
   ctx.inject(['tools'], (toolCtx) => {
-    for (const toolDef of TOOLS) {
+    for (const toolDef of listTools()) {
       registerBraidTool(toolCtx, toolDef);
     }
   });
 
+  let sidecar;
   ctx.inject(['commands'], (cmdCtx) => {
-    registerBraidCtlCommand(cmdCtx);
+    registerBraidCtlCommand(cmdCtx, () => sidecar);
   });
 
   ctx.inject(['connection'], (connCtx) => {
-    registerBraidCtlApi(connCtx);
+    sidecar = createSidecar();
+    registerBraidCtlApi(connCtx, sidecar);
   });
 }
 

@@ -293,7 +293,7 @@ pub(super) fn execute(ctx: &Control) -> Reply {
     let root = &ctx.workspace;
     let dir = trajectory(root);
     let dirs = directories(root, &dir)?;
-    let facts = json!({"host":"agy","sessionId":ctx.session,"global":ctx.session.is_none()});
+    let facts = ctx.caller();
     let mut scope =
         dispatch::Scope::new(&home(), root, &timestamp(), facts).map_err(|_| stale())?;
     scope.entry = dispatch::Entry::Control;
