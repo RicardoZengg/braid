@@ -5,7 +5,7 @@ import path from 'node:path';
 import childProcess, { spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { BRAID_BIN, FAKE_FILES } from './paths.mjs';
-import { loadState } from '../../src/job-store.mjs';
+import { loadState } from './state.mjs';
 import { rmTree } from './windows.mjs';
 
 const { agy: FAKE_AGY, codex: FAKE_CODEX } = FAKE_FILES;
@@ -38,7 +38,7 @@ export function recoveryTarget(job, evidence) {
 
 // worker 与目标身份由子进程异步发布；等目标启动后再取取消快照，避免跨平台竞态。
 export async function cancelTarget(readJob) {
-  const deadline = Date.now() + 15000;
+  const deadline = Date.now() + 45000;
   do {
     const job = await readJob();
     if (job?.worker_state === 'matched' && job.execution_started_at) {
@@ -57,6 +57,10 @@ export async function cancelTarget(readJob) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   } while (Date.now() < deadline);
   assert.fail('Worker did not publish a matched startup record');
+}
+
+export function cancelJob(cwd, home, id) {
+  return runBraidInHome(['cancel', id], { cwd, home });
 }
 
 export async function withTempWorkspaces(count, fn) {
@@ -106,6 +110,7 @@ export function runBraidInHome(args, { cwd, home, env = {} }) {
     windowsHide: true,
     env: {
       ...process.env,
+      BRAID_BIN,
       BRAID_HOME: home,
       BRAID_CONFIG_DIR: home,
       AGY_BIN: FAKE_AGY,

@@ -1,12 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
-import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { startSidecarServer } from '../../src/sidecar/server.mjs';
-import { readStaticAsset } from '../../src/sidecar/static-cache.mjs';
+import { startSidecarServer } from '../helpers/sidecar.mjs';
 
 // `fetch` negotiates and silently decompresses gzip, so raw bytes need the plain HTTP client.
 function httpGet(url, headers = {}) {
@@ -23,7 +19,7 @@ function httpGet(url, headers = {}) {
 }
 
 async function withSidecar(fn) {
-  const sidecar = await startSidecarServer({ port: 0, token: 'test-tok', quiet: true });
+  const sidecar = await startSidecarServer({ port: 0, token: 'test-tok' });
   try {
     await fn(sidecar);
   } finally {
@@ -92,30 +88,4 @@ test('a matching If-None-Match answers 304 with an empty body', async () => {
       assert.ok(stale.body.length > 0, route);
     }
   });
-});
-
-test('readStaticAsset re-reads only when (mtimeMs, size) moved', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-static-cache-'));
-  try {
-    const file = path.join(dir, 'asset.js');
-    fs.writeFileSync(file, 'const a = 1;\n');
-    const first = readStaticAsset(file);
-    assert.equal(readStaticAsset(file), first, 'unchanged stat must reuse the cached entry');
-    assert.deepEqual(gunzipSync(first.gzip).toString('utf8'), 'const a = 1;\n');
-
-    // Same content, newer mtime: re-read happens, but the content hash keeps the ETag stable.
-    const future = new Date(Date.now() + 5000);
-    fs.utimesSync(file, future, future);
-    const touched = readStaticAsset(file);
-    assert.notEqual(touched, first);
-    assert.equal(touched.etag, first.etag);
-
-    fs.writeFileSync(file, 'const a = 2;\nconst b = 3;\n');
-    const changed = readStaticAsset(file);
-    assert.notEqual(changed.etag, first.etag);
-    assert.equal(changed.raw.toString('utf8'), 'const a = 2;\nconst b = 3;\n');
-    assert.equal(gunzipSync(changed.gzip).toString('utf8'), changed.raw.toString('utf8'));
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
 });

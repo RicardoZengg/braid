@@ -14,8 +14,12 @@ import {
   markStagedTaskRunning,
   recordStagedTaskStop,
 } from '../../src/flow/checkpoint.mjs';
-import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
+import { loadState, updateState, workspaceStateDir } from '../helpers/state.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { BRAID_BIN } from '../helpers/paths.mjs';
+
+const braidInHome = (args, options = {}) =>
+  runBraidInHome(args, { ...options, env: { BRAID_BIN, ...options.env } });
 
 function saveFlowJob(repo, id, overrides = {}) {
   const dir = path.join(workspaceStateDir(repo), 'jobs');
@@ -484,12 +488,12 @@ function writeFlowFile(repo, name, stageTasks, retry) {
 }
 
 async function runFlow(repo, home, flowPath) {
-  const started = runBraidInHome(['flow', flowPath, '--json', '--prompt', 'bounded loop'], {
+  const started = braidInHome(['flow', flowPath, '--json', '--prompt', 'bounded loop'], {
     cwd: repo,
     home,
   });
   const flowId = JSON.parse(started.stdout).flow_id;
-  const waited = runBraidInHome(['wait', flowId, '--timeout', '90s'], { cwd: repo, home });
+  const waited = braidInHome(['wait', flowId, '--timeout', '90s'], { cwd: repo, home });
   return { flowId, waited };
 }
 
@@ -523,7 +527,7 @@ test('verify failure -> continue round 2 fixes -> done with both rounds', async 
     );
     assert.equal(task.attempts[0].round, 1);
     assert.equal(task.attempts[1].round, 2);
-    const traceOut = runBraidInHome(['flow', 'trace', flowId, '--json'], { cwd: repo, home });
+    const traceOut = braidInHome(['flow', 'trace', flowId, '--json'], { cwd: repo, home });
     assert.equal(traceOut.code, 0, traceOut.stderr);
     const steps = JSON.parse(traceOut.stdout).steps;
     assert.equal(steps.length, 2, 'round 1 fail + round 2 pass should produce 2 clean trace steps');

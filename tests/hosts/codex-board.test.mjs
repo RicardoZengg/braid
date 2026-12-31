@@ -5,23 +5,86 @@ import path from 'node:path';
 import os from 'node:os';
 import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
-import { FAKE_FILES, MCP_SERVER } from '../helpers/paths.mjs';
-import { openMcpSession, checkCodexViews } from '../helpers/mcp.mjs';
+import { createHash } from 'node:crypto';
+import { FAKE_FILES } from '../helpers/paths.mjs';
+import { checkCodexViews, openMcpSession, readAppResource } from '../helpers/mcp.mjs';
+import { boardAction } from '../helpers/native.mjs';
+import { updateState, workspaceStateDir, workspaceTrajectoryDir } from '../helpers/state.mjs';
 import {
   collectText,
   createFakeDom,
   flushMicrotasks,
   withFakeBoardEnv,
 } from '../helpers/fake-dom.mjs';
-import { resolveHostSessions } from '../../src/host-sessions.mjs';
-import { appCaller, readAppResource } from '../../src/mcp/codex-app.mjs';
-import { boardAction } from '../../src/codex-board.mjs';
-import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
-import { workspaceTrajectoryDir } from '../../src/config.mjs';
-import { readSessionNotes } from '../../src/session-tree.mjs';
-import { createManagedWorktree } from '../../src/worktree.mjs';
 import { recoveryTarget, withTempWorkspace } from '../helpers/sidebar.mjs';
-import { RELEASES_PAGE_URL } from '../../src/update-check.mjs';
+
+const RELEASES_PAGE_URL = 'https://github.com/RicardoZengg/braid/releases';
+
+function sha256hex(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function digest(value) {
+  return sha256hex(JSON.stringify(value));
+}
+
+async function withIsolatedBraidHome(fn) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-isolated-home-'));
+  const prevHome = process.env.BRAID_HOME;
+  const prevCfg = process.env.BRAID_CONFIG_DIR;
+  process.env.BRAID_HOME = home;
+  process.env.BRAID_CONFIG_DIR = home;
+  try {
+    return await fn(home);
+  } finally {
+    if (prevHome === undefined) delete process.env.BRAID_HOME;
+    else process.env.BRAID_HOME = prevHome;
+    if (prevCfg === undefined) delete process.env.BRAID_CONFIG_DIR;
+    else process.env.BRAID_CONFIG_DIR = prevCfg;
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+async function withIsolatedTempWorkspace(fn) {
+  return withTempWorkspace(async ({ repo, home }) => {
+    const prevCfg = process.env.BRAID_CONFIG_DIR;
+    process.env.BRAID_CONFIG_DIR = home;
+    try {
+      return await fn({ repo, home });
+    } finally {
+      if (prevCfg === undefined) delete process.env.BRAID_CONFIG_DIR;
+      else process.env.BRAID_CONFIG_DIR = prevCfg;
+    }
+  });
+}
+
+function readSessionNotesFile(trajectoryDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(trajectoryDir, 'session-notes.json'), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function createManagedWorktreeForTest(repo, home, name) {
+  const canonical = fs.realpathSync.native(repo);
+  const slug =
+    path
+      .basename(canonical)
+      .replace(/[^a-zA-Z0-9._-]+/gu, '-')
+      .replace(/^-+|-+$/gu, '') || 'workspace';
+  const digest = sha256hex(canonical).slice(0, 10);
+  const bucket = path.join(home, 'worktrees', `${slug}-${digest}`);
+  const wtPath = path.join(bucket, name);
+  fs.mkdirSync(bucket, { recursive: true });
+  const added = spawnSync('git', ['worktree', 'add', '-b', `braid/${name}`, wtPath, 'HEAD'], {
+    cwd: canonical,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(added.status, 0, added.stderr || added.stdout);
+  return { name, path: wtPath, branch: `braid/${name}` };
+}
 
 test('Codex board isolates threads, restores workspace and follows archive', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-codex-ui-'));
@@ -32,7 +95,7 @@ test('Codex board isolates threads, restores workspace and follows archive', asy
   spawnSync('git', ['init', '-q'], { cwd: workspace });
   spawnSync('git', ['init', '-q'], { cwd: workspaceB });
   const cfg = path.join(tmp, 'cfg');
-  const { rpc, close } = openMcpSession(MCP_SERVER, {
+  const { rpc, close } = openMcpSession({
     ...process.env,
     BRAID_CONFIG_DIR: cfg,
     BRAID_HOME: cfg,
@@ -117,7 +180,8 @@ test('Codex board isolates threads, restores workspace and follows archive', asy
     await checkMultiWorkspaceSameSession(board, call, workspace, workspaceB);
     await checkCallerMetaCompatibility(board, call, wait, workspace);
     await checkAgyEffort(board, wait);
-    const html = readAppResource('ui://braid/thread').contents[0].text;
+    const htmlMessage = await rpc('resources/read', { uri: 'ui://braid/thread' });
+    const html = htmlMessage.result.contents[0].text;
     assert.match(html, /:root\[data-braid-theme='dark'\] body/u);
   } finally {
     await close();
@@ -361,58 +425,6 @@ async function checkCallerMetaCompatibility(board, call, wait, workspace) {
   assert.notEqual(continuedJob.caller_session_title, 'Spoofed title');
 }
 
-test('appCaller uses the environment only as a fallback for host metadata', () => {
-  const prevHost = process.env.BRAID_CALLER_HOST;
-  const prevSession = process.env.BRAID_CALLER_SESSION_ID;
-  try {
-    delete process.env.BRAID_CALLER_HOST;
-    process.env.BRAID_CALLER_SESSION_ID = '  env-session  ';
-    assert.deepEqual(appCaller({ _meta: { threadId: 'thr-1', 'openai/session': 'legacy-1' } }), {
-      BRAID_CALLER_HOST: 'codex',
-      BRAID_CALLER_SESSION_ID: 'thr-1',
-    });
-    assert.deepEqual(appCaller({ _meta: { threadId: 'bad\0id', 'openai/session': 'legacy-1' } }), {
-      BRAID_CALLER_HOST: 'codex',
-      BRAID_CALLER_SESSION_ID: 'legacy-1',
-    });
-
-    assert.deepEqual(appCaller({ _meta: { threadId: '   ' } }), {
-      BRAID_CALLER_HOST: 'codex',
-      BRAID_CALLER_SESSION_ID: 'env-session',
-    });
-    for (const invalidEnv of ['   ', 'e'.repeat(257)]) {
-      process.env.BRAID_CALLER_SESSION_ID = invalidEnv;
-      assert.deepEqual(appCaller({}, 'codex-desktop'), { BRAID_CALLER_HOST: 'codex-desktop' });
-    }
-  } finally {
-    if (prevHost === undefined) delete process.env.BRAID_CALLER_HOST;
-    else process.env.BRAID_CALLER_HOST = prevHost;
-    if (prevSession === undefined) delete process.env.BRAID_CALLER_SESSION_ID;
-    else process.env.BRAID_CALLER_SESSION_ID = prevSession;
-  }
-});
-
-test('Codex resolves the latest thread name from its own session index', () => {
-  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-codex-index-'));
-  try {
-    const file = path.join(codexHome, 'session_index.jsonl');
-    const refs = [
-      { host: 'codex-mcp-client', sessionId: 'alpha', titleSnapshot: 'snapshot' },
-      { host: 'agy', sessionId: 'alpha', titleSnapshot: 'agy title' },
-    ];
-    const read = () => resolveHostSessions(refs, { codexHome, agyDir: codexHome }).byKey;
-    assert.equal(read()['codex:alpha'].title, 'snapshot');
-    fs.writeFileSync(file, '{"id":"alpha","thread_name":"主会话"}\n');
-    assert.equal(read()['codex:alpha'].title, '主会话');
-    fs.appendFileSync(file, '{"id":"alpha","thread_name":"更新后的主会话"}\n{"id":');
-    const titles = read();
-    assert.equal(titles['codex:alpha'].title, '更新后的主会话');
-    assert.equal(titles['agy:alpha'].title, 'agy title');
-  } finally {
-    fs.rmSync(codexHome, { recursive: true, force: true });
-  }
-});
-
 test('Codex shows the only populated workspace when the global entry opened empty', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, container }) => {
     const workbench = BraidBoard.mountWorkbench(container, {
@@ -527,141 +539,148 @@ function createCodexThreadHarness({ savedWorkspace = null, context, onList }) {
 }
 
 test('Codex thread auto-enters when only one workspace root candidate exists', async () => {
-  const harness = createCodexThreadHarness({
-    context: {
-      identified: true,
-      sessionId: 'thr-single',
-      sessionTitle: '唯一工作区会话',
-      workspace: null,
-      roots: ['/repo/only'],
-    },
-    onList: async ({ workspace }) => ({
-      ok: true,
-      workspace,
-      jobs: [{ id: 'j1', status: 'done' }],
-      enabled_agents: { codex: true },
-    }),
-  });
-  try {
-    await flushMicrotasks();
-    await flushMicrotasks();
-    assert.equal(harness.mounted.length, 1);
-    assert.equal(harness.mounted[0].initial.workspaceLabel, '/repo/only');
-    assert.equal(harness.boardEl.querySelector('.braid-codex-card'), null);
-    assert.equal(harness.storage.get('braid-workspace:thr-single'), '/repo/only');
+  await withIsolatedBraidHome(async () => {
+    const harness = createCodexThreadHarness({
+      context: {
+        identified: true,
+        sessionId: 'thr-single',
+        sessionTitle: '唯一工作区会话',
+        workspace: null,
+        roots: ['/repo/only'],
+      },
+      onList: async ({ workspace }) => ({
+        ok: true,
+        workspace,
+        jobs: [{ id: 'j1', status: 'done' }],
+        enabled_agents: { codex: true },
+      }),
+    });
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(harness.mounted.length, 1);
+      assert.equal(harness.mounted[0].initial.workspaceLabel, '/repo/only');
+      assert.equal(harness.boardEl.querySelector('.braid-codex-card'), null);
+      assert.equal(harness.storage.get('braid-workspace:thr-single'), '/repo/only');
 
-    // First mount fetch reuses the validation response instead of firing a duplicate list.
-    const listCallsBefore = harness.calls.filter((c) => c.action === 'list').length;
-    assert.equal(listCallsBefore, 1);
-    const firstBoard = await harness.mounted[0].adapter.fetchBoard();
-    assert.equal(firstBoard.enabled_agents.codex, true);
-    assert.equal(harness.calls.filter((c) => c.action === 'list').length, 1);
-  } finally {
-    harness.teardown();
-  }
+      // First mount fetch reuses the validation response instead of firing a duplicate list.
+      const listCallsBefore = harness.calls.filter((c) => c.action === 'list').length;
+      assert.equal(listCallsBefore, 1);
+      const firstBoard = await harness.mounted[0].adapter.fetchBoard();
+      assert.equal(firstBoard.enabled_agents.codex, true);
+      assert.equal(harness.calls.filter((c) => c.action === 'list').length, 1);
+    } finally {
+      harness.teardown();
+    }
+  });
 });
 
 test('Codex thread restores saved workspace after validating with braid_board list', async () => {
-  const harness = createCodexThreadHarness({
-    savedWorkspace: '/repo/b',
-    context: {
-      identified: true,
-      sessionId: 'thr-saved',
-      workspace: null,
-      roots: ['/repo/a', '/repo/b'],
-    },
-    onList: async ({ workspace }) => ({
-      ok: true,
-      workspace: workspace === '/repo/b' ? '/real/repo/b' : workspace,
-      jobs: [],
-    }),
+  await withIsolatedBraidHome(async () => {
+    const harness = createCodexThreadHarness({
+      savedWorkspace: '/repo/b',
+      context: {
+        identified: true,
+        sessionId: 'thr-saved',
+        workspace: null,
+        roots: ['/repo/a', '/repo/b'],
+      },
+      onList: async ({ workspace }) => ({
+        ok: true,
+        workspace: workspace === '/repo/b' ? '/real/repo/b' : workspace,
+        jobs: [],
+      }),
+    });
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(harness.mounted.length, 1);
+      assert.equal(harness.mounted[0].initial.workspaceLabel, '/real/repo/b');
+      assert.equal(harness.storage.get('braid-workspace:thr-saved'), '/real/repo/b');
+      assert.equal(harness.boardEl.querySelector('.braid-codex-card'), null);
+      assert.deepEqual(
+        harness.calls.filter((c) => c.action === 'list').map((c) => c.payload.workspace),
+        ['/repo/b']
+      );
+    } finally {
+      harness.teardown();
+    }
   });
-  try {
-    await flushMicrotasks();
-    await flushMicrotasks();
-    assert.equal(harness.mounted.length, 1);
-    assert.equal(harness.mounted[0].initial.workspaceLabel, '/real/repo/b');
-    assert.equal(harness.storage.get('braid-workspace:thr-saved'), '/real/repo/b');
-    assert.equal(harness.boardEl.querySelector('.braid-codex-card'), null);
-    assert.deepEqual(
-      harness.calls.filter((c) => c.action === 'list').map((c) => c.payload.workspace),
-      ['/repo/b']
-    );
-  } finally {
-    harness.teardown();
-  }
 });
 
 test('Codex thread falls back when restore fails and blocks duplicate submits', async () => {
-  let resolvePick;
-  const harness = createCodexThreadHarness({
-    savedWorkspace: '/repo/gone',
-    context: {
-      identified: true,
-      sessionId: 'thr-fallback',
-      sessionTitle: '调试主会话',
-      workspace: null,
-      roots: ['/repo/a', '/repo/b'],
-    },
-    onList: ({ workspace }) => {
-      if (workspace === '/repo/gone') return Promise.reject(new Error('Directory does not exist'));
-      return new Promise((resolve) => {
-        resolvePick = () => resolve({ ok: true, workspace, jobs: [] });
-      });
-    },
+  await withIsolatedBraidHome(async () => {
+    let resolvePick;
+    const harness = createCodexThreadHarness({
+      savedWorkspace: '/repo/gone',
+      context: {
+        identified: true,
+        sessionId: 'thr-fallback',
+        sessionTitle: '调试主会话',
+        workspace: null,
+        roots: ['/repo/a', '/repo/b'],
+      },
+      onList: ({ workspace }) => {
+        if (workspace === '/repo/gone')
+          return Promise.reject(new Error('Directory does not exist'));
+        return new Promise((resolve) => {
+          resolvePick = () => resolve({ ok: true, workspace, jobs: [] });
+        });
+      },
+    });
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(harness.mounted.length, 0);
+      const card = harness.boardEl.querySelector('.braid-codex-card');
+      assert.ok(card, 'expected compact fallback workspace card');
+      assert.match(collectText(card.querySelector('.braid-codex-session')), /调试主会话/u);
+      const input = card.querySelector('.braid-codex-input');
+      const submit = card.querySelector('.braid-codex-submit');
+      const status = card.querySelector('.braid-codex-status');
+      assert.equal(input.value, '/repo/gone', 'failed saved path stays in the input');
+      assert.equal(status.dataset.tone, 'error');
+      assert.match(status.textContent, /Directory does not exist/u);
+      assert.match(submit.textContent, /重试/u);
+
+      // Theme changes from Codex host keep working on the fallback screen.
+      harness.sendHostContext({ theme: 'dark' });
+      assert.equal(harness.docEl.dataset.braidTheme, 'dark');
+      harness.sendHostContext({ theme: 'light' });
+      assert.equal(harness.docEl.dataset.braidTheme, 'light');
+
+      // Selecting a candidate disables controls and blocks duplicate submits while in flight.
+      const rootButtons = card.querySelectorAll('.braid-codex-root-btn');
+      assert.equal(rootButtons.length, 2);
+      rootButtons[0].click();
+      rootButtons[1].click();
+      card.querySelector('.braid-codex-form').emit('submit', { preventDefault() {} });
+      assert.equal(submit.disabled, true);
+      assert.equal(input.disabled, true);
+      assert.equal(harness.calls.filter((c) => c.action === 'list').length, 2);
+
+      await flushMicrotasks();
+      resolvePick();
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(harness.mounted.length, 1);
+      assert.equal(harness.mounted[0].initial.workspaceLabel, '/repo/a');
+      assert.equal(harness.storage.get('braid-workspace:thr-fallback'), '/repo/a');
+    } finally {
+      harness.teardown();
+    }
   });
-  try {
-    await flushMicrotasks();
-    await flushMicrotasks();
-    assert.equal(harness.mounted.length, 0);
-    const card = harness.boardEl.querySelector('.braid-codex-card');
-    assert.ok(card, 'expected compact fallback workspace card');
-    assert.match(collectText(card.querySelector('.braid-codex-session')), /调试主会话/u);
-    const input = card.querySelector('.braid-codex-input');
-    const submit = card.querySelector('.braid-codex-submit');
-    const status = card.querySelector('.braid-codex-status');
-    assert.equal(input.value, '/repo/gone', 'failed saved path stays in the input');
-    assert.equal(status.dataset.tone, 'error');
-    assert.match(status.textContent, /Directory does not exist/u);
-    assert.match(submit.textContent, /重试/u);
-
-    // Theme changes from Codex host keep working on the fallback screen.
-    harness.sendHostContext({ theme: 'dark' });
-    assert.equal(harness.docEl.dataset.braidTheme, 'dark');
-    harness.sendHostContext({ theme: 'light' });
-    assert.equal(harness.docEl.dataset.braidTheme, 'light');
-
-    // Selecting a candidate disables controls and blocks duplicate submits while in flight.
-    const rootButtons = card.querySelectorAll('.braid-codex-root-btn');
-    assert.equal(rootButtons.length, 2);
-    rootButtons[0].click();
-    rootButtons[1].click();
-    card.querySelector('.braid-codex-form').emit('submit', { preventDefault() {} });
-    assert.equal(submit.disabled, true);
-    assert.equal(input.disabled, true);
-    assert.equal(harness.calls.filter((c) => c.action === 'list').length, 2);
-
-    await flushMicrotasks();
-    resolvePick();
-    await flushMicrotasks();
-    await flushMicrotasks();
-    assert.equal(harness.mounted.length, 1);
-    assert.equal(harness.mounted[0].initial.workspaceLabel, '/repo/a');
-    assert.equal(harness.storage.get('braid-workspace:thr-fallback'), '/repo/a');
-  } finally {
-    harness.teardown();
-  }
 });
 
 test('Codex board routes worktree inventory and strict cleanup without checkTargets', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withIsolatedTempWorkspace(async ({ repo, home }) => {
     spawnSync('git', ['config', 'user.email', 'test@braid.local'], { cwd: repo });
     spawnSync('git', ['config', 'user.name', 'Braid Test'], { cwd: repo });
     fs.writeFileSync(path.join(repo, 'README.md'), 'init\n', 'utf8');
     spawnSync('git', ['add', 'README.md'], { cwd: repo });
     spawnSync('git', ['commit', '-m', 'init'], { cwd: repo });
 
-    const wt = createManagedWorktree(repo, { name: 'codex-wt' });
+    const wt = createManagedWorktreeForTest(repo, home, 'codex-wt');
     const stateDir = workspaceStateDir(repo);
     fs.writeFileSync(
       path.join(stateDir, 'state.json'),
@@ -748,7 +767,7 @@ test('Codex board routes worktree inventory and strict cleanup without checkTarg
 });
 
 test('Codex board routes handoff summary and scoped session notes', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withIsolatedTempWorkspace(async ({ repo }) => {
     const stateDir = workspaceStateDir(repo);
     fs.writeFileSync(
       path.join(stateDir, 'state.json'),
@@ -793,7 +812,7 @@ test('Codex board routes handoff summary and scoped session notes', async () => 
       null
     );
     assert.deepEqual(saved, { ok: true, session_key: '__cli__', note: 'Global note' });
-    assert.equal(readSessionNotes(workspaceTrajectoryDir(repo)).__cli__, 'Global note');
+    assert.equal(readSessionNotesFile(workspaceTrajectoryDir(repo)).__cli__, 'Global note');
 
     const threadSaved = await boardAction(
       {
@@ -813,7 +832,10 @@ test('Codex board routes handoff summary and scoped session notes', async () => 
       session_key: 'agy:sess-thread',
       note: 'Thread note',
     });
-    assert.equal(readSessionNotes(workspaceTrajectoryDir(repo))['agy:sess-thread'], 'Thread note');
+    assert.equal(
+      readSessionNotesFile(workspaceTrajectoryDir(repo))['agy:sess-thread'],
+      'Thread note'
+    );
 
     await assert.rejects(
       boardAction(
@@ -830,7 +852,7 @@ test('Codex board routes handoff summary and scoped session notes', async () => 
 });
 
 test('P7: steer:receipt stays readable in Codex thread after workspace deletion', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withIsolatedTempWorkspace(async ({ repo }) => {
     const prevCodexBin = process.env.CODEX_BIN;
     process.env.CODEX_BIN = FAKE_FILES.codex;
     const deletedDir = path.join(path.dirname(repo), `codex-deleted-${Date.now()}`);
@@ -857,27 +879,25 @@ test('P7: steer:receipt stays readable in Codex thread after workspace deletion'
         caller_session_id: 'thr-del-1',
         root_caller: { host: 'codex', session_id: 'thr-del-1' },
       };
-      const { steerExecutionId, registerSteer } = await import('../../src/steer.mjs');
-      const executionId = steerExecutionId(job);
-      updateState((state) => state.jobs.push(job), deletedDir);
-      const reg = registerSteer(
-        {
-          entry: 'workbench',
-          host: 'codex',
-          sessionId: 'thr-del-1',
-          canSteer: true,
-          roots: [deletedDir],
-        },
-        {
-          jobId: job.id,
-          trajectoryId,
-          executionId,
-          operationId: 'op-deleted-cwd',
-          prompt: 'follow up',
-        },
-        { probe: () => ({ state: 'exited' }) }
-      );
-      assert.equal(reg.ok, true, JSON.stringify(reg));
+      const executionId = digest([job.id, job.started_at, job.spec_file, 1]);
+      updateState((state) => {
+        state.jobs.push(job);
+        state.steer_receipts = [
+          {
+            trajectory_id: trajectoryId,
+            job_id: job.id,
+            execution_id: executionId,
+            operation_id: 'op-deleted-cwd',
+            owner_id: digest(['codex', 'thr-del-1']),
+            prompt_digest: digest('follow up'),
+            method: 'cancel_continue',
+            progress: 'stopped',
+            reason: null,
+            continued_job_id: null,
+            updated_at: now,
+          },
+        ];
+      }, deletedDir);
       fs.rmSync(deletedDir, { recursive: true, force: true });
 
       const receipt = await boardAction(

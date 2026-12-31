@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
 import { FAKE_FILES } from '../helpers/paths.mjs';
-import { boardAction } from '../../src/codex-board.mjs';
+import { boardAction } from '../helpers/native.mjs';
 
 const WS_A = '/repo/alpha';
 const WS_B = '/repo/beta';

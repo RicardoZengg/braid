@@ -3,9 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { BRAID_BIN, FAKE_FILES, MCP_SERVER, ROOT_DIR } from './paths.mjs';
+import { BRAID_BIN, FAKE_FILES, ROOT_DIR } from './paths.mjs';
 
-export { BRAID_BIN, FAKE_FILES, MCP_SERVER, ROOT_DIR };
+export { BRAID_BIN, FAKE_FILES, ROOT_DIR };
 export const TARGET_BIN_ENV_VARS = ['AGY_BIN', 'CODEX_BIN', 'CLAUDE_BIN', 'DSH_BIN', 'GROK_BIN'];
 export const WIN_ONLY = { skip: process.platform !== 'win32', timeout: 60000 };
 

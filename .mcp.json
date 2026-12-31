@@ -6,7 +6,8 @@
       "command": "node",
       "cwd": "./",
       "args": [
-        "src/mcp/braid-mcp.mjs"
+        "bin/braid.mjs",
+        "mcp"
       ]
     }
   }

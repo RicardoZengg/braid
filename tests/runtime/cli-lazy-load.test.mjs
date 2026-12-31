@@ -15,15 +15,9 @@ import {
 } from '../../src/cli.mjs';
 
 const CLI_SRC = path.join(SRC_DIR, 'cli.mjs');
+const BIN_SRC = path.join(ROOT_DIR, 'bin', 'braid.mjs');
 const PKG_PATH = path.join(ROOT_DIR, 'package.json');
 const PKG_VERSION = JSON.parse(fs.readFileSync(PKG_PATH, 'utf8')).version;
-const HEAVY_MODULES = [
-  './commands/admin.mjs',
-  './commands/dispatch.mjs',
-  './commands/lifecycle.mjs',
-  './job-worker.mjs',
-  './update-check.mjs',
-];
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -74,30 +68,63 @@ test('repoRoot and workspaceStateDir resolve the out-of-tree state dir', () => {
   }
 });
 
-test('cli.mjs reaches heavy subcommand modules only through dynamic import', () => {
-  const source = fs.readFileSync(CLI_SRC, 'utf8');
-  const staticHeavy =
-    /^(?:import|export)\s[^;]*?['"](?:\.\/commands\/|\.\/job-worker\.mjs|\.\/update-check\.mjs)/m;
-  assert.equal(staticHeavy.test(source), false, 'cli.mjs must not statically load heavy modules');
-  for (const mod of HEAVY_MODULES) {
-    assert.ok(source.includes(`await import('${mod}')`), `${mod} must be imported lazily`);
-  }
+test('JS entrypoints keep native dispatch thin and never load retired backend modules', () => {
+  const cliSource = fs.readFileSync(CLI_SRC, 'utf8');
+  const binSource = fs.readFileSync(BIN_SRC, 'utf8');
+  const retired = /['"](?:\.\/|\.\.\/src\/)(?:commands\/|batch-wait\.mjs|job-store\.mjs)/u;
+  assert.equal(retired.test(cliSource), false, 'cli.mjs must not reference retired JS modules');
+  assert.equal(
+    retired.test(binSource),
+    false,
+    'bin/braid.mjs must not reference retired JS modules'
+  );
+  assert.ok(
+    cliSource.includes("await import('./flow/worker-host.mjs')"),
+    'cli.mjs must import the flow worker host lazily'
+  );
+  assert.ok(
+    binSource.includes("await import('../src/flow/worker-host.mjs')"),
+    'bin/braid.mjs must import the flow worker host lazily'
+  );
+  assert.match(cliSource, /resolveNativeBraidBin\(\)/u);
+  assert.match(cliSource, /spawnSync\(native, argv/u);
+  assert.match(binSource, /spawnSync\(native, process\.argv\.slice\(2\)/u);
 });
 
 test('--version prints the package version and nothing else', () => {
-  const res = runBraid(['--version'], { cwd: ROOT_DIR, env: buildChildEnv() });
-  assert.equal(res.code, 0, res.stderr);
-  assert.equal(res.stdout, `braid ${PKG_VERSION}\n`);
-  assert.equal(res.stderr, '');
+  const home = makeTempDir('braid-lazy-home-');
+  const env = buildChildEnv({
+    BRAID_HOME: home,
+    BRAID_CONFIG_DIR: home,
+    BRAID_NO_UPDATE_CHECK: '1',
+  });
+  try {
+    const res = runBraid(['--version'], { cwd: ROOT_DIR, env });
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.stdout, `braid ${PKG_VERSION}\n`);
+    assert.equal(res.stderr, '');
+  } finally {
+    rmTree(home);
+  }
 });
 
 test('--help prints the usage contract', () => {
-  const res = runBraid(['--help'], { cwd: ROOT_DIR, env: buildChildEnv() });
-  assert.equal(res.code, 0, res.stderr);
-  assert.ok(res.stdout.startsWith(`braid v${PKG_VERSION} — `), res.stdout.split('\n')[0]);
-  assert.ok(res.stdout.includes('Usage:'));
-  assert.ok(res.stdout.includes('braid send --to <agy|codex|claude|dsh|grok>'));
-  assert.ok(res.stdout.includes('Exit codes for `wait` / `--wait` / `status <id>`:'));
+  const home = makeTempDir('braid-lazy-home-');
+  const env = buildChildEnv({
+    BRAID_HOME: home,
+    BRAID_CONFIG_DIR: home,
+    BRAID_NO_UPDATE_CHECK: '1',
+  });
+  try {
+    const res = runBraid(['--help'], { cwd: ROOT_DIR, env });
+    assert.equal(res.code, 0, res.stderr);
+    assert.ok(res.stdout.startsWith(`braid v${PKG_VERSION} — `), res.stdout.split('\n')[0]);
+    assert.ok(res.stdout.includes('Usage:'));
+    assert.ok(res.stdout.includes('braid send --to <agy|codex|claude|dsh|grok>'));
+    assert.ok(res.stdout.includes('Exit codes for `wait` / `--wait` / `status <id>`:'));
+  } finally {
+    rmTree(home);
+  }
 });
 
 test('dynamic dispatch routes representative subcommands', () => {

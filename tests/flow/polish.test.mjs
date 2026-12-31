@@ -13,8 +13,7 @@ import {
 import { agent } from '../../src/flow/primitives.mjs';
 import { renderAgyFlowSkill, renderCodexFlowSkill } from '../../src/flow/skill-template.mjs';
 import { createFlowTrace, saveFlowTrace, summarizeTrace } from '../../src/flow/trace.mjs';
-import { diagnosticPacket, readTerminalObservation } from '../../src/job-diagnostics.mjs';
-import { runCliAsync } from '../../src/mcp/exec.mjs';
+import { updateState } from '../helpers/state.mjs';
 import {
   BIN,
   FAKE_FLOW_CLI,
@@ -87,33 +86,34 @@ test('diagnostics & restart handle blocked flow jobs accurately without restart 
     assert.notEqual(restartRes.code, 0);
     assert.match(restartRes.stderr, /cannot `restart` flow job/);
 
-    const timedOutPacket = diagnosticPacket({
-      id: 'flow-timeout-1',
-      target: 'flow',
-      model: 'demo',
-      status: 'error',
-      reason: 'hard_timeout',
-      timeout: '10m',
-      result_file: path.join(repo, 'missing.md'),
-      log_file: path.join(repo, 'missing.log'),
-    });
+    const cfgDir = `${repo}-braid-cfg`;
+    const prevHome = process.env.BRAID_HOME;
+    process.env.BRAID_HOME = cfgDir;
+    try {
+      updateState(
+        (state) =>
+          state.jobs.push({
+            id: 'flow-timeout-1',
+            target: 'flow',
+            model: 'demo',
+            status: 'error',
+            reason: 'hard_timeout',
+            timeout: '10m',
+            started_at: new Date().toISOString(),
+            finished_at: new Date().toISOString(),
+            result_file: path.join(repo, 'missing.md'),
+            log_file: path.join(repo, 'missing.log'),
+          }),
+        repo
+      );
+    } finally {
+      if (prevHome === undefined) delete process.env.BRAID_HOME;
+      else process.env.BRAID_HOME = prevHome;
+    }
+    const timeoutObs = runFlowBraid(['observe', 'flow-timeout-1'], { cwd: repo });
+    const timedOutPacket = JSON.parse(timeoutObs.stdout);
     assert.equal(timedOutPacket.recovery.restart, null);
     assert.match(timedOutPacket.recovery.rerun, /braid flow demo --timeout 20m/);
-    const obsDirect = readTerminalObservation(
-      {
-        id: 'flow-blk',
-        target: 'flow',
-        model: 'demo',
-        status: 'attention',
-        reason: 'blocked',
-        started_at: new Date().toISOString(),
-        finished_at: new Date().toISOString(),
-        result_file: path.join(repo, 'missing.md'),
-        log_file: path.join(repo, 'missing.log'),
-      },
-      'attention'
-    );
-    assert.match(obsDirect.summary, /blocker/i);
   } finally {
     fs.rmSync(repo, RM_OPTS);
     fs.rmSync(`${repo}-braid-cfg`, RM_OPTS);
@@ -191,7 +191,7 @@ test('saveFlowTrace surfaces write errors and trace coalesces interleaved groupI
   }
 });
 
-test('timeout validation, effective wait hint, UTF-8 decoding, and SIMPLIFY.md', async () => {
+test('timeout validation, effective wait hint, and SIMPLIFY.md', async () => {
   assert.equal(parseValidSendTimeout('15m'), '15m');
   assert.throws(() => parseValidSendTimeout('0s'), /invalid timeout/);
   assert.throws(() => parseValidSendTimeout('bogus'), /invalid timeout/);
@@ -204,20 +204,7 @@ test('timeout validation, effective wait hint, UTF-8 decoding, and SIMPLIFY.md',
 
   // Verify orchestrate wait hint uses a finite timeout across workers (5m + default `none` -> 20m)
   const repo = makeTempGitRepo('braid-orch-wait-');
-  const tmpScript = path.join(repo, 'utf8-chunks.mjs');
   try {
-    fs.writeFileSync(
-      tmpScript,
-      [
-        "const buf = Buffer.from('你好世界🚀'.repeat(40), 'utf8');",
-        'for (let i = 0; i < buf.length; i += 2) process.stdout.write(buf.subarray(i, i + 2));',
-      ].join('\n')
-    );
-    const decoded = await runCliAsync(tmpScript, [], { cwd: repo });
-    assert.equal(decoded.exitCode, 0);
-    assert.equal(decoded.stdout.includes('\uFFFD'), false, 'UTF-8 chunks must not corrupt');
-    assert.equal(decoded.stdout, '你好世界🚀'.repeat(40));
-
     const fakeLead = path.join(repo, 'fake-lead.mjs');
     fs.writeFileSync(
       fakeLead,

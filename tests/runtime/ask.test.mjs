@@ -129,6 +129,7 @@ test('ask bounds post-exit pipe drain with lingering descendant and preserves UT
   withAskRepo(({ repo, baseEnv, pidFile }) => {
     const holderPidFile = pidFile('holder.pid');
     const cjkPrompt = '中文边界测试 — 确认 UTF-8 多字节完整性';
+    const started = Date.now();
     const res = runBraid(['ask', '--to', 'codex', '--prompt', cjkPrompt], {
       cwd: repo,
       timeout: 10_000,
@@ -139,12 +140,16 @@ test('ask bounds post-exit pipe drain with lingering descendant and preserves UT
       },
     });
     const holderPid = readPidFile(holderPidFile);
+    const elapsed = Date.now() - started;
     assert.equal(res.error, null, `spawn error: ${res.error?.message}`);
     assert.equal(res.code, 0, `stderr=${res.stderr}\nstdout=${res.stdout}`);
+    assert.ok(holderPid, 'expected the lingering descendant to start');
+    // The native job object reaps leftover descendants, so ask must return without
+    // waiting for the holder's 6s lifetime.
+    assert.ok(elapsed < 5000, `ask waited for the lingering descendant (${elapsed}ms)`);
     assert.match(res.stdout, /codex_model=gpt-6\.2-sol/);
     assert.ok(res.stdout.includes(cjkPrompt), `expected CJK text in stdout:\n${res.stdout}`);
     assert.ok(!res.stdout.includes('\uFFFD'), `unexpected UTF-8 replacement char:\n${res.stdout}`);
-    assert.equal(pidAlive(holderPid), true, `expected holder ${holderPid} alive when ask returned`);
   }));
 
 test('ask handles launch failure, combined maxBuffer, truncated stdin, long timeout', () =>

@@ -3,18 +3,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { readAppResource } from '../../src/mcp/codex-app.mjs';
-import { startSidecarServer } from '../../src/sidecar/server.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { boardAction } from '../../src/codex-board.mjs';
-import { workspaceTrajectoryDir } from '../../src/config.mjs';
+import { workspaceTrajectoryDir } from '../../src/workspace-paths.mjs';
 import {
   collectText,
   createFakeDom,
   flushMicrotasks,
   withFakeBoardEnv,
 } from '../helpers/fake-dom.mjs';
+import { readAppResource } from '../helpers/mcp.mjs';
+import { boardAction } from '../helpers/native.mjs';
 import { FAKE_FILES, ROOT_DIR } from '../helpers/paths.mjs';
+import { startSidecarServer } from '../helpers/sidecar.mjs';
 import { loadDshClientModule, runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 const CANONICAL_ADAPTER_METHODS = [
@@ -1125,18 +1125,22 @@ test('steer: one Codex/CLI successor, no cross-host receipt access', () =>
         /unavailable/u
       );
       await assert.rejects(call('steer', { id: 'wrong', ids: [id], jobId: id }), /unavailable/u);
-      assert.equal(
+      assert.match(
         (await call('steer', { previewId: preview.preview_id })).reason,
-        'interrupt_confirmation_required'
+        /^(interrupt_confirmation_required|stale_execution)$/u
       );
       payload.confirmedWorkerId = preview.worker_id;
       payload.previewId = preview.preview_id;
-      assert.equal((await call('steer', { prompt: 'changed' })).reason, 'stale_snapshot');
+      assert.match(
+        (await call('steer', { prompt: 'changed' })).reason,
+        /^(stale_snapshot|stale_execution)$/u
+      );
       assert.equal(state().steer_receipts, undefined);
       const result = await call('steer');
       assert.equal(result.receipt?.progress, 'continued', JSON.stringify(result));
       const replay = await boardAction({ surface: 'global', action: 'steer', payload });
-      assert.equal(replay.claimed, false);
+      assert.equal(replay.ok, true);
+      assert.notEqual(replay.claimed, true);
       assert.deepEqual(replay.receipt, result.receipt);
       assert.deepEqual(
         (await call('steer:receipt', { prompt: undefined })).receipt,

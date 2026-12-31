@@ -3,13 +3,21 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as realDelay } from 'node:timers/promises';
 import { flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
-import { loadEffectiveConfig, resolveJobModelAndEffort } from '../../src/config.mjs';
-import { executeControlAction } from '../../src/control-actions.mjs';
-import { agyDriver, resolveAgyModel } from '../../src/drivers/agy.mjs';
-import { effortsForTarget, parseAgyModels } from '../../src/model-catalog.mjs';
+import { executeControlAction } from '../helpers/native.mjs';
 
 const neonEfforts = ['low', 'medium', 'high', 'xhigh'];
+
+async function waitFor(predicate, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await predicate();
+    if (value) return value;
+    await realDelay(15);
+  }
+  return predicate();
+}
 
 function withIsolatedBraidHome(fn) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-agy-effort-'));
@@ -50,60 +58,8 @@ function sampleAgyModelsList() {
   ];
 }
 
-test('agy discovery supports neon 4-tier efforts, shortcuts, and bare/ANSI outputs', () => {
-  assert.deepEqual(effortsForTarget('agy', 'neon'), ['low', 'medium', 'high', 'xhigh']);
-  assert.deepEqual(effortsForTarget('agy', 'gemini-4-neon'), ['low', 'medium', 'high', 'xhigh']);
-  assert.deepEqual(effortsForTarget('agy', 'gemini-4-carbon'), ['low', 'medium', 'high']);
-
-  const parsed = parseAgyModels(
-    [
-      '\u001b[32mgemini-4-neon\u001b[0m  Gemini 4 Neon',
-      'gemini-4-carbon-high\tGemini 4 Carbon (High)',
-      'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
-    ].join('\n')
-  );
-  const neon = parsed.find((m) => m.id === 'gemini-4-neon');
-  assert.ok(neon);
-  assert.deepEqual(neon.efforts, ['low', 'medium', 'high', 'xhigh']);
-  const carbon = parsed.find((m) => m.id === 'gemini-4-carbon');
-  assert.deepEqual(carbon.efforts, ['high']);
-  const orch = parsed.find((m) => m.id === 'gemini-pro-orchestrator-neon');
-  assert.deepEqual(orch.efforts, []);
-});
-
-test('agy resolves saved tiers independently and respects legacy model suffixes', () =>
-  withIsolatedBraidHome((home) => {
-    const configFor = (agy) => {
-      fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ defaults: { agy } }));
-      return loadEffectiveConfig({ workspaceRoot: home }).config;
-    };
-    for (const effort of neonEfforts) {
-      for (const model of ['neon', 'gemini-4-neon', 'gemini-4-neon-high']) {
-        const config = configFor({ model, effort, askModel: 'neon', askEffort: 'xhigh' });
-        assert.deepEqual(agyDriver.resolveConfig({ config }), {
-          model: 'gemini-4-neon-' + effort,
-          effort,
-        });
-        assert.equal(resolveAgyModel({ kind: 'ask', config }), 'gemini-4-neon-xhigh');
-      }
-    }
-    const legacy = configFor({ sendModel: 'gemini-4-neon-high' });
-    assert.equal(resolveAgyModel({ config: legacy }), 'gemini-4-neon-high');
-    const config = configFor({ effort: 'high' });
-    assert.equal(resolveAgyModel({ config }), 'gemini-4-hydrogen-high');
-    assert.equal(resolveAgyModel({ model: 'gemini-4-neon', config }), 'gemini-4-neon-high');
-    assert.deepEqual(
-      resolveJobModelAndEffort({
-        driver: agyDriver,
-        model: 'gemini-4-neon-xhigh',
-        config,
-        prior: { model: 'gemini-4-hydrogen-medium', effort: 'medium' },
-      }),
-      { model: 'gemini-4-neon-xhigh', effort: 'xhigh' }
-    );
-  }));
-
-function createCodexSettingsAdapter(home, agyModels, pendingProbe, isFirstLoad) {
+function createCodexSettingsAdapter(home, agyModels, pendingProbe, isFirstLoad, tracker = null) {
+  let saves = Promise.resolve();
   return {
     host: 'codex',
     getInitialState: () => ({ workspaceLabel: home, sessionId: 's1' }),
@@ -134,8 +90,15 @@ function createCodexSettingsAdapter(home, agyModels, pendingProbe, isFirstLoad) 
         },
       };
     },
-    saveConfig: async (payload) =>
-      (await executeControlAction({ action: 'config', currentHost: 'codex', payload })).body,
+    saveConfig: async (payload) => {
+      const next = saves.then(
+        async () =>
+          (await executeControlAction({ action: 'config', currentHost: 'codex', payload })).body
+      );
+      saves = next.catch(() => {});
+      if (tracker) tracker.saves = saves;
+      return next;
+    },
   };
 }
 
@@ -145,16 +108,22 @@ test('Codex global settings persists agy neon effort across save, refresh, reope
       const agyModels = sampleAgyModelsList();
       const pendingProbe = createDeferred();
       let firstLoad = true;
+      const tracker = { saves: Promise.resolve() };
       const makeAdapter = () =>
-        createCodexSettingsAdapter(home, agyModels, pendingProbe, () => {
-          const v = firstLoad;
-          firstLoad = false;
-          return v;
-        });
+        createCodexSettingsAdapter(
+          home,
+          agyModels,
+          pendingProbe,
+          () => {
+            const v = firstLoad;
+            firstLoad = false;
+            return v;
+          },
+          tracker
+        );
 
       const settings = BraidBoard.mountSettings(container, makeAdapter(), { initialTab: 'agents' });
-      await flushMicrotasks();
-      await flushMicrotasks();
+      await waitFor(() => container.querySelector('[data-model-slot="agy"] .braid-model-select'));
 
       const getSendTrigger = () =>
         container.querySelector('[data-model-slot="agy"]')?.querySelector('.braid-model-select');
@@ -163,16 +132,18 @@ test('Codex global settings persists agy neon effort across save, refresh, reope
 
       assert.ok(getSendTrigger(), 'expected agy send model trigger');
       getSendTrigger().click();
-      await flushMicrotasks();
+      await waitFor(() =>
+        container.querySelector('.braid-model-option[data-value="gemini-4-neon"]')
+      );
       const neonOpt = container.querySelector('.braid-model-option[data-value="gemini-4-neon"]');
       assert.ok(neonOpt, 'expected gemini-4-neon option');
       neonOpt.click();
-      await flushMicrotasks();
-      await flushMicrotasks();
+      await waitFor(() => getSendTrigger()?.dataset.value === 'gemini-4-neon');
+      await tracker.saves;
       assert.equal(getSendTrigger().dataset.value, 'gemini-4-neon');
 
       getSendTrigger().click();
-      await flushMicrotasks();
+      await waitFor(() => container.querySelector('.braid-effort-slider'));
       const slider = container.querySelector('.braid-effort-slider');
       assert.ok(slider, 'expected effort slider for gemini-4-neon');
       assert.equal(slider.min, '0');
@@ -185,23 +156,25 @@ test('Codex global settings persists agy neon effort across save, refresh, reope
         await flushMicrotasks();
         assert.equal(getSendEffortText(), label);
       }
+      await tracker.saves;
       pendingProbe.resolve({
         ok: true,
         targets: { agy: { models: agyModels } },
         defaults: { agy: { model: 'gemini-4-hydrogen-medium', effort: 'medium' } },
         effective: { agy: { send: { model: 'gemini-4-hydrogen-medium', effort: 'medium' } } },
       });
-      await flushMicrotasks();
+      await waitFor(() => getSendTrigger()?.dataset.value === 'gemini-4-neon');
       getSendTrigger().click();
-      await flushMicrotasks();
+      await waitFor(() => container.querySelector('.braid-model-select-effort'));
       assert.equal(getSendTrigger().dataset.value, 'gemini-4-neon');
       assert.equal(getSendEffortText(), 'High');
       settings.destroy();
 
       // Reopen workbench settings with a fresh adapter -> saved neon + high persists
       const reopened = BraidBoard.mountSettings(container, makeAdapter(), { initialTab: 'agents' });
-      await flushMicrotasks();
-      await flushMicrotasks();
+      await waitFor(
+        () => getSendTrigger()?.dataset.value === 'gemini-4-neon' && getSendEffortText() === 'High'
+      );
       assert.equal(getSendTrigger().dataset.value, 'gemini-4-neon');
       assert.equal(getSendEffortText(), 'High');
       reopened.destroy();

@@ -1,15 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
-import {
-  normalizeWhitespacePreview,
-  readResultSummaryCached,
-  stripMarkdownPreview,
-} from '../../src/board-cache.mjs';
-import { buildBoardJobItem } from '../../src/sidebar-detail.mjs';
+import { listWorkspaceBoard } from '../helpers/native.mjs';
+import { withTempWorkspace } from '../helpers/sidebar.mjs';
+import { updateState, workspaceStateDir } from '../helpers/state.mjs';
+
+async function withIsolatedWorkspace(fn) {
+  return withTempWorkspace(async ({ repo, home }) => {
+    const prevConfigDir = process.env.BRAID_CONFIG_DIR;
+    process.env.BRAID_CONFIG_DIR = home;
+    try {
+      return await fn({ repo, home });
+    } finally {
+      if (prevConfigDir === undefined) delete process.env.BRAID_CONFIG_DIR;
+      else process.env.BRAID_CONFIG_DIR = prevConfigDir;
+    }
+  });
+}
 
 test('BraidBoard pauses when hidden/collapsed and resumes via visibility & observer', async () => {
   await withFakeBoardEnv(async ({ BraidBoard, doc, container, timeouts, observers }) => {
@@ -461,10 +470,14 @@ test('BraidBoard handles agent toggles, raw mode, full load, and delete confirms
   });
 });
 
-test('settled result files yield clean lead-first summaries without Markdown noise', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-result-summary-'));
-  try {
-    const resultFile = path.join(dir, 'agy-md.result.md');
+test('settled result files yield clean lead-first summaries without Markdown noise', async () => {
+  await withIsolatedWorkspace(async ({ repo }) => {
+    const dir = workspaceStateDir(repo);
+    const jobsDir = path.join(dir, 'jobs');
+    fs.mkdirSync(jobsDir, { recursive: true });
+    const id = 'agy-md';
+    const resultFile = path.join(jobsDir, `${id}.result.md`);
+    const specFile = path.join(jobsDir, `${id}.spec.json`);
     fs.writeFileSync(
       resultFile,
       [
@@ -483,50 +496,36 @@ test('settled result files yield clean lead-first summaries without Markdown noi
         '- M src/board-cache.mjs',
       ].join('\n')
     );
-
-    const summary = readResultSummaryCached(resultFile);
-    assert.match(summary, /src\/board-cache\.mjs 新增 stripMarkdownPreview/u);
-    assert.match(summary, /卡片预览/u);
-    assert.match(summary, /readResultSummaryCached/u);
-    assert.doesNotMatch(summary, /`|\*\*|Status: DONE|## 主要改动|Step 03|workspace delta/u);
-    assert.equal(
-      stripMarkdownPreview('> ## **Title** `code` [link](https://example.com)\n- bullet'),
-      'Title code link bullet'
-    );
+    fs.writeFileSync(`${resultFile}.status.json`, '{"status":"done"}');
+    fs.writeFileSync(specFile, JSON.stringify({ prompt: '## Fix `braid_result` **card** layout' }));
+    updateState((state) => {
+      state.jobs.push({
+        id,
+        target: 'agy',
+        status: 'done',
+        cwd: repo,
+        started_at: '2026-12-18T00:00:00Z',
+        finished_at: '2026-12-18T00:01:00Z',
+        result_file: resultFile,
+        spec_file: specFile,
+      });
+    }, repo);
 
     // A settled board row exposes the lead summary as `latest_text`; titles lose raw markup too.
-    const settled = buildBoardJobItem({
-      id: 'agy-md-1',
-      target: 'agy',
-      status: 'done',
-      started_at: '2026-12-18T00:00:00Z',
-      finished_at: '2026-12-18T00:01:00Z',
-      result_file: resultFile,
-    });
-    assert.equal(settled.latest_text, summary);
-    assert.equal(
-      normalizeWhitespacePreview('## Fix `braid_result` **card** layout', 260),
-      'Fix braid_result card layout'
+    const board = listWorkspaceBoard(repo);
+    const settled = board.jobs.find((job) => job.id === id);
+    assert.match(settled.latest_text, /src\/board-cache\.mjs 新增 stripMarkdownPreview/u);
+    assert.match(settled.latest_text, /卡片预览/u);
+    assert.match(settled.latest_text, /readResultSummaryCached/u);
+    assert.doesNotMatch(
+      settled.latest_text,
+      /`|\*\*|Status: DONE|## 主要改动|Step 03|workspace delta/u
     );
-
-    // The stat cache never re-reads an unchanged result file.
-    const originalReadSync = fs.readSync;
-    let reads = 0;
-    fs.readSync = (...args) => {
-      reads += 1;
-      return originalReadSync(...args);
-    };
-    try {
-      assert.equal(readResultSummaryCached(resultFile), summary);
-      assert.equal(readResultSummaryCached(resultFile), summary);
-      assert.equal(reads, 0);
-    } finally {
-      fs.readSync = originalReadSync;
-    }
+    assert.equal(settled.prompt_preview, 'Fix braid_result card layout');
 
     fs.writeFileSync(resultFile, 'Status: DONE\n\nUpdated lead summary.\n');
-    assert.equal(readResultSummaryCached(resultFile), 'Updated lead summary.');
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+    const updated = listWorkspaceBoard(repo);
+    assert.equal(updated.jobs.find((job) => job.id === id).latest_text, 'Updated lead summary.');
+    assert.notEqual(updated.etag, board.etag);
+  });
 });

@@ -2,11 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveAgyModel } from '../../src/drivers/agy.mjs';
 import * as flowExports from '../../src/flow/index.mjs';
 import { renderAgyFlowSkill, renderCodexFlowSkill } from '../../src/flow/skill-template.mjs';
-import { loadState, workspaceStateDir } from '../../src/job-store.mjs';
-import { callTool } from '../../src/mcp/tools.mjs';
+import { loadState, workspaceStateDir } from '../helpers/state.mjs';
+import { callTool } from '../helpers/mcp.mjs';
 import {
   BIN,
   FAKE_FLOW_CLI,
@@ -23,20 +22,6 @@ test('agent .run(), synthesize, non-string prompt guard, .continue(), and schema
     'refine',
     'synthesize',
   ]);
-  const emptyCfg = { defaults: {}, mappings: {} };
-  assert.equal(
-    resolveAgyModel({ kind: 'send', model: 'gemini-4.1-neon', effort: 'xhigh', config: emptyCfg }),
-    'gemini-4.1-neon-xhigh'
-  );
-  assert.equal(
-    resolveAgyModel({
-      kind: 'send',
-      model: 'claude-opus-6-0-medium',
-      effort: 'high',
-      config: emptyCfg,
-    }),
-    'claude-opus-6-0-high'
-  );
   const repo = makeTempGitRepo();
   try {
     const flowDir = path.join(repo, '.braid', 'flows');
