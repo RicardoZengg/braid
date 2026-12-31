@@ -1,5 +1,11 @@
 import fs from 'node:fs';
-import { boundSnapshot, progressHealth, redactActivity, redactActivities } from './observation.mjs';
+import {
+  boundSnapshot,
+  progressHealth,
+  queryInspectedJob,
+  redactActivity,
+  redactActivities,
+} from './observation.mjs';
 import { computeContextWatermark } from './context-window.mjs';
 import { getDriver } from './drivers/index.mjs';
 import {
@@ -180,14 +186,20 @@ function buildRecoveryHint(job) {
   };
 }
 
-export function diagnosticPacket(job, view = inspectJob(job)) {
-  let logBytes = null;
+function logSize(job) {
   try {
-    logBytes = fs.statSync(job.log_file).size;
-  } catch {}
-  const { status } = view;
+    return fs.statSync(job.log_file).size;
+  } catch {
+    return null;
+  }
+}
+
+export function diagnosticPacket(job, view = inspectJob(job)) {
+  const logBytes = logSize(job);
+  const inspected = queryInspectedJob('query.status', job, view);
+  const { status } = inspected ?? view;
   return {
-    ...jobMonitor({ ...job, ...view }),
+    ...jobMonitor(inspected ?? { ...job, ...view }),
     job_id: job.id,
     target: job.target,
     readonly: Boolean(job.readonly),
@@ -228,6 +240,16 @@ export function readObservation(job, view = inspectJob(job)) {
       snapshot.active_tool.summary = redactActivity(snapshot.active_tool.summary);
     snapshot.recent_activities = redactActivities(snapshot.recent_activities);
   } catch {}
+  const observed_at = new Date().toISOString();
+  const result = queryInspectedJob('query.observe', job, view, {
+    observed_at,
+    progress: snapshot,
+    env: {
+      BRAID_STALL_WARN_MS: process.env.BRAID_STALL_WARN_MS ?? null,
+      BRAID_TOOL_STALL_WARN_MS: process.env.BRAID_TOOL_STALL_WARN_MS ?? null,
+    },
+  });
+  if (result) return result;
   const pendingDecision = derivePendingDecision(job, snapshot);
   return boundSnapshot({
     ...snapshot,
@@ -237,7 +259,7 @@ export function readObservation(job, view = inspectJob(job)) {
     status: view.status,
     ...jobMonitor({ ...job, ...view }),
     started_at: job.started_at,
-    observed_at: new Date().toISOString(),
+    observed_at,
     elapsed_seconds: Math.max(0, Math.round((Date.now() - Date.parse(job.started_at)) / 1000)),
     ...progressHealth(job, snapshot),
     // Transport liveness (`last_event_at`) vs. effective progress (`last_progress_at`), plus the
@@ -302,17 +324,31 @@ function attachNonDoneObservationFields(snapshot, job, final, status) {
 }
 
 export function readTerminalObservation(job, status) {
-  const final = readFinalStatusMeta(job) || {};
+  const meta = readFinalStatusMeta(job);
+  const final = meta || {};
   const finishedAt = job.finished_at || final.finished_at || null;
   const native = final.native || job.native;
   const endMs = Date.parse(finishedAt) || Date.now();
   // A child that ended its turn on a decision never got one: surface it without changing the
   // job's real status (the orchestrator decides and continues).
   const available = hasCurrentResult(job);
+  const tail = available ? readTail(job.result_file, 8192) : '';
+  const observed_at = new Date().toISOString();
+  const result = queryInspectedJob(
+    'query.observe',
+    job,
+    { status },
+    {
+      observed_at,
+      result_exists: available,
+      result_tail: tail,
+      ...(meta && { final: meta }),
+      ...(status !== 'done' && { log_bytes: logSize(job) }),
+    }
+  );
+  if (result) return result;
   const pendingDecision = derivePendingDecision(job, {
-    pending_decision: available
-      ? parseDecisionBlock(readTail(job.result_file, 8192), { strict: true })
-      : null,
+    pending_decision: available ? parseDecisionBlock(tail, { strict: true }) : null,
   });
   const snapshot = {
     ...jobMonitor(job),
@@ -322,7 +358,7 @@ export function readTerminalObservation(job, status) {
     status,
     started_at: job.started_at,
     finished_at: finishedAt,
-    observed_at: new Date().toISOString(),
+    observed_at,
     elapsed_seconds: Math.max(0, Math.round((endMs - Date.parse(job.started_at)) / 1000)),
     result_file: job.result_file,
     result_available: available,

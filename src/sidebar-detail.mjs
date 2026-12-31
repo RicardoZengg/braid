@@ -16,7 +16,8 @@ import {
   summarizeBoardProgress,
   summarizeCallbackReceipts,
 } from './board-cache.mjs';
-import { isSameDirPath, workspaceTrajectoryDir } from './config.mjs';
+import { braidHomeDir, isSameDirPath, workspaceTrajectoryDir } from './config.mjs';
+import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
 import {
   applyJobUsageTelemetry,
   describeUsageTelemetry,
@@ -193,10 +194,11 @@ export function buildBoardJobItem(
   familyEntry = null,
   probe,
   thresholdMs,
-  snapshot
+  snapshot,
+  inspection
 ) {
   const record = job;
-  job = { ...job, ...inspectJob(job, probe), report_reinject: currentReport(job) };
+  job = { ...job, ...(inspection ?? inspectJob(job, probe)), report_reinject: currentReport(job) };
   const { status } = job;
   const specMeta = readCachedSpecMeta(job.spec_file, snapshot);
   const progress = currentExecution(job, readJsonCached(job.progress_file, snapshot));
@@ -273,7 +275,14 @@ export function collectFamilyJobs(workspace) {
   const seen = new Set();
   const entries = [];
   let primaryDir = null;
-  for (const entry of resolveFamilyTrajectories(workspace)) {
+  const native =
+    resolveCoreBackend() !== 'js' &&
+    fs.existsSync(workspace) &&
+    !process.env.GIT_DIR &&
+    !process.env.GIT_WORK_TREE
+      ? invokeNativeReadonlyQuery('query.trajectories', { home: braidHomeDir(), root: workspace })
+      : null;
+  for (const entry of native?.trajectories ?? resolveFamilyTrajectories(workspace)) {
     if (entry.is_primary && !primaryDir) primaryDir = entry.trajectory_dir;
     for (const job of loadTrajectoryJobs(entry.trajectory_dir, { strict: true })) {
       const key = JSON.stringify([entry.trajectory_dir, job?.id]);
@@ -390,6 +399,7 @@ export function readIncrementalDetail({ workspace, rawJob, item, sinceOffset, ti
   if (!timelineOnly && requestedOffset === 0) return null;
   return buildIncrementalJobDetail({
     workspace,
+    rawJob,
     jobId: item.id,
     item,
     // Compact progress only: the 40-entry activity log belongs to the full snapshot.
@@ -477,19 +487,42 @@ export function readBoardJobDetail(
   const progress = sanitizeProgressDetail(
     currentExecution(rawJob, readJsonCached(rawJob.progress_file))
   );
-  const { combinedEnv, promptEx, envelopeEx } = extractPromptAndEnvelope(spec, full);
   const resultEx = readHeadBounded(
     item.has_result ? rawJob.result_file : null,
     full ? RESULT_FULL_MAX_BYTES : RESULT_MAX_BYTES,
     { stripFooter: true }
   );
-  const { workspaceDelta } = enrichTerminalFields(rawJob, item.status);
-  if (!item.branch && combinedEnv) {
-    const bm = /^branch:\s*(.+)$/mu.exec(combinedEnv);
+  const native = resolveCoreBackend() !== 'js';
+  let detail = null;
+  if (native) {
+    const row = { job: rawJob, inspection: { status: item.status }, spec, result: resultEx.text };
+    const final = rawJob.result_file && readJsonCached(`${rawJob.result_file}.status.json`);
+    if (final) row.final = final;
+    detail = invokeNativeReadonlyQuery('query.detail', {
+      workspace,
+      trajectory: item.trajectory_id,
+      now: new Date().toISOString(),
+      entries: threadEntries.map(({ job }) => (job === rawJob ? row : { job })),
+      detail: { id: targetId, full: Boolean(full) },
+    });
+    if (item.usage) {
+      const context = invokeNativeReadonlyQuery('query.context', {
+        target: item.target,
+        model: item.model ?? '',
+        usage: item.usage,
+        officialContext: readNativeTelemetry(rawJob)?.context_window ?? null,
+      });
+      if (context) item.context_window = context.context_window;
+    }
+  }
+  const prompt = detail ?? extractPromptAndEnvelope(spec, full);
+  const envelope = detail ? detail.envelope : prompt.combinedEnv;
+  if (!item.branch && envelope) {
+    const bm = /^branch:\s*(.+)$/mu.exec(envelope);
     if (bm && bm[1]) item.branch = bm[1].trim();
   }
   const enrichedRaw = { ...rawJob, finished_at: item.finished_at, reason: item.reason };
-  const threadIds = collectThreadJobIds(allRawJobs, rawJob);
+  const threadIds = detail?.thread_job_ids ?? collectThreadJobIds(allRawJobs, rawJob);
   const threadTurns = buildDetailThreadTurns(threadEntries, threadIds, probe);
   const handedOffFromMeta = buildHandedOffFromMeta(rawJob, allRawJobs, probe);
   const forkedFromMeta = buildForkedFromMeta(rawJob, allRawJobs, probe);
@@ -501,7 +534,9 @@ export function readBoardJobDetail(
       if (isSameDirPath(workspaceTrajectoryDir(repoRoot(workspace)), trajectoryDir)) {
         evidenceEntries = collectFamilyJobs(workspace).entries;
       }
-    } catch {}
+    } catch (error) {
+      if (error?.category) throw error;
+    }
   }
   const approvalEvidence = buildWorkflowApprovalEvidence(
     rawJob,
@@ -530,6 +565,28 @@ export function readBoardJobDetail(
     approvalEvidence,
     scope
   );
+  if (native) {
+    // Launch permissions and channel checks still require the host's fresh identity/config probes.
+    const preview = invokeNativeReadonlyQuery('recovery.preview', {
+      job: rawJob,
+      facts: {
+        observed_at: recovery.checked_at,
+        worker_check: item.worker_check ?? null,
+        scope: scope ?? null,
+        spec,
+        approval_revision: recovery.approval_revision,
+        approvals: (approvalEvidence?.approvals ?? []).map((a) => ({
+          waiting_stage: { key: a.waiting_stage.key },
+          verify_gate_blocked: Boolean(a.verify_gate_blocked),
+        })),
+      },
+    });
+    if (preview) {
+      recovery.can_reconcile = preview.can_reconcile;
+      recovery.blocked_stages = preview.blocked_stages;
+      recovery.spec_available = preview.spec_available;
+    }
+  }
   item.recovery.blocked ||= scope;
   return {
     ok: true,
@@ -538,11 +595,13 @@ export function readBoardJobDetail(
     job_id: item.id,
     full: Boolean(full),
     job: item,
-    prompt: promptEx.text,
-    prompt_truncated: promptEx.truncated,
-    has_envelope: Boolean(combinedEnv),
-    envelope: envelopeEx.text,
-    workspace_delta: workspaceDelta.slice(0, 50),
+    prompt: detail?.prompt ?? prompt.promptEx.text,
+    prompt_truncated: detail?.prompt_truncated ?? prompt.promptEx.truncated,
+    has_envelope: detail?.has_envelope ?? Boolean(envelope),
+    envelope: detail?.envelope ?? prompt.envelopeEx.text,
+    workspace_delta:
+      detail?.workspace_delta ??
+      enrichTerminalFields(rawJob, item.status).workspaceDelta.slice(0, 50),
     thread_job_ids: threadIds,
     thread_turns: threadTurns.turns,
     thread_usage: threadTurns.usage,
@@ -566,8 +625,8 @@ export function readBoardJobDetail(
     }),
     progress,
     timeline,
-    result_text: resultEx.text,
-    result_truncated: resultEx.truncated,
+    result_text: detail?.result_text ?? resultEx.text,
+    result_truncated: resultEx.truncated || Boolean(detail?.result_truncated),
     log_tail: readTail(rawJob.log_file, LOG_TAIL_MAX_BYTES),
   };
 }

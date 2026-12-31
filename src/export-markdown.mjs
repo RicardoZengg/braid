@@ -9,8 +9,10 @@ import {
   hasCurrentResult,
   liveJobStatus,
   extractWorkspaceDeltaPaths,
+  readFinalStatusMeta,
   repoRoot,
 } from './job-store.mjs';
+import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import { collectFlowChildIds, collectThreadJobIds } from './session-tree.mjs';
 import { readTextRetry } from './state-lock.mjs';
@@ -41,10 +43,10 @@ function jobDuration(job) {
   return Number.isFinite(start) && Number.isFinite(end) ? formatDuration(end - start) : 'unknown';
 }
 
-function metadata(job, probe) {
+function metadata(job, probe, status = liveJobStatus(job, probe)) {
   const lines = [
     `- Job: ${job.id}`,
-    `- Status: ${liveJobStatus(job, probe)}`,
+    `- Status: ${status}`,
     `- Target/model: ${job.target}/${shortModelLabel(job.model, job.target, job.effort)}`,
     `- Duration: ${jobDuration(job)}`,
   ];
@@ -98,23 +100,26 @@ function threadDiagram(jobs) {
   return [...lines, '```'].join('\n');
 }
 
-function renderTurn(job, index, redact, probe) {
+function renderedFiles(files) {
+  return files.map((file) => `- ${file}`).join('\n') || 'None recorded.';
+}
+
+function renderTurn(job, index, redact, probe, evidence) {
   return [
     `## Turn ${index + 1}: ${redact(job.id)}`,
-    redact(metadata(job, probe)),
+    redact(metadata(job, probe, evidence?.status)),
     '',
     '### Verification',
-    redact(verificationLine(job)),
+    redact(verificationLine(evidence ?? job)),
     '',
     '### Changed files',
-    redact(changedFiles([job])),
+    redact(evidence ? renderedFiles(evidence.files) : changedFiles([job])),
     '',
     '### Prompt',
-    redact(jobPrompt(job)) || '(Prompt unavailable.)',
+    redact(evidence?.prompt ?? jobPrompt(job)) || '(Prompt unavailable.)',
     '',
     '### Reply',
-    (hasCurrentResult(job) && redact(stripDeliverableFooter(readArtifact(job.result_file)))) ||
-      '(Reply unavailable.)',
+    redact(evidence?.reply ?? jobReply(job)) || '(Reply unavailable.)',
   ].join('\n');
 }
 
@@ -126,12 +131,17 @@ function flowTraceFile(job, root) {
   return root ? traceFilePath(job.id, root) : '';
 }
 
-function renderFlow(job, root, allJobs, redact, { trajectoryDir = null, probe } = {}) {
-  const prompt = redact(jobPrompt(job));
+function jobReply(job) {
+  return hasCurrentResult(job) ? stripDeliverableFooter(readArtifact(job.result_file)) : '';
+}
+
+function renderFlow(job, root, allJobs, redact, { trajectoryDir = null, probe, evidence } = {}) {
+  const turn = evidence?.turns[0];
+  const prompt = redact(turn?.prompt ?? jobPrompt(job));
   const lines = [
     `# Flow debrief: ${redact(job.flow_name || job.model || job.id)}`,
     '',
-    redact(metadata(job, probe)),
+    redact(metadata(job, probe, turn?.status)),
     '',
     '## Prompt',
     prompt.length > 2000 ? prompt.slice(0, 2000) + '\n[Prompt excerpt truncated]' : prompt,
@@ -152,26 +162,23 @@ function renderFlow(job, root, allJobs, redact, { trajectoryDir = null, probe } 
     lines.push('', renderTraceMarkdown(redactedTrace));
   }
   if (job.workflow) {
-    const childIds = new Set(collectFlowChildIds(allJobs, job));
-    const children = allJobs.filter((child) => childIds.has(child.id));
+    const flow = evidence?.flow;
+    const childIds = flow ? null : new Set(collectFlowChildIds(allJobs, job));
+    const children = flow?.checks ?? allJobs.filter((child) => childIds.has(child.id));
     lines.push('', '## Stages');
-    for (const stage of job.workflow.stages || []) {
+    for (const stage of flow?.stages ?? job.workflow.stages ?? []) {
       lines.push(
         redact(
           `- [${stage.phase === 'done' ? 'x' : ' '}] ${stage.title} (${stage.key}): ${stage.phase}`
         )
       );
     }
-    lines.push('', '## Changed files', redact(changedFiles(children)), '', '## Verification');
+    const files = flow ? renderedFiles(flow.files) : changedFiles(children);
+    lines.push('', '## Changed files', redact(files), '', '## Verification');
     lines.push(...children.map((child) => redact(verificationLine(child))));
     if (!children.length) lines.push('No child verification recorded.');
   }
-  lines.push(
-    '',
-    '## Result',
-    (hasCurrentResult(job) && redact(stripDeliverableFooter(readArtifact(job.result_file)))) ||
-      '(Result unavailable.)'
-  );
+  lines.push('', '## Result', redact(turn?.reply ?? jobReply(job)) || '(Result unavailable.)');
   return lines.join('\n');
 }
 
@@ -192,7 +199,7 @@ export function buildRedactedMarkdownExport(
     ? [{ trajectory_dir: trajectoryDir, workspace_root: fallbackRoot }]
     : resolveFamilyTrajectories(fallbackRoot);
   for (const family of families) {
-    for (const job of loadTrajectoryJobs(family.trajectory_dir)) {
+    for (const job of loadTrajectoryJobs(family.trajectory_dir, { strict: true })) {
       if (!records.has(job.id)) {
         records.set(job.id, { job, root: job.cwd || family.workspace_root });
       }
@@ -207,19 +214,50 @@ export function buildRedactedMarkdownExport(
     redactedMatches += detectSensitiveMatches(text).count;
     return redactSensitiveText(text);
   };
+  // Only open artifacts belonging to the selected thread. Flow children contribute checks/files.
+  const flow = job.target === 'flow';
+  const ids = new Set(
+    flow
+      ? [job.id, ...collectFlowChildIds(allJobs, job)]
+      : includeThread
+        ? collectThreadJobIds(allJobs, job)
+        : [job.id]
+  );
+  const selected = allJobs.filter((entry) => ids.has(entry.id));
+  let evidence = null;
+  if (resolveCoreBackend() !== 'js' && selected.every((j) => j.target && j.status)) {
+    const entries = selected.map((entry) => {
+      const row = { job: entry };
+      const final = readFinalStatusMeta(entry);
+      if (final) row.final = final;
+      if (!flow || entry === job) {
+        row.inspection = { status: liveJobStatus(entry, probe) };
+        row.spec = { prompt: jobPrompt(entry) };
+        row.result = jobReply(entry);
+      }
+      return row;
+    });
+    evidence = invokeNativeReadonlyQuery('query.export', {
+      entries,
+      id: job.id,
+      thread: Boolean(includeThread),
+    });
+    if (evidence) redactedMatches = evidence.redacted_matches;
+  }
   let markdown;
   let turnCount = 1;
-  if (job.target === 'flow') {
-    markdown = renderFlow(job, root, allJobs, redact, { trajectoryDir, probe });
+  if (flow) {
+    markdown = renderFlow(job, root, allJobs, redact, { trajectoryDir, probe, evidence });
   } else {
-    const ids = includeThread ? new Set(collectThreadJobIds(allJobs, job)) : new Set([job.id]);
-    const turns = allJobs
-      .filter((entry) => ids.has(entry.id))
-      .sort((a, b) => String(a.started_at || '').localeCompare(String(b.started_at || '')));
+    const turns = selected.sort((a, b) =>
+      String(a.started_at || '').localeCompare(String(b.started_at || ''))
+    );
     turnCount = turns.length;
     const sections = [`# Delegation debrief: ${redact(job.id)}`, ''];
     if (turns.length > 1) sections.push(redact(threadDiagram(turns)), '');
-    sections.push(...turns.map((turn, index) => renderTurn(turn, index, redact, probe)));
+    sections.push(
+      ...turns.map((turn, index) => renderTurn(turn, index, redact, probe, evidence?.turns[index]))
+    );
     markdown = sections.join('\n\n');
   }
   markdown = redact(markdown).trimEnd() + '\n';
