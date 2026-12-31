@@ -193,6 +193,7 @@ const CHANNEL_HANDSHAKES = {
   invokeStateOpJson: 'getStateHandshakeJson',
   invokeFlowOpJson: 'getFlowHandshakeJson',
   invokeRuntimeOpJson: 'getRuntimeHandshakeJson',
+  invokeDispatchOpJson: 'getDispatchHandshakeJson',
 };
 
 function selectAddon(mode, nodePath, operation, method) {
@@ -250,7 +251,7 @@ function invokeQuery(addon, method, operation, request) {
   }
   // The budget excludes the envelope, but observe's public JSON includes a final LF.
   const maxBytes =
-    method === 'invokeRuntimeOpJson'
+    method === 'invokeRuntimeOpJson' || method === 'invokeDispatchOpJson'
       ? 40 * 1024 * 1024
       : CHANNEL_HANDSHAKES[method]
         ? 4 * 1024 * 1024
@@ -317,6 +318,10 @@ export function invokeNativeFlowOp(operation, payload, options = {}) {
 
 export function invokeNativeRuntimeOp(operation, payload, options = {}) {
   return invokeChannel('invokeRuntimeOpJson', 'runtime', operation, payload, options);
+}
+
+export function invokeNativeDispatchOp(operation, payload, options = {}) {
+  return invokeChannel('invokeDispatchOpJson', 'dispatch', operation, payload, options);
 }
 
 // For trusted host callers only. null asks the caller to re-read authoritative files in JS.
