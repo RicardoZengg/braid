@@ -150,7 +150,8 @@ function launchPlanned(action, root, launch, options) {
   if (source?.branch || source?.worktree_branch) facts.branch = gitBranch(root) ?? null;
   if (source?.worktree_path)
     facts.worktreeMatch = matchesManagedWorktree(root, source.worktree_branch);
-  if (tree) facts.worktree = { name: tree.name, path: tree.path, branch: tree.branch };
+  const createWorktree = Boolean(tree) && (action === 'send' || action === 'fork');
+  if (createWorktree) facts.worktree = { name: tree.name, path: tree.path, branch: tree.branch };
   const payload = {
     action,
     entry: source?.flow_id || source?.workflow_task ? 'flow' : 'cli',
@@ -162,8 +163,8 @@ function launchPlanned(action, root, launch, options) {
     request: {
       to: target,
       ...(source && { id: source.id }),
-      ...(tree && { worktree: tree.name, baseCommit: tree.base_commit ?? null }),
-      cwd: path.resolve(tree ? options.cwd || root : launch.cwd),
+      ...(createWorktree && { worktree: tree.name, baseCommit: tree.base_commit ?? null }),
+      cwd: path.resolve(createWorktree ? options.cwd || root : launch.cwd),
       prompt: launch.prompt ?? null,
       readonly: launch.readonly,
       raw: Boolean(launch.raw),

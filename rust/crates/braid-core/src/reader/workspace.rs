@@ -279,6 +279,13 @@ impl Family<'_> {
         for (i, root) in roots.into_iter().enumerate() {
             let root = canonical(&root)?;
             if !root.try_exists().map_err(io_error)? {
+                if i >= known
+                    && workspace_state_dir(self.home, &root)?
+                        .join("state.json")
+                        .is_file()
+                {
+                    self.add(root, nested)?;
+                }
                 continue;
             }
             // Environment overrides are authoritative only for host-verified worktrees.

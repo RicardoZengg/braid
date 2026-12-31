@@ -495,14 +495,23 @@ export function readBoardJobDetail(
   const native = resolveCoreBackend() !== 'js';
   let detail = null;
   if (native) {
-    const row = { job: rawJob, inspection: { status: item.status }, spec, result: resultEx.text };
+    const withStatus = (job, fallback) =>
+      typeof job.status === 'string' ? job : { ...job, status: fallback };
+    const row = {
+      job: withStatus(rawJob, item.status),
+      inspection: { status: item.status },
+      spec,
+      result: resultEx.text,
+    };
     const final = rawJob.result_file && readJsonCached(`${rawJob.result_file}.status.json`);
     if (final) row.final = final;
     detail = invokeNativeReadonlyQuery('query.detail', {
       workspace,
       trajectory: item.trajectory_id,
       now: new Date().toISOString(),
-      entries: threadEntries.map(({ job }) => (job === rawJob ? row : { job })),
+      entries: threadEntries.map(({ job }) =>
+        job === rawJob ? row : { job: withStatus(job, inspectJob(job, probe).status) }
+      ),
       detail: { id: targetId, full: Boolean(full) },
     });
     if (item.usage) {
@@ -568,7 +577,7 @@ export function readBoardJobDetail(
   if (native) {
     // Launch permissions and channel checks still require the host's fresh identity/config probes.
     const preview = invokeNativeReadonlyQuery('recovery.preview', {
-      job: rawJob,
+      job: typeof rawJob.status === 'string' ? rawJob : { ...rawJob, status: item.status },
       facts: {
         observed_at: recovery.checked_at,
         worker_check: item.worker_check ?? null,

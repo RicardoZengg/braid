@@ -38,6 +38,58 @@ impl Order {
             keys.push(key.into());
         }
     }
+
+    pub fn to_json_string(&self, path: &str, value: &Value) -> String {
+        let mut out = String::new();
+        self.write_json(path, value, &mut out);
+        out
+    }
+
+    fn write_json(&self, path: &str, value: &Value, out: &mut String) {
+        match value {
+            Value::Object(map) => {
+                out.push('{');
+                let mut first = true;
+                let ordered = self.keys(path);
+                let mut push_entry = |k: &str, v: &Value| {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                    out.push(':');
+                    let child = if path.is_empty() {
+                        segment(k)
+                    } else {
+                        format!("{path}.{}", segment(k))
+                    };
+                    self.write_json(&child, v, out);
+                };
+                for k in ordered {
+                    if let Some(v) = map.get(k) {
+                        push_entry(k, v);
+                    }
+                }
+                for (k, v) in map {
+                    if !ordered.iter().any(|seen| seen == k) {
+                        push_entry(k, v);
+                    }
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    self.write_json("", item, out);
+                }
+                out.push(']');
+            }
+            _ => out.push_str(&serde_json::to_string(value).unwrap_or_default()),
+        }
+    }
 }
 
 struct Seed<'a> {

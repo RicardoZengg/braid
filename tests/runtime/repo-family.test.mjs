@@ -102,19 +102,16 @@ test('repo-index serializes worktree registration and removal during lookup', as
     runGit(['worktree', 'add', '-q', '-b', 'other', other], mainRepo);
     const index = registerRepoTrajectory(mainRepo);
     const mainTrajectory = workspaceTrajectoryDir(mainRepo);
-    // 暂停在子进程读取索引之后、替换之前，让主进程争用同一索引。
-    const moduleUrl = new URL('../../src/repo-family.mjs', import.meta.url).href;
+    // 暂停在子进程持锁之后、释放之前，让主进程争用同一索引。
+    const familyUrl = new URL('../../src/repo-family.mjs', import.meta.url).href;
+    const lockUrl = new URL('../../src/state-lock.mjs', import.meta.url).href;
     const script = `
-      import fs from 'node:fs';
-      import { registerRepoTrajectory } from ${JSON.stringify(moduleUrl)};
-      const rename = fs.renameSync;
-      fs.renameSync = (from, to) => {
-        if (to === process.argv[2]) {
-          process.stdout.write('ready');
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
-        }
-        return rename(from, to);
-      };
+      import { registerRepoTrajectory } from ${JSON.stringify(familyUrl)};
+      import { withStateLock } from ${JSON.stringify(lockUrl)};
+      withStateLock(process.argv[2] + '.lock', () => {
+        process.stdout.write('ready');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+      });
       registerRepoTrajectory(process.argv[1]);
     `;
     const child = spawn(process.execPath, ['--input-type=module', '-e', script, wtDir, index], {

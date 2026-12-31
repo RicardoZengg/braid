@@ -69,7 +69,11 @@ pub struct EffectiveConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routing_layers: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_layers_json: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub global_routing_ui: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_routing_ui_json: Option<String>,
     /// Same order as loaded_files. Never send the raw files to a presentation layer.
     #[serde(skip)]
     pub raw_layers: Vec<Value>,
@@ -99,7 +103,9 @@ pub fn load_config_with_draft(
             json!({"provenance":"builtin","path":null,"keys":REGISTRY.1.keys("builtin")}),
         ],
         routing_layers: include_routing.then(Vec::new),
+        routing_layers_json: include_routing.then(Vec::new),
         global_routing_ui: include_routing.then(|| json!({})),
+        global_routing_ui_json: None,
         raw_layers: vec![],
     };
     let mut candidates = Vec::new();
@@ -152,6 +158,9 @@ pub fn load_config_with_draft(
                 return Err(error(InvalidInput));
             }
             layers.push(json!({"scope":scope,"path":path,"routing":routing}));
+            if let Some(raw_layers) = &mut result.routing_layers_json {
+                raw_layers.push(order.to_json_string("routing", routing));
+            }
         }
         let mut layer = Layer {
             scope,
@@ -172,6 +181,7 @@ pub fn load_config_with_draft(
                         result.config["ui"]["scenarioOrder"][group].clone();
                 }
             }
+            result.global_routing_ui_json = Some(order.to_json_string("ui", ui));
         }
         let mut source = json!({"scope":scope,"path":path,"keys":layer.keys});
         result.sources.push(source.clone());

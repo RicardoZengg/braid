@@ -649,12 +649,31 @@ export function retryArtifactCleanup(dir, { dryRun = false } = {}) {
 function mutateLocked(file, state, mutator, patchId) {
   if (!nativeStateLockHeld(path.dirname(file))) return { result: mutator(state) };
   const jobs = state.jobs;
-  const before = jobs.map(({ worker_started_at, target_pid, target_identity, tree_cleanup }) => ({
-    worker_started_at,
-    target_pid,
-    target_identity,
-    tree_cleanup,
-  }));
+  const before = jobs.map(
+    ({
+      id,
+      status,
+      pid,
+      started_at,
+      spec_file,
+      workflow,
+      worker_started_at,
+      target_pid,
+      target_identity,
+      tree_cleanup,
+    }) => ({
+      id,
+      status,
+      pid,
+      started_at,
+      spec_file,
+      execution_seq: workflow?.execution_seq,
+      worker_started_at,
+      target_pid,
+      target_identity,
+      tree_cleanup,
+    })
+  );
   const result = mutator(state);
   let mutation;
   if (
@@ -667,8 +686,16 @@ function mutateLocked(file, state, mutator, patchId) {
   } else if (state.jobs === jobs && jobs.length === before.length) {
     const identity = jobs.find(
       (job, i) =>
+        before[i].id === job.id &&
+        before[i].status === 'running' &&
         job.status === 'running' &&
-        Object.keys(before[i]).some((key) => job[key] !== before[i][key])
+        before[i].started_at === job.started_at &&
+        before[i].spec_file === job.spec_file &&
+        before[i].execution_seq === job.workflow?.execution_seq &&
+        (before[i].pid == null || before[i].pid === job.pid) &&
+        ['worker_started_at', 'target_pid', 'target_identity', 'tree_cleanup'].some(
+          (key) => job[key] !== before[i][key]
+        )
     );
     if (identity) mutation = { operation: 'job_publish_identity', id: identity.id };
     else if (patchId && result) mutation = { operation: 'job_patch', id: patchId };

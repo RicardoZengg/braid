@@ -605,6 +605,18 @@ export function loadEffectiveConfig({
     try {
       const result = invokeNativeRuntimeOp('config_load', paths);
       if (result) {
+        if (Array.isArray(result.routingLayersJson) && Array.isArray(result.routingLayers)) {
+          for (let i = 0; i < result.routingLayers.length; i++) {
+            if (typeof result.routingLayersJson[i] === 'string') {
+              result.routingLayers[i].routing = JSON.parse(result.routingLayersJson[i]);
+            }
+          }
+          delete result.routingLayersJson;
+        }
+        if (typeof result.globalRoutingUiJson === 'string') {
+          result.globalRoutingUi = JSON.parse(result.globalRoutingUiJson);
+          delete result.globalRoutingUiJson;
+        }
         Object.defineProperty(result.config, CONFIG_OVERRIDES_SYMBOL, { value: result.overrides });
         return result;
       }

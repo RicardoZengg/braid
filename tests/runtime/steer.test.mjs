@@ -14,6 +14,7 @@ import {
 } from '../../src/drivers/dsh-protocol.mjs';
 import { createManagedWorktree } from '../../src/worktree.mjs';
 import { workspaceTrajectoryDir } from '../../src/config.mjs';
+import { resetNativeCoreForTest, resolveCoreBackend } from '../../src/native-core.mjs';
 import { createWorkerProbe } from '../../src/process-tree.mjs';
 import {
   previewSteer,
@@ -349,13 +350,25 @@ test('failed state commit cannot claim an operation or expose the write error', 
     request.executionId = plan.execution_id;
     request.confirmedWorkerId = plan.worker_id;
     const before = fs.readFileSync(file, 'utf8');
+    const prevNodePath = process.env.BRAID_RUST_NODE_PATH;
     const write = fs.writeFileSync;
     const failure = t.mock.method(fs, 'writeFileSync', (name, ...args) => {
       if (name.startsWith(file + '.tmp-')) throw new Error('private write error');
       return write(name, ...args);
     });
-    const failed = registerSteer(scope, request, options);
-    failure.mock.restore();
+    if (resolveCoreBackend() !== 'js') {
+      process.env.BRAID_RUST_NODE_PATH = path.join(path.dirname(file), 'missing-private.node');
+      resetNativeCoreForTest();
+    }
+    let failed;
+    try {
+      failed = registerSteer(scope, request, options);
+    } finally {
+      failure.mock.restore();
+      if (prevNodePath === undefined) delete process.env.BRAID_RUST_NODE_PATH;
+      else process.env.BRAID_RUST_NODE_PATH = prevNodePath;
+      resetNativeCoreForTest();
+    }
     assert.equal(failed.reason, 'state_unavailable');
     assert.doesNotMatch(
       JSON.stringify(failed),
@@ -1209,20 +1222,43 @@ test('interruption after spawn leaves spec evidence but cannot launch a second w
     process.env.BRAID_FLOW_ID = 'unrelated-flow';
     const spawn = cp.spawn;
     const write = fs.writeFileSync;
+    const realpath = fs.realpathSync;
+    const prevNodePath = process.env.BRAID_RUST_NODE_PATH;
     let launches = 0;
+    let interrupted = false;
+    const restoreNodePath = () => {
+      if (!interrupted) return;
+      interrupted = false;
+      if (prevNodePath === undefined) delete process.env.BRAID_RUST_NODE_PATH;
+      else process.env.BRAID_RUST_NODE_PATH = prevNodePath;
+      resetNativeCoreForTest();
+    };
     const worker = t.mock.method(cp, 'spawn', (cmd, args, opts) => {
       if (!opts?.detached || !args.includes('_worker')) return spawn(cmd, args, opts);
       launches++;
+      if (resolveCoreBackend() !== 'js') {
+        interrupted = true;
+        process.env.BRAID_RUST_NODE_PATH = path.join(path.dirname(file), 'interrupted-commit.node');
+        resetNativeCoreForTest();
+      }
       return { pid: 34567, unref() {} };
     });
-    syncBuiltinESMExports();
     const fail = t.mock.method(fs, 'writeFileSync', (name, ...args) => {
       if (launches && name.startsWith(file + '.tmp-') && JSON.parse(args[0]).jobs.length > 1)
         throw new Error('interrupted child commit');
       return write(name, ...args);
     });
+    const restoreAfterCommitFail = t.mock.method(fs, 'realpathSync', (target, ...args) => {
+      if (interrupted && String(target).endsWith('interrupted-commit.node')) {
+        restoreNodePath();
+        throw Object.assign(new Error('interrupted child commit'), { code: 'ENOENT' });
+      }
+      return realpath(target, ...args);
+    });
+    syncBuiltinESMExports();
     try {
       const out = await executeSteer(scope, request, options);
+      restoreNodePath();
       assert.equal(out.receipt.progress, 'unknown');
       const replay = await executeSteer(scope, request, options);
       assert.equal(replay.receipt.launch_evidence, 'spec_only');
@@ -1237,6 +1273,8 @@ test('interruption after spawn leaves spec evidence but cannot launch a second w
       assert.deepEqual(spec.root_caller, job.root_caller);
       assert.doesNotMatch(JSON.stringify(spec), /unrelated-/);
     } finally {
+      restoreNodePath();
+      restoreAfterCommitFail.mock.restore();
       fail.mock.restore();
       worker.mock.restore();
       syncBuiltinESMExports();
