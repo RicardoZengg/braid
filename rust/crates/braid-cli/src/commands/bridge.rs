@@ -1,6 +1,10 @@
 //! Private, ordered JSONL stream for the local ESM host. Handles and locks belong to
 //! this stdin session, not to a global registry or to a caller-supplied process ID.
-use super::dispatch;
+mod checkpoint;
+mod jobs;
+mod sdk;
+mod staged;
+mod worker;
 use crate::{Args, CliResult, text};
 use braid_core::{
     CORE_CONTRACT_VERSION, CoreError, CoreFailure, EffectState, ErrorCategory,
@@ -40,6 +44,7 @@ struct Request {
 struct Session {
     runs: HashMap<String, Execution>,
     locks: HashMap<PathBuf, lock::LockGuard>,
+    host: Option<braid_runtime::worker::FlowHost>,
 }
 
 fn required(v: &Value) -> FlowResult<&str> {
@@ -185,24 +190,6 @@ fn trace(p: &Value) -> FlowResult<Value> {
     Ok(json!({"trace":trace}))
 }
 
-// Use the same admission, continuation conflict checks and worker launch as `flow spawn`.
-fn dispatch_turn(p: &Value) -> CliResult<Value> {
-    let root = crate::root()?;
-    let mut args = Args::parse(vec!["flow".into()])?;
-    args.opts["config"] = p["explicitConfigPath"].clone();
-    let mut scope = dispatch::scope(&args, &root)?;
-    if let Some(id) = p["continuedFrom"].as_str() {
-        let prior = crate::locate(&args, Some(id))?.job;
-        if prior["conversation_id"] != p["conversationId"] || prior["target"] != p["target"] {
-            return Err("stale_callback".into());
-        }
-        scope.facts["prior"] = prior;
-    }
-    let id = format!("{}-{}", text(&p["target"]), crate::new_id());
-    let plan = flow::plan_turn(&mut scope, p, &id)?;
-    dispatch::launch(&scope, plan)
-}
-
 impl Session {
     fn functional(&mut self, p: &Value) -> FlowResult<Value> {
         if let Some(spec) = p.get("spec") {
@@ -313,7 +300,11 @@ impl Session {
                     .ok_or("invalid_owner")?;
                 Ok(json!(identity))
             }
-            "dispatch_turn" => dispatch_turn(p).map_err(|_| "dispatch_failed"),
+            "dispatch_turn" | "spawn_flow_worker" | "handoff_summary" | "recovery_hint" => {
+                staged::run(op, p)
+            }
+            "checkpoint_evidence" | "checkpoint_job_id" => checkpoint::run(op, p),
+            "sdk_catalog" | "target_facts" => sdk::run(op, p),
             "turn_context" => {
                 let root = absolute(&p["root"])?;
                 let mut args = Args::parse(vec!["flow".into()]).map_err(|_| "invalid_input")?;
@@ -328,6 +319,21 @@ impl Session {
 
     fn state(&mut self, op: &str, p: &Value) -> FlowResult<Value> {
         match op {
+            "worker_register" | "worker_finish" | "settle_descendants" | "worker_cancelled" => {
+                worker::run(&mut self.host, op, p)
+            }
+            "family_dirs"
+            | "lookup_job"
+            | "same_worker"
+            | "has_current_result"
+            | "await_job"
+            | "cancel_tree"
+            | "cancel_descendants"
+            | "has_running_descendants"
+            | "read_job_text"
+            | "strip_footer"
+            | "redact_text"
+            | "progress_snapshot" => jobs::run(op, p),
             "workspace" => {
                 let root = workspace::repo_root(absolute(&p["cwd"])?, None)
                     .map_err(|_| "invalid_input")?;

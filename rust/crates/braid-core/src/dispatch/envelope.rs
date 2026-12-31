@@ -80,7 +80,7 @@ pub(super) fn wrap(s: &Scope, spec: &mut Value) -> String {
     wrapped
 }
 
-pub(super) fn strip(body: &str, keep_warning: bool) -> &str {
+pub fn strip(body: &str, keep_warning: bool) -> &str {
     let mut offset = 0;
     for line in body.split_inclusive('\n') {
         let tail = &body[offset + line.len()..];

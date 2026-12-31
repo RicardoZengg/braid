@@ -1,6 +1,6 @@
 /* Read-only staged workflow status snapshot shared by `braid flow status` and the MCP fast path. */
 import fs from 'node:fs';
-import { hasCurrentResult } from '../job-store.mjs';
+import { hasCurrentResult } from './state.mjs';
 import { buildWorkflowApprovalEvidence } from './approval-evidence.mjs';
 import { frozenFlowSource, nativeFlow } from './native.mjs';
 import { effectiveStageDependencies, waitingStageKeys } from './staged.mjs';

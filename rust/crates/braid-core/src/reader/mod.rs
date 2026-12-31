@@ -46,7 +46,7 @@ fn optional<T>(mut read: impl FnMut() -> io::Result<T>) -> ReadResult<Option<T>>
     unreachable!()
 }
 
-fn read_file(path: &Path) -> ReadResult<Option<Vec<u8>>> {
+pub fn read_file(path: &Path) -> ReadResult<Option<Vec<u8>>> {
     if !path.is_absolute() {
         return Err(error(ErrorCategory::InvalidInput));
     }

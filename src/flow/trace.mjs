@@ -1,11 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { die } from '../cli-args.mjs';
-import { collectTransitiveDescendants } from '../commands/cancel-tree.mjs';
-import { workspaceTrajectoryDir } from '../config.mjs';
-import { liveJobStatus, loadState, lookupJob, repoRoot } from '../job-store.mjs';
-import { readTextRetry } from '../state-lock.mjs';
-import { atomicJSON } from '../stream-worker.mjs';
+import { repoRoot, workspaceTrajectoryDir } from '../workspace-paths.mjs';
+import {
+  atomicJSON,
+  collectFamilyJobs,
+  liveJobStatus,
+  loadState,
+  lookupJob,
+  readTextRetry,
+} from './state.mjs';
 import { nativeFlow } from './native.mjs';
 import {
   buildStagedGraphSnapshot,
@@ -80,15 +84,16 @@ export function createStageGroupId(stage) {
 
 export function mergeSpawnedFlowJobs(flowId, steps, root, probe) {
   if (!flowId || !root) return steps;
-  let descendants;
+  let family;
   try {
-    descendants = collectTransitiveDescendants(flowId, root);
+    family = collectFamilyJobs(root);
   } catch {
     return steps;
   }
   const recordedIds = new Set(steps.map((s) => s.jobId).filter(Boolean));
   const jobs = [];
-  for (const { job } of descendants) {
+  for (const job of family) {
+    if (!job?.id || job.id === flowId) continue;
     if (job.flow_id !== flowId || !job.parent_job_id || job.parent_job_id === flowId) continue;
     if (recordedIds.has(job.id)) continue;
     jobs.push({

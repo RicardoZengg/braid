@@ -57,7 +57,7 @@
   "files": [
     "assets/",
     "bin/",
-    "native/*/*.node",
+    "native/*/*",
     "src/",
     "skills/",
     "dsh/",

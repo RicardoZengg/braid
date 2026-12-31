@@ -1,12 +1,13 @@
 import fs from 'node:fs';
-import { stripDeliverableFooter } from '../envelope.mjs';
-import { redactSensitiveText } from '../guardrails.mjs';
-import { extractWorkspaceDeltaPaths, liveJobStatus } from '../job-store.mjs';
-import { excerpt } from '../observation.mjs';
-import { createWorkerProbe } from '../process-tree.mjs';
-import { readTextRetry } from '../state-lock.mjs';
-import { computeVerificationFreshness, verificationResult } from '../verify-runner.mjs';
 import {
+  excerpt,
+  liveJobStatus,
+  readTextRetry,
+  redactSensitiveText,
+  stripDeliverableFooter,
+} from './state.mjs';
+import {
+  checkpointEvidence,
   collectChildObservations,
   isStaleTaskExecution,
   missingVerification,
@@ -46,10 +47,6 @@ function readTaskSummaryExcerpt(tState, job) {
   return clean ? excerpt(clean, MAX_EXCERPT_BYTES).text : '';
 }
 
-function collectDeltaPaths(job) {
-  return extractWorkspaceDeltaPaths(job);
-}
-
 function indexChildren(rawJob, familyEntries, root, probe) {
   const children =
     familyEntries || Object.values(collectChildObservations(rawJob.id, root, { probe }));
@@ -62,24 +59,25 @@ function indexChildren(rawJob, familyEntries, root, probe) {
   return byId;
 }
 
-function buildVerificationSummary(job, freshnessMemo) {
+function buildVerificationSummary(job, facts) {
   const v = job?.verification;
   if (!v) return null;
   return {
-    ok: verificationResult(v),
+    ok: facts.ok,
     exit_code: v.exit_code ?? null,
     command: redactSensitiveText(v.command || ''),
     duration_ms: v.duration_ms ?? null,
     verified_at: v.verified_at ?? null,
-    freshness: computeVerificationFreshness(v, job?.cwd, freshnessMemo),
+    freshness: facts.freshness,
   };
 }
 
-function summarizeStageTask(taskKey, task, job, freshnessMemo, probe) {
+function summarizeStageTask(taskKey, task, job, freshnessMemo, probe, files) {
   const seq = job?.workflow_task?.execution_seq;
   const stale = isStaleTaskExecution(task, job) || Boolean(task.job_id && !job);
   if (stale) job = null;
-  const verification = buildVerificationSummary(job, freshnessMemo);
+  const facts = job ? checkpointEvidence(job, freshnessMemo) : { paths: [] };
+  const verification = buildVerificationSummary(job, facts);
   const summary = stale ? '' : readTaskSummaryExcerpt(task, job);
   let issue = null;
   if (stale || verification?.freshness === 'stale') issue = 'stale';
@@ -89,6 +87,9 @@ function summarizeStageTask(taskKey, task, job, freshnessMemo, probe) {
   else if (task.verify && job?.verification?.command !== task.verify)
     issue = 'verification_missing';
   else if (!summary) issue = 'missing';
+  if (issue !== 'stale') {
+    for (const path of facts.paths) files.add(path);
+  }
   return {
     task_key: taskKey,
     job_id: task.job_id || null,
@@ -97,7 +98,7 @@ function summarizeStageTask(taskKey, task, job, freshnessMemo, probe) {
     model: job?.model || null,
     status: job ? liveJobStatus(job, probe) : task.phase || 'missing',
     summary_excerpt: summary,
-    changed_files: collectDeltaPaths(job).slice(0, MAX_TASK_FILES),
+    changed_files: facts.paths.slice(0, MAX_TASK_FILES),
     verification,
     ...(issue ? { issue } : {}),
   };
@@ -111,11 +112,8 @@ function stageEvidence(wf, key, byId, freshnessMemo, probe) {
     for (const [slot, task] of Object.entries(wf.tasks || {})) {
       if (!slot.startsWith(key + '/')) continue;
       const job = byId.get(task.job_id);
-      const item = summarizeStageTask(slot.slice(key.length + 1), task, job, freshnessMemo, probe);
-      tasks.push(item);
-      if (item.issue !== 'stale') {
-        for (const path of collectDeltaPaths(job)) files.add(redactSensitiveText(path));
-      }
+      const taskKey = slot.slice(key.length + 1);
+      tasks.push(summarizeStageTask(taskKey, task, job, freshnessMemo, probe, files));
     }
   }
   return {
@@ -153,9 +151,8 @@ function nativeEvidence(rawJob, gates, byId, freshnessMemo, probe) {
     const { id, flow_id, workflow_task, target, model, verification, cwd } = child;
     if (!flow_id || (workflow_task?.execution_seq != null && task.execution_seq == null))
       return null;
-    const freshness = computeVerificationFreshness(verification, cwd, freshnessMemo);
+    const { freshness, paths } = checkpointEvidence(child, freshnessMemo);
     if (freshness === 'current' || freshness === 'stale') live[cwd] = freshnessMemo.get(cwd);
-    const paths = collectDeltaPaths(child);
     // Stale verification paths belong to the task but not the legacy stage-wide file list.
     if (freshness === 'stale' && paths.length) return null;
     jobs.push({
@@ -211,8 +208,7 @@ export function buildWorkflowApprovalEvidence(
   const wf = rawJob?.workflow;
   const waiting = waitingStageKeys(wf);
   if (!waiting.length || !Array.isArray(wf.stages)) return null;
-  const sharedProbe = probe || createWorkerProbe();
-  const byId = indexChildren(rawJob, familyEntries, root, sharedProbe);
+  const byId = indexChildren(rawJob, familyEntries, root, probe);
   const gates = [];
   for (const key of waiting) {
     const i = wf.stages.findIndex((stage) => stage.key === key);
@@ -227,11 +223,11 @@ export function buildWorkflowApprovalEvidence(
   if (!gates.length) return null;
   const evidenceByKey = new Map();
   const approvals =
-    nativeEvidence(rawJob, gates, byId, freshnessMemo ?? new Map(), sharedProbe) ??
+    nativeEvidence(rawJob, gates, byId, freshnessMemo ?? new Map(), probe) ??
     gates.map(({ stage, sources }) => {
       const dependencies = [...sources].map((dep) => {
         if (!evidenceByKey.has(dep)) {
-          evidenceByKey.set(dep, stageEvidence(wf, dep, byId, freshnessMemo, sharedProbe));
+          evidenceByKey.set(dep, stageEvidence(wf, dep, byId, freshnessMemo, probe));
         }
         return evidenceByKey.get(dep);
       });

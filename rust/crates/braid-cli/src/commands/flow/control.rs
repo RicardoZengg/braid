@@ -161,7 +161,12 @@ fn approval<'a>(a: &'a Args, action: &str, wf: &'a Value) -> CliResult<(Option<&
     Ok((Some(key), done))
 }
 
-fn attach(store: &Store<'_>, root: &Path, dir: &Path, claim: &Value) -> CliResult<u32> {
+pub(in crate::commands) fn attach(
+    store: &Store<'_>,
+    root: &Path,
+    dir: &Path,
+    claim: &Value,
+) -> CliResult<u32> {
     let id = text(&claim["job"]["id"]);
     let log = dir.join("jobs").join(format!("{id}.log"));
     if log.is_symlink() || Path::new(text(&claim["job"]["log_file"])) != log {

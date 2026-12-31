@@ -13,7 +13,7 @@ use braid_core::process::SpawnSpec;
 use braid_core::worker::{Ask, run_ask};
 pub use context::JobContext;
 pub(crate) use context::{config_paths, timestamp};
-pub use flow::cmd_flow_worker;
+pub use flow::{FlowHost, cmd_flow_worker};
 pub use run::cmd_worker;
 use run::{cancelled, post_finish, register_worker};
 use std::path::Path;

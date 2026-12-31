@@ -1,6 +1,6 @@
-import { getDriverCapabilities } from '../driver-capabilities.mjs';
-import { excerpt } from '../observation.mjs';
+import { sdkCatalog } from './sdk-helpers.mjs';
 import { stageIsolationInfo, stageReachability } from './staged.mjs';
+import { excerpt } from './state.mjs';
 
 const MODEL_EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/iu;
 
@@ -51,7 +51,7 @@ export function formatDuration(rawMs) {
 export function shortModelLabel(model, target, effort = null) {
   const raw = String(model || '').trim();
   if (!raw) return String(target || 'agent');
-  if (!getDriverCapabilities(target)?.effortEncodedInModel) return raw;
+  if (!sdkCatalog().effortEncodedInModel.includes(String(target || '').toLowerCase())) return raw;
   const stripped = raw.replace(MODEL_EFFORT_SUFFIX_RE, '');
   if (stripped && stripped !== raw) return stripped;
   if (effort) {

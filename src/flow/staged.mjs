@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { parseFiniteTimeout } from '../cli-args.mjs';
-import { getDriver } from '../drivers/index.mjs';
 import { FlowError } from './errors.mjs';
 import { nativeFlow } from './native.mjs';
 import { validateSchemaDefinition } from './schema.mjs';
+import { sdkCatalog, targetId } from './sdk-helpers.mjs';
 
 const KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/u;
 // A bounded loop: at most five rounds per declarative task before it hard-fails.
@@ -100,10 +100,10 @@ function normalizeTaskRetry(rawTask, key) {
   let handoffTo = null;
   if (raw.handoffTo !== undefined && raw.handoffTo !== null) {
     if (typeof raw.handoffTo !== 'string' || !raw.handoffTo.trim()) {
-      fail(`Task "${key}" retry.handoffTo must be a target id.`, 'agy|codex|claude|dsh|grok');
+      fail(`Task "${key}" retry.handoffTo must be a target id.`, sdkCatalog().targets.join('|'));
     }
     try {
-      handoffTo = getDriver(String(raw.handoffTo).trim()).id;
+      handoffTo = targetId(raw.handoffTo.trim());
     } catch (err) {
       fail(`Task "${key}" retry.handoffTo: ${err?.message || 'unknown target'}.`, 'a known target');
     }
@@ -141,7 +141,7 @@ function normalizeTask(rawTask, stageIdx, priorStageTasks, stageKey) {
     });
   }
   const key = assertKey(rawTask.key, `stage #${stageIdx} task key`);
-  const driver = getDriver(String(rawTask.target || '').trim());
+  const target = targetId(String(rawTask.target || '').trim());
   const prompt = typeof rawTask.prompt === 'string' ? rawTask.prompt.trim() : '';
   if (!prompt) {
     throw new FlowError('invalid_stage:prompt', {
@@ -156,7 +156,7 @@ function normalizeTask(rawTask, stageIdx, priorStageTasks, stageKey) {
     typeof rawTask.verify === 'string' && rawTask.verify.trim() ? rawTask.verify.trim() : null;
   const normalized = {
     key,
-    target: driver.id,
+    target,
     model: rawTask.model || null,
     effort: rawTask.effort || null,
     readonly: Boolean(rawTask.readonly),
@@ -167,7 +167,7 @@ function normalizeTask(rawTask, stageIdx, priorStageTasks, stageKey) {
         : rawTask.worktree || null,
     mirrorEnv: Boolean(rawTask.mirrorEnv),
     verify,
-    pool: rawTask.pool ? assertKey(rawTask.pool, `pool in task "${key}"`) : driver.id,
+    pool: rawTask.pool ? assertKey(rawTask.pool, `pool in task "${key}"`) : target,
     prompt,
     schema,
     inputs: normalizeTaskInputs(rawTask.inputs, taskSlotKey(stageKey, key), priorStageTasks),

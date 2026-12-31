@@ -1,16 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { braidHomeDir } from '../config.mjs';
-import { PACKAGE_ROOT } from '../installer-templates.mjs';
+import { braidHomeDir } from '../workspace-paths.mjs';
 import { nativeFlow } from './native.mjs';
 
 let importHookRegistered = false;
 
 function packageModuleUrls() {
   return {
-    flowUrl: pathToFileURL(path.join(PACKAGE_ROOT, 'src', 'flow', 'index.mjs')).href,
-    cliUrl: pathToFileURL(path.join(PACKAGE_ROOT, 'src', 'cli.mjs')).href,
+    flowUrl: new URL('./index.mjs', import.meta.url).href,
+    cliUrl: new URL('../cli.mjs', import.meta.url).href,
   };
 }
 

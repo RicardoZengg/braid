@@ -33,19 +33,19 @@ pub fn package_root() -> CliResult<PathBuf> {
 
 pub fn command() -> CliResult<Command> {
     let mut cmd = Command::new("node");
-    cmd.arg(package_root()?.join("bin/braid.mjs"))
-        .env("BRAID_CLI_BACKEND", "js");
+    cmd.arg(package_root()?.join("bin/braid.mjs"));
     Ok(cmd)
 }
 
-pub fn run(a: &Args) -> CliResult {
-    let mut cmd = command()?;
-    cmd.args(&a.raw);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(cmd.exec().into())
+pub fn validate_flow(a: &Args) -> CliResult<serde_json::Value> {
+    let output = Command::new("node")
+        .arg(package_root()?.join("src/flow/validate-host.mjs"))
+        .args(&a.raw)
+        .env("BRAID_BIN_NATIVE", env::current_exe()?)
+        .stderr(std::process::Stdio::inherit())
+        .output()?;
+    if !output.status.success() {
+        return Err("Flow validation host failed".into());
     }
-    #[cfg(not(unix))]
-    Ok(cmd.status()?.code().unwrap_or(1))
+    Ok(serde_json::from_slice(&output.stdout)?)
 }
