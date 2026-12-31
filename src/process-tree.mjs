@@ -1,10 +1,13 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import { invokeNativeRuntimeOp } from './native-core.mjs';
 import { createProbeQueue, probeDeadline, probeResult, runProbeCommand } from './process-probe.mjs';
 
 export { runProbeCommand };
+
+const nativeSpawn = spawn;
+const nativeSpawnSync = spawnSync;
 
 // Windows OS probes must not inherit the caller's cwd: a lingering handle on the workspace
 // directory makes the job/test teardown fail with EBUSY.
@@ -162,7 +165,7 @@ function nativeWindowsProcessRows(pid, identityOnly) {
 }
 
 export function windowsProcessTable(runner = spawnSync) {
-  if (runner === spawnSync && process.platform === 'win32') {
+  if (runner === nativeSpawnSync && process.platform === 'win32') {
     const native = nativeWindowsProcessRows(null, false);
     if (native) return native;
   }
@@ -209,7 +212,7 @@ export async function probeWindowsProcessTable(options = {}) {
       reason: rows ? 'completed' : 'probe_failed',
     });
   }
-  if (!opts.runner && process.platform === 'win32') {
+  if (!opts.runner && spawn === nativeSpawn && process.platform === 'win32') {
     const pre = checkDelivery({ status: 'success', source: 'win32', exit_confirmed: true }, common);
     if (pre.status !== 'success') return pre;
     const rows = nativeWindowsProcessRows(null, false);
@@ -404,8 +407,10 @@ export function tree(pid, rows = processTable()) {
 // microsecond precision so a switch between providers cannot manufacture a reused PID.
 function identityTable(pid) {
   if (process.platform !== 'win32') return processTable();
-  const native = nativeWindowsProcessRows(pid ?? null, true);
-  if (native) return native;
+  if (spawnSync === nativeSpawnSync) {
+    const native = nativeWindowsProcessRows(pid ?? null, true);
+    if (native) return native;
+  }
   const script = windowsIdentityScript(pid);
   const res = spawnSync(
     'powershell',
@@ -439,7 +444,7 @@ export async function probeIdentityTable(pid, options = {}) {
       reason: rows?.length ? 'completed' : 'identity_unavailable',
     });
   }
-  if (!opts.runner && process.platform === 'win32') {
+  if (!opts.runner && spawn === nativeSpawn && process.platform === 'win32') {
     const pre = checkDelivery({ status: 'success', source: 'win32', exit_confirmed: true }, common);
     if (pre.status !== 'success') return pre;
     const rows = nativeWindowsProcessRows(pid ?? null, true);

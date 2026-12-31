@@ -37,6 +37,7 @@ test('runtime handshake advertises exactly its own versioned operations', releas
     'probe_cache_write',
     'wait_ids_and_exit',
     'wait_job',
+    'win32_process_probe',
     'worker_delivery_recover',
     'worker_finalize_plan',
     'worker_record_target',
