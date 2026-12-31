@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import { hasCurrentResult } from '../job-store.mjs';
 import { buildWorkflowApprovalEvidence } from './approval-evidence.mjs';
+import { frozenFlowSource, nativeFlow } from './native.mjs';
 import { effectiveStageDependencies, waitingStageKeys } from './staged.mjs';
 
 const TERMINAL_JOB_STATUSES = new Set(['done', 'error', 'canceled', 'attention', 'crashed']);
@@ -29,30 +30,60 @@ function readResultPreview(file) {
   }
 }
 
+function stageTasks(wf, key) {
+  const prefix = `${key}/`;
+  const tasks = [];
+  let rounds = 0;
+  for (const [slot, tState] of Object.entries(wf.tasks || {})) {
+    if (!slot.startsWith(prefix)) continue;
+    const taskRoundsValue = Math.max(
+      Number(tState?.round) || 0,
+      Array.isArray(tState?.attempts) ? tState.attempts.length : 0
+    );
+    rounds = Math.max(rounds, taskRoundsValue);
+    tasks.push({
+      key: slot.slice(prefix.length),
+      phase: tState?.phase || 'pending',
+      job_id: tState?.job_id || null,
+      ...(taskRoundsValue > 1 ? { rounds: taskRoundsValue } : {}),
+    });
+  }
+  return { tasks, rounds };
+}
+
 export function buildFlowStatusSnapshot(job, { status = null, root, probe } = {}) {
   const wf = job?.workflow;
   if (!job || !wf) {
     return { ok: false, error: `Job "${job?.id || ''}" is not a staged checkpointed workflow.` };
   }
   const jobStatus = status || job.status || null;
-  const stages = (Array.isArray(wf.stages) ? wf.stages : []).map((s, index) => {
-    const prefix = `${s.key}/`;
-    const tasks = [];
-    let rounds = 0;
-    for (const [slot, tState] of Object.entries(wf.tasks || {})) {
-      if (!slot.startsWith(prefix)) continue;
-      const taskKey = slot.slice(prefix.length);
-      const taskRoundsValue = Math.max(
-        Number(tState?.round) || 0,
-        Array.isArray(tState?.attempts) ? tState.attempts.length : 0
-      );
-      rounds = Math.max(rounds, taskRoundsValue);
-      tasks.push({
-        key: taskKey,
-        phase: tState?.phase || 'pending',
-        job_id: tState?.job_id || null,
-        ...(taskRoundsValue > 1 ? { rounds: taskRoundsValue } : {}),
-      });
+  const waitingStages = waitingStageKeys(wf);
+  const evidence = waitingStages.length
+    ? buildWorkflowApprovalEvidence(job, null, root, undefined, probe)
+    : null;
+  const source = frozenFlowSource(job);
+  const snapshot =
+    source &&
+    nativeFlow('status_snapshot', {
+      source,
+      view: {
+        job: {
+          id: job.id,
+          status: jobStatus,
+          workflow: wf,
+          result_file: job.result_file,
+          reason: job.reason,
+        },
+        evidence,
+      },
+    });
+  // Project only public fields: checkpoint rows can contain private execution metadata.
+  const rows = snapshot?.stages ?? (Array.isArray(wf.stages) ? wf.stages : []);
+  const order = snapshot && new Map(Object.keys(wf.tasks).map((slot, i) => [slot, i]));
+  const stages = rows.map((s, index) => {
+    const { tasks, rounds } = snapshot ? s : stageTasks(wf, s.key);
+    if (order) {
+      tasks.sort((a, b) => order.get(`${s.key}/${a.key}`) - order.get(`${s.key}/${b.key}`));
     }
     return {
       key: s.key,
@@ -72,20 +103,18 @@ export function buildFlowStatusSnapshot(job, { status = null, root, probe } = {}
       tasks,
     };
   });
-  const waitingStages = waitingStageKeys(wf);
-  const evidence = waitingStages.length
-    ? buildWorkflowApprovalEvidence(job, null, root, undefined, probe)
-    : null;
   const terminal = TERMINAL_JOB_STATUSES.has(jobStatus);
   let terminalSummary = null;
   if (terminal) {
+    const fallback = wf.error || job.reason || wf.phase || jobStatus || null;
+    const preview = snapshot
+      ? snapshot.terminal_summary
+      : hasCurrentResult({ ...job, status: jobStatus }) && readResultPreview(job.result_file);
+    // JS limits previews in UTF-16 code units; Rust counts Unicode scalar values.
     terminalSummary =
-      (hasCurrentResult({ ...job, status: jobStatus }) && readResultPreview(job.result_file)) ||
-      wf.error ||
-      job.reason ||
-      wf.phase ||
-      jobStatus ||
-      null;
+      typeof preview === 'string' && preview !== fallback
+        ? preview.slice(0, RESULT_PREVIEW_CHARS)
+        : fallback;
   }
   return {
     ok: true,

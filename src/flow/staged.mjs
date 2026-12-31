@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { parseFiniteTimeout } from '../cli-args.mjs';
 import { getDriver } from '../drivers/index.mjs';
 import { FlowError } from './errors.mjs';
+import { nativeFlow } from './native.mjs';
 import { validateSchemaDefinition } from './schema.mjs';
 
 const KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/u;
@@ -521,6 +522,21 @@ export function validateStagedWorkflowDefinition(raw) {
     stages.push(stage);
   }
   attachStageOnFail(raw.stages, stages);
+  // Keep JS coercions, schema key order and diagnostics. Rust validates the DAG and
+  // isolation; only use its hash when the frozen bytes are identical.
+  const normalized = {
+    stages,
+    pools,
+    definitionHash: undefined,
+    ...(parallelStages ? { parallelStages: true } : {}),
+    ...(onBranchFail ? { onBranchFail } : {}),
+  };
+  const canonical = JSON.stringify(normalized);
+  const native = nativeFlow('normalize_staged', { source: canonical });
+  if (native?.canonical === canonical) {
+    normalized.definitionHash = native.value.definitionHash;
+    return normalized;
+  }
   for (const stage of stages) {
     if (!stage.tasks.some((task) => task.inputs.length)) continue;
     const ancestors = stageAncestors({ stages }, stage.key);
@@ -539,20 +555,8 @@ export function validateStagedWorkflowDefinition(raw) {
     }
   }
   if (parallelStages) validateParallelWriteIsolation({ stages, pools });
-  const canonical = JSON.stringify({
-    stages,
-    pools,
-    ...(parallelStages ? { parallelStages: true } : {}),
-    ...(onBranchFail ? { onBranchFail } : {}),
-  });
-  const definitionHash = createHash('sha256').update(canonical).digest('hex').slice(0, 16);
-  return {
-    stages,
-    pools,
-    definitionHash,
-    ...(parallelStages ? { parallelStages: true } : {}),
-    ...(onBranchFail ? { onBranchFail } : {}),
-  };
+  normalized.definitionHash = createHash('sha256').update(canonical).digest('hex').slice(0, 16);
+  return normalized;
 }
 
 /** The dependencies a stage actually honors: explicit `dependsOn`, else the previous stage. */
@@ -609,6 +613,11 @@ export function computeAffectedStages(def, fromStageKey) {
       nextSteps: ['braid flow trace <flow-id>'],
     });
   }
+  const native = nativeFlow('normalize_staged', () => ({
+    source: JSON.stringify(def),
+    fromStage: fromStageKey,
+  }));
+  if (native?.affected) return native.affected;
   const affected = new Set([fromStageKey]);
   let changed = true;
   while (changed) {
@@ -845,6 +854,15 @@ export function evaluateTaskRetryDecision(taskDef, tState, obs, { contextPercent
     ...(contextPercent !== null ? { context_percent: contextPercent } : {}),
     finished_at: obs.finished_at || new Date().toISOString(),
   };
+  const native = nativeFlow('staged_retry_decision', () => ({
+    task: taskDef,
+    state: { ...tState, round: currentRound },
+    obs,
+  }));
+  // Older checkpoints fingerprint UTF-16 excerpts and accept numeric telemetry strings.
+  if (native?.decision && native.signature === errorSig && native.percent === contextPercent) {
+    return { ...native.decision, attempt };
+  }
   const stop = (stop_reason) => ({ action: 'stop', stop_reason, attempt });
 
   if (obs.status === 'canceled') return stop('canceled');
@@ -1366,15 +1384,64 @@ function reduceParallelStagedWorkflow(def, next, stageOutputs, options) {
   });
 }
 
-/**
- * Pure reducer advancing a staged workflow snapshot against child task observations.
- * Stages execute strictly sequentially; tasks within a stage run concurrently up to pool limits.
- */
+function nativeStagedStep(def, snapshot, options) {
+  const reduced = nativeFlow('staged_step', () => {
+    for (const { when } of def.stages) {
+      if (!when?.match) continue;
+      const outputs = options.stageOutputs?.[when.stage];
+      const value = when.task ? outputs?.[when.task] : outputs;
+      // Object matches depend on JS insertion order, not serde_json's sorted keys.
+      if (value != null && typeof value === 'object') return null;
+    }
+    // The host has already applied schema repair and retry outcomes. Replaying
+    // the same observations in the scheduler would double-count attempts.
+    return {
+      source: JSON.stringify(def),
+      snapshot,
+      obs: {},
+      options,
+      now: new Date().toISOString(),
+    };
+  });
+  // Legacy gate failures carry detailed diagnostics and wait for sibling teardown.
+  if (!reduced || reduced.gateBlocked || snapshot.gate_blocked) return null;
+  const { next, toDispatch, enteredApprovals, waitingForVerification } = reduced;
+  if (!def.parallelStages && next.phase === 'canceling_siblings') return null;
+
+  // Restore slot order and the original task objects (including nested schema order).
+  const tasks = new Map();
+  for (const stage of def.stages) {
+    for (const task of stage.tasks) {
+      const slot = taskSlotKey(stage.key, task.key);
+      tasks.set(slot, task);
+      snapshot.tasks[slot] = next.tasks[slot];
+    }
+  }
+  next.tasks = snapshot.tasks;
+  for (const item of toDispatch) item.task = tasks.get(item.slot);
+  const result = { next, toDispatch, enteredApproval: reduced.enteredApproval };
+  if (waitingForVerification) result.waitingForVerification = true;
+  if (def.parallelStages) {
+    result.enteredApprovals = enteredApprovals;
+    if (['failed', 'attention', 'canceling_siblings'].includes(next.phase)) {
+      result.cancelJobIds = [...new Set(reduced.cancelJobIds.filter(Boolean))];
+      if (next.phase === 'canceling_siblings' && !result.cancelJobIds.length)
+        next.phase = 'running';
+    }
+  } else if (next.phase === 'waiting_approval') {
+    result.enteredApproval = next.waiting_stage;
+  }
+  return result;
+}
+
+/** Pure reducer advancing a staged workflow snapshot against child task observations. */
 export function reduceStagedWorkflow(def, snapshot, observations = {}, options = {}) {
   const next = JSON.parse(JSON.stringify(snapshot));
   applyTaskObservations(def, next, observations);
   const stageOutputs = options.stageOutputs || {};
   normalizeWaitingStages(next);
+  const reduced = nativeStagedStep(def, next, options);
+  if (reduced) return reduced;
   if (def.parallelStages === true) {
     return reduceParallelStagedWorkflow(def, next, stageOutputs, options);
   }

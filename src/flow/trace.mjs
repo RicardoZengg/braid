@@ -6,6 +6,7 @@ import { workspaceTrajectoryDir } from '../config.mjs';
 import { liveJobStatus, loadState, lookupJob, repoRoot } from '../job-store.mjs';
 import { readTextRetry } from '../state-lock.mjs';
 import { atomicJSON } from '../stream-worker.mjs';
+import { nativeFlow } from './native.mjs';
 import {
   buildStagedGraphSnapshot,
   normalizeStep,
@@ -86,32 +87,50 @@ export function mergeSpawnedFlowJobs(flowId, steps, root, probe) {
     return steps;
   }
   const recordedIds = new Set(steps.map((s) => s.jobId).filter(Boolean));
-  const groupByJobId = new Map(
-    steps.filter((s) => s.jobId && s.groupId).map((s) => [s.jobId, s.groupId])
-  );
-  const spawned = [];
+  const jobs = [];
   for (const { job } of descendants) {
     if (job.flow_id !== flowId || !job.parent_job_id || job.parent_job_id === flowId) continue;
     if (recordedIds.has(job.id)) continue;
-    const status = liveJobStatus(job, probe);
-    const stageBase = job.flow_stage || 'orchestrate';
-    const role = job.flow_role || job.target || 'worker';
-    spawned.push(
-      normalizeStep({
-        stage: `${stageBase}:${role}`,
-        groupId: groupByJobId.get(job.parent_job_id) || null,
-        role,
-        target: job.target,
-        model: job.model || null,
-        effort: job.effort || null,
-        jobId: job.id,
-        status,
-        startedAt: job.started_at || null,
-        finishedAt: job.finished_at || null,
-      })
-    );
+    jobs.push({
+      id: job.id,
+      flow_id: flowId,
+      parent_job_id: job.parent_job_id,
+      target: job.target,
+      model: job.model || null,
+      effort: job.effort || null,
+      started_at: job.started_at || null,
+      finished_at: job.finished_at || null,
+      status: liveJobStatus(job, probe),
+      flow_stage: job.flow_stage || 'orchestrate',
+      flow_role: job.flow_role || job.target || 'worker',
+    });
   }
-  if (!spawned.length) return steps;
+  if (!jobs.length) return steps;
+  // Legacy traces leave undated steps in place, whereas Rust sorts them first.
+  const merged = nativeFlow('trace_snapshot', () =>
+    steps.every((s) => Number.isFinite(parseIsoMs(s.startedAt))) &&
+    jobs.every((j) => Number.isFinite(parseIsoMs(j.started_at)))
+      ? { trace: { flowId, steps }, jobs }
+      : null
+  );
+  if (merged) return merged.trace.steps;
+  const groupByJobId = new Map(
+    steps.filter((s) => s.jobId && s.groupId).map((s) => [s.jobId, s.groupId])
+  );
+  const spawned = jobs.map((job) =>
+    normalizeStep({
+      stage: `${job.flow_stage}:${job.flow_role}`,
+      groupId: groupByJobId.get(job.parent_job_id) || null,
+      role: job.flow_role,
+      target: job.target,
+      model: job.model,
+      effort: job.effort,
+      jobId: job.id,
+      status: job.status,
+      startedAt: job.started_at,
+      finishedAt: job.finished_at,
+    })
+  );
   const combined = [...steps, ...spawned].map((step, idx) => ({ step, idx }));
   combined.sort((a, b) => {
     const am = parseIsoMs(a.step.startedAt);
@@ -139,14 +158,17 @@ export function createFlowTrace({
   traceFile = null,
   root = null,
 }) {
-  const steps = hydrateTraceSteps(traceFile);
-  let finishedAt = null;
-  const rawPayload = () => ({
+  const initial = nativeFlow('trace_snapshot', { id: flowId, name: flowName, at: startedAt })
+    ?.trace ?? {
     version: 1,
     flowId,
     flowName,
     startedAt,
-    finishedAt,
+    finishedAt: null,
+  };
+  const steps = hydrateTraceSteps(traceFile);
+  const rawPayload = () => ({
+    ...initial,
     steps: [...steps],
   });
   const flush = () => {
@@ -169,13 +191,21 @@ export function createFlowTrace({
       const idx = normalized.jobId
         ? steps.findIndex((entry) => entry.jobId === normalized.jobId)
         : -1;
-      if (idx >= 0) steps[idx] = { ...steps[idx], ...normalized };
-      else steps.push(normalized);
+      // Only a matching job can be replaced; don't round-trip the entire trace for each step.
+      const updated = nativeFlow('trace_snapshot', () => ({
+        trace: { ...initial, steps: idx < 0 ? [] : [steps[idx]] },
+        step: normalized,
+      }));
+      const recorded = updated?.trace.steps[0] ?? normalized;
+      recorded.group = normalized.group;
+      if (normalized.round === null) recorded.round = null;
+      if (idx >= 0) steps[idx] = { ...steps[idx], ...recorded };
+      else steps.push(recorded);
       flush();
-      return normalized;
+      return recorded;
     },
     finish(ts = new Date().toISOString(), { flush: shouldFlush = true } = {}) {
-      finishedAt = ts;
+      initial.finishedAt = ts;
       if (shouldFlush) flush();
     },
     toJSON(overrideRoot = root) {
@@ -246,6 +276,17 @@ export function buildJobGraphSnapshot(job) {
       def = validateStagedWorkflowDefinition(rawDef);
     } catch {
       def = null;
+    }
+  }
+  if (def && def.stages.every((s, i) => s.key === wf.stages?.[i]?.key)) {
+    const graph = nativeFlow('trace_snapshot', () => ({
+      source: JSON.stringify(def),
+      workflow: wf,
+    }));
+    if (graph) {
+      graph.waitingStages = graph.waitingStages.filter((key) => typeof key === 'string' && key);
+      if (!graph.waitingStages.length && wf.waiting_stage) graph.waitingStages = [wf.waiting_stage];
+      return graph;
     }
   }
   if (!def) {

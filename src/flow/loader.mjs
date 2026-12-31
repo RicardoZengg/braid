@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { braidHomeDir } from '../config.mjs';
 import { PACKAGE_ROOT } from '../installer-templates.mjs';
+import { nativeFlow } from './native.mjs';
 
 let importHookRegistered = false;
 
@@ -129,11 +130,24 @@ export function resolveFlowFile(specifier, workspaceRoot = process.cwd()) {
   const raw = String(specifier || '').trim();
   if (!raw) throw new Error('Flow name or `.mjs` file/directory path is required.');
 
-  if (looksLikeExplicitPath(raw)) {
-    return resolveExplicitFlowPath(raw, workspaceRoot);
-  }
-
+  const explicit = looksLikeExplicitPath(raw);
   const cleanName = raw.replace(/\.mjs$/iu, '');
+  const hit = nativeFlow('discover', () => ({
+    root: workspaceRoot,
+    home: braidHomeDir(),
+    name: explicit ? path.resolve(workspaceRoot, raw) : cleanName,
+  }));
+  if (hit) {
+    const filePath = path.normalize(hit.filePath);
+    // Explicit files need not be .mjs; only that suffix is stripped by the CLI.
+    const name =
+      explicit && path.basename(filePath) !== 'flow.mjs'
+        ? path.basename(filePath, '.mjs')
+        : hit.name;
+    return { name, filePath, scope: hit.scope };
+  }
+  if (explicit) return resolveExplicitFlowPath(raw, workspaceRoot);
+
   const wsDir = path.join(workspaceRoot, '.braid', 'flows');
   const wsHit = resolveNamedFlowInDir(wsDir, cleanName);
   if (wsHit) return { name: cleanName, filePath: wsHit, scope: 'workspace' };
@@ -188,9 +202,17 @@ function scanFlowDir(dirPath, scope, seenNames) {
 }
 
 export function listFlows(workspaceRoot = process.cwd()) {
+  const home = braidHomeDir();
+  const listed = nativeFlow('list', { root: workspaceRoot, home });
+  if (listed) {
+    // Rust sorts by bytes; the CLI orders names by locale within each scope.
+    return listed.flows.sort((a, b) =>
+      a.scope === b.scope ? a.name.localeCompare(b.name) : a.scope === 'workspace' ? -1 : 1
+    );
+  }
   const seen = new Set();
   const wsFlows = scanFlowDir(path.join(workspaceRoot, '.braid', 'flows'), 'workspace', seen);
-  const globalFlows = scanFlowDir(path.join(braidHomeDir(), 'flows'), 'global', seen);
+  const globalFlows = scanFlowDir(path.join(home, 'flows'), 'global', seen);
   return [...wsFlows, ...globalFlows];
 }
 

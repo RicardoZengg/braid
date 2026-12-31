@@ -14,6 +14,7 @@ import { formatStandingInstructions } from '../envelope.mjs';
 import { repairArtifact } from '../flow/checkpoint.mjs';
 import { FlowError } from '../flow/errors.mjs';
 import { listFlows } from '../flow/loader.mjs';
+import { nativeFlow } from '../flow/native.mjs';
 import { buildFlowStatusSnapshot } from '../flow/status.mjs';
 import {
   cancelStagedFlowRun,
@@ -23,7 +24,7 @@ import {
 import { renderDagText } from '../flow/trace-render.mjs';
 import { validateFlowFile } from '../flow/validate.mjs';
 import { launchDetachedJob } from '../job-worker.mjs';
-import { lookupJob, liveJobStatus, repoRoot } from '../job-store.mjs';
+import { lookupJob, liveJobStatus, repoRoot, workspaceStateDir } from '../job-store.mjs';
 import { createWorkerProbe } from '../process-tree.mjs';
 import { isInSameRepoFamily } from '../repo-family.mjs';
 import { waitForSingleJob } from './lifecycle.mjs';
@@ -82,23 +83,15 @@ function verifyActiveJob(job, label, probe) {
   return null;
 }
 
-function checkRosterOwnerActive(roster, lookupRoot) {
+function checkRosterOwnerActive(roster, flow, lead) {
   const probe = createWorkerProbe();
   if (roster.flow_id) {
-    const err = verifyActiveJob(
-      lookupJob(roster.flow_id, lookupRoot)?.job,
-      `owning flow "${roster.flow_id}"`,
-      probe
-    );
+    const err = verifyActiveJob(flow, `owning flow "${roster.flow_id}"`, probe);
     if (err) return err;
   }
   const leadId = process.env.BRAID_PARENT_JOB_ID || null;
   if (leadId && leadId !== roster.flow_id) {
-    const err = verifyActiveJob(
-      lookupJob(leadId, lookupRoot)?.job,
-      `owning lead job "${leadId}"`,
-      probe
-    );
+    const err = verifyActiveJob(lead, `owning lead job "${leadId}"`, probe);
     if (err) return err;
   }
   if (
@@ -134,9 +127,12 @@ function loadValidatedRosterWorker(workerName, cwd, currentRoot) {
     const valid = Object.keys(roster?.workers || {}).join(', ') || 'none';
     die(`unknown worker "${workerName}" (available in roster: ${valid})`);
   }
-  const ownerErr = checkRosterOwnerActive(roster, lookupRoot);
+  const leadId = process.env.BRAID_PARENT_JOB_ID;
+  const flow = roster.flow_id && lookupJob(roster.flow_id, lookupRoot)?.job;
+  const lead = leadId && leadId !== roster.flow_id && lookupJob(leadId, lookupRoot)?.job;
+  const ownerErr = checkRosterOwnerActive(roster, flow, lead);
   if (ownerErr) die(ownerErr);
-  return { roster, worker };
+  return { roster, worker, flow, lead, rosterPath };
 }
 
 export function cmdFlowSpawn(opts, workerName) {
@@ -144,10 +140,53 @@ export function cmdFlowSpawn(opts, workerName) {
   const cwd = process.cwd();
   const currentRoot = repoRoot(cwd);
   const task = readTaskPrompt(opts);
-  const { roster, worker } = loadValidatedRosterWorker(workerName, cwd, currentRoot);
+  const { roster, worker, flow, lead, rosterPath } = loadValidatedRosterWorker(
+    workerName,
+    cwd,
+    currentRoot
+  );
   const timeout = validateSendTimeout(
     opts.timeout !== undefined ? opts.timeout : worker.timeout || undefined
   );
+
+  // Older ad-hoc rosters predate managed flow/lead identity. Never bypass a native denial.
+  let action;
+  if (flow && roster.owner_identity && roster.repo_root) {
+    const root = roster.repo_root;
+    const payload = () => ({
+      path: rosterPath,
+      name: workerName,
+      prompt: task,
+      host: {
+        root,
+        currentRoot,
+        cwd,
+        familyRoots: [currentRoot],
+        jobsDir: path.join(workspaceStateDir(root), 'jobs'),
+        flowId: process.env.BRAID_FLOW_ID || flow.id,
+        ownerPid: flow.pid,
+        ownerIdentity: roster.owner_identity,
+        flow: {
+          id: flow.id,
+          status: flow.status,
+          cancel_requested_at: flow.cancel_requested_at,
+          readonly: flow.readonly,
+          permissions:
+            flow.permissions === 'unrestricted' && !roster.permissions ? null : flow.permissions,
+        },
+        lead: lead && {
+          id: lead.id,
+          status: lead.status,
+          cancel_requested_at: lead.cancel_requested_at,
+          readonly: lead.readonly,
+          flow_id: lead.flow_id,
+          flow_role: lead.flow_role,
+          flow_stage: lead.flow_stage,
+        },
+      },
+    });
+    action = nativeFlow('orchestrate_spawn', payload, { strict: true });
+  }
 
   const parts = [];
   const standing = formatStandingInstructions(worker.instructions);
@@ -157,15 +196,15 @@ export function cmdFlowSpawn(opts, workerName) {
 
   const fallbackConfig = opts.config ? path.resolve(cwd, opts.config) : null;
   const record = launchDetachedJob({
-    target: worker.target,
+    target: action?.target ?? worker.target,
     prompt: parts.join('\n\n'),
-    readonly: Boolean(worker.readonly),
-    permissions: roster.permissions || null,
-    explicitConfigPath: roster.explicit_config_path || fallbackConfig,
-    model: worker.model || undefined,
-    effort: worker.effort || undefined,
+    readonly: action?.readonly ?? Boolean(worker.readonly),
+    permissions: action?.permissions || roster.permissions || null,
+    explicitConfigPath: action?.explicitConfigPath || roster.explicit_config_path || fallbackConfig,
+    model: action?.model || worker.model || undefined,
+    effort: action?.effort || worker.effort || undefined,
     timeout,
-    flowMeta: {
+    flowMeta: action?.flowMeta ?? {
       flowId: roster.flow_id || process.env.BRAID_FLOW_ID || null,
       parentJobId: process.env.BRAID_PARENT_JOB_ID || null,
       flowStage: roster.stage || 'orchestrate',

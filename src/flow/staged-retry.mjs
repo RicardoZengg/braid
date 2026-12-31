@@ -449,10 +449,17 @@ export function processRetryableTaskOutcomes(
       if (!verifyFailed && !taskFailed) continue;
 
       const contextPercent = readTrustedContextPercent(obs.job, obs.progress);
+      // Pass only retry facts to the decision engine, never the job or its progress log.
       const enrichedForRetry = {
-        ...obs,
+        job_id: obs.job_id,
+        target: obs.target,
         status: obs.status,
         error: obs.error,
+        reason: obs.reason,
+        finished_at: obs.finished_at,
+        conversation_id: obs.conversation_id,
+        stuck_notice: obs.stuck_notice,
+        context_window: obs.progress?.context_window || obs.job.context_window || null,
         verification: obs.job.verification || null,
       };
       const decision = evaluateTaskRetryDecision(taskDef, tState, enrichedForRetry, {
