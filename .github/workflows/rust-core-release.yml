@@ -1,0 +1,97 @@
+name: Rust core transitional package
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: ['migration/**']
+    paths:
+      - 'rust/**'
+      - 'src/**'
+      - 'package.json'
+      - '**/p6-03-e2e-and-package.mjs'
+      - '.github/workflows/rust-core-release.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['20', '22']
+        target:
+          - { os: windows-latest, arch: x64, lib: braid_node.dll }
+          - { os: macos-latest, arch: arm64, lib: libbraid_node.dylib }
+          - { os: macos-15-intel, arch: x64, lib: libbraid_node.dylib }
+          - { os: ubuntu-latest, arch: x64, lib: libbraid_node.so }
+          - { os: ubuntu-24.04-arm, arch: arm64, lib: libbraid_node.so }
+    name: ${{ matrix.target.os }} / ${{ matrix.target.arch }} / Node ${{ matrix.node }}
+    runs-on: ${{ matrix.target.os }}
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: 1.101.0
+      BRAID_REQUIRE_RUST_NODE: '1'
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          architecture: ${{ matrix.target.arch }}
+      - name: Check native runner and pinned toolchain
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          const pins = fs.readFileSync('rust-toolchain.toml', 'utf8');
+          assert.equal(pins.match(/^channel = "([^"]+)"/m)[1], process.env.RUSTUP_TOOLCHAIN);
+          assert.equal(process.arch, '${{ matrix.target.arch }}');
+          NODE
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustc -Vv
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p braid-node
+      - name: Stage and checksum the CI-only addon (8 MiB ceiling)
+        shell: bash
+        working-directory: rust/target/release
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import fs from 'node:fs';
+          const file = 'braid_node.node';
+          fs.copyFileSync('${{ matrix.target.lib }}', file);
+          const bytes = fs.statSync(file).size;
+          assert.ok(bytes > 0 && bytes <= 8 * 1024 * 1024, `addon: ${bytes} bytes`);
+          const sum = createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+          fs.writeFileSync('SHA256SUMS', `${sum}  ${file}\n`);
+          console.log({ bytes, sum });
+          NODE
+          if command -v sha256sum >/dev/null; then
+            sha256sum -c SHA256SUMS
+          else
+            shasum -a 256 -c SHA256SUMS
+          fi
+      # Rust is build-only. No npm dependencies, user-side compiler or install-time downloads.
+      - name: Audit npm pack --dry-run --json, install offline, run E2E and mandatory rollback
+        working-directory: .
+        run: node scripts/migration/p6-03-e2e-and-package.mjs
+      - name: Retain manual review evidence only (never publish)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ matrix.target.os }}-${{ matrix.target.arch }}-node${{ matrix.node }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            rust/target/release/braid_node.node
+            rust/target/release/SHA256SUMS
