@@ -41,7 +41,7 @@ test('P0-01 scans distinct public, internal, host and maintenance entry points',
   checkMapping(inventory);
 });
 
-test('clean JS replays keep the read surfaces distinct and reject corrupt state', () => {
+test('clean replays keep the read surfaces distinct and reject corrupt state', () => {
   const { empty, missing, legacy, invalid, corrupt } = recordings();
   assert.equal(replay.runs, 2);
   assert.equal(replay.differences, 0);
@@ -61,7 +61,8 @@ test('clean JS replays keep the read surfaces distinct and reject corrupt state'
   for (const row of [invalid, corrupt]) {
     assert.equal(row.cli.exitCode, 1);
     assert.match(row.cli.stderr, /JSON|Invalid braid state/u);
-    assert.equal(row.fast.fallthrough, true);
+    assert.equal(row.fast.exitCode, 1);
+    assert.equal(row.fast.output.isError, true);
     assert.equal(row.fallback.output.isError, true);
     assert.match(row.fallback.output.content[0].text, /JSON|Invalid braid state/u);
     assert.match(row.list.error, /JSON|Invalid state file/u);
