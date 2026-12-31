@@ -35,7 +35,16 @@ fn redact(input: &str) -> String {
 }
 
 fn run() -> CliResult {
-    let a = Args::parse(std::env::args().skip(1).collect())?;
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = raw.first().map(String::as_str) {
+        if first == "mcp" {
+            return braid_server::mcp::run_stdio_mcp(&raw[1..]).map_err(CliError::from);
+        }
+        if first == "sidecar" {
+            return braid_server::sidecar::run_sidecar(&raw[1..]).map_err(CliError::from);
+        }
+    }
+    let a = Args::parse(raw)?;
     if a.flag("version") {
         println!("braid {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 braid-core = { path = "../braid-core" }
 braid-runtime = { path = "../braid-runtime" }
+braid-server = { path = "../braid-server" }
 serde.workspace = true
 serde_json.workspace = true
 
