@@ -25,7 +25,7 @@ import {
   stripWorkspaceDeltaPrefix,
 } from './job-store.mjs';
 import { launchDetachedJob } from './job-worker.mjs';
-import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
+import { invokeNativeReadonlyQuery } from './native-core.mjs';
 import { excerpt } from './observation.mjs';
 import { readTextRetry } from './state-lock.mjs';
 import { resolveBoardWorkspace } from './sidebar-state.mjs';
@@ -201,7 +201,7 @@ export function buildCompactHandoffSummary({ job, root = null, maxBytes = 2048 }
       ? Math.floor(Number(maxBytes))
       : COMPACT_HANDOFF_MAX_BYTES;
   const status = liveJobStatus(job);
-  if (resolveCoreBackend() !== 'js' && job?.id && job.target && job.status && limit > 0) {
+  if (job?.id && job.target && job.status && limit > 0) {
     const row = {
       job: Object.fromEntries(Object.entries(job).filter(([, value]) => value !== undefined)),
       inspection: { status },
@@ -211,10 +211,8 @@ export function buildCompactHandoffSummary({ job, root = null, maxBytes = 2048 }
     row.job.workspace_delta = compactChangedFiles(job);
     if (job.workflow) row.final = readFinalStatusMeta(job);
     const result = invokeNativeReadonlyQuery('query.handoff', { row, limit });
-    if (result) {
-      const summary = clipUtf8(compactRedact(result.summary), limit);
-      return { ...result, summary, bytes: Buffer.byteLength(summary) };
-    }
+    const summary = clipUtf8(compactRedact(result.summary), limit);
+    return { ...result, summary, bytes: Buffer.byteLength(summary) };
   }
   const id = compactRedact(job?.id || 'unknown');
   const target = clipUtf8(compactRedact(job?.target || 'unknown'), 40);

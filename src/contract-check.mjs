@@ -74,10 +74,10 @@ export function checkTargetCliContract(targetId, binary) {
       };
     }
     const { requiredFlags } = probe;
-    const decision = invokeNativeCoreAction('cli_contract', { requiredFlags, output: res.output });
-    const missing = decision
-      ? decision.missing
-      : requiredFlags.filter((flag) => !res.output.includes(flag));
+    const { missing } = invokeNativeCoreAction('cli_contract', {
+      requiredFlags,
+      output: res.output,
+    });
     verifiedFlags += requiredFlags.length - missing.length;
     for (const flag of missing) missingFlags.push(`${probe.args.join(' ')}: ${flag}`);
   }

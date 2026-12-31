@@ -1,10 +1,9 @@
 import fs from 'node:fs';
-import { invokeNativeFlowOp, resolveCoreBackend } from '../native-core.mjs';
+import { invokeNativeFlowOp } from '../native-core.mjs';
 
 // Host objects can contain optional undefined fields. Keep the wire JSON-only,
 // and let legacy validators supply the public FlowError and its exact diagnostics.
 export function nativeFlow(operation, payload, { strict = false } = {}) {
-  if (resolveCoreBackend() === 'js') return null;
   const input = typeof payload === 'function' ? payload() : payload;
   if (!input) return null;
   try {
@@ -21,7 +20,7 @@ export function nativeFlow(operation, payload, { strict = false } = {}) {
 }
 
 export function frozenFlowSource(job) {
-  if (resolveCoreBackend() === 'js' || !job?.spec_file) return null;
+  if (!job?.spec_file) return null;
   try {
     const def = JSON.parse(fs.readFileSync(job.spec_file, 'utf8')).workflow_definition;
     if (

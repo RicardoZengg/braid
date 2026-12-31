@@ -47,24 +47,6 @@ function readProfile(file) {
   return result;
 }
 
-function driftPolicy({ desktop, headless, root, provider, homeExists }) {
-  const available = new Set([...headless.providers, ...root.providers]);
-  const missing = desktop.providers.filter((provider) => !available.has(provider));
-  const a = desktop.default_model;
-  const b = headless.default_model;
-  const modelMissing = a && !b && !root.default_model;
-  const codes = [];
-  if (desktop.exists && headless.exists) {
-    if (missing.length) codes.push('missing_headless_providers');
-    if (modelMissing || (a && b && (a.provider !== b.provider || a.model !== b.model)))
-      codes.push('default_model_mismatch');
-  } else if (desktop.exists && (missing.length || modelMissing))
-    codes.push('headless_profile_missing');
-  if (provider && provider !== 'deepseek-official' && !available.has(provider) && homeExists)
-    codes.push('configured_provider_missing_in_headless');
-  return { codes, missing };
-}
-
 function profileFindings(desktop, headless, root, { codes, missing }) {
   const hint = `Compare ${desktop.path} with ${headless.path}; shared settings go in ${root.path}.`;
   if (codes.includes('headless_profile_missing')) {
@@ -112,7 +94,7 @@ export function detectDshConfigDrift({ dshHome = dshHomeDir(), braidConfig = nul
   const headless = readProfile(path.join(dshHome, 'profiles', 'headless', 'cordis.patch.yml'));
   const provider = braidConfig?.defaults?.dsh?.provider ?? null;
   const facts = { desktop, headless, root, provider, homeExists: fs.existsSync(dshHome) };
-  const decision = invokeNativeCoreAction('dsh_drift', facts) ?? driftPolicy(facts);
+  const decision = invokeNativeCoreAction('dsh_drift', facts);
   const findings = profileFindings(desktop, headless, root, decision);
   if (decision.codes.includes('configured_provider_missing_in_headless')) {
     findings.push({

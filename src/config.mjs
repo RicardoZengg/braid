@@ -29,7 +29,7 @@ import {
   UI_PREF_KEYS,
 } from './config-patch.mjs';
 import { replaceFile, withStateLock } from './state-lock.mjs';
-import { invokeNativeRuntimeOp, resolveCoreBackend } from './native-core.mjs';
+import { invokeNativeRuntimeOp } from './native-core.mjs';
 
 export { BUILTIN_CONFIG, CONFIGURABLE_AGENT_IDS, TARGET_MODEL_SHORTCUTS };
 export const CONFIG_OVERRIDES_SYMBOL = Symbol('braid.configOverrides');
@@ -590,11 +590,7 @@ export function loadEffectiveConfig({
 } = {}) {
   const explicit = explicitConfigPath || process.env.BRAID_CONFIG || null;
   const home = braidHomeDir();
-  if (
-    resolveCoreBackend() !== 'js' &&
-    path.isAbsolute(home) &&
-    (!workspaceRoot || path.isAbsolute(workspaceRoot))
-  ) {
+  if (path.isAbsolute(home) && (!workspaceRoot || path.isAbsolute(workspaceRoot))) {
     const paths = { home, includeRoutingLayers };
     if (workspaceRoot) paths.root = workspaceRoot;
     if (!process.env.BRAID_HOME && !process.env.BRAID_CONFIG_DIR) {
@@ -604,22 +600,20 @@ export function loadEffectiveConfig({
     if (routingDraft !== undefined) paths.draft = JSON.stringify(routingDraft);
     try {
       const result = invokeNativeRuntimeOp('config_load', paths);
-      if (result) {
-        if (Array.isArray(result.routingLayersJson) && Array.isArray(result.routingLayers)) {
-          for (let i = 0; i < result.routingLayers.length; i++) {
-            if (typeof result.routingLayersJson[i] === 'string') {
-              result.routingLayers[i].routing = JSON.parse(result.routingLayersJson[i]);
-            }
+      if (Array.isArray(result.routingLayersJson) && Array.isArray(result.routingLayers)) {
+        for (let i = 0; i < result.routingLayers.length; i++) {
+          if (typeof result.routingLayersJson[i] === 'string') {
+            result.routingLayers[i].routing = JSON.parse(result.routingLayersJson[i]);
           }
-          delete result.routingLayersJson;
         }
-        if (typeof result.globalRoutingUiJson === 'string') {
-          result.globalRoutingUi = JSON.parse(result.globalRoutingUiJson);
-          delete result.globalRoutingUiJson;
-        }
-        Object.defineProperty(result.config, CONFIG_OVERRIDES_SYMBOL, { value: result.overrides });
-        return result;
+        delete result.routingLayersJson;
       }
+      if (typeof result.globalRoutingUiJson === 'string') {
+        result.globalRoutingUi = JSON.parse(result.globalRoutingUiJson);
+        delete result.globalRoutingUiJson;
+      }
+      Object.defineProperty(result.config, CONFIG_OVERRIDES_SYMBOL, { value: result.overrides });
+      return result;
     } catch (err) {
       // Replay read-only validation for the public filename and routing diagnostics.
       if (!['invalid_input', 'unauthorized', 'execution_failed'].includes(err.category)) throw err;

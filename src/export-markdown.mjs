@@ -12,7 +12,7 @@ import {
   readFinalStatusMeta,
   repoRoot,
 } from './job-store.mjs';
-import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
+import { invokeNativeReadonlyQuery } from './native-core.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import { collectFlowChildIds, collectThreadJobIds } from './session-tree.mjs';
 import { readTextRetry } from './state-lock.mjs';
@@ -225,7 +225,7 @@ export function buildRedactedMarkdownExport(
   );
   const selected = allJobs.filter((entry) => ids.has(entry.id));
   let evidence = null;
-  if (resolveCoreBackend() !== 'js' && selected.every((j) => j.target && j.status)) {
+  if (selected.every((j) => j.target && j.status)) {
     const entries = selected.map((entry) => {
       const row = { job: entry };
       const final = readFinalStatusMeta(entry);
@@ -242,7 +242,7 @@ export function buildRedactedMarkdownExport(
       id: job.id,
       thread: Boolean(includeThread),
     });
-    if (evidence) redactedMatches = evidence.redacted_matches;
+    redactedMatches = evidence.redacted_matches;
   }
   let markdown;
   let turnCount = 1;

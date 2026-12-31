@@ -32,21 +32,12 @@ export function installPlan(
     binary: Boolean(discovered[id]?.binary),
     enabled: config?.agents?.[id]?.enabled !== false,
   }));
-  const decision = invokeNativeCoreAction('install_plan', {
+  return invokeNativeCoreAction('install_plan', {
     host,
     hosts: INSTALLABLE_HOSTS,
     targets,
     force,
   });
-  if (decision) return decision;
-  if (host !== 'all' && !INSTALLABLE_HOSTS.includes(host))
-    throw new Error('Invalid installation host');
-  return {
-    hosts: host === 'all' ? INSTALLABLE_HOSTS : [host],
-    mount: targets.filter((t) => force || (t.installed && t.enabled)).map((t) => t.id),
-    pin: targets.filter((t) => t.installed && t.binary).map((t) => t.id),
-    registerDsh: host === 'dsh',
-  };
 }
 
 function writeJsonFile(filePath, data) {
@@ -150,21 +141,13 @@ export function registrationReceipt({
   error = '',
   nextCommand = '',
 } = {}) {
-  const decision = invokeNativeCoreAction('registration_receipt', {
+  return invokeNativeCoreAction('registration_receipt', {
     dryRun,
     attempted,
     ok,
     error,
     nextCommand,
   });
-  if (decision) return decision;
-  if (dryRun) return { registration_status: 'prepared' };
-  if (attempted && ok) return { registration_status: 'registered' };
-  const receipt = attempted
-    ? { registration_status: 'failed', error: error || 'registration command failed' }
-    : { registration_status: 'manual_step_required' };
-  if (nextCommand) receipt.next_command = nextCommand;
-  return receipt;
 }
 
 export function registrationFailureReason(registration, fallback = 'registration command failed') {
@@ -366,17 +349,7 @@ function bundleManifest(root, ...parts) {
 
 function ownedBundle(host, plugin, market = null) {
   const decision = invokeNativeCoreAction('uninstall_scope', { host, plugin, market });
-  if (decision) return decision.owned === true;
-  return (
-    plugin?.name === 'braid' &&
-    (host === 'agy'
-      ? plugin.repository === REPO_URL
-      : market?.name === 'braid-local' &&
-        Array.isArray(market.plugins) &&
-        market.plugins.some(
-          (item) => item?.name === 'braid' && item.source?.path === './plugins/braid'
-        ))
-  );
+  return decision.owned === true;
 }
 
 function removeEmpty(dir) {

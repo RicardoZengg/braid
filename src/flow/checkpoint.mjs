@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { resolveCoreBackend } from '../native-core.mjs';
 import {
   currentExecution,
   inspectJob,
@@ -250,7 +249,7 @@ export function cancelStagedWorkflowCheckpoint(
   root,
   { trajectoryDir = null, expected = null, snapshot = null } = {}
 ) {
-  if (resolveCoreBackend() !== 'js' && !trajectoryDir) {
+  if (!trajectoryDir) {
     const job = lookupJob(flowId, root)?.job;
     const status = job && liveJobStatus(job);
     if (
@@ -675,7 +674,7 @@ export function approveStagedWorkflow(flowId, stageKey, { approvedVia = 'cli', r
   const found = lookupJob(flowId, root);
   if (!found?.job) return { ok: false, error: `Flow job "${flowId}" not found.` };
   const targetRoot = found.root;
-  if (resolveCoreBackend() !== 'js' && approvedVia === 'cli' && found.job.workflow) {
+  if (approvedVia === 'cli' && found.job.workflow) {
     const stage = pendingApproval(found.job.workflow, stageKey);
     const approved = stage && controlCheckpoint(found.job, targetRoot, 'approve', stage);
     if (approved?.conflict) return approved;
@@ -812,7 +811,7 @@ export function claimStagedFlowResume(
   root,
   { approveStageKey = null, approvedVia = 'ui', expected, claimTtlMs = RESUME_CLAIM_TTL_MS } = {}
 ) {
-  if (resolveCoreBackend() !== 'js' && claimTtlMs === RESUME_CLAIM_TTL_MS) {
+  if (claimTtlMs === RESUME_CLAIM_TTL_MS) {
     const claim = nativeClaim(flowId, root, expected, { approveStageKey, approvedVia });
     if (claim) return claim;
   }
@@ -871,7 +870,7 @@ export function claimStagedFlowRerun(
   } catch (err) {
     return { ok: false, error: err?.why || err?.message || `Unknown stage "${fromStageKey}".` };
   }
-  if (resolveCoreBackend() !== 'js' && claimTtlMs === RESUME_CLAIM_TTL_MS) {
+  if (claimTtlMs === RESUME_CLAIM_TTL_MS) {
     const claim = nativeClaim(flowId, root, expected, { fromStageKey, def });
     if (claim) return claim;
   }

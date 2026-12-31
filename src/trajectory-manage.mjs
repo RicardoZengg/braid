@@ -1,15 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { braidHomeDir, realpathNative, workspaceTrajectoryDir } from './config.mjs';
-import {
-  collectActiveFlowIds,
-  liveJobStatus,
-  retryArtifactCleanup,
-  settleArtifacts,
-} from './job-store.mjs';
-import { invokeNativeStateOp, resolveCoreBackend } from './native-core.mjs';
+import { collectActiveFlowIds, liveJobStatus, retryArtifactCleanup } from './job-store.mjs';
+import { invokeNativeStateOp } from './native-core.mjs';
 import { lookupWorkspaceRootInRepoIndex, removeTrajectoryFromRepoIndex } from './repo-family.mjs';
-import { readTextRetry, withStateLock, withStoreLock } from './state-lock.mjs';
+import { readTextRetry, withStoreLock } from './state-lock.mjs';
 
 const SAFE_TRAJ_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}$/u;
 
@@ -343,7 +338,6 @@ function bareLegacyState(trajDir, state, locked = false) {
 }
 
 function nativeTrajectory(safe, activeWorkspace, includeExtras, dryRun) {
-  if (resolveCoreBackend() === 'js') return null;
   const { id, trajDir } = safe;
   const payload = {
     home: path.resolve(braidHomeDir()),
@@ -369,7 +363,6 @@ function nativeTrajectory(safe, activeWorkspace, includeExtras, dryRun) {
     retryArtifactCleanup(trajDir);
   }
   const plan = invokeNativeStateOp('trajectory_delete_plan', payload);
-  if (!plan) return null;
   if (!check.ok) return check;
   if (
     plan.reason_code === 'read_error' &&
@@ -380,9 +373,7 @@ function nativeTrajectory(safe, activeWorkspace, includeExtras, dryRun) {
     return check;
   }
   if (plan.can_delete && dryRun) return check;
-  const result = plan.can_delete
-    ? invokeNativeStateOp('trajectory_delete', payload, { mode: 'rust' })
-    : plan;
+  const result = plan.can_delete ? invokeNativeStateOp('trajectory_delete', payload) : plan;
   if (result.deleted) return deletedTrajectory(check);
   const reason = result.reason_code || 'delete_failed';
   return {
@@ -407,19 +398,7 @@ export function inspectTrajectoryDeletion(
 ) {
   const safe = resolveSafeTrajectoryDir(trajectoryId);
   if (!safe.ok) return { ...safe, can_delete: false, reason_code: safe.code };
-  const native = nativeTrajectory(safe, activeWorkspace, includeExtras, true);
-  if (native) return native;
-  const lockPath = path.join(safe.trajDir, 'state.lock');
-  return withStateLock(lockPath, () =>
-    evaluateDeletionSafety({
-      id: safe.id,
-      trajDir: safe.trajDir,
-      stateRes: readTrajectoryStateStrict(safe.trajDir),
-      extras: scanTrajectoryExtras(safe.trajDir),
-      activeWorkspace,
-      includeExtras: Boolean(includeExtras),
-    })
-  );
+  return nativeTrajectory(safe, activeWorkspace, includeExtras, true);
 }
 
 export function deleteTrajectoryById(
@@ -433,14 +412,13 @@ export function deleteTrajectoryById(
   let inspection;
   try {
     const native = nativeTrajectory(safe, activeWorkspace, includeExtras, dryRun);
-    if (native && (dryRun || !native.can_delete || native.deleted)) {
+    if (dryRun || !native.can_delete || native.deleted) {
       return { deleted: false, dry_run: Boolean(dryRun), ...native };
     }
     // Only the bare legacy case needs the host's per-index check under the native lock.
-    const lock = native ? withStoreLock : withStateLock;
-    inspection = lock(path.join(trajDir, 'state.lock'), () => {
+    inspection = withStoreLock(path.join(trajDir, 'state.lock'), () => {
       const stateRes = readTrajectoryStateStrict(trajDir);
-      if (native && !bareLegacyState(trajDir, stateRes.state, true)) {
+      if (!bareLegacyState(trajDir, stateRes.state, true)) {
         return {
           ok: false,
           status: 409,
@@ -448,15 +426,6 @@ export function deleteTrajectoryById(
           reason_code: 'concurrent_change',
           error: 'Trajectory changed during deletion; refusing to remove it.',
         };
-      }
-      if (
-        !dryRun &&
-        stateRes.ok &&
-        !stateRes.state.jobs.length &&
-        Array.isArray(stateRes.state.pending_artifacts) &&
-        stateRes.state.pending_artifacts.length
-      ) {
-        settleArtifacts(path.join(trajDir, 'state.json'), stateRes.state);
       }
       const check = evaluateDeletionSafety({
         id: safe.id,
@@ -466,7 +435,7 @@ export function deleteTrajectoryById(
         activeWorkspace,
         includeExtras: Boolean(includeExtras),
       });
-      if (!check.ok || !check.can_delete || dryRun) return check;
+      if (!check.ok || !check.can_delete) return check;
       // 持锁后原子改名隔离；并发写入只能落到已不存在的原路径。
       const trash = path.join(
         path.dirname(trajDir),
@@ -489,6 +458,7 @@ export function deleteTrajectoryById(
       return check;
     });
   } catch (err) {
+    if (err?.category === 'capability_unavailable') throw err;
     const notFound = err?.code === 'ENOENT';
     return {
       ok: false,
@@ -504,7 +474,6 @@ export function deleteTrajectoryById(
   if (!inspection.ok || !inspection.can_delete) {
     return { ...inspection, deleted: false, dry_run: Boolean(dryRun) };
   }
-  if (dryRun) return { ...inspection, deleted: false, dry_run: true };
   try {
     fs.rmSync(quarantined, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   } catch (err) {

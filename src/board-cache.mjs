@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { braidHomeDir, enabledAgentsMap, loadEffectiveConfig } from './config.mjs';
-import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
+import { invokeNativeReadonlyQuery } from './native-core.mjs';
 import { stripDeliverableFooter } from './envelope.mjs';
 import { readJobEventTimeline } from './job-events-stream.mjs';
 import {
@@ -37,14 +37,13 @@ const FOOTER_LINE_RE =
   /^\s*(?:-{3,}\s*$|\[braid\s+(?:workspace\s+delta|verification|flow\s+profile|warning)\b)/iu;
 
 export function readWorkspaceConfig(root) {
-  if (resolveCoreBackend() !== 'js' && root && path.isAbsolute(root)) {
+  if (root && path.isAbsolute(root)) {
     const paths = { root, home: braidHomeDir() };
     if (!process.env.BRAID_HOME && !process.env.BRAID_CONFIG_DIR) {
       paths.legacy = path.join(os.homedir(), '.config', 'braid', 'config.json');
     }
     if (process.env.BRAID_CONFIG) paths.explicit = path.resolve(process.env.BRAID_CONFIG);
-    const result = invokeNativeReadonlyQuery('policy.effective', paths);
-    if (result) return result.config;
+    return invokeNativeReadonlyQuery('policy.effective', paths).config;
   }
   return loadEffectiveConfig({ workspaceRoot: root }).config;
 }
@@ -486,7 +485,7 @@ export function buildIncrementalJobDetail({
   try {
     size = fs.statSync(eventsFile).size;
   } catch {}
-  if (rawJob && resolveCoreBackend() !== 'js') {
+  if (rawJob) {
     const result = invokeNativeReadonlyQuery('query.detail', {
       workspace,
       trajectory: item.trajectory_id,
@@ -495,7 +494,7 @@ export function buildIncrementalJobDetail({
       detail: { id: jobId, since_offset: requestedOffset, timeline_only: true },
     });
     // Keep the host's byte-offset timeline and compact, already redacted live projection.
-    if (result) return { ...result, job: item, progress, timeline };
+    return { ...result, job: item, progress, timeline };
   }
   return {
     ok: true,

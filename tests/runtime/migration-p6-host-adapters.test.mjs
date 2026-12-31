@@ -29,16 +29,16 @@ function sandbox(t) {
   return root;
 }
 
-test('only a missing preflight capability allows auto fallback', (t) => {
+test('missing preflight capability and forced JS fail closed before dispatch', (t) => {
   const missing = path.join(sandbox(t), 'missing.node');
-  const invoke = (mode) =>
-    bridge.invokeNativeCoreAction('dispatch_plan', {}, { mode, nodePath: missing });
-  assert.equal(invoke('js'), null);
-  assert.equal(invoke('auto'), null);
-  assert.throws(() => invoke('rust'), {
-    category: 'capability_unavailable',
-    effect: 'not_applied',
-  });
+  for (const mode of [undefined, 'auto', 'rust', 'js']) {
+    const options = { mode, nodePath: mode === 'js' ? nodePath : missing };
+    assert.throws(() => bridge.invokeNativeCoreAction('dispatch_plan', {}, options), {
+      category: 'capability_unavailable',
+      effect: 'not_applied',
+      message: mode === 'js' ? /retired/i : /reinstall.*roll back/i,
+    });
+  }
 });
 
 test(
@@ -119,40 +119,42 @@ test(
       process.env = env;
       bridge.resetNativeCoreForTest();
     });
-    for (const mode of ['rust', 'js']) {
-      process.env = {
-        ...env,
-        CI: '1',
-        BRAID_UPDATE_URL: 'http://127.0.0.1/',
-        BRAID_NO_UPDATE_CHECK: '0',
-        BRAID_CORE_BACKEND: mode,
-        BRAID_RUST_NODE_PATH: nodePath,
-      };
-      let calls = 0;
-      const opts = {
-        cachePath: path.join(root, mode),
-        ttlMs: 60_000,
-        fetchImpl: async () => {
-          calls++;
-          return {
-            ok: true,
-            json: async () => (calls === 1 ? { tag_name: 'v9.9.9' } : { version: '9.9.8' }),
-          };
-        },
-      };
-      assert.equal((await checkForUpdate({ ...opts, url: DEFAULT_UPDATE_URL })).reason, 'test-env');
-      assert.equal(calls, 0);
-      assert.equal((await checkForUpdate(opts)).latest_version, '9.9.9');
-      assert.equal((await checkForUpdate(opts)).cached, true);
-      assert.equal((await checkForUpdate({ ...opts, force: true })).latest_version, '9.9.8');
-      assert.equal(bridge.getNativeCoreStatus().backend, mode);
-      assert.equal(calls, 2);
-    }
+    process.env = {
+      ...env,
+      CI: '1',
+      BRAID_UPDATE_URL: 'http://127.0.0.1/',
+      BRAID_NO_UPDATE_CHECK: '0',
+      BRAID_RUST_NODE_PATH: nodePath,
+    };
+    let calls = 0;
+    const opts = {
+      cachePath: path.join(root, 'cache.json'),
+      ttlMs: 60_000,
+      fetchImpl: async () => {
+        calls++;
+        return {
+          ok: true,
+          json: async () => (calls === 1 ? { tag_name: 'v9.9.9' } : { version: '9.9.8' }),
+        };
+      },
+    };
+    assert.equal((await checkForUpdate({ ...opts, url: DEFAULT_UPDATE_URL })).reason, 'test-env');
+    assert.equal(calls, 0);
+    assert.equal((await checkForUpdate(opts)).latest_version, '9.9.9');
+    assert.equal((await checkForUpdate(opts)).cached, true);
+    assert.equal((await checkForUpdate({ ...opts, force: true })).latest_version, '9.9.8');
+    assert.equal(bridge.getNativeCoreStatus().backend, 'rust');
+    process.env.BRAID_CORE_BACKEND = 'js';
+    await assert.rejects(checkForUpdate({ ...opts, force: true }), {
+      category: 'capability_unavailable',
+      effect: 'not_applied',
+    });
+    assert.equal(calls, 2);
   }
 );
 
 test(
-  'management decisions match JS and preserve unrelated files on repeated uninstall',
+  'native management decisions preserve unrelated files on repeated uninstall',
   release,
   async (t) => {
     const root = sandbox(t);
@@ -166,77 +168,70 @@ test(
       fake,
       `if (process.argv.includes('--help')) console.log('--profile'); else process.exitCode=7;`
     );
-    const decisions = [];
-    for (const mode of ['rust', 'js']) {
-      const home = path.join(root, mode);
-      process.env = {
-        ...env,
-        BRAID_HOME: home,
-        BRAID_CONFIG_DIR: home,
-        DSH_HOME: home,
-        BRAID_CORE_BACKEND: mode,
-        BRAID_RUST_NODE_PATH: nodePath,
-        BRAID_NO_UPDATE_CHECK: '0',
-      };
-      const opts = {
-        packageRoot: path.join(home, 'pkg'),
-        marketplaceRoot: path.join(home, 'market'),
-        config: { agents: { codex: { enabled: false } } },
-        discovered: { codex: { installed: true }, dsh: { binary: fake } },
-        registerWithCodexCli: false,
-      };
-      const dry = installForCodexHost({ ...opts, dryRun: true });
-      assert.equal(bridge.getNativeCoreStatus().backend, mode);
-      assert.equal(fs.existsSync(home), false);
-      const failed = installForDshHost({ ...opts, registerWithDshCli: true });
-      assert.equal(failed.registration_status, 'failed');
-      assert.match(failed.next_command, /dsh plugin/);
-      const denied = () => {
-        throw Object.assign(new Error('read only'), { code: 'EROFS' });
-      };
-      assert.equal(guardPackageRootWrite(denied, 'test'), null);
-      const install = detectInstallMode({ repoRoot: home, accessSync: denied });
-      assert.equal(install.can_auto_update, false);
-      let calls = 0;
-      const update = await checkForUpdate({
-        config: { updateCheck: false },
-        force: true,
-        url: 'http://localhost/',
-        fetchImpl: () => {
-          calls++;
-        },
+    const home = path.join(root, 'home');
+    process.env = {
+      ...env,
+      BRAID_HOME: home,
+      BRAID_CONFIG_DIR: home,
+      DSH_HOME: home,
+      BRAID_RUST_NODE_PATH: nodePath,
+      BRAID_NO_UPDATE_CHECK: '0',
+    };
+    const opts = {
+      packageRoot: path.join(home, 'pkg'),
+      marketplaceRoot: path.join(home, 'market'),
+      config: { agents: { codex: { enabled: false } } },
+      discovered: { codex: { installed: true }, dsh: { binary: fake } },
+      registerWithCodexCli: false,
+    };
+    const dry = installForCodexHost({ ...opts, dryRun: true });
+    assert.equal(bridge.getNativeCoreStatus().backend, 'rust');
+    assert.deepEqual(dry.skills, ['braid:jobs']);
+    assert.equal(fs.existsSync(home), false);
+    const failed = installForDshHost({ ...opts, registerWithDshCli: true });
+    assert.equal(failed.registration_status, 'failed');
+    assert.match(failed.next_command, /dsh plugin/);
+    const denied = () => {
+      throw Object.assign(new Error('read only'), { code: 'EROFS' });
+    };
+    assert.equal(guardPackageRootWrite(denied, 'test'), null);
+    const install = detectInstallMode({ repoRoot: home, accessSync: denied });
+    assert.equal(install.can_auto_update, false);
+    let calls = 0;
+    const update = await checkForUpdate({
+      config: { updateCheck: false },
+      force: true,
+      url: 'http://localhost/',
+      fetchImpl: () => {
+        calls++;
+      },
+    });
+    assert.equal(calls, 0);
+    assert.equal(update.reason, 'disabled');
+    installForCodexHost(opts);
+    const keep = path.join(opts.marketplaceRoot, 'unrelated.json');
+    fs.writeFileSync(keep, '{}');
+    const drift = detectDshConfigDrift({
+      dshHome: home,
+      braidConfig: { defaults: { dsh: { provider: 'custom' } } },
+    });
+    const report = checkTargetCliContract('dsh', fake);
+    assert.equal(report.ok, false);
+    assert.equal(report.verified_flags, 1);
+    assert.equal(drift.ok, false);
+    assert.deepEqual(
+      drift.findings.map((f) => f.code),
+      ['configured_provider_missing_in_headless']
+    );
+    for (const removed of [true, false]) {
+      const out = runUninstall({
+        host: 'codex',
+        codexMarketplaceRoot: opts.marketplaceRoot,
+        registerWithCli: false,
       });
-      assert.equal(calls, 0);
-      assert.equal(update.reason, 'disabled');
-      installForCodexHost(opts);
-      const keep = path.join(opts.marketplaceRoot, 'unrelated.json');
-      fs.writeFileSync(keep, '{}');
-      const drift = detectDshConfigDrift({
-        dshHome: home,
-        braidConfig: { defaults: { dsh: { provider: 'custom' } } },
-      });
-      const report = checkTargetCliContract('dsh', fake);
-      assert.equal(report.ok, false);
-      assert.equal(report.verified_flags, 1);
-      assert.equal(drift.ok, false);
-      decisions.push({
-        report,
-        dry: dry.skills,
-        install,
-        update,
-        codes: drift.findings.map((f) => f.code),
-      });
-      for (const removed of [true, false]) {
-        const out = runUninstall({
-          host: 'codex',
-          codexMarketplaceRoot: opts.marketplaceRoot,
-          registerWithCli: false,
-        });
-        assert.equal(out.results[0].removed, removed);
-        assert.equal(fs.readFileSync(keep, 'utf8'), '{}');
-      }
+      assert.equal(out.results[0].removed, removed);
+      assert.equal(fs.readFileSync(keep, 'utf8'), '{}');
     }
-    assert.deepEqual(decisions[0], decisions[1]);
   }
 );
 

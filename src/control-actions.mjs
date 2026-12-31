@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { invokeNativeCoreAction, resolveCoreBackend } from './native-core.mjs';
+import { invokeNativeCoreAction } from './native-core.mjs';
 import { gitBranch } from './envelope.mjs';
 import { dshSessionStoreStatus } from './drivers/dsh-protocol.mjs';
 import { isSafeSessionId } from './host-sessions.mjs';
@@ -50,15 +50,11 @@ import {
 import { dispatchSend, formatSendJsonPayload } from './dispatch-service.mjs';
 import { launchForkJob } from './fork.mjs';
 import { buildCompactHandoffSummary, launchHandoffJob } from './handoff.mjs';
-import {
-  callbackRetryReason,
-  callbackTargetFingerprint,
-  dispatchJobCallbacks,
-} from './job-callbacks.mjs';
+import { callbackTargetFingerprint, dispatchJobCallbacks } from './job-callbacks.mjs';
 import { collectUsageLedger } from './usage-ledger.mjs';
 import { discoverAllTargetsAsync, isExecutableFile, resolveTargetBinary } from './targets.mjs';
-import { recoveryRevision, recoveryScope } from './recovery.mjs';
-import { previewSteer, readSteerReceipt, steerExecutionId } from './steer.mjs';
+import { recoveryRevision } from './recovery.mjs';
+import { previewSteer, readSteerReceipt } from './steer.mjs';
 import { readWithWorkerProbe } from './process-tree.mjs';
 import { executeSteer, steerRoots } from './steer-runtime.mjs';
 import {
@@ -347,17 +343,11 @@ function controlScope(root, host, sessionId) {
 
 function currentSelection(scope, job, payload) {
   const selected = invokeNativeCoreAction('recovery_selection', { ...scope, id: job.id });
-  if (selected)
-    return (
-      selected.id === job.id &&
-      selected.trajectoryId === payload.trajectoryId &&
-      selected.executionId === payload.executionId &&
-      selected.recoveryRevision === payload.recoveryRevision
-    );
   return (
-    !recoveryScope(job, scope.facts.host, scope.facts.sessionId) &&
-    steerExecutionId(job) === payload.executionId &&
-    recoveryRevision(job) === payload.recoveryRevision
+    selected.id === job.id &&
+    selected.trajectoryId === payload.trajectoryId &&
+    selected.executionId === payload.executionId &&
+    selected.recoveryRevision === payload.recoveryRevision
   );
 }
 
@@ -587,7 +577,6 @@ function launchFacts(scope, target, job) {
 }
 
 function controlPlan(scope, action, p, job) {
-  if (resolveCoreBackend() === 'js') return null;
   const target = String(p.to || job?.target || '')
     .trim()
     .toLowerCase();
@@ -632,17 +621,15 @@ function handleSendAction({ workspace, sessionId, payload, currentHost }) {
   }
   try {
     const opts = buildControlSendOptions({ workspace, sessionId, payload, currentHost, cwd });
-    const plan = controlPlan(
+    const { spec } = controlPlan(
       controlScope(repoRoot(workspace || cwd), currentHost, sessionId),
       'send',
       opts
     );
-    if (plan) {
-      opts.to = plan.spec.target;
-      opts.readonly = plan.spec.readonly;
-      opts.restricted = plan.spec.permissions === 'restricted';
-      opts.unrestricted = plan.spec.permissions === 'unrestricted';
-    }
+    opts.to = spec.target;
+    opts.readonly = spec.readonly;
+    opts.restricted = spec.permissions === 'restricted';
+    opts.unrestricted = spec.permissions === 'unrestricted';
     const { record } = dispatchSend(opts);
     return {
       ok: true,
@@ -768,9 +755,7 @@ async function handleCallbackRetry({ workspace, trajectoryDir, payload, expected
       kind,
       attemptId: expectedAttemptId,
     });
-    retryReason = decision
-      ? decision.reason
-      : callbackRetryReason(current, config, kind, { expectedAttemptId });
+    retryReason = decision.reason;
   } catch (error) {
     return controlFailure(error);
   }

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { publishConfigDraft } from './config-patch.mjs';
-import { invokeNativeStateOp, resolveCoreBackend } from './native-core.mjs';
+import { invokeNativeStateOp } from './native-core.mjs';
 
 const pause = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
 
@@ -158,9 +158,8 @@ export const nativeStateLockHeld = (dir) => nativeLocks.has(path.resolve(dir, 's
 // low-level lock primitive can still use the portable directory protocol.
 export function withStoreLock(lock, change) {
   const file = path.resolve(lock);
-  const options = { mode: resolveCoreBackend(), nodePath: process.env.BRAID_RUST_NODE_PATH };
-  const result = invokeNativeStateOp('lock_acquire', { path: file }, options);
-  if (!result) return withDirectoryLock(lock, change);
+  const nodePath = process.env.BRAID_RUST_NODE_PATH;
+  const result = invokeNativeStateOp('lock_acquire', { path: file }, { nodePath });
   if (result.timeout)
     throw new Error(
       `Timed out acquiring braid state lock: ${lock}. ` +
@@ -173,7 +172,7 @@ export function withStoreLock(lock, change) {
   } finally {
     lockDepth--;
     nativeLocks.delete(file);
-    invokeNativeStateOp('lock_release', { path: file }, { ...options, mode: 'rust' });
+    invokeNativeStateOp('lock_release', { path: file }, { nodePath, mode: 'rust' });
   }
 }
 

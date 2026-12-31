@@ -49,15 +49,7 @@ export function compareSemver(a, b) {
   const pa = parseSemver(a);
   const pb = parseSemver(b);
   if (!pa || !pb) return 0;
-  const decision = invokeNativeCoreAction('compare_version', { a: pa, b: pb });
-  if (decision) return decision.order;
-  for (let i = 0; i < 3; i += 1) {
-    if (pa.parts[i] !== pb.parts[i]) return pa.parts[i] > pb.parts[i] ? 1 : -1;
-  }
-  if (pa.pre === pb.pre) return 0;
-  if (!pa.pre) return 1;
-  if (!pb.pre) return -1;
-  return pa.pre > pb.pre ? 1 : -1;
+  return invokeNativeCoreAction('compare_version', { a: pa, b: pb }).order;
 }
 
 export function updateCheckCachePath() {
@@ -95,18 +87,8 @@ function updatePolicy(
     ttl: resolveTtlMs(ttlMs),
     failed: Boolean(cache?.error),
   };
-  const decision = invokeNativeCoreAction('update_policy', facts);
-  if (decision) return { ...decision, endpoint };
-  let skip = null;
-  if (['1', 'true'].includes(facts.env) || (!facts.enabled && !facts.manual)) skip = 'disabled';
-  else if (offline) skip = 'offline';
-  else if (facts.testEnv && !facts.customUrl) skip = 'test-env';
-  else if (!facts.fetch) skip = 'no-fetch';
-  const ttl = facts.failed ? Math.min(facts.ttl, FAILURE_BACKOFF_MS) : facts.ttl;
-  return { skip, cached: !force && facts.age !== null && facts.age < ttl, endpoint };
+  return { ...invokeNativeCoreAction('update_policy', facts), endpoint };
 }
-
-const FAILURE_BACKOFF_MS = 10 * 60 * 1000;
 
 function resolveTtlMs(explicitTtlMs) {
   if (Number.isFinite(explicitTtlMs) && explicitTtlMs >= 0) return explicitTtlMs;
@@ -394,7 +376,7 @@ export function detectInstallMode({
     writable = false;
   }
   const facts = { host, root, git, writable };
-  const decision = invokeNativeCoreAction('update_mode', facts) ?? legacyInstallMode(facts);
+  const decision = invokeNativeCoreAction('update_mode', facts);
   const manual = {
     'local-git': 'git pull && npm run sync:ui && node bin/braid.mjs install',
     'codex-remote-cache': 'Update Braid from Codex Plugins Manager (or reinstall from marketplace)',
@@ -404,27 +386,6 @@ export function detectInstallMode({
     manual[decision.install_mode] ||
     'npm install -g @ricardozengg/braid@<version> && braid install --host ' + updateHostArg(host);
   return { ...decision, upgrade_command: withTargetVersion(command, targetVersion) };
-}
-
-function legacyInstallMode({ host, root, git, writable }) {
-  const mode = (install_mode, downgrade_reason) => ({
-    install_mode,
-    downgrade_reason,
-    can_auto_update: !downgrade_reason,
-  });
-  if (git) return mode('local-git', 'git-checkout');
-  if (host === 'codex')
-    return root.includes('/.codex/plugins/cache/braid/')
-      ? mode('codex-remote-cache', 'codex-remote-plugin')
-      : mode('codex-local-marketplace', 'codex-local-plugin');
-  if (host === 'dsh')
-    return mode(
-      root.includes('/.dsh/profiles/') && root.includes('/node_modules/')
-        ? 'dsh-remote-plugin'
-        : 'dsh-local-path',
-      'dsh-inprocess-plugin'
-    );
-  return mode('global-npm', writable ? null : 'readonly-prefix');
 }
 
 /**

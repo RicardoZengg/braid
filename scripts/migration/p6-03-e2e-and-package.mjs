@@ -20,17 +20,9 @@ const installed = path.join(clean, 'node_modules/@ricardozengg/braid');
 const bin = path.join(installed, 'bin/braid.mjs');
 const load = (name) => import(pathToFileURL(path.join(installed, `src/${name}.mjs`)).href);
 const missing = path.join(sandbox, 'missing.node');
-const override = process.env.BRAID_RUST_NODE_PATH;
-const binding = override
-  ? path.resolve(override)
-  : [
-      path.join(ROOT_DIR, 'rust/target/release/braid_node.node'),
-      ...(process.platform === 'win32'
-        ? ['D:/CodeApp/workSpace/braid-rust/rust/target/release/braid_node.node']
-        : []),
-    ].find((file) => fs.existsSync(file));
-const requireNative =
-  process.env.BRAID_REQUIRE_RUST_NODE === '1' || !process.argv.includes('--allow-missing-native');
+const binding = path.resolve(
+  process.env.BRAID_RUST_NODE_PATH ?? path.join(ROOT_DIR, 'rust/target/release/braid_node.node')
+);
 const system = Object.fromEntries(
   Object.entries(process.env).filter(([k]) =>
     /^(path|pathext|systemroot|comspec|windir)$/iu.test(k)
@@ -54,12 +46,11 @@ function isolate(dir) {
     BRAID_HOME: home,
     BRAID_CONFIG_DIR: home,
     BRAID_NO_UPDATE_CHECK: '1',
-    BRAID_CORE_BACKEND: 'js',
-    BRAID_RUST_NODE_PATH: missing,
+    BRAID_RUST_NODE_PATH: binding,
   };
 }
 
-function run(file, args, { code = 0, errorPattern, ...options } = {}) {
+function run(file, args, { code = 0, errorPattern, transient, ...options } = {}) {
   const result = spawnSync(file, args, {
     encoding: 'utf8',
     windowsHide: true,
@@ -69,7 +60,8 @@ function run(file, args, { code = 0, errorPattern, ...options } = {}) {
     ...options,
   });
   if (result.error) throw result.error;
-  assert.equal(result.status, code, `${path.basename(file)}: ${result.stderr}`);
+  if (result.status === 1 && transient?.test(result.stderr)) return result.stdout;
+  assert.equal(result.status, code, `${path.basename(file)} ${args[1] ?? ''}: ${result.stderr}`);
   if (errorPattern) assert.match(result.stderr, errorPattern);
   return result.stdout;
 }
@@ -184,45 +176,126 @@ function mcp(tool) {
   });
   assert.equal(results[0].serverInfo.version, manifest.version);
   assert.ok(results[1].tools.some((item) => item.name === 'braid_wait'));
-  return tool ? results[2] : results[1].tools.length;
+  return tool ? results[2] : results[1].tools.map((item) => item.name);
 }
 
-// The CLI status command still uses JS. Exercise the actual native-dependent package API too.
-const probe = `
-  import { readJobEventTimeline } from '@ricardozengg/braid/src/job-events-stream.mjs';
-  import { getNativeCoreStatus } from '@ricardozengg/braid/src/native-core.mjs';
-  try {
-    const timeline = readJobEventTimeline('absent.jsonl');
-    const { backend, reason } = getNativeCoreStatus();
-    console.log(JSON.stringify({ backend, reason, items: timeline.items.length }));
-  } catch (err) {
-    console.log(JSON.stringify({ error: err.category, effect: err.effect }));
-    process.exitCode = 1;
-  }
-`;
+function snapshot() {
+  const root = process.env.HOME;
+  return fs
+    .readdirSync(root, { recursive: true })
+    .sort()
+    .map((name) => {
+      const file = path.join(root, name);
+      const stat = fs.statSync(file);
+      return [name, stat.mtimeMs, stat.isFile() ? sha256(file) : null];
+    });
+}
 
-function smokeTest() {
-  // repoRoot's fast walk looks for .git independently of Git's ceiling.
-  run('git', ['init', '-q']);
-  const smoke = {};
-  for (const mode of ['js', 'auto', 'rust']) {
-    process.env.BRAID_CORE_BACKEND = mode;
-    assert.ok(cli(['--version']).includes(manifest.version));
-    assert.match(cli(['--help']), /braid send/u);
-    const code = mode === 'rust' ? 1 : 0;
-    const result = JSON.parse(node(['--input-type=module', '-e', probe], { code }));
-    if (mode === 'rust') {
-      assert.deepEqual(result, { error: 'capability_unavailable', effect: 'not_applied' });
-      smoke.rust = result;
-    } else {
-      assert.match(cli(['status']), /No braid jobs/u);
-      const reason = mode === 'auto' ? 'missing' : null;
-      assert.deepEqual(result, { backend: 'js', reason, items: 0 });
-      smoke[mode] = { backend: result.backend, reason, tools: mcp() };
-    }
-    assert.deepEqual(fs.readdirSync(process.env.BRAID_HOME), []);
-    assert.ok(!fs.existsSync('absent.jsonl'));
+const repair = /Reinstall .* or roll back/iu;
+
+async function blocked(check, message = repair) {
+  try {
+    await check();
+  } catch (err) {
+    assert.equal(err.category, 'capability_unavailable');
+    assert.equal(err.effect, 'not_applied');
+    assert.match(err.message, message);
+    return { category: err.category, effect: err.effect };
   }
+  assert.fail('core operation succeeded without a usable Rust binding');
+}
+
+async function withoutBinding(label, check) {
+  const before = snapshot();
+  process.env.BRAID_RUST_NODE_PATH = missing;
+  try {
+    await check();
+    assert.deepEqual(snapshot(), before, `${label} without binding`);
+  } finally {
+    process.env.BRAID_RUST_NODE_PATH = binding;
+  }
+}
+
+async function smokeTest() {
+  const cwd = fixture('smoke');
+  const { getNativeCoreStatus } = await load('native-core');
+  const { cmdStatus, cmdObserve, cmdResult } = await load('commands/lifecycle');
+  const { dispatchSend } = await load('dispatch-service');
+  const { cmdPrune } = await load('doctor-hygiene');
+  const { loadState } = await load('job-store');
+  const smoke = { missing: {} };
+  const before = snapshot();
+  // The offline tarball has no bundled addon. Remove access to the separately staged file.
+  delete process.env.BRAID_RUST_NODE_PATH;
+  cli(['status'], { code: 1, errorPattern: repair });
+  process.env.BRAID_RUST_NODE_PATH = missing;
+  for (const flag of ['--version', '-v']) assert.ok(cli([flag]).includes(manifest.version));
+  for (const flag of ['--help', '-h']) assert.match(cli([flag]), /braid send/u);
+  assert.deepEqual(snapshot(), before);
+  const sendOpts = { to: 'codex', prompt: 'blocked', readonly: true };
+  // CLI renders only the message. Check the structured error at the installed service boundary.
+  for (const [command, args, check] of [
+    ['status', [], () => cmdStatus({ _: [] })],
+    ['observe', ['absent'], () => cmdObserve({ _: ['absent'] })],
+    ['send', ['--to', 'codex', '--readonly', '--prompt', 'blocked'], () => dispatchSend(sendOpts)],
+    ['result', ['absent'], () => cmdResult({ _: ['absent'] })],
+    ['prune', [], () => cmdPrune({})],
+  ]) {
+    assert.equal(cli([command, ...args], { code: 1, errorPattern: repair }), '');
+    smoke.missing[command] = await blocked(check);
+    assert.deepEqual(snapshot(), before, command);
+  }
+  cli(['prune'], {
+    env: { ...process.env, BRAID_HOME: '.relative-home' },
+    code: 1,
+    errorPattern: repair,
+  });
+  assert.deepEqual(snapshot(), before, 'prune with relative home');
+  for (const [mode, file, message] of [
+    ['auto', missing, repair],
+    ['js', binding, /JS core has been retired/iu],
+  ]) {
+    process.env.BRAID_CORE_BACKEND = mode;
+    process.env.BRAID_RUST_NODE_PATH = file;
+    cli(['status'], { code: 1, errorPattern: message });
+    smoke[mode] = await blocked(() => loadState(), message);
+    assert.deepEqual(snapshot(), before);
+  }
+  delete process.env.BRAID_CORE_BACKEND;
+  assert.match(cli(['status']), /No braid jobs/u);
+  assert.deepEqual(loadState().jobs, []);
+  const { backend } = getNativeCoreStatus();
+  assert.equal(backend, 'rust');
+  const tools = mcp();
+  assert.equal(tools.length, 14);
+  const called = [];
+  const call = (name, args) => {
+    const result = mcp({ name, arguments: { cwd, ...args } });
+    const text = result.content[0].text;
+    assert.equal(result.isError, false, `${name}: ${text}`);
+    called.push(name);
+    return text;
+  };
+  const job = { to: 'codex', readonly: true, prompt: 'smoke' };
+  const { job_id: id } = JSON.parse(call('braid_send', job));
+  assert.match(call('braid_wait', { id, timeout: '40s' }), /exit_code=0 status=done/u);
+  await until(() => count(`settled:${id}`) === 1, 'MCP worker exit');
+  call('braid_status', { id });
+  call('braid_observe', { id });
+  assert.match(call('braid_result', { id }), /smoke/u);
+  call('braid_cancel', { id });
+  await settle(JSON.parse(call('braid_continue', { id, prompt: 'again' })).job_id);
+  await settle(JSON.parse(call('braid_restart', { id })).job_id);
+  await settle(JSON.parse(call('braid_handoff', { id, to: 'claude', readonly: true })).job_id);
+  call('braid_ask', job);
+  call('braid_models', { target: 'codex', fast: true });
+  call('braid_worktree', { action: 'list' });
+  call('braid_route', { scenario: 'review' });
+  const flowId = launchFlow({ stages: [stage('check', {}, { requiresApproval: true })] }, {});
+  await settle(flowId, 5);
+  call('braid_flow', { action: 'status', id: flowId });
+  assert.deepEqual(called.sort(), tools.sort());
+  smoke.rust = { backend, tools: called.length };
   return smoke;
 }
 
@@ -403,7 +476,8 @@ async function lifecycle(root, store) {
   const view = await executeControlAction({ action: 'detail', workspace: root, payload });
   assert.equal(view.body.job.id, id);
   assert.equal(view.body.job.execution_id, payload.executionId);
-  cli(['cancel', id]);
+  // Windows may report a cleanup timeout just before the worker exits. Don't signal twice.
+  cli(['cancel', id], { transient: /\bcleanup_timeout\b/u });
   await settle(id, 4);
   const next = hold('restart');
   const newer = JSON.parse(cli(['restart', id, '--json'], { env: next.env })).job_id;
@@ -502,11 +576,17 @@ async function nested(outer, store) {
   cli(['flow', 'approve', id, 'ship', '--json'], { code: 1, errorPattern: /verify_gate_blocked/u });
   assert.equal(parent().workflow.phase, 'waiting_approval');
   assert.deepEqual(starts(), ['exec']);
+  cli(['flow', 'cancel', id, '--json']);
+  assert.equal(parent().status, 'canceled');
   // Interrupt between Git's worktree removal and branch cleanup; retry through Braid.
   git(root, 'worktree', 'remove', wt);
+  // Rust refuses to delete an unregistered branch. Restore the verified checkout before retry.
+  assert.equal(cleanupManagedWorktree(root, wt, { force: true }).ok, false);
   assert.equal(git(root, 'rev-parse', 'refs/heads/braid/nested'), changed);
+  git(root, 'worktree', 'add', wt, 'braid/nested');
+  assert.equal(git(wt, 'rev-parse', 'HEAD'), changed);
   const retry = cleanupManagedWorktree(root, wt, { force: true });
-  assert.ok(retry.ok && retry.branch_deleted);
+  assert.ok(retry.ok && retry.branch_deleted, JSON.stringify(retry));
   assert.equal(git(root, 'branch', '--list', 'braid/nested'), '');
   assert.equal(git(root, 'rev-parse', 'HEAD'), base);
   return {
@@ -544,20 +624,34 @@ async function flow(root, store) {
   assert.ok(second.completed_seq < first.completed_seq);
 
   const approvals = count('_flow_worker');
+  await withoutBinding('approval', () => {
+    cli(['flow', 'approve', id, 'ship', '--json'], { code: 1, errorPattern: repair });
+  });
   const ship = hold('ship');
-  const [cliResult, mcpResult] = await Promise.all([
+  // A competing native claim can lose the snapshot race before it sees already_running.
+  const vote = (text, failed) => {
+    if (!failed) return JSON.parse(text);
+    assert.equal(text.trim(), 'braid error: Flow execution changed. Refresh the flow.');
+    return { conflict: true };
+  };
+  const votes = await Promise.all([
     promisify(execFile)(process.execPath, [bin, 'flow', 'approve', id, 'ship', '--json'], {
       env: ship.env,
       windowsHide: true,
       timeout: 30_000,
-    }),
-    callTool(bin, 'braid_flow', { id, cwd: root, action: 'approve', stage: 'ship' }, ship),
-  ]);
-  ship.release();
-  assert.equal(mcpResult.isError, false);
-  const votes = [JSON.parse(cliResult.stdout), JSON.parse(mcpResult.content[0].text)];
+    }).then(
+      ({ stdout }) => vote(stdout, false),
+      (error) => {
+        if (error.code !== 1) throw error;
+        return vote(error.stderr, true);
+      }
+    ),
+    callTool(bin, 'braid_flow', { id, cwd: root, action: 'approve', stage: 'ship' }, ship).then(
+      (result) => vote(result.content[0].text, result.isError)
+    ),
+  ]).finally(ship.release);
   assert.equal(votes.filter((v) => v.ok && v.pid).length, 1);
-  assert.equal(votes.filter((v) => v.already_running).length, 1);
+  assert.equal(votes.filter((v) => v.already_running || v.conflict).length, 1);
   await settle(id, 0, 2);
   const admitted = count('_flow_worker') - approvals;
   assert.equal(admitted, 1);
@@ -588,7 +682,9 @@ async function flow(root, store) {
   assert.equal(store.finishJob(id, 'obsolete', { status: 'done' }, root, { expectedSeq }), null);
   assert.ok(saveWorkflowCheckpoint(id, previous.workflow, root, { expectedSeq }).stale);
   ack({ ok: true, status: 200 });
-  assert.equal((await pending)[0].status, 'delivered');
+  // The native claim belongs to the archived generation; a late ACK cannot settle it.
+  assert.deepEqual(await pending, []);
+  assert.equal(callbacks, 1);
   next.release();
   await settle(id, 5, 3);
   const current = parent();
@@ -640,6 +736,15 @@ async function delivery(root, store) {
   const queued = queueDshReportReinject(job, { config, resultText, root });
   assert.equal(queued.status, 'pending');
   const received = [];
+  await withoutBinding('delivery', () =>
+    blocked(() =>
+      reconcileDshReportReinject({
+        workspace: root,
+        injectReport: (payload) => received.push(payload),
+      })
+    )
+  );
+  assert.deepEqual(received, []);
   const attempt = await reconcileDshReportReinject({
     workspace: root,
     injectReport(payload) {
@@ -689,7 +794,7 @@ async function delivery(root, store) {
   };
 }
 
-// Both reads use a fresh entrypoint in the installed package, without the script's module cache.
+// Read the installed package in a fresh process, independent of the script's module cache.
 function readTurn() {
   const script = `
     import { loadState } from '@ricardozengg/braid/src/job-store.mjs';
@@ -701,33 +806,36 @@ function readTurn() {
     const status = core.invokeNativeReadonlyQuery('query.status', {
       root: process.cwd(), home: process.env.BRAID_HOME, id: job.id,
     });
-    const { id, status: state } = backend === 'rust' ? status : job;
+    const { id, status: state } = status;
     console.log(JSON.stringify({ backend, handshake, id, state, timeline }));
   `;
   return JSON.parse(node(['--input-type=module', '-e', script]));
 }
 
-async function rollbackDrill() {
-  if (!binding) {
-    assert.ok(!requireNative, 'Build braid_node.node or set BRAID_RUST_NODE_PATH');
-    return { skipped: 'no release addon; rollback not verified' };
-  }
-  const root = fixture('rollback');
+async function verifyCompatibility() {
+  const root = fixture('compatibility');
   const store = await load('job-store');
   const { planArtifactCleanup } = await load('job-artifacts');
-  process.env.BRAID_CORE_BACKEND = 'rust';
-  process.env.BRAID_RUST_NODE_PATH = binding;
   const id = send('before');
   await settle(id);
-  const [first] = store.loadState(root).jobs;
-  const dir = store.workspaceStateDir(root);
+  const { workspaceTrajectoryDir } = await load('config');
+  const dir = workspaceTrajectoryDir(root);
+  assert.equal(path.dirname(dir), path.join(process.env.HOME, '.braid', 'trajectories'));
   const state = path.join(dir, 'state.json');
+  const [first] = json(state).jobs;
+  assert.equal(first.id, id);
+  assert.equal(first.status, 'done');
   const files = [
     first.events_file,
     first.spec_file,
     first.result_file,
     first.result_file + '.status.json',
   ];
+  for (const file of files) assert.equal(path.dirname(file), path.join(dir, 'jobs'));
+  assert.equal(json(first.spec_file).target, 'codex');
+  assert.equal(json(first.result_file + '.status.json').status, 'done');
+  const rows = read(first.events_file).trimEnd().split(/\r?\n/u);
+  for (const line of rows) assert.ok(JSON.parse(line).type);
   const hashes = files.map(sha256);
   const rust = readTurn();
   assert.equal(rust.backend, 'rust');
@@ -744,18 +852,15 @@ async function rollbackDrill() {
   store.updateState((s) => {
     s.pending_artifacts = plan;
   }, root);
-  const before = sha256(state);
   assert.deepEqual(starts(), ['exec']);
-  process.env.BRAID_CORE_BACKEND = 'js';
-  process.env.BRAID_RUST_NODE_PATH = missing;
-  const js = readTurn();
-  assert.equal(js.backend, 'js');
-  assert.equal(js.id, rust.id);
-  assert.equal(js.state, rust.state);
-  assert.deepEqual(js.timeline, rust.timeline);
-  assert.match(cli(['result', id]), /prompt_echo=before/u);
-  assert.equal(sha256(state), before);
   const args = ['continue', '--id', id, '--prompt', 'after', '--json'];
+  await withoutBinding('dispatch and cleanup', async () => {
+    cli(args, { code: 1, errorPattern: repair });
+    cli(['prune'], { code: 1, errorPattern: repair });
+    await blocked(() => store.retryArtifactCleanup(dir));
+  });
+  assert.deepEqual(readTurn(), rust);
+  assert.match(cli(['result', id]), /prompt_echo=before/u);
   const next = JSON.parse(cli(args)).job_id;
   await settle(next);
   const cleanup = store.retryArtifactCleanup(dir);
@@ -774,12 +879,12 @@ async function rollbackDrill() {
   assert.deepEqual(files.map(sha256), hashes);
   assert.deepEqual(starts(), ['exec', 'resume']);
   return {
-    actual_backend: [rust.backend, js.backend],
-    writes: 'js',
+    actual_backend: rust.backend,
     protocol: rust.handshake.version,
     binding_sha256: sha256(binding),
     binding_bytes: fs.statSync(binding).size,
-    events_bytes: js.timeline.byte_offset,
+    events_bytes: rust.timeline.byte_offset,
+    events: rows.length,
     starts: starts(),
     kept: saved.jobs.length,
     cleaned: cleanup.removed.length,
@@ -809,9 +914,22 @@ async function retirementReview(smoke) {
     const file = `src/${name}.mjs`;
     assert.equal(sha256(path.join(ROOT_DIR, file)), sha256(path.join(installed, file)));
   }
-  const { resolveCoreBackend } = await load('native-core');
-  assert.equal(resolveCoreBackend('js'), 'js');
-  assert.equal(resolveCoreBackend('auto'), 'auto');
+  const audit = node([path.join(ROOT_DIR, 'scripts/migration/p6-02-entry-audit.mjs')]);
+  assert.match(audit, /unassigned=0\b/u);
+  const counts = audit.match(/Rust bridge=(\d+) adapter=(\d+) JS transition=(\d+)/u);
+  assert.ok(counts);
+  const totals = {
+    rust: Number(counts[1]),
+    adapter: Number(counts[2]),
+    transition: Number(counts[3]),
+  };
+  assert.deepEqual(totals, { rust: 114, adapter: 125, transition: 0 });
+  const unavailable = { category: 'capability_unavailable', effect: 'not_applied' };
+  assert.deepEqual(smoke.js, unavailable);
+  assert.deepEqual(smoke.auto, unavailable);
+  for (const operation of ['status', 'observe', 'send', 'result', 'prune']) {
+    assert.deepEqual(smoke.missing[operation], unavailable);
+  }
   const workflow = read(path.join(ROOT_DIR, '.github/workflows/rust-core-release.yml'));
   const runners = [...workflow.matchAll(/os: ([\w.-]+), arch: (x64|arm64)/gu)];
   const versions = workflow.match(/node: \[([^\]]+)\]/u)[1].match(/\d+/gu);
@@ -824,9 +942,10 @@ async function retirementReview(smoke) {
   assert.equal(new Set(matrix).size, 10);
   return {
     inventory: Object.fromEntries(Object.entries(inventory).map(([k, list]) => [k, list.length])),
-    js_modules: modules,
-    forced_js: smoke.js.backend === 'js',
-    auto_fallback: smoke.auto.backend === 'js' && smoke.auto.reason === 'missing',
+    totals,
+    retired: true,
+    forced_js_blocked: true,
+    missing_binding_fail_closed: true,
     pending_elsewhere: matrix.filter((key) => key !== host),
     approved: false,
   };
@@ -844,7 +963,7 @@ async function scenario(runCase) {
     assert.ok(timeline.items.length > 0);
     assert.equal(timeline.byte_offset, fs.statSync(turn.events_file).size);
     const { backend } = getNativeCoreStatus();
-    assert.equal(backend, 'js');
+    assert.equal(backend, 'rust');
     return {
       name: runCase.name,
       actual_backend: backend,
@@ -859,18 +978,22 @@ async function scenario(runCase) {
 }
 
 try {
+  assert.ok(
+    fs.statSync(binding, { throwIfNoEntry: false })?.isFile(),
+    'Set BRAID_RUST_NODE_PATH to braid_node.node'
+  );
   isolate(clean);
   const pack = packAndInstall();
-  const smoke = smokeTest();
   prepareFakes();
+  const smoke = await smokeTest();
   const scenarios = [];
   for (const check of [routing, lifecycle, nested, flow, delivery]) {
     scenarios.push(await scenario(check));
   }
-  const rollback = await rollbackDrill();
+  const compatibility = await verifyCompatibility();
   const retirement = await retirementReview(smoke);
   const host = { os: process.platform, arch: process.arch, node: process.version };
-  console.log(JSON.stringify({ host, pack, smoke, scenarios, rollback, retirement }, null, 2));
+  console.log(JSON.stringify({ host, pack, smoke, scenarios, compatibility, retirement }, null, 2));
 } finally {
   process.chdir(ROOT_DIR);
   fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

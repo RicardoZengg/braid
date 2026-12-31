@@ -146,7 +146,10 @@ test(
       category: 'invalid_input',
       effect: 'not_applied',
     });
-    assert.equal(invokeNativeDispatchOp('dispatch_plan', {}, { mode: 'js' }), null);
+    assert.throws(() => invokeNativeDispatchOp('dispatch_plan', {}, { mode: 'js' }), {
+      category: 'capability_unavailable',
+      effect: 'not_applied',
+    });
   }
 );
 

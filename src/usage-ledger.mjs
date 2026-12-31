@@ -1,11 +1,9 @@
 import { getAgentSpec } from './agent-registry.mjs';
 import { listAllTrajectories } from './job-manage.mjs';
 import { loadTrajectoryJobs, repoRoot } from './job-store.mjs';
-import { invokeNativeReadonlyQuery, resolveCoreBackend } from './native-core.mjs';
+import { invokeNativeReadonlyQuery } from './native-core.mjs';
 import { resolveFamilyTrajectories } from './repo-family.mjs';
 import { resolveBoardWorkspace } from './sidebar-state.mjs';
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 function pickNum(...candidates) {
   for (const v of candidates) {
@@ -51,8 +49,6 @@ export function normalizeJobUsage(job) {
 function collectJobsForLedger(workspace, allWorkspaces) {
   const seen = new Set();
   const jobs = [];
-  // No workspace and no explicit "all" scope means "nothing to report" — never the daemon cwd.
-  if (!allWorkspaces && !workspace) return jobs;
   const pushJob = (j) => {
     if (!j?.id || seen.has(j.id)) return;
     seen.add(j.id);
@@ -64,70 +60,43 @@ function collectJobsForLedger(workspace, allWorkspaces) {
     }
     return jobs;
   }
-  const root = repoRoot(resolveBoardWorkspace(workspace || process.cwd()));
+  const root = repoRoot(resolveBoardWorkspace(workspace));
   for (const entry of resolveFamilyTrajectories(root)) {
     for (const j of loadTrajectoryJobs(entry.trajectory_dir, { strict: true })) pushJob(j);
   }
   return jobs;
 }
 
-function createEmptyTotals() {
-  return {
-    jobs: 0,
-    input_tokens: 0,
-    output_tokens: 0,
-    cached_tokens: 0,
-    total_tokens: 0,
-    cost_usd: 0,
-  };
-}
-
-function addToBucket(bucket, norm) {
-  bucket.jobs += 1;
-  bucket.input_tokens += norm.input_tokens;
-  bucket.output_tokens += norm.output_tokens;
-  bucket.cached_tokens += norm.cached_tokens;
-  bucket.total_tokens += norm.total_tokens;
-  bucket.cost_usd = Number((bucket.cost_usd + norm.cost_usd).toFixed(6));
-}
-
 export function collectUsageLedger({ workspace = null, allWorkspaces = false, days = 30 } = {}) {
   const parsedDays = Number(days);
   const windowDays = Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : null;
-  const now = Date.now();
+  // No workspace and no explicit "all" scope means "nothing to report" — never the daemon cwd.
+  if (!allWorkspaces && !workspace) {
+    return {
+      ok: true,
+      scope: 'workspace',
+      window_days: windowDays,
+      totals: {
+        jobs: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        total_tokens: 0,
+        cost_usd: 0,
+      },
+      by_target: {},
+    };
+  }
+  const now = new Date().toISOString();
   const jobs = collectJobsForLedger(workspace, allWorkspaces);
-  if (resolveCoreBackend() !== 'js' && (allWorkspaces || workspace)) {
-    // Family membership has already been checked; a worktree's cwd is not the ledger scope.
-    const result = invokeNativeReadonlyQuery('query.usage', {
-      jobs: allWorkspaces ? jobs : jobs.map((job) => ({ ...job, workspace })),
-      ...(allWorkspaces ? {} : { workspace }),
-      all: Boolean(allWorkspaces),
-      days: windowDays ?? 0,
-      now: new Date(now).toISOString(),
-    });
-    if (result) return result;
-  }
-  const cutoffMs = windowDays ? now - windowDays * DAY_MS : 0;
-  const totals = createEmptyTotals();
-  const byTarget = {};
-
-  for (const job of jobs) {
-    const stamp = Date.parse(job.finished_at || job.started_at || '') || 0;
-    if (cutoffMs && stamp && stamp < cutoffMs) continue;
-    const norm = normalizeJobUsage(job);
-    const target = String(job.target || 'unknown');
-    if (!byTarget[target]) byTarget[target] = createEmptyTotals();
-    addToBucket(totals, norm);
-    addToBucket(byTarget[target], norm);
-  }
-
-  return {
-    ok: true,
-    scope: allWorkspaces ? 'all' : 'workspace',
-    window_days: windowDays,
-    totals,
-    by_target: byTarget,
-  };
+  // Family membership has already been checked; a worktree's cwd is not the ledger scope.
+  return invokeNativeReadonlyQuery('query.usage', {
+    jobs: allWorkspaces ? jobs : jobs.map((job) => ({ ...job, workspace })),
+    ...(allWorkspaces ? {} : { workspace }),
+    all: Boolean(allWorkspaces),
+    days: windowDays ?? 0,
+    now,
+  });
 }
 
 export function cmdUsage(opts) {

@@ -21,16 +21,12 @@ import { withTempWorkspace } from '../helpers/sidebar.mjs';
 
 const binding =
   process.env.BRAID_RUST_NODE_PATH || path.join(ROOT_DIR, 'rust/target/release/braid_node.node');
-const skip =
-  !fs.existsSync(binding) &&
-  process.env.BRAID_CORE_BACKEND !== 'rust' &&
-  process.env.BRAID_REQUIRE_RUST_NODE !== '1';
 
 function nativeTest(name, run) {
-  test(name, { skip }, async (t) =>
+  test(name, async (t) =>
     withTempWorkspace(async ({ repo, home }) => {
       const env = process.env;
-      process.env = { ...env, BRAID_CONFIG_DIR: home, BRAID_CORE_BACKEND: 'rust' };
+      process.env = { ...env, BRAID_CONFIG_DIR: home };
       delete process.env.BRAID_CONFIG;
       delete process.env.BRAID_ROUTING_DEPTH;
       for (const [target, file] of Object.entries(FAKE_FILES)) {

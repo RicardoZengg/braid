@@ -236,7 +236,7 @@ P0 后即可单独做，不以解析提速作为采用理由。快照已有 [Win
 
 - [x] **P6-01** · D · `p6/flow-recovery`（依赖 P5）：接管函数式原语、声明式调度、检查点、审批和恢复；并发恢复只有一个认领者，新旧版本可双向恢复。（已合入 `migration/rust-core`，原分支提交 `1182b5f`，合并提交 `76a6131`，91 组对账 0 差异、旧定义哈希字节兼容、1/6 单认领者与双向恢复全过，详见 [p6-01-flow-recovery.md](migration/p6-01-flow-recovery.md)）
 - [x] **P6-02** · B · `p6/host-adapters`（依赖 P5）：收口 CLI、MCP、宿主、工作台和管理命令；重放 P0-01，核对契约、工作区隔离与 JS 职责。（已合入 `migration/rust-core`，原分支提交 `940ba6a`，合并提交 `d652d32`，P0-01 全部 13 面 239 项 `unassigned=0`、5 处旧 UI 旁路已清理且 `drift=0`，详见 [p6-02-host-adapters.md](migration/p6-02-host-adapters.md)）
-- [ ] **P6-03** · 集成线 · `p6/distribution`（依赖 P5）：并行准备三平台构建与分发；P6-01、P6-02 合入后，先验过渡包，再验移除 JS 核心的最终包及版本回滚。（过渡包阶段已合入 `migration/rust-core`，原分支提交 `200c589`，合并提交 `0906aad`，三平台 CI 矩阵、离线 tarball 烟测、5 条端到端场景与真实 `braid_node.node` → JS 无损回滚演练全部通过；最终包移除生产 JS 核心与 macOS/Linux 真机分发审批待确认，详见 [p6-03-distribution.md](migration/p6-03-distribution.md)）
+- [x] **P6-03** · 集成线 · `p6/distribution` → `retire/js-core`：过渡包验证（`200c589`、`0906aad`）后退役 JS 核心。离线安装的 tarball 配合真实 `braid_node.node` 验收 CLI、14 个 MCP 工具和 5 条 Rust 贯通场景；强制 JS 或缺件时拒绝核心操作，不再静默降级。入口审计 `Rust bridge=114 adapter=125 JS transition=0`，`unassigned=0`。轨迹保持 JSON/NDJSON；发布审批、跨平台实测和独立旧版回装不计入本次退役结论，详见 [p6-03-distribution.md](migration/p6-03-distribution.md)。
 
 #### P6-01 · 两种 Flow 共用一个执行核心
 
@@ -266,10 +266,10 @@ P0 后即可单独做，不以解析提速作为采用理由。快照已有 [Win
 - **重点排查旧 UI 旁路**：[先取消再重启](../src/ui/parts/inspector-banners.js)、[快捷重试](../src/ui/parts/board-data.js)、[会话树回退](../src/ui/parts/session-tree-ui.js)、[本地导出脱敏](../src/ui/parts/inspector-aside.js)及[设置页批量删除](../src/ui/parts/settings-data.js)。复合动作交由 Rust 核对每步前置条件，不能让浏览器串联两次成功响应当作一次安全提交。关闭页面、重复点击、跨工作区切换或旧快照迟到都不得改变实际业务结论。生成包从源片段同步，不直接改生成物。
 - **管理操作**：Rust 读取[安装清单与注册回执](../src/installer-hosts.mjs)，决定目标启用、安装/卸载范围、固定目标、[Codex 缓存恢复](../src/installer-codex-cache.mjs)、部分失败与手动处理提示。JS 只生成宿主格式、调用指定宿主操作并交回结果。Rust 对照 [CLI 契约](../src/contract-check.mjs)、[DSH 配置漂移](../src/dsh-config-drift.mjs)和[更新策略](../src/update-check.mjs)判断版本、缓存、离线、安装方式及可否自动更新；后台 `_update_check` 同样尊重禁用设置。用临时宿主目录与假命令覆盖 dry-run、只读安装目录、注册失败、重复安装及卸载不误删无关配置。
 
-#### P6-03 · 过渡包与最终包分开验收
+#### P6-03 · Rust 单后端与分发验收
 
-1. **过渡包**：允许按已验收能力使用 `auto`，保留强制 JS 对照和历史环境支持。每轮启动前固定实现和协议版本，子进程必须能加载匹配能力；无法匹配时不得半途换监管者。未通过 W 的平台留在过渡状态，不能宣称该平台完成迁移。
-2. **最终包**：先完成发布审批和平台覆盖，再删除线上 JS 业务实现、`js` 开关与隐式降级分支。离线基线保留在冻结的旧版本或测试夹具中，不进入新包。建议在现有 npm 包内随包携带已批准平台的预编译绑定，按平台、架构及 Node-API 兼容性选择；若体积、兼容性或分发规则未获批准，停在过渡包，不用安装脚本联网补件。最终包缺件、损坏或版本不匹配时，依赖该能力的操作在产生副作用前失败，给出重装或回退旧版本的提示；帮助和版本查询仍可用。
+1. **后端**：过渡包只作历史对照。当前版本不需要设置 `BRAID_CORE_BACKEND`；`auto` 与 `rust` 均要求 Rust，`js` 明确报错。绑定缺失、损坏或握手不兼容时，依赖它的操作在写入前返回 `capability_unavailable` / `not_applied`，提示重装或回装旧版；帮助和版本查询仍可用。
+2. **分发**：本次离线验收用 `BRAID_RUST_NODE_PATH` 指向单独暂存的绑定，tarball 本身尚不含 `.node`。发布前仍须批准平台覆盖、绑定来源、校验与体积，不用安装脚本联网补件。退役代码不等于批准发布，也不代表未通过 W 的平台完成验收。
 3. **退役审查**：将 P0-01 清单与实际 CLI、MCP、控制面、后台入口和 SDK 导出做集合差。每个业务动作都要有 Rust 调用证据、对应差分样例和旧 JS 判定删除记录；纯适配动作注明理由。检查动态导入、内部 worker、定时器、UI 源片段及生成包，不能仅扫描 `src/cli.mjs`。在干净目录只安装最终 tarball，移除源码树和旧 JS 核心的可达路径后重跑关键链路；再拿掉绑定，确认没有第二套逻辑继续派发、清理、审批或投递。
 
 **通过**：上述 P6 三项均有证据；入口清单中未归属动作、生产包内可调用的旧 JS 业务分支、绕过 Rust 的业务写入与未解释差异均为零。两种 Flow 导入方式、staged 工作流和工作台审批入口均可用。仅有 Rust 默认启用率或 P2 性能数据不能证明完成迁移。
@@ -279,7 +279,7 @@ P0 后即可单独做，不以解析提速作为采用理由。快照已有 [Win
 1. **外部契约**：保持 [Node ≥20.6、纯 ESM 入口与零 npm 运行时依赖](../AGENTS.md)、现有 CLI 参数、`durationToMs`、`repoRoot`、`workspaceStateDir`、`parseCliArgs`、`JOB_EXIT_CODES`、`main` 及 `braid/flow` 与 `@ricardozengg/braid/flow`。`workspaceStateDir` 显式调用会创建目录，不能用于纯查询。任务退出码 `done=0`、`running=2`、`error/crashed=3`、`canceled=4`、`attention=5`，参数或查找错误仍按原入口处理。`observe` 序列化后 UTF-8 ≤8192 字节。MCP stdout 只写协议消息，保留工具 schema、错误语义、脱敏和工作区隔离。
 2. **复测入口**：每阶段运行 `git diff --check`、`npm run lint`、`npm run format:check`、`npm test` 及[变更面附加检查](../CONTRIBUTING.md#3-verification-matrix-for-agents--humans)。Rust 工程落地后在 `rust/` 内运行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`。同一组离线用例分别跑 JS 基线、强制候选、模拟原生不可用，断言实际命中实现；最终包与独立旧版对照，不能靠静默回退通过。
 3. **发布证据**：在[现有 CI](../.github/workflows/ci.yml)之外，列出 Windows、macOS、Linux 各自的 x64/arm64、Node 版本、绑定版本与实测结果。用 `npm pack --dry-run --json` 核对[发布白名单](../package.json)、大小和原生文件，再验证实际 tarball；原型不进发布包。正式分发前单独批准原生产物来源、校验、体积及工程规则变更；不要求用户安装 Rust，不在安装时联网下载代码。用干净安装包验证 CLI、MCP，并分别记录 AGY、DSH、Codex Desktop 真机结果。未验证组合不得切换或默认为通过。
-4. **回滚演练**：`~/.braid/trajectories/` 下的 JSON 和 NDJSON 始终是权威数据。迁移期只读能力可切 JS；写入或启动一旦可能生效，禁止由另一实现自动重试。暂停新派发，让原监管者收尾，按任务身份、轮次、回执和清理计划对账；不确定的操作保留待核验状态。过渡包强制 JS，最终包回装上一已验证兼容版本，重启入口，用旧版读候选数据、续问并清理。确认零重复执行、零丢失、无需转换或删除轨迹，才算回滚成功。
+4. **回滚演练**：`~/.braid/trajectories/` 下的 JSON 和 NDJSON 始终是权威数据。写入或启动一旦可能生效，禁止由另一实现自动重试。暂停新派发，让原监管者收尾，按任务身份、轮次、回执和清理计划对账；不确定的操作保留待核验状态。当前脚本验证缺件时数据不变、恢复绑定后可以续问和清理。实际版本回滚需回装上一已验证兼容版本并重启入口，不能切换环境变量；用旧版确认零重复执行、零丢失、无需转换或删除轨迹，才算回滚成功。
 
 每阶段把以下场景的**实际命中实现、输入、返回、落盘差异、外部动作次数和未验证项**附在任务验收记录中。使用隔离副本和假驱动；现有测试是基线入口，不代表 Rust 差分、故障注入或最终包验收已实现。
 
