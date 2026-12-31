@@ -328,6 +328,20 @@ fn finish(ctx: &JobContext, job: &Value, started: Instant) -> i32 {
         body.lines().nth(1).unwrap_or_default()
     };
     post_finish(ctx, job, result);
+    if let Ok(cfg) = ctx.config()
+        && let Some(name) = ctx.dir.file_name().and_then(|n| n.to_str())
+    {
+        let engine =
+            braid_core::retention::Engine::new(&ctx.paths.home, delivery::file_ids::identities);
+        let _ = engine.apply(
+            name,
+            &braid_core::retention::cleanup::Change::Retention {
+                config: &cfg.config,
+                now_ms: now_ms() as i64,
+            },
+            false,
+        );
+    }
     lifecycle::job_exit_code(status).into()
 }
 

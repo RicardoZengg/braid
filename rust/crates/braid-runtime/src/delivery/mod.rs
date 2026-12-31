@@ -5,6 +5,7 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 pub mod callbacks;
 pub mod dsh_reinject;
+pub mod file_ids;
 mod verify;
 pub use callbacks::dispatch_job_callbacks;
 pub use dsh_reinject::queue_dsh_report_reinject;

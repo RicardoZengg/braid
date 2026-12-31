@@ -62,8 +62,13 @@ fn specification(scope: &Scope, plan: Plan, steer: Option<(&Value, &str)>) -> Cl
             "caller_session_title",
             "root_caller",
             "parent_job_id",
+            "flow_id",
         ] {
-            spec[key] = source[key].clone();
+            if let Some(val) = source.get(key) {
+                spec[key] = val.clone();
+            } else {
+                spec.as_object_mut().unwrap().remove(key);
+            }
         }
         spec["steer_operation_id"] = op.into();
         spec["steer_execution_id"] = execution_id(source).into();
@@ -220,6 +225,9 @@ fn start(scope: &Scope, plan: Plan, steer: Option<(&Value, &str)>) -> CliResult<
             jobs::register_job(&dir, Some(root), spawn()?).map_err(Into::into)
         }
     });
+    if result.is_ok() {
+        crate::commands::usage_prune::apply_retention(&home, &dir, &scope.config.config);
+    }
     if result.is_err() {
         if let Some(mut child) = child {
             let _ = child.kill();

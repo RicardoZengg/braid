@@ -172,7 +172,11 @@ fn normalize_job(job: &mut Value) -> ReadResult<()> {
     )?;
     for key in ["pid", "target_pid", "owner_pid"] {
         if !job[key].is_null() {
-            unsigned(&job[key], 1)?;
+            if key == "pid" && terminal(&job["status"]) && job[key].as_u64() == Some(0) {
+                job[key] = Value::Null;
+            } else {
+                unsigned(&job[key], 1)?;
+            }
         }
     }
     for key in ["worker_identity", "target_identity", "owner_identity"] {

@@ -128,10 +128,10 @@ R1 (二进制骨架 + Drivers + Worker)
 
 **目标**：28 个 CLI 子命令全部在 `braid` 二进制原生运行，`bin/braid.mjs` 退化为薄透传层。
 
-- [ ] **R2-01 · 参数解析与 28 子命令迁移**：在 `braid-cli` 实现 100% 兼容 [`src/cli-args.mjs`](../src/cli-args.mjs) 的参数解析、帮助文本、退出码（`done=0` / `running=2` / `error=3` / `canceled=4` / `attention=5`）与 512 KiB 输入限制；迁入 `send` / `ask` / `steer` / `continue` / `wait` / `observe` / `result` / `cancel` / `callback` / `restart` / `handoff` / `fork` / `status` / `flow` / `worktree` / `route` / `models` / `config` / `doctor` / `usage` / `prune` / `ui` / `update` / `_update_check`。
-- [ ] **R2-02 · 宿主只读探测原生化**：用 `rusqlite`（`bundled`，只读模式 + 防锁拷贝/短 `busy_timeout`）迁入 AGY 会话 SQLite protobuf 解析与 Codex state DB 读取；原生实现 Codex rollout JSONL 与 DSH 会话标题探测，消除对 `node:sqlite` 的实验特性依赖。
-- [ ] **R2-03 · Flow 动态 `.mjs` 桥接路由**：`braid flow` 对纯声明式定义直接原生执行；遇到用户 `.mjs` 文件时按需拉起薄 Node Flow 宿主执行用户代码与回调，不破坏 `braid/flow` 既有使用方式。
-- [ ] **R2-04 · `bin/braid.mjs` 透传切换**：[`bin/braid.mjs`](../bin/braid.mjs) 在原生二进制存在时直接转发 `argv` / `stdio` / `exitCode`，保留 `BRAID_CLI_BACKEND=js` 作为 R2 阶段临时对照开关。
+- [x] **R2-01 · 参数解析与 28 子命令迁移**：在 `braid-cli` 实现 100% 兼容 [`src/cli-args.mjs`](../src/cli-args.mjs) 的参数解析、帮助文本、退出码（`done=0` / `running=2` / `error=3` / `canceled=4` / `attention=5`）与 512 KiB 输入限制；迁入 `send` / `ask` / `steer` / `continue` / `wait` / `observe` / `result` / `cancel` / `callback` / `restart` / `handoff` / `fork` / `status` / `flow` / `worktree` / `route` / `models` / `config` / `doctor` / `usage` / `prune` / `ui` / `update` / `_update_check`。
+- [x] **R2-02 · 宿主只读探测原生化**：纯 Rust 只读 SQLite3 + WAL/B-tree 解析器（零 C 编译器 / `libsqlite3-sys` 依赖，绝不持锁或写 WAL）迁入 AGY 会话 SQLite protobuf 解析与 Codex state DB 读取；原生实现 Codex rollout JSONL 与 DSH 会话标题探测，消除对 `node:sqlite` 的实验特性依赖。
+- [x] **R2-03 · Flow 动态 `.mjs` 桥接路由**：`braid flow` 对纯声明式定义直接原生执行；遇到用户 `.mjs` 文件时按需拉起薄 Node Flow 宿主执行用户代码与回调，不破坏 `braid/flow` 既有使用方式。
+- [x] **R2-04 · `bin/braid.mjs` 透传切换**：[`bin/braid.mjs`](../bin/braid.mjs) 在原生二进制存在时直接转发 `argv` / `stdio` / `exitCode`，保留 `BRAID_CLI_BACKEND=js` 作为 R2 阶段临时对照开关。（Windows x64 release `braid.exe` 实测 **9.05 MiB**。）
 
 **退出门禁**：
 

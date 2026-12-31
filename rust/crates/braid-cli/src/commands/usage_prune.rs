@@ -6,6 +6,21 @@ mod trajectories;
 
 pub use hygiene::{doctor_fixes, hygiene};
 
+pub(crate) fn apply_retention(home: &Path, dir: &Path, config: &Value) {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let engine = Engine::new(home, file_ids::identities);
+    let _ = engine.apply(
+        name,
+        &Change::Retention {
+            config,
+            now_ms: now_ms() as i64,
+        },
+        false,
+    );
+}
+
 use crate::{Args, CliResult, iso_time, now_ms, paths, root, timestamp, trajectory};
 use braid_core::{
     board::usage::ledger,
