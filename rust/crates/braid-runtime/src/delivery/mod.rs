@@ -1,10 +1,30 @@
 //! Post-completion verification, webhook/command callbacks, and DSH report reinjection.
 
-use serde_json::Value;
-use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+
+pub mod callbacks;
+pub mod dsh_reinject;
+mod verify;
+pub use callbacks::dispatch_job_callbacks;
+pub use dsh_reinject::queue_dsh_report_reinject;
+pub use verify::{format_verification_footer, run_workspace_verification};
+
+// These wire helpers are private in core. Share the source, as core::dispatch does.
+#[allow(dead_code)]
+#[path = "../../../braid-core/src/observation/redaction.rs"]
+mod redaction;
+#[allow(dead_code)]
+#[path = "../../../braid-core/src/observation/time.rs"]
+mod time;
+
+fn text(v: &serde_json::Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+pub(crate) fn redact(s: &str) -> String {
+    redaction::redact(s, false)
+}
 
 /// Build a pure-Rust TLS HTTP client (`ureq` + `rustls-rustcrypto` + `webpki-roots`).
 #[must_use]
@@ -16,40 +36,9 @@ pub fn http_agent(timeout: Duration) -> ureq::Agent {
         .build();
     let config = ureq::config::Config::builder()
         .timeout_global(Some(timeout))
+        .proxy(None)
         .http_status_as_error(false)
         .tls_config(tls)
         .build();
-    let _provider = Arc::new(rustls_rustcrypto::provider());
     ureq::Agent::new_with_config(config)
-}
-
-/// Execute `--verify <cmd>` inside `cwd` and return a structured verification object.
-#[must_use]
-pub fn run_workspace_verification(command: &str, cwd: &Path, timeout: Duration) -> Option<Value> {
-    let _ = (command, cwd, timeout);
-    None
-}
-
-/// Format the markdown verification footer appended to job deliverables.
-#[must_use]
-pub fn format_verification_footer(verification: &Value) -> String {
-    let _ = verification;
-    String::new()
-}
-
-/// Dispatch configured webhook/command callbacks after a job finishes.
-#[must_use]
-pub fn dispatch_job_callbacks(
-    job: &Value,
-    root: &Path,
-    explicit_config_path: Option<&Path>,
-    result_text: &str,
-) -> Vec<Value> {
-    let _ = (job, root, explicit_config_path, result_text);
-    Vec::new()
-}
-
-/// Enqueue a DSH report reinjection artifact when applicable.
-pub fn queue_dsh_report_reinject(job: &Value, root: &Path, result_text: &str) {
-    let _ = (job, root, result_text);
 }
