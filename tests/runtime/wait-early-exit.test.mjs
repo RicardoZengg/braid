@@ -44,16 +44,16 @@ function cancelJob(repo, home, id) {
 
 test('batch wait returns exit 5 on a staged approval instead of blocking on siblings', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
+    seedJob(repo, {
+      id: 'flow-approval-1',
+      status: 'running',
+      pid: process.pid,
+      workflow: { phase: 'waiting_approval' },
+    });
     const hangId = sendJob(repo, home, ['--to', 'codex', '--readonly', '--prompt', 'HANG'], {
       FAKE_CODEX_HANG: '1',
     });
     try {
-      seedJob(repo, {
-        id: 'flow-approval-1',
-        status: 'running',
-        pid: process.pid,
-        workflow: { phase: 'waiting_approval' },
-      });
       const res = runBraid(repo, home, ['wait', 'flow-approval-1', hangId, '--timeout', '20s']);
       assert.equal(res.code, 5, `${res.stdout}\n${res.stderr}`);
       assert.ok(Buffer.byteLength(res.stdout, 'utf8') <= 8192);
@@ -71,17 +71,17 @@ test('batch wait returns exit 5 on a staged approval instead of blocking on sibl
 
 test('batch wait returns exit 5 as soon as one job needs attention', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
+    seedJob(repo, {
+      id: 'agy-attention-1',
+      target: 'agy',
+      status: 'attention',
+      reason: 'response_timeout',
+      finished_at: new Date().toISOString(),
+    });
     const hangId = sendJob(repo, home, ['--to', 'codex', '--readonly', '--prompt', 'HANG'], {
       FAKE_CODEX_HANG: '1',
     });
     try {
-      seedJob(repo, {
-        id: 'agy-attention-1',
-        target: 'agy',
-        status: 'attention',
-        reason: 'response_timeout',
-        finished_at: new Date().toISOString(),
-      });
       const res = runBraid(repo, home, ['wait', 'agy-attention-1', hangId, '--timeout', '20s']);
       assert.equal(res.code, 5, `${res.stdout}\n${res.stderr}`);
       const summary = JSON.parse(res.stdout);
