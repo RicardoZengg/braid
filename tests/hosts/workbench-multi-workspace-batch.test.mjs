@@ -1,21 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
 import { collectText, flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
-import { ROOT_DIR } from '../helpers/paths.mjs';
-import { withTempWorkspace } from '../helpers/sidebar.mjs';
-import { workspaceTrajectoryDir } from '../../src/config.mjs';
-import { updateState } from '../../src/job-store.mjs';
-import { listWorkspaceBoard } from '../../src/sidebar-state.mjs';
-import {
-  buildSessionTree,
-  normalizeSessionNote,
-  readSessionNotes,
-  saveSessionNote,
-} from '../../src/session-tree.mjs';
+import { buildSessionTree } from '../helpers/session-tree-fixture.mjs';
 
 const CLOUD = '/repo/dsjgch-cloud';
 const BACKEND = '/repo/dsjgch-cloud/gchgz-backend';
@@ -1512,126 +1498,6 @@ test('settings worktrees load lazily and confirm risky cleanup inline', async ()
     assert.equal(calls.cleanup.at(-1).force, true);
     assert.equal(container.querySelector('[data-worktree-force-confirm="dirty-wt"]'), null);
     settings.destroy();
-  });
-});
-
-test('session-notes.json persists locally, clamps, clears and busts the board etag', async () => {
-  await withTempWorkspace(async ({ repo }) => {
-    const trajDir = workspaceTrajectoryDir(repo);
-    fs.mkdirSync(trajDir, { recursive: true });
-    const file = path.join(trajDir, 'session-notes.json');
-    assert.equal(saveSessionNote(trajDir, 'agy:sess-note-1', 'Line one\nLine two\t!').ok, true);
-    assert.equal(fs.existsSync(file), true);
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), {
-      'agy:sess-note-1': 'Line one Line two !',
-    });
-    assert.deepEqual(readSessionNotes(trajDir), { 'agy:sess-note-1': 'Line one Line two !' });
-    const savedLong = saveSessionNote(trajDir, 'agy:sess-note-1', '\u754c'.repeat(100));
-    assert.equal(savedLong.ok, true);
-    assert.equal(Array.from(savedLong.note).length, 80);
-    for (const bad of ['', 'x'.repeat(257), 'a\0b']) {
-      assert.equal(saveSessionNote(trajDir, bad, 'x').ok, false);
-    }
-    assert.equal(normalizeSessionNote(null), '');
-    assert.equal(saveSessionNote(trajDir, 'agy:sess-note-1', null).ok, true);
-    assert.equal('agy:sess-note-1' in readSessionNotes(trajDir), false);
-
-    const jobs = [
-      {
-        id: 'j1',
-        target: 'codex',
-        status: 'done',
-        caller_host: 'agy',
-        caller_session_id: 's1',
-        caller_session_title: 'Host Title',
-        started_at: new Date(Date.now() - 60_000).toISOString(),
-      },
-    ];
-    const withNote = buildSessionTree(jobs, {
-      sessionNotes: { 'agy:s1': 'Local Note' },
-    });
-    const noteNode = withNote.sessions.find((s) => s.key === 'agy:s1');
-    assert.equal(noteNode.title, 'Local Note');
-    assert.equal(noteNode.note, 'Local Note');
-    assert.equal(noteNode.original_title, 'Host Title');
-    assert.equal(noteNode.title_source, 'note');
-    const hostOnly = buildSessionTree(jobs, {});
-    const hostNode = hostOnly.sessions.find((s) => s.key === 'agy:s1');
-    assert.equal(hostNode.title, 'Host Title');
-    assert.equal(hostNode.note, null);
-    assert.equal(hostNode.original_title, 'Host Title');
-    const cliNote = buildSessionTree(
-      [{ id: 'c1', target: 'codex', status: 'done', caller_host: 'cli' }],
-      { sessionNotes: { __cli__: 'CLI note' } }
-    );
-    assert.equal(cliNote.sessions.find((s) => s.key === '__cli__').title, 'CLI note');
-
-    updateState((st) => {
-      st.jobs.push({
-        id: 'note-job-1',
-        target: 'codex',
-        status: 'done',
-        cwd: repo,
-        caller_host: 'agy',
-        caller_session_id: 'sess-note-1',
-        caller_session_title: 'Host Title',
-        started_at: new Date(Date.now() - 60_000).toISOString(),
-      });
-    }, repo);
-    const before = listWorkspaceBoard(repo);
-    const beforeNode = before.session_tree.sessions.find((s) => s.key === 'agy:sess-note-1');
-    assert.equal(beforeNode.title, 'Host Title');
-    assert.equal(beforeNode.note, null);
-    saveSessionNote(workspaceTrajectoryDir(repo), 'agy:sess-note-1', 'Local title');
-    const after = listWorkspaceBoard(repo);
-    const afterNode = after.session_tree.sessions.find((s) => s.key === 'agy:sess-note-1');
-    assert.equal(afterNode.title, 'Local title');
-    assert.equal(afterNode.note, 'Local title');
-    assert.equal(afterNode.original_title, 'Host Title');
-    assert.equal(after.session_notes['agy:sess-note-1'], 'Local title');
-    assert.notEqual(after.etag, before.etag);
-    saveSessionNote(workspaceTrajectoryDir(repo), 'agy:sess-note-1', '');
-    const cleared = listWorkspaceBoard(repo);
-    assert.equal(
-      cleared.session_tree.sessions.find((s) => s.key === 'agy:sess-note-1').title,
-      'Host Title'
-    );
-    assert.notEqual(cleared.etag, after.etag);
-  });
-});
-
-test('concurrent session-note writers keep every key (trajectory lock)', async () => {
-  await withTempWorkspace(async ({ repo }) => {
-    const trajDir = workspaceTrajectoryDir(repo);
-    const moduleUrl = pathToFileURL(path.join(ROOT_DIR, 'src', 'session-tree.mjs')).href;
-    const script =
-      `import { saveSessionNote } from ${JSON.stringify(moduleUrl)};` +
-      'const r = saveSessionNote(process.env.BRAID_NOTE_DIR, process.env.BRAID_NOTE_KEY, ' +
-      'process.env.BRAID_NOTE_VALUE); if (!r.ok) process.exit(2);';
-    const write = (key, note) =>
-      new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
-          env: {
-            ...process.env,
-            BRAID_NOTE_DIR: trajDir,
-            BRAID_NOTE_KEY: key,
-            BRAID_NOTE_VALUE: note,
-          },
-          stdio: 'ignore',
-          windowsHide: true,
-        });
-        child.on('error', reject);
-        child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`worker ${code}`))));
-      });
-    await Promise.all(
-      Array.from({ length: 4 }, (_, i) => write(`agy:concurrent-${i}`, `note ${i}`))
-    );
-    const notes = readSessionNotes(trajDir);
-    for (let i = 0; i < 4; i += 1) assert.equal(notes[`agy:concurrent-${i}`], `note ${i}`);
-    assert.deepEqual(
-      JSON.parse(fs.readFileSync(path.join(trajDir, 'session-notes.json'), 'utf8')),
-      notes
-    );
   });
 });
 

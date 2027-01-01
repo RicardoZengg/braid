@@ -501,9 +501,9 @@ mod ffi {
             check(FileTimeToSystemTime(&born, &mut utc))?;
         }
         let [y, m, _, d, h, min, sec, _] = utc;
-        let micros = (born % 10_000_000) / 10;
+        let fraction = born % 10_000_000;
         Ok(format!(
-            "{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}.{micros:06}Z"
+            "{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}.{fraction:07}Z"
         ))
     }
 

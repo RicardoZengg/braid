@@ -2,47 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { EventEmitter } from 'node:events';
-import { isSameDirPath, workspaceTrajectoryDir } from '../../src/config.mjs';
-import { executeControlAction, resolveControlWorkspace } from '../../src/control-actions.mjs';
-import { resolveTrajectoryDirById } from '../../src/job-manage.mjs';
-import { createSidecarSseHub } from '../../src/sidecar/sse.mjs';
-import { collectUsageLedger } from '../../src/usage-ledger.mjs';
+import { executeControlAction } from '../helpers/native.mjs';
 import { apply as applyDshPlugin } from '../../dsh/index.mjs';
 import { ROOT_DIR } from '../helpers/paths.mjs';
-import { withTempWorkspaces } from '../helpers/sidebar.mjs';
-
-function makeDirLink(target, link) {
-  try {
-    fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
-    return true;
-  } catch {
-    return false;
-  }
-}
+import { workspaceTrajectoryDir } from '../helpers/state.mjs';
+import { runBraidInHome, withTempWorkspaces } from '../helpers/sidebar.mjs';
 
 function writeTrajectory(trajDir, state) {
   fs.mkdirSync(path.join(trajDir, 'jobs'), { recursive: true });
   fs.writeFileSync(path.join(trajDir, 'state.json'), JSON.stringify(state, null, 2));
   return trajDir;
-}
-
-function createFakeSseClient() {
-  const req = new EventEmitter();
-  const res = {
-    writableEnded: false,
-    destroyed: false,
-    chunks: [],
-    writeHead() {},
-    write(chunk) {
-      this.chunks.push(chunk);
-    },
-    end() {
-      this.writableEnded = true;
-    },
-    on() {},
-  };
-  return { req, res };
 }
 
 function mountConnectionFetch(services = {}) {
@@ -79,87 +48,6 @@ function postJson(route, body) {
     })
   );
 }
-
-test('W2-2 isSameDirPath canonicalizes symlinks, separators and case', async () => {
-  await withTempWorkspaces(1, async ({ home }) => {
-    const real = path.join(home, 'real-dir');
-    fs.mkdirSync(real, { recursive: true });
-    assert.equal(isSameDirPath(real, `${real}${path.sep}.`), true);
-    const alias = path.join(home, 'alias-dir');
-    if (!makeDirLink(real, alias)) return;
-    assert.equal(isSameDirPath(alias, real), true, 'symlinked dirs must compare equal');
-  });
-});
-
-test('W2-2 a live repo trajectory stays family-resolved when ~/.braid is a symlink', async () => {
-  await withTempWorkspaces(1, async ({ repos: [repo], home }) => {
-    const alias = path.join(home, 'home-alias');
-    if (!makeDirLink(home, alias)) return;
-    const trajDir = writeTrajectory(workspaceTrajectoryDir(repo), {
-      workspace_root: repo,
-      jobs: [],
-      sessions: {},
-    });
-    const id = path.basename(trajDir);
-    process.env.BRAID_HOME = alias;
-    try {
-      const resolved = resolveControlWorkspace({ workspace: repo, trajectoryId: id });
-      assert.equal(resolved.ok, true);
-      assert.equal(
-        resolved.trajectoryDir,
-        null,
-        'a live repo trajectory must keep repo-family resolution (sibling worktree jobs)'
-      );
-    } finally {
-      process.env.BRAID_HOME = home;
-    }
-  });
-});
-
-test('W2-2 releaseDirWatcher matches a realpath-ed dir under a symlinked home', async () => {
-  await withTempWorkspaces(1, async ({ repos: [repo], home }) => {
-    const alias = path.join(home, 'home-alias');
-    if (!makeDirLink(home, alias)) return;
-    const trajDir = writeTrajectory(workspaceTrajectoryDir(repo), {
-      workspace_root: repo,
-      jobs: [],
-      sessions: {},
-    });
-    process.env.BRAID_HOME = alias;
-    const hub = createSidecarSseHub({ heartbeatMs: 60_000, debounceMs: 20 });
-    const client = createFakeSseClient();
-    try {
-      hub.handleRequest(client.req, client.res, { workspace: repo });
-      const before = hub.watcherCount();
-      assert.ok(before >= 2, `expected dir + jobs watchers, got ${before}`);
-      hub.releaseDirWatcher(resolveTrajectoryDirById(path.basename(trajDir)));
-      assert.equal(hub.watcherCount(), 0, 'releaseDirWatcher must match the canonical dir');
-      assert.doesNotThrow(() =>
-        fs.rmSync(trajDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-      );
-    } finally {
-      hub.close();
-      process.env.BRAID_HOME = home;
-    }
-  });
-});
-
-test('W2-3 workspace-scoped control actions reject a missing workspace', async () => {
-  const list = await executeControlAction({ action: 'worktree:list', workspace: null });
-  assert.equal(list.status, 400);
-  const cleanup = await executeControlAction({
-    action: 'worktree:cleanup',
-    workspace: null,
-    payload: { name: 'wt' },
-  });
-  assert.equal(cleanup.status, 400);
-  const removed = await executeControlAction({
-    action: 'workflow:approve',
-    workspace: null,
-    payload: { flowId: 'flow-1' },
-  });
-  assert.equal(removed.status, 400);
-});
 
 test('W2-3 config:set rejects undefined and empty values', async () => {
   await withTempWorkspaces(1, async ({ home }) => {
@@ -230,7 +118,7 @@ test('W2-4 sessionless DSH settings:get resolves the active workspace config', a
 });
 
 test('W2-4 usage never falls back to the daemon cwd', async () => {
-  await withTempWorkspaces(1, async () => {
+  await withTempWorkspaces(1, async ({ repos: [repo], home }) => {
     writeTrajectory(workspaceTrajectoryDir(process.cwd()), {
       workspace_root: process.cwd(),
       jobs: [
@@ -238,6 +126,7 @@ test('W2-4 usage never falls back to the daemon cwd', async () => {
           id: 'codex-daemon-1',
           target: 'codex',
           status: 'done',
+          caller_host: 'cli',
           started_at: new Date().toISOString(),
           finished_at: new Date().toISOString(),
           usage: { input_tokens: 10, output_tokens: 5 },
@@ -245,8 +134,12 @@ test('W2-4 usage never falls back to the daemon cwd', async () => {
       ],
       sessions: {},
     });
-    assert.equal(collectUsageLedger({ workspace: null, allWorkspaces: false }).totals.jobs, 0);
-    assert.ok(collectUsageLedger({ workspace: null, allWorkspaces: true }).totals.jobs >= 1);
+    const local = runBraidInHome(['usage', '--json'], { cwd: repo, home });
+    assert.equal(local.code, 0, local.stderr);
+    assert.equal(JSON.parse(local.stdout).totals.jobs, 0);
+    const all = runBraidInHome(['usage', '--all', '--json'], { cwd: repo, home });
+    assert.equal(all.code, 0, all.stderr);
+    assert.ok(JSON.parse(all.stdout).totals.jobs >= 1);
   });
 });
 

@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { extractStructuredJson, validateJsonSchema } from '../../src/flow/schema.mjs';
-import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
-import { callTool } from '../../src/mcp/tools.mjs';
+import { loadState, updateState, workspaceStateDir } from '../helpers/state.mjs';
+import { callTool } from '../helpers/mcp.mjs';
 import { BIN, makeTempGitRepo, RM_OPTS, runFlowBraid } from '../helpers/flow.mjs';
 
 test('access preservation: .continue() readonly, --readonly, --restricted, --config', () => {

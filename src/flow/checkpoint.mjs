@@ -2,32 +2,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { workspaceStateDir } from '../workspace-paths.mjs';
+import { FlowError } from './errors.mjs';
+import { frozenFlowSource, nativeFlow, nativeState } from './native.mjs';
 import {
-  currentExecution,
+  atomicJSON,
+  collectFamilyJobs,
+  familyDirs,
   inspectJob,
   liveJobStatus,
-  sameWorker,
   loadState,
-  loadTrajectoryJobs,
   lookupJob,
-  makeJobId,
+  readTextRetry,
+  sameWorker,
+  stripDeliverableFooter,
   updateState,
   updateTrajectoryState,
-  workspaceStateDir,
-  writeJobResult,
-} from '../job-store.mjs';
-import { createWorkerProbe } from '../process-tree.mjs';
-import { resolveFamilyTrajectories } from '../repo-family.mjs';
-import { stripDeliverableFooter } from '../envelope.mjs';
-import { readTextRetry } from '../state-lock.mjs';
-import { atomicJSON } from '../stream-worker.mjs';
-import {
-  computeVerificationFreshness,
-  formatVerificationFooter,
-  verificationResult,
-} from '../verify-runner.mjs';
-import { FlowError } from './errors.mjs';
-import { frozenFlowSource, nativeFlow } from './native.mjs';
+} from './state.mjs';
 import {
   computeAffectedStages,
   effectiveStageDependencies,
@@ -212,7 +203,7 @@ function controlCheckpoint(job, root, action, stage, def, { pinned = true } = {}
   const source = def ? JSON.stringify(def) : frozenFlowSource(job);
   if (!source || !job?.workflow || job.target !== 'flow') return null;
   const dir = workspaceStateDir(root);
-  const family = resolveFamilyTrajectories(root).map((entry) => entry.trajectory_dir);
+  const family = familyDirs(root);
   const live = new Map();
   if (stage && (action === 'approve' || action === 'resume')) {
     const gate = job.workflow.stages.find((s) => s.key === stage);
@@ -389,11 +380,16 @@ export function cancelStagedWorkflowCheckpoint(
 
 function publishCancellation(job, canceledAt) {
   if (!job.result_file) return;
-  writeJobResult(job, 'Workflow ' + job.id + ' canceled by user.\n', {
-    workflow: job.workflow,
+  nativeState('atomic_write', {
+    file: job.result_file,
+    data: `Workflow ${job.id} canceled by user.\n`,
+  });
+  atomicJSON(job.result_file + '.status.json', {
+    execution_seq: job.workflow.execution_seq,
     status: 'canceled',
     reason: 'canceled',
     finished_at: canceledAt,
+    warnings: false,
   });
 }
 
@@ -428,7 +424,7 @@ export function claimStagedTaskIntent(
     }
     if (!(plan?.claimed ?? tState?.phase === 'pending'))
       return { claimed: false, jobId: tState?.job_id };
-    const jobId = makeJobId(target);
+    const { jobId } = nativeFlow('checkpoint_job_id', { target }, { strict: true });
     tState.phase = 'claimed';
     tState.job_id = jobId;
     tState.execution_seq = job.workflow.execution_seq ?? 1;
@@ -491,7 +487,7 @@ export function claimStagedTaskRetry(
     const tState = job?.workflow?.tasks?.[slot];
     if (!tState) return { claimed: false };
     recordAttemptUnique(tState, previousAttempt);
-    const jobId = makeJobId(target);
+    const { jobId } = nativeFlow('checkpoint_job_id', { target }, { strict: true });
     tState.phase = 'claimed';
     tState.job_id = jobId;
     tState.execution_seq = job.workflow.execution_seq ?? 1;
@@ -530,30 +526,21 @@ export function recordStagedTaskStop(
   }, root);
 }
 
-/**
- * Reconcile claimed/running tasks on startup or resume before dispatching any new work:
- * - claimed + child row exists => adopt as running (never re-dispatch)
- * - claimed + no child row + no spec file => crash before spawn; reset to pending
- * - claimed + no child row + spec file exists => uncertain launch; mark attention (no re-dispatch)
- */
-/** Jobs and their artifact dirs across the primary workspace and its worktrees. */
-function collectFamilyJobs(root) {
+function familyJobIndex(root) {
   const byId = new Map();
-  const jobsDirs = [];
-  for (const entry of resolveFamilyTrajectories(root)) {
-    for (const job of loadTrajectoryJobs(entry.trajectory_dir)) {
-      if (job?.id && !byId.has(job.id)) byId.set(job.id, job);
-    }
-    jobsDirs.push(path.join(entry.trajectory_dir, 'jobs'));
+  for (const job of collectFamilyJobs(root)) {
+    if (job?.id && !byId.has(job.id)) byId.set(job.id, job);
   }
-  return { byId, jobsDirs };
+  return byId;
 }
 
+// A spec without a child row means the launch is uncertain. Never re-dispatch blindly.
 export function reconcileStagedWorkflow(flowId, root) {
   return updateState((state) => {
     const flowJob = (state.jobs || []).find((j) => j.id === flowId);
     if (!flowJob?.workflow?.tasks) return null;
-    const { byId, jobsDirs } = collectFamilyJobs(root);
+    const byId = familyJobIndex(root);
+    const jobsDirs = familyDirs(root).map((dir) => path.join(dir, 'jobs'));
     for (const tState of Object.values(flowJob.workflow.tasks)) {
       if (tState.phase !== 'claimed') continue;
       const child = tState.job_id ? byId.get(tState.job_id) : null;
@@ -616,21 +603,46 @@ export function isStaleTaskExecution(task, child) {
   return seq != null && task.execution_seq != null && seq !== task.execution_seq;
 }
 
+// Reuse a single live Git snapshot per cwd within one approval, never across approvals.
+export function checkpointEvidence(job, memo) {
+  const { cwd, verification, workflow, workspace_delta } = job;
+  let final;
+  if (job.result_file) {
+    try {
+      final = JSON.parse(readTextRetry(job.result_file + '.status.json'));
+    } catch {}
+  }
+  const facts = nativeFlow(
+    'checkpoint_evidence',
+    {
+      job: {
+        cwd,
+        flow_id: job.flow_id || '',
+        verification,
+        workspace_delta,
+        workflow: { execution_seq: workflow?.execution_seq },
+      },
+      final,
+      live: memo?.get(cwd),
+    },
+    { strict: true }
+  );
+  if (facts.live) memo?.set(cwd, facts.live);
+  return facts;
+}
+
 export function missingVerification(wf, stage, root, byId, memo = new Map()) {
   if (stage.verify_gate !== 'required') return null;
   const sources = verificationSourceStages(wf, stage.key);
-  byId ??= collectFamilyJobs(root).byId;
+  byId ??= familyJobIndex(root);
   for (const [slot, task] of Object.entries(wf.tasks || {})) {
     if (!task.verify || !sources.has(task.stage_key) || task.phase === 'skipped') continue;
     const child = byId.get(task.job_id);
-    const verification = child?.verification;
-    if (
-      isStaleTaskExecution(task, child) ||
-      verificationResult(verification) !== true ||
-      verification.command !== task.verify ||
-      computeVerificationFreshness(verification, child.cwd, memo) !== 'current'
-    )
+    if (isStaleTaskExecution(task, child) || child?.verification?.command !== task.verify) {
       return slot;
+    }
+    const { ok, freshness } = checkpointEvidence(child, memo);
+    if (ok !== true || freshness !== 'current') return slot;
   }
   return null;
 }
@@ -917,7 +929,7 @@ export function claimStagedFlowRerun(
         error: 'Flow is currently running; cancel it before rerunning.',
       };
     }
-    const { byId } = collectFamilyJobs(root);
+    const byId = familyJobIndex(root);
     for (const tState of Object.values(wf.tasks || {})) {
       const child = tState?.job_id ? byId.get(tState.job_id) : null;
       if (child && liveJobStatus(child) === 'running') {
@@ -1046,11 +1058,11 @@ export function releaseStagedFlowResumeClaim(
   }, root);
 }
 
-export function collectChildObservations(flowId, root, { probe = createWorkerProbe() } = {}) {
+export function collectChildObservations(flowId, root, { probe } = {}) {
   const state = loadState(root);
   const flowJob = (state.jobs || []).find((j) => j.id === flowId);
   if (!flowJob?.workflow?.tasks) return {};
-  const { byId } = collectFamilyJobs(root);
+  const byId = familyJobIndex(root);
   const obs = {};
   for (const [slot, tState] of Object.entries(flowJob.workflow.tasks)) {
     if (!tState.job_id) continue;
@@ -1060,10 +1072,8 @@ export function collectChildObservations(flowId, root, { probe = createWorkerPro
     let progress = null;
     try {
       if (child.progress_file && fs.existsSync(child.progress_file)) {
-        progress = currentExecution(
-          child,
-          JSON.parse(fs.readFileSync(child.progress_file, 'utf8'))
-        );
+        const data = JSON.parse(readTextRetry(child.progress_file));
+        if ((data?.execution_seq ?? 1) === (child.workflow?.execution_seq ?? 1)) progress = data;
       }
     } catch {}
     Object.assign(child, inspectJob(child, probe));
@@ -1099,9 +1109,12 @@ export function collectStageOutputs(def, wf, root, { probe } = {}) {
         sObj[t.key] = readVerifiedStageResult(tState.result_ref);
       } else if (obs[slot]?.job?.result_file && fs.existsSync(obs[slot].job.result_file)) {
         sObj[t.key] = stripDeliverableFooter(readTextRetry(obs[slot].job.result_file));
-        const verification = formatVerificationFooter(obs[slot].job.verification);
+        const { verification } = obs[slot].job;
         // workspace delta 截断会连带移除验证页脚；后续评审仍需真实验证证据。
-        if (verification && !sObj[t.key].includes(verification)) sObj[t.key] += verification;
+        if (verification) {
+          const { footer } = checkpointEvidence({ verification });
+          if (!sObj[t.key].includes(footer)) sObj[t.key] += footer;
+        }
       } else {
         // No artifact survived the pause: consume whatever was re-injected via setStagedOutput.
         const stagedOutput = `${wf._flowId || 'flow'}.${slot.replace('/', '.')}`;

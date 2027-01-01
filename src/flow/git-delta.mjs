@@ -2,18 +2,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { sh } from '../envelope.mjs';
-import { repoRoot } from '../job-store.mjs';
-import { excerpt } from '../observation.mjs';
+import { repoRoot } from '../workspace-paths.mjs';
+import { excerpt } from './state.mjs';
 
 const DEFAULT_MAX_DIFF_BYTES = 24 * 1024;
 const MAX_MANIFEST_BYTES = 4 * 1024;
 const MAX_HASH_FILE_BYTES = 16 * 1024 * 1024;
 
+function gitOutput(cwd, args) {
+  const { status, stdout } = spawnSync('git', ['--no-optional-locks', ...args], {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+  });
+  // Porcelain -z uses leading spaces and trailing NULs; only trim human-readable output.
+  return status === 0 ? stdout : null;
+}
+
 export function gitHeadSha(cwd) {
-  const root = repoRoot(cwd);
-  const r = sh('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root });
-  return r.code === 0 && r.out ? r.out.trim() : null;
+  return gitOutput(repoRoot(cwd), ['rev-parse', '--verify', 'HEAD'])?.trim() || null;
 }
 
 function parsePorcelainZ(root, raw) {
@@ -49,14 +57,8 @@ function dirtyFileSignature(root, relFile) {
 }
 
 function gitStatusMap(root) {
-  const r = spawnSync('git', ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall'], {
-    cwd: root,
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024,
-    windowsHide: true,
-  });
-  if ((r.status ?? -1) !== 0) return null;
-  return parsePorcelainZ(root, r.stdout);
+  const raw = gitOutput(root, ['status', '--porcelain=v1', '-z', '-uall']);
+  return raw === null ? null : parsePorcelainZ(root, raw);
 }
 
 // Fingerprints only paths already dirty in `git status --porcelain` (0 reads in clean repos).
@@ -77,13 +79,9 @@ function boundBlock(text, maxBytes, suffix) {
 
 function collectCommittedNameStatus(root, baseHead, currentHead, statusByFile) {
   if (!baseHead || !currentHead || currentHead === baseHead) return;
-  const res = spawnSync(
-    'git',
-    ['--no-optional-locks', 'diff', '--name-status', '-z', baseHead, currentHead],
-    { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true }
-  );
-  if ((res.status ?? -1) !== 0 || !res.stdout) return;
-  const tokens = res.stdout.split('\0');
+  const raw = gitOutput(root, ['diff', '--name-status', '-z', baseHead, currentHead]);
+  if (!raw) return;
+  const tokens = raw.split('\0');
   for (let i = 0; i < tokens.length - 1;) {
     const status = tokens[i++];
     if (!status) continue;
@@ -133,12 +131,8 @@ export function collectGitManifest(cwd, baseline) {
   );
   let diffStat = '';
   if (baseHead && files.length > 0) {
-    const res = sh('git', ['--no-optional-locks', 'diff', '--stat', baseHead, '--', ...files], {
-      cwd: root,
-    });
-    if (res.code === 0 && res.out) {
-      diffStat = boundBlock(res.out, MAX_MANIFEST_BYTES, '... [diff --stat truncated]');
-    }
+    const stat = gitOutput(root, ['diff', '--stat', baseHead, '--', ...files]);
+    diffStat = boundBlock(stat?.trim(), MAX_MANIFEST_BYTES, '... [diff --stat truncated]');
   }
   return { baseHead, files, statusShort, diffStat };
 }
@@ -146,24 +140,16 @@ export function collectGitManifest(cwd, baseline) {
 export function readGitDiff(cwd, baseHead, files, maxDiffBytes = DEFAULT_MAX_DIFF_BYTES) {
   if (!baseHead || !Array.isArray(files) || files.length === 0) return '';
   const root = repoRoot(cwd);
-  const res = sh(
-    'git',
-    [
-      '--no-optional-locks',
-      '-c',
-      'core.quotepath=false',
-      'diff',
-      '--no-ext-diff',
-      baseHead,
-      '--',
-      ...files,
-    ],
-    {
-      cwd: root,
-    }
-  );
-  if (res.code !== 0 || !res.out) return '';
-  return boundBlock(res.out, maxDiffBytes, '... [diff truncated]');
+  const diff = gitOutput(root, [
+    '-c',
+    'core.quotepath=false',
+    'diff',
+    '--no-ext-diff',
+    baseHead,
+    '--',
+    ...files,
+  ]);
+  return boundBlock(diff?.trim(), maxDiffBytes, '... [diff truncated]');
 }
 
 export function collectGitFiles(cwd, baseline, current) {

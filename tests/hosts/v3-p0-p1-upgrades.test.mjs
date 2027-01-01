@@ -4,24 +4,11 @@ import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { patchGlobalConfig } from '../../src/config.mjs';
-import { readJobWorkspaceDiff } from '../../src/job-manage.mjs';
-import { buildFlowChildCountIndex, buildThreadSizeIndex } from '../../src/session-tree.mjs';
-import { startSidecarServer } from '../../src/sidecar/server.mjs';
-import {
-  evaluateSidecarRequest,
-  isAllowedHostHeader,
-  isAllowedOriginMutation,
-} from '../../src/sidecar/security.mjs';
-import { createSidecarSseHub } from '../../src/sidecar/sse.mjs';
-import {
-  cleanupManagedWorktree,
-  createManagedWorktree,
-  listManagedWorktrees,
-} from '../../src/worktree.mjs';
+import { boardAction, readBoardJobDetail } from '../helpers/native.mjs';
+import { startSidecarServer } from '../helpers/sidecar.mjs';
 import { FAKE_FILES } from '../helpers/paths.mjs';
-import { readBoardJobDetail } from '../../src/sidebar-state.mjs';
 import { recoveryTarget, runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { workspaceTrajectoryDir } from '../helpers/state.mjs';
 
 function initGitCommit(repo, filename = 'README.md', content = 'init\n') {
   spawnSync('git', ['config', 'user.email', 'test@braid.local'], { cwd: repo });
@@ -47,59 +34,50 @@ function rawHttpRequest({ port, method = 'GET', reqPath = '/', headers = {}, bod
   });
 }
 
+function homeEnv(home, extra = {}) {
+  return {
+    ...process.env,
+    BRAID_HOME: home,
+    BRAID_CONFIG_DIR: home,
+    AGY_BIN: FAKE_FILES.agy,
+    CODEX_BIN: FAKE_FILES.codex,
+    CLAUDE_BIN: FAKE_FILES.claude,
+    DSH_BIN: FAKE_FILES.dsh,
+    GROK_BIN: FAKE_FILES.grok,
+    ...extra,
+  };
+}
+
 test('P0.2: sidecar security guards DNS rebinding, CSRF origin, and strict read auth', async () => {
-  assert.equal(isAllowedHostHeader('127.0.0.1:4321'), true);
-  assert.equal(isAllowedHostHeader('localhost:4321'), true);
-  assert.equal(isAllowedHostHeader('sub.localhost:4321'), true);
-  assert.equal(isAllowedHostHeader('[::1]:4321'), true);
-  assert.equal(isAllowedHostHeader('evil.example.com:4321'), false);
-  assert.equal(isAllowedHostHeader('evil.example.com:4321', 'evil.example.com'), true);
-
-  assert.equal(
-    isAllowedOriginMutation({
-      method: 'POST',
-      headers: { host: '127.0.0.1:9999', origin: 'https://evil.example' },
-    }),
-    false
-  );
-  assert.equal(
-    isAllowedOriginMutation({
-      method: 'POST',
-      headers: { host: '127.0.0.1:9999', 'sec-fetch-site': 'cross-site' },
-    }),
-    false
-  );
-  assert.equal(
-    isAllowedOriginMutation({
-      method: 'POST',
-      headers: { host: '127.0.0.1:9999', origin: 'http://127.0.0.1:9999' },
-    }),
-    true
-  );
-
-  const denied = evaluateSidecarRequest(
-    { method: 'GET', headers: { host: '127.0.0.1:9999' } },
-    new URL('http://127.0.0.1:9999/api/board'),
-    { expectedToken: 'secret-1', strictReadAuth: true }
-  );
-  assert.equal(denied.ok, false);
-  assert.equal(denied.status, 401);
-
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     const sidecar = await startSidecarServer({
       port: 0,
       token: 'v3-tok',
       workspaceFallback: repo,
-      quiet: true,
       strictReadAuth: true,
+      env: homeEnv(home),
     });
     try {
-      const rebind = await rawHttpRequest({
+      const denied = await rawHttpRequest({
         port: sidecar.port,
         reqPath: '/',
         headers: { Host: 'rebind.attacker.test:1234' },
       });
-      assert.equal(rebind.status, 403);
+      assert.equal(denied.status, 403);
+
+      for (const host of [
+        `127.0.0.1:${sidecar.port}`,
+        `localhost:${sidecar.port}`,
+        `sub.localhost:${sidecar.port}`,
+        `[::1]:${sidecar.port}`,
+      ]) {
+        const allowed = await rawHttpRequest({
+          port: sidecar.port,
+          reqPath: '/',
+          headers: { Host: host },
+        });
+        assert.equal(allowed.status, 200, `Host ${host} must be allowed`);
+      }
 
       const csrf = await rawHttpRequest({
         port: sidecar.port,
@@ -122,112 +100,120 @@ test('P0.2: sidecar security guards DNS rebinding, CSRF origin, and strict read 
         headers: { 'X-Sidecar-Token': 'v3-tok' },
       });
       assert.equal(okRead.status, 200);
+
+      const crossOriginRead = await fetch(`${sidecar.url}/api/board`, {
+        headers: { 'X-Sidecar-Token': 'v3-tok', Origin: 'https://attacker.test' },
+      });
+      assert.equal(crossOriginRead.status, 403);
+
+      const crossSiteRead = await fetch(`${sidecar.url}/api/board`, {
+        headers: { 'X-Sidecar-Token': 'v3-tok', 'sec-fetch-site': 'cross-site' },
+      });
+      assert.equal(crossSiteRead.status, 403);
+
+      const sameOriginRead = await fetch(`${sidecar.url}/api/board`, {
+        headers: {
+          'X-Sidecar-Token': 'v3-tok',
+          Origin: `http://127.0.0.1:${sidecar.port}`,
+        },
+      });
+      assert.equal(sameOriginRead.status, 200);
+
+      const sameOriginPost = await fetch(`${sidecar.url}/api/ctl`, {
+        method: 'POST',
+        headers: {
+          'X-Sidecar-Token': 'v3-tok',
+          Origin: `http://127.0.0.1:${sidecar.port}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ action: 'list', workspace: repo }),
+      });
+      assert.equal(sameOriginPost.status, 200, await sameOriginPost.clone().text());
     } finally {
       await sidecar.close();
     }
-  });
-});
 
-test('P0.1 & P0.3: timeouts.send, base_head diff, and O(N) index', async () => {
-  const synthetic = [
-    { id: 'j1', conversation_id: 'c1', target: 'codex' },
-    { id: 'j2', conversation_id: 'c1', continued_from: 'j1', target: 'codex' },
-    { id: 'j3', continued_from: 'j2', target: 'codex' },
-    { id: 'f1', target: 'flow' },
-    { id: 'f1-a', flow_id: 'f1', parent_job_id: 'f1', target: 'agy' },
-    { id: 'f1-b', parent_job_id: 'f1-a', target: 'codex' },
-  ];
-  const tIdx = buildThreadSizeIndex(synthetic);
-  assert.equal(tIdx.get('j1'), 3);
-  assert.equal(tIdx.get('j2'), 3);
-  assert.equal(tIdx.get('j3'), 3);
-  const fIdx = buildFlowChildCountIndex(synthetic);
-  assert.equal(fIdx.get('f1'), 2);
-
-  await withTempWorkspace(async ({ repo, home }) => {
-    const prevHome = process.env.BRAID_HOME;
-    const prevCfg = process.env.BRAID_CONFIG_DIR;
-    process.env.BRAID_HOME = home;
-    process.env.BRAID_CONFIG_DIR = home;
+    const extraHost = await startSidecarServer({
+      port: 0,
+      token: 'v3-tok',
+      workspaceFallback: repo,
+      allowedHosts: 'rebind.attacker.test',
+      env: homeEnv(home),
+    });
     try {
-      patchGlobalConfig({ timeouts: { send: '15m', ask: '45s' } });
-      const sent = runBraidInHome(['send', '--to', 'agy', '--json', '--prompt', 'Timeout check'], {
-        cwd: repo,
-        home,
+      const allowed = await rawHttpRequest({
+        port: extraHost.port,
+        reqPath: '/',
+        headers: { Host: 'rebind.attacker.test:1234' },
       });
-      assert.equal(sent.code, 0, sent.stderr);
-      const parsed = JSON.parse(sent.stdout);
-      assert.equal(parsed.timeout, '15m');
-      assert.equal(
-        runBraidInHome(['wait', parsed.job_id, '--timeout', '30s'], { cwd: repo, home }).code,
-        0
-      );
-
-      // Anchor diff on recorded base_head even after a follow-up commit
-      initGitCommit(repo, 'tracked.txt', 'v1\n');
-      const tracked = path.join(repo, 'tracked.txt');
-
-      const editJob = runBraidInHome(
-        ['send', '--to', 'agy', '--json', '--prompt', 'Touch tracked'],
-        { cwd: repo, home }
-      );
-      const editId = JSON.parse(editJob.stdout).job_id;
-      assert.equal(
-        runBraidInHome(['wait', editId, '--timeout', '30s'], { cwd: repo, home }).code,
-        0
-      );
-      fs.writeFileSync(tracked, 'v2\n', 'utf8');
-      spawnSync('git', ['add', 'tracked.txt'], { cwd: repo });
-      spawnSync('git', ['commit', '-m', 'commit after job'], { cwd: repo });
-
-      const diffRes = readJobWorkspaceDiff(repo, editId);
-      assert.equal(diffRes.ok, true);
-      assert.ok(diffRes.base_head, 'should retain base_head');
+      assert.equal(allowed.status, 200);
     } finally {
-      if (prevHome === undefined) delete process.env.BRAID_HOME;
-      else process.env.BRAID_HOME = prevHome;
-      if (prevCfg === undefined) delete process.env.BRAID_CONFIG_DIR;
-      else process.env.BRAID_CONFIG_DIR = prevCfg;
+      await extraHost.close();
     }
   });
 });
 
-test('P1.1 & P1.3: SSE stream emits ready/board_changed and direct continue/restart', async () => {
-  const smallHub = createSidecarSseHub({ maxClients: 1, heartbeatMs: 60_000 });
-  const ended = [];
-  const fakeRes = () => ({
-    writableEnded: false,
-    destroyed: false,
-    statusCode: 0,
-    writeHead(s) {
-      this.statusCode = s;
-    },
-    write() {},
-    end(b) {
-      this.writableEnded = true;
-      ended.push({ status: this.statusCode, body: b });
-    },
-    on() {},
-  });
-  const fakeReq = () => ({ on() {} });
-  smallHub.handleRequest(fakeReq(), fakeRes(), { workspace: process.cwd() });
-  const overflow = fakeRes();
-  smallHub.handleRequest(fakeReq(), overflow, { workspace: process.cwd() });
-  assert.equal(overflow.statusCode, 503);
-  smallHub.close();
-
+test('P0.1 & P0.3: timeouts.send and base_head diff survive a follow-up commit', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
-    const prevHome = process.env.BRAID_HOME;
-    const prevCfg = process.env.BRAID_CONFIG_DIR;
-    const prevAgy = process.env.AGY_BIN;
-    process.env.BRAID_HOME = home;
-    process.env.BRAID_CONFIG_DIR = home;
-    process.env.AGY_BIN = FAKE_FILES.agy;
+    const env = homeEnv(home);
+    fs.writeFileSync(
+      path.join(home, 'config.json'),
+      JSON.stringify({ timeouts: { send: '15m', ask: '45s' } })
+    );
+    const sent = runBraidInHome(['send', '--to', 'agy', '--json', '--prompt', 'Timeout check'], {
+      cwd: repo,
+      home,
+      env: { AGY_BIN: FAKE_FILES.agy },
+    });
+    assert.equal(sent.code, 0, sent.stderr);
+    const parsed = JSON.parse(sent.stdout);
+    assert.equal(parsed.timeout, '15m');
+    assert.equal(
+      runBraidInHome(['wait', parsed.job_id, '--timeout', '30s'], { cwd: repo, home }).code,
+      0
+    );
+
+    // Anchor diff on recorded base_head even after a follow-up commit
+    initGitCommit(repo, 'tracked.txt', 'v1\n');
+    const tracked = path.join(repo, 'tracked.txt');
+
+    const editJob = runBraidInHome(['send', '--to', 'agy', '--json', '--prompt', 'Touch tracked'], {
+      cwd: repo,
+      home,
+    });
+    assert.equal(editJob.code, 0, editJob.stderr);
+    const editId = JSON.parse(editJob.stdout).job_id;
+    assert.equal(runBraidInHome(['wait', editId, '--timeout', '30s'], { cwd: repo, home }).code, 0);
+    fs.writeFileSync(tracked, 'v2\n', 'utf8');
+    spawnSync('git', ['add', 'tracked.txt'], { cwd: repo });
+    spawnSync('git', ['commit', '-m', 'commit after job'], { cwd: repo });
+
+    const diffRes = await boardAction(
+      {
+        surface: 'global',
+        action: 'diff',
+        payload: {
+          workspace: repo,
+          trajectoryId: path.basename(workspaceTrajectoryDir(repo)),
+          id: editId,
+        },
+      },
+      null,
+      { env }
+    );
+    assert.equal(diffRes.ok, true);
+    assert.ok(diffRes.base_head, 'should retain base_head');
+  });
+});
+
+test('P1.1 & P1.3: continue/restart actions work and reject a stale source', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
+    const env = homeEnv(home);
     const sidecar = await startSidecarServer({
       port: 0,
       token: 'act-tok',
       workspaceFallback: repo,
-      quiet: true,
+      env,
     });
     try {
       const first = runBraidInHome(['send', '--to', 'agy', '--json', '--prompt', 'Initial turn'], {
@@ -241,6 +227,12 @@ test('P1.1 & P1.3: SSE stream emits ready/board_changed and direct continue/rest
         0
       );
 
+      const detailFor = (id) => {
+        const detail = readBoardJobDetail(repo, id, { env });
+        assert.equal(detail.ok, true, detail.error);
+        return detail;
+      };
+
       // Direct POST /api/continue
       const contRes = await fetch(`${sidecar.url}/api/continue`, {
         method: 'POST',
@@ -248,7 +240,7 @@ test('P1.1 & P1.3: SSE stream emits ready/board_changed and direct continue/rest
         body: JSON.stringify({
           workspace: repo,
           id: jobId,
-          ...recoveryTarget(readBoardJobDetail(repo, jobId).job),
+          ...recoveryTarget(detailFor(jobId).job),
           prompt: 'Please address inline review on line 10.',
         }),
       });
@@ -269,7 +261,7 @@ test('P1.1 & P1.3: SSE stream emits ready/board_changed and direct continue/rest
           body: JSON.stringify({
             workspace: repo,
             id,
-            ...recoveryTarget(readBoardJobDetail(repo, id).job),
+            ...recoveryTarget(detailFor(id).job),
           }),
         });
       const prior = await restart(jobId);
@@ -285,12 +277,6 @@ test('P1.1 & P1.3: SSE stream emits ready/board_changed and direct continue/rest
         0
       );
     } finally {
-      if (prevHome === undefined) delete process.env.BRAID_HOME;
-      else process.env.BRAID_HOME = prevHome;
-      if (prevCfg === undefined) delete process.env.BRAID_CONFIG_DIR;
-      else process.env.BRAID_CONFIG_DIR = prevCfg;
-      if (prevAgy === undefined) delete process.env.AGY_BIN;
-      else process.env.AGY_BIN = prevAgy;
       await sidecar.close();
     }
   });
@@ -298,58 +284,123 @@ test('P1.1 & P1.3: SSE stream emits ready/board_changed and direct continue/rest
 
 test('BUG-19 worktrees created inside a linked worktree share the main repo bucket', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
-    const prevHome = process.env.BRAID_HOME;
-    process.env.BRAID_HOME = home;
-    try {
-      initGitCommit(repo);
-      const first = createManagedWorktree(repo, { name: 'base-wt' });
-      const nested = createManagedWorktree(first.path, { name: 'nested-wt' });
-      assert.equal(path.dirname(nested.path), path.dirname(first.path));
+    initGitCommit(repo);
+    const firstRes = runBraidInHome(
+      [
+        'send',
+        '--to',
+        'codex',
+        '--readonly',
+        '--json',
+        '--worktree',
+        'base-wt',
+        '--prompt',
+        'Base',
+      ],
+      { cwd: repo, home }
+    );
+    assert.equal(firstRes.code, 0, firstRes.stderr);
+    const first = JSON.parse(firstRes.stdout);
+    assert.ok(first.worktree_path && fs.existsSync(first.worktree_path));
+    assert.equal(
+      runBraidInHome(['wait', first.job_id, '--timeout', '20s'], { cwd: repo, home }).code,
+      0
+    );
 
-      const cleaned = cleanupManagedWorktree(first.path, 'nested-wt', { force: true });
-      assert.equal(cleaned.ok, true, cleaned.error);
-      assert.equal(fs.existsSync(nested.path), false);
-    } finally {
-      if (prevHome === undefined) delete process.env.BRAID_HOME;
-      else process.env.BRAID_HOME = prevHome;
-    }
+    const nestedRes = runBraidInHome(
+      [
+        'send',
+        '--to',
+        'codex',
+        '--readonly',
+        '--json',
+        '--worktree',
+        'nested-wt',
+        '--prompt',
+        'Nested',
+      ],
+      { cwd: first.worktree_path, home }
+    );
+    assert.equal(nestedRes.code, 0, nestedRes.stderr);
+    const nested = JSON.parse(nestedRes.stdout);
+    assert.ok(nested.worktree_path && fs.existsSync(nested.worktree_path));
+    assert.equal(path.dirname(nested.worktree_path), path.dirname(first.worktree_path));
+    assert.equal(
+      runBraidInHome(['wait', nested.job_id, '--timeout', '20s'], { cwd: repo, home }).code,
+      0
+    );
+
+    const cleanedRes = runBraidInHome(['worktree', 'cleanup', 'nested-wt', '--force', '--json'], {
+      cwd: first.worktree_path,
+      home,
+    });
+    const cleaned = JSON.parse(cleanedRes.stdout);
+    assert.equal(cleaned.ok, true, JSON.stringify(cleaned));
+    assert.equal(fs.existsSync(nested.worktree_path), false);
   });
 });
 
 test('P1.4: managed git worktree out-of-tree, .env mirror, safe dirty cleanup', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
-    const prevHome = process.env.BRAID_HOME;
-    process.env.BRAID_HOME = home;
-    try {
-      initGitCommit(repo);
-      fs.writeFileSync(path.join(repo, '.env'), 'TEST_KEY=123\n', 'utf8');
-      const wt = createManagedWorktree(repo, { name: 'feat-v3', mirrorEnv: true });
-      assert.equal(fs.existsSync(wt.path), true);
-      assert.equal(wt.branch, 'braid/feat-v3');
-      assert.equal(fs.readFileSync(path.join(wt.path, '.env'), 'utf8'), 'TEST_KEY=123\n');
+    initGitCommit(repo);
+    fs.writeFileSync(path.join(repo, '.env'), 'TEST_KEY=123\n', 'utf8');
+    const sent = runBraidInHome(
+      [
+        'send',
+        '--to',
+        'agy',
+        '--readonly',
+        '--json',
+        '--worktree',
+        'feat-v3',
+        '--mirror-env',
+        '--prompt',
+        'Worktree check',
+      ],
+      { cwd: repo, home }
+    );
+    assert.equal(sent.code, 0, sent.stderr);
+    const wt = JSON.parse(sent.stdout);
+    assert.ok(wt.worktree_path, 'expected a worktree path');
+    assert.equal(fs.existsSync(wt.worktree_path), true);
+    assert.equal(wt.worktree_branch, 'braid/feat-v3');
+    assert.equal(fs.readFileSync(path.join(wt.worktree_path, '.env'), 'utf8'), 'TEST_KEY=123\n');
+    assert.equal(
+      runBraidInHome(['wait', wt.job_id, '--timeout', '20s'], { cwd: repo, home }).code,
+      0
+    );
 
-      const listed = listManagedWorktrees(repo);
-      assert.equal(listed.ok, true);
-      assert.equal(listed.worktrees.length, 1);
-      assert.equal(listed.worktrees[0].name, 'feat-v3');
+    const listedRes = runBraidInHome(['worktree', 'list', '--json'], { cwd: repo, home });
+    assert.equal(listedRes.code, 0, listedRes.stderr);
+    const listed = JSON.parse(listedRes.stdout);
+    assert.equal(listed.ok, true);
+    assert.equal(listed.worktrees.length, 1);
+    assert.equal(listed.worktrees[0].name, 'feat-v3');
 
-      // Dirty file blocks non-forced cleanup
-      fs.writeFileSync(path.join(wt.path, 'dirty.txt'), 'unsaved\n', 'utf8');
-      const refused = cleanupManagedWorktree(repo, 'feat-v3');
-      assert.equal(refused.ok, false);
-      assert.equal(refused.dirty, true);
+    // Dirty file blocks non-forced cleanup
+    fs.writeFileSync(path.join(wt.worktree_path, 'dirty.txt'), 'unsaved\n', 'utf8');
+    const refusedRes = runBraidInHome(['worktree', 'cleanup', 'feat-v3', '--json'], {
+      cwd: repo,
+      home,
+    });
+    const refused = JSON.parse(refusedRes.stdout);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.dirty, true);
 
-      // Escape path outside managed bucket is always refused
-      const escaped = cleanupManagedWorktree(repo, repo, { force: true });
-      assert.equal(escaped.ok, false);
+    // Escape path outside managed bucket is always refused
+    const escapedRes = runBraidInHome(['worktree', 'cleanup', repo, '--force', '--json'], {
+      cwd: repo,
+      home,
+    });
+    assert.equal(JSON.parse(escapedRes.stdout).ok, false);
 
-      // Forced cleanup removes worktree and branch cleanly
-      const cleaned = cleanupManagedWorktree(repo, 'feat-v3', { force: true });
-      assert.equal(cleaned.ok, true);
-      assert.equal(fs.existsSync(wt.path), false);
-    } finally {
-      if (prevHome === undefined) delete process.env.BRAID_HOME;
-      else process.env.BRAID_HOME = prevHome;
-    }
+    // Forced cleanup removes worktree and branch cleanly
+    const cleanedRes = runBraidInHome(['worktree', 'cleanup', 'feat-v3', '--force', '--json'], {
+      cwd: repo,
+      home,
+    });
+    const cleaned = JSON.parse(cleanedRes.stdout);
+    assert.equal(cleaned.ok, true, JSON.stringify(cleaned));
+    assert.equal(fs.existsSync(wt.worktree_path), false);
   });
 });

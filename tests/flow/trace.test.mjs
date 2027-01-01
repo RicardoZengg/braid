@@ -10,7 +10,7 @@ import {
   traceFilePath,
 } from '../../src/flow/trace.mjs';
 import { shortModelLabel } from '../../src/flow/trace-render.mjs';
-import { loadState } from '../../src/job-store.mjs';
+import { loadState } from '../helpers/state.mjs';
 import { makeTempGitRepo, rmFlowDir, runFlowBraid } from '../helpers/flow.mjs';
 
 function hasIncrementalStepOnDisk(savedTrace) {

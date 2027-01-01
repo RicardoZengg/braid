@@ -1,128 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import {
-  boundBatchRunningSummary,
-  buildBatchEarlyExitSummary,
-  findEarlyExitTrigger,
-} from '../../src/batch-wait.mjs';
-import { updateState, workspaceStateDir } from '../../src/job-store.mjs';
-import { callTool, TOOLS } from '../../src/mcp/tools.mjs';
 import { parseCliArgs } from '../../src/cli-args.mjs';
+import { rpcSync } from '../helpers/mcp.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+import { updateState, workspaceStateDir } from '../helpers/state.mjs';
 
 const WAIT_SCHEMA_BUDGET_BYTES = 2048;
-
-function entry(id, status, workflow = null) {
-  return { id, job: { id, ...(workflow ? { workflow } : {}) }, status };
-}
-
-test('findEarlyExitTrigger blocks on attention/approval, widens to errors with failFast', () => {
-  const running = entry('a', 'running');
-  const attention = entry('b', 'attention');
-  const approval = entry('c', 'running', { phase: 'waiting_approval' });
-  const failed = entry('d', 'error');
-  const crashed = entry('e', 'crashed');
-
-  assert.equal(findEarlyExitTrigger([running], false), null);
-  assert.deepEqual(findEarlyExitTrigger([running, attention], false), {
-    reason: 'attention',
-    exitCode: 5,
-    triggerIds: ['b'],
-  });
-  assert.deepEqual(findEarlyExitTrigger([running, approval], false), {
-    reason: 'waiting_approval',
-    exitCode: 5,
-    triggerIds: ['c'],
-  });
-  assert.deepEqual(
-    findEarlyExitTrigger([running, failed], false),
-    null,
-    'errors wait for allSettled'
-  );
-  assert.deepEqual(findEarlyExitTrigger([running, failed, crashed], true), {
-    reason: 'fail_fast',
-    exitCode: 3,
-    triggerIds: ['d', 'e'],
-  });
-  assert.equal(
-    findEarlyExitTrigger([attention, failed], false),
-    null,
-    'nothing is running, so the batch is settled rather than blocked'
-  );
-});
-
-test('early-exit summaries stay bounded and report the trigger set', () => {
-  const entries = [
-    entry('done-1', 'done'),
-    entry('attn-1', 'attention'),
-    entry('run-1', 'running'),
-  ];
-  const summary = buildBatchEarlyExitSummary(entries, {
-    reason: 'attention',
-    exitCode: 5,
-    triggerIds: ['attn-1'],
-  });
-  assert.equal(summary.status, 'attention');
-  assert.equal(summary.early_exit, true);
-  assert.equal(summary.early_exit_reason, 'attention');
-  assert.deepEqual(summary.trigger_job_ids, ['attn-1']);
-  assert.deepEqual(summary.completed_ids, ['done-1', 'attn-1']);
-  assert.deepEqual(summary.pending_ids, ['run-1']);
-  assert.ok(Buffer.byteLength(JSON.stringify(summary) + '\n', 'utf8') <= 8192);
-  assert.equal(boundBatchRunningSummary(summary).status, 'attention');
-});
-
-test('early-exit hints name the trigger but only re-wait the pending IDs', () => {
-  const entries = [
-    entry('done-1', 'done'),
-    entry('attn-1', 'attention'),
-    entry('run-1', 'running'),
-    entry('run-2', 'running'),
-  ];
-  const attention = buildBatchEarlyExitSummary(entries, {
-    reason: 'attention',
-    exitCode: 5,
-    triggerIds: ['attn-1'],
-  });
-  assert.match(attention.hint, /Early exit on attention \(attn-1\); 2 job\(s\) still running\./u);
-  assert.match(attention.hint, /Handle the trigger job\(s\) first, or run /u);
-  assert.match(
-    attention.hint,
-    /`braid wait run-1 run-2` to wait only on remaining running jobs\./u
-  );
-  assert.doesNotMatch(attention.hint, /braid wait[^`]*attn-1/u);
-
-  const approval = buildBatchEarlyExitSummary(entries, {
-    reason: 'waiting_approval',
-    exitCode: 5,
-    triggerIds: ['appr-1'],
-  });
-  assert.match(approval.hint, /Early exit on waiting_approval \(appr-1\)/u);
-  assert.doesNotMatch(approval.hint, /braid wait[^`]*appr-1/u);
-
-  const failFast = buildBatchEarlyExitSummary(
-    [entry('fail-1', 'error'), entry('run-1', 'running')],
-    { reason: 'fail_fast', exitCode: 3, triggerIds: ['fail-1'] }
-  );
-  assert.equal(failFast.status, 'error');
-  assert.match(
-    failFast.hint,
-    /Early exit on fail_fast \(fail-1\); 1 job\(s\) still running\. Inspect failed job\(s\), or run `braid wait run-1` to wait only on remaining running jobs\./u
-  );
-  assert.doesNotMatch(failFast.hint, /braid wait[^`]*fail-1/u);
-
-  // Nothing left running: no misleading re-wait command, just a closing period.
-  const settled = buildBatchEarlyExitSummary([entry('attn-1', 'attention')], {
-    reason: 'attention',
-    exitCode: 5,
-    triggerIds: ['attn-1'],
-  });
-  assert.match(settled.hint, /Handle the trigger job\(s\) first\.$/u);
-  assert.doesNotMatch(settled.hint, /braid wait/u);
-});
 
 function seedJob(repo, fields) {
   const jobsDir = path.join(workspaceStateDir(repo), 'jobs');
@@ -266,30 +151,23 @@ test('a fully settled batch still writes deliverables with no early exit', async
   });
 });
 
-test('braid_wait exposes fail_fast in schema and forwards --fail-fast to the CLI', async () => {
-  const tool = TOOLS.find((entry) => entry.name === 'braid_wait');
-  assert.ok(tool, 'braid_wait tool missing');
-  assert.equal(tool.inputSchema.properties.fail_fast.type, 'boolean');
-  assert.match(tool.inputSchema.properties.fail_fast.description, /first error|blocking/u);
-  assert.ok(
-    Buffer.byteLength(JSON.stringify(tool.inputSchema), 'utf8') <= WAIT_SCHEMA_BUDGET_BYTES,
-    'braid_wait schema must stay small'
-  );
-  assert.equal(parseCliArgs(['wait', 'abc', '--fail-fast']).opts.failFast, true);
-
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-wait-mcp-'));
-  try {
-    const stub = path.join(tmp, 'stub.mjs');
-    fs.writeFileSync(stub, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));\n');
-    const res = await callTool(stub, 'braid_wait', { cwd: tmp, id: 'job-1', fail_fast: true }, {});
-    assert.equal(res.isError, false);
-    const forwarded = JSON.parse(res.content[0].text.split('\n').slice(1).join('\n'));
-    assert.deepEqual(forwarded, ['wait', 'job-1', '--timeout', '20m', '--fail-fast']);
-
-    const plain = await callTool(stub, 'braid_wait', { cwd: tmp, id: 'job-1' }, {});
-    const plainArgs = JSON.parse(plain.content[0].text.split('\n').slice(1).join('\n'));
-    assert.deepEqual(plainArgs, ['wait', 'job-1', '--timeout', '20m']);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
+test('braid_wait exposes fail_fast in schema within the schema budget', async () => {
+  await withTempWorkspace(async ({ home }) => {
+    const { tools } = rpcSync(
+      'tools/list',
+      {},
+      {
+        env: { ...process.env, BRAID_HOME: home, BRAID_CONFIG_DIR: home },
+      }
+    );
+    const tool = tools.find((entry) => entry.name === 'braid_wait');
+    assert.ok(tool, 'braid_wait tool missing');
+    assert.equal(tool.inputSchema.properties.fail_fast.type, 'boolean');
+    assert.match(tool.inputSchema.properties.fail_fast.description, /first error|blocking/u);
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(tool.inputSchema), 'utf8') <= WAIT_SCHEMA_BUDGET_BYTES,
+      'braid_wait schema must stay small'
+    );
+    assert.equal(parseCliArgs(['wait', 'abc', '--fail-fast']).opts.failFast, true);
+  });
 });

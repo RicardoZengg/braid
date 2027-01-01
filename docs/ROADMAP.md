@@ -27,6 +27,10 @@
 - [ ] **Windows 进程追踪与 DSH 调用开销治理**。已完成 Windows 异步单飞探测、读取与取消/纠偏等待路径降频、0 可见窗口与 DSH 默认提示去 Git Bash 化（受控实测未复现 Bash 嵌套），保留 PID 身份防复用与孤儿清理契约；**待收口**：P01 后台 5 秒异步树扫描按 P03 约束保留（Windows Job Objects 留至 `v1.9.0`）、P04 在线模型自主选 Shell 实测待补、P05 经实测保留 DSH 原 `cmd.exe` 启动入口（未实施 P2）。见[阶段 07](1.8/07-windows-dsh-overhead.md)。
 - [ ] 并行探测模型与性能基线已完成离线及 Windows 实机采样（见[阶段 08](1.8/08-performance-validation.md#2026-12-28-实测与阶段-08-收口记录)）；**待补齐**：三宿主（AGY / DSH / Codex Desktop）真机联测截图与 Ubuntu / macOS 跨平台 CI 验收后再打 `v1.8.0` 标签。
 
+### v3.0 后端与运行时全量 Rust 化（迁移收尾中）
+
+执行路线与模块归属见 [后端与运行时全量迁移 Rust 计划](rust-runtime-migration.md)（R1–R6 共 6 阶段）。在 `v2.0.0` `braid-core` 已全量落地的基础上，CLI、5 驱动执行器、后台 Worker、stdio MCP（含 Codex Apps）、Antigravity Sidecar（HTTP + SSE + 39 控制动作）、宿主只读探测与 5 宿主安装器已全部迁入单一原生 `braid` 二进制（R1–R5 完成）；R6 已退役约 40k 行旧 JS 后端并落地 5 平台原生二进制 + npm 薄包双轨发布流水线（R6-01 / R6-02），当前仅保留极薄 JS Flow 回调壳与 `_bridge`、DSH Cordis 桥接、零依赖共享 Web UI 与静态配置；干净环境终验（R6-03）待收尾。不建独立原生桌面 App。
+
 ### v1.9.0 核心架构与原生加速评估
 
 执行顺序见 [Rust 核心 + JS 适配迁移计划](rust-core-migration.md)及其[并行开发与分支安排](rust-core-migration.md#并行开发与分支安排)。共 7 阶段、24 项任务，首批 4 项基线可并行。本版先做基线、JS 优化和 Rust 只读试点；后续状态写入与任务执行分别验收，不随试点默认切换。

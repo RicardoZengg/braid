@@ -4,11 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { apply as applyDshPlugin } from '../../dsh/index.mjs';
-import { workspaceTrajectoryDir } from '../../src/config.mjs';
-import { updateState } from '../../src/job-store.mjs';
-import { cancelBoardJob } from '../../src/sidebar-state.mjs';
+import { workspaceTrajectoryDir } from '../../src/workspace-paths.mjs';
+import { cancelBoardJob } from '../helpers/native.mjs';
 import { ROOT_DIR } from '../helpers/paths.mjs';
 import { loadDshClientModule, runBraidInHome, withTempWorkspaces } from '../helpers/sidebar.mjs';
+import { updateState } from '../helpers/state.mjs';
 
 function mountConnectionFetch(services = {}) {
   const routes = new Map();

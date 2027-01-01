@@ -1,15 +1,6 @@
 import { DEFAULT_SEND_TIMEOUT, parseValidSendTimeout, resolveWaitBudgetMs } from '../cli-args.mjs';
-import { loadEffectiveConfig } from '../config.mjs';
-import { redactSensitiveText } from '../guardrails.mjs';
-import { inspectJob, lookupJob, settledInState } from '../job-store.mjs';
-import { launchDetachedJob } from '../job-worker.mjs';
-import { buildCompactHandoffSummary } from '../handoff.mjs';
-import {
-  createWaitProbe,
-  DEFAULT_WAIT_IDENTITY_RECHECK_MS,
-  jobWatchPaths,
-  watchWait,
-} from '../watch-wait.mjs';
+import { dispatchTurn, nativeFlow } from './native.mjs';
+import { awaitJob, readTextRetry, redactSensitiveText } from './state.mjs';
 import {
   claimStagedTaskRetry,
   collectStageOutputs,
@@ -32,61 +23,22 @@ import {
 } from './staged.mjs';
 import { recordTraceStep } from './trace.mjs';
 
-const REPAIR_FALLBACK_MS = 200;
 const REPAIR_OVERHEAD_MS = 60_000;
 const SCHEMA_REPAIR_ROLE = ':schema-repair';
 export const VERIFICATION_GRACE_MS = 2000;
 
 export function resolveConfiguredSendTimeout(root, explicitConfigPath) {
   try {
-    const cfg = loadEffectiveConfig({ workspaceRoot: root, explicitConfigPath }).config;
-    if (cfg?.timeouts?.send) return cfg.timeouts.send;
+    const cfg = nativeFlow('turn_context', { root, configPath: explicitConfigPath });
+    if (cfg?.timeout) return cfg.timeout;
   } catch {}
   return DEFAULT_SEND_TIMEOUT;
-}
-
-const TERMINAL_REPAIR_STATUSES = new Set(['done', 'error', 'crashed', 'canceled', 'attention']);
-
-async function waitForJob(jobId, root, signal, timeoutMs) {
-  if (signal?.aborted) {
-    throw Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' });
-  }
-  const deadline = Date.now() + timeoutMs;
-  const probe = createWaitProbe({ identityRecheckMs: DEFAULT_WAIT_IDENTITY_RECHECK_MS });
-  const readCurrent = () => {
-    const found = lookupJob(jobId, root);
-    const job = found?.job || null;
-    const view = job && inspectJob(job, probe);
-    const status = !job ? 'crashed' : settledInState(job, view) ? view.status : 'running';
-    return { job, status };
-  };
-  let current = readCurrent();
-  if (!current.job || !TERMINAL_REPAIR_STATUSES.has(current.status)) {
-    await watchWait({
-      paths: current.job ? jobWatchPaths(current.job) : [],
-      watchFile: 'state.json',
-      signal,
-      deadline,
-      fallbackMs: REPAIR_FALLBACK_MS,
-      repeat: true,
-      check: () => {
-        if (signal?.aborted) return true;
-        current = readCurrent();
-        return Boolean(current.job && TERMINAL_REPAIR_STATUSES.has(current.status));
-      },
-    });
-  }
-  if (signal?.aborted) {
-    throw Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' });
-  }
-  if (current.job && TERMINAL_REPAIR_STATUSES.has(current.status)) return current;
-  return { status: 'attention', job: current.job };
 }
 
 // Spec §3.2 item 2: at most ONE bounded .continue() repair, only with a resumable conversation.
 function launchRepairJob(flowId, stageKey, taskDef, o, failedCheck, context) {
   const spec = context.spec || {};
-  return launchDetachedJob({
+  return dispatchTurn({
     target: taskDef.target,
     prompt: buildSchemaRepairPrompt(taskDef.schema, failedCheck.errors),
     readonly: taskDef.readonly,
@@ -95,7 +47,6 @@ function launchRepairJob(flowId, stageKey, taskDef, o, failedCheck, context) {
     model: o.job.model || taskDef.model || undefined,
     effort: o.job.effort || taskDef.effort || undefined,
     timeout: o.job.timeout || undefined,
-    prior: o.job,
     conversationId: o.job.conversation_id,
     continuedFrom: o.job.id,
     flowMeta: {
@@ -103,7 +54,12 @@ function launchRepairJob(flowId, stageKey, taskDef, o, failedCheck, context) {
       parentJobId: flowId,
       flowStage: stageKey,
       flowRole: `${taskDef.key}${SCHEMA_REPAIR_ROLE}`,
-      workflowTask: { flow_id: flowId, stage_key: stageKey, task_key: taskDef.key },
+      workflowTask: {
+        flow_id: flowId,
+        stage_key: stageKey,
+        task_key: taskDef.key,
+        execution_seq: context.wf?.execution_seq,
+      },
       ownerPid: context.ctx?.ownerPid || process.pid,
       ownerIdentity: context.ctx?.ownerIdentity || null,
     },
@@ -123,7 +79,11 @@ async function repairSchemaOnce(flowId, stageKey, taskDef, o, failedCheck, root,
     ),
     REPAIR_OVERHEAD_MS
   );
-  const { status, job } = await waitForJob(repairJob.id, root, context.signal, timeoutMs);
+  const repair = await awaitJob(repairJob.id, root, context.signal, timeoutMs);
+  if (context.signal?.aborted) {
+    throw Object.assign(new Error('Flow execution canceled.'), { reason: 'canceled' });
+  }
+  const { status = 'attention', job } = repair || {};
   if (status !== 'done' || !job) {
     return { check: { ok: false, errors: [`self-repair job ${status}`] }, jobId: repairJob.id };
   }
@@ -270,7 +230,14 @@ function buildHandoffRetryPrompt(
   spec,
   stage
 ) {
-  const compact = buildCompactHandoffSummary({ job: prevJob, root, maxBytes: 2048 });
+  const row = { job: prevJob, inspection: { status: prevJob.status } };
+  try {
+    row.spec = { prompt: JSON.parse(readTextRetry(prevJob.spec_file)).prompt };
+  } catch {}
+  try {
+    row.result = readTextRetry(prevJob.result_file).slice(0, 65536);
+  } catch {}
+  const compact = nativeFlow('handoff_summary', row, { strict: true });
   const outputs = collectStageOutputs(def, { ...wf, _flowId: flowJobId }, root);
   const sIdx = def.stages.findIndex((s) => s.key === stage.key);
   const prevStageKey = sIdx > 0 ? def.stages[sIdx - 1].key : null;
@@ -326,13 +293,6 @@ function launchRetryJob({
     ownerPid: ctx?.ownerPid || process.pid,
     ownerIdentity: ctx?.ownerIdentity || null,
   };
-  const worktreeMeta = prevJob.worktree_path
-    ? {
-        path: prevJob.worktree_path,
-        branch: prevJob.worktree_branch || null,
-        name: prevJob.worktree_name || null,
-      }
-    : null;
   const common = {
     jobId: claim.jobId,
     readonly: taskDef.readonly,
@@ -341,22 +301,20 @@ function launchRetryJob({
     model: decision.target === taskDef.target ? taskDef.model || undefined : undefined,
     effort: taskDef.effort || undefined,
     timeout: parseValidSendTimeout(taskDef.timeout),
-    worktreeMeta,
     verifyCmd: taskDef.verify || null,
     flowMeta,
-    cwd: prevJob.cwd || spec.cwd || undefined,
+    cwd: prevJob.cwd || spec.cwd || root,
   };
   if (decision.mode === 'continue') {
-    launchDetachedJob({
+    dispatchTurn({
       ...common,
       target: taskDef.target,
       prompt: buildContinueRetryPrompt(taskDef, decision, prevJob),
-      prior: prevJob,
       conversationId: prevJob.conversation_id,
       continuedFrom: prevJob.id,
     });
   } else {
-    launchDetachedJob({
+    dispatchTurn({
       ...common,
       target: decision.target,
       handedOffFrom: prevJob.id,

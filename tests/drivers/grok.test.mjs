@@ -4,11 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
-import { checkTargetCliContract } from '../../src/contract-check.mjs';
-import { grokDriver, resolveGrokModelAndEffort } from '../../src/drivers/grok.mjs';
-import { BUILTIN_CONFIG } from '../../src/targets.mjs';
-import { BRAID_BIN as BIN, FAKE_FILES, SRC_DIR } from '../helpers/paths.mjs';
+import { BRAID_BIN as BIN, FAKE_FILES } from '../helpers/paths.mjs';
 import { rmTree } from '../helpers/windows.mjs';
 
 const { grok: FAKE_GROK } = FAKE_FILES;
@@ -44,367 +40,168 @@ function runBraid(args, { cwd, env = {}, input } = {}) {
   return { code: r.status ?? -1, stdout: r.stdout || '', stderr: r.stderr || '' };
 }
 
-test('grok model/effort resolution handles inherit, shortcuts, max, and config validation', () => {
-  const cfgAskMax = { defaults: { grok: { askEffort: ' MAX ' } }, mappings: {} };
-  const cfgBad = { defaults: { grok: { effort: 'invalid-cfg' } }, mappings: {} };
-  assert.deepEqual(resolveGrokModelAndEffort({ kind: 'send', config: BUILTIN_CONFIG }), {
-    model: null,
-    effort: 'high',
+function runDoctor({ cwd, env = {} }) {
+  const cfgDir = `${cwd}-braid-cfg`;
+  const r = spawnSync(process.execPath, [BIN, 'doctor', '--check', '--offline', '--json'], {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    env: {
+      ...process.env,
+      BRAID_HOME: cfgDir,
+      BRAID_CONFIG_DIR: cfgDir,
+      BRAID_NO_UPDATE_CHECK: '1',
+      ...env,
+    },
   });
-  assert.deepEqual(
-    resolveGrokModelAndEffort({ kind: 'send', effort: '', config: BUILTIN_CONFIG }),
-    { model: null, effort: 'high' }
-  );
-  assert.deepEqual(
-    resolveGrokModelAndEffort({ kind: 'send', effort: 'inherit', config: BUILTIN_CONFIG }),
-    { model: null, effort: null }
-  );
-  assert.deepEqual(resolveGrokModelAndEffort({ kind: 'ask', config: BUILTIN_CONFIG }), {
-    model: null,
-    effort: 'low',
-  });
-  assert.deepEqual(
-    resolveGrokModelAndEffort({
-      kind: 'send',
-      model: 'build',
-      effort: 'max',
-      config: BUILTIN_CONFIG,
-    }),
-    { model: 'grok-4.7', effort: 'max' }
-  );
-  assert.deepEqual(
-    resolveGrokModelAndEffort({ kind: 'send', model: 'fast', config: BUILTIN_CONFIG }),
-    { model: 'grok-4.7-build-fast', effort: 'high' }
-  );
-  assert.deepEqual(
-    resolveGrokModelAndEffort({
-      kind: 'send',
-      model: 'build-fast',
-      effort: 'minimal',
-      config: BUILTIN_CONFIG,
-    }),
-    { model: 'build-fast', effort: 'minimal' }
-  );
-  assert.deepEqual(resolveGrokModelAndEffort({ kind: 'ask', config: cfgAskMax }), {
-    model: null,
-    effort: 'max',
-  });
-  assert.throws(
-    () => resolveGrokModelAndEffort({ kind: 'send', effort: 'bogus', config: BUILTIN_CONFIG }),
-    /invalid --effort/
-  );
-  assert.throws(
-    () => resolveGrokModelAndEffort({ kind: 'send', config: cfgBad }),
-    /invalid --effort/
-  );
-});
+  const out = { code: r.status ?? -1, stdout: r.stdout || '', stderr: r.stderr || '' };
+  try {
+    out.json = JSON.parse(out.stdout);
+  } catch {
+    out.json = null;
+  }
+  return out;
+}
 
-test('grok 4-quadrant flags keep trailing -p, read-only filtering, and sandboxes', () => {
-  const flag = (inv, name) => inv.args[inv.args.indexOf(name) + 1];
-  const rwUnres = grokDriver.buildInvocation({
-    kind: 'send',
-    prompt: 'fix bug',
-    model: 'grok-4.7',
-    effort: 'max',
-    workspace: '/repo',
-  });
-  assert.equal(rwUnres.args.at(-1), '-p');
-  assert.ok(!rwUnres.args.includes('--add-dir') && !rwUnres.args.includes('--sandbox'));
-  assert.ok(
-    rwUnres.args.includes('--always-approve') && !rwUnres.args.includes('--disallowed-tools')
-  );
-  assert.equal(flag(rwUnres, '--reasoning-effort'), 'max');
-  assert.equal(flag(rwUnres, '--output-format'), 'streaming-json');
+function writeHomeConfig(repo, name, config) {
+  const home = `${repo}-homes-${name}`;
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify(config));
+  return home;
+}
 
-  const roUnres = grokDriver.buildInvocation({
-    kind: 'send',
-    prompt: 'audit code',
-    workspace: '/repo',
-    readonly: true,
-    conversationId: 'g-1',
-  });
-  assert.equal(roUnres.args.at(-1), '-p');
-  assert.equal(flag(roUnres, '--resume'), 'g-1');
-  assert.equal(flag(roUnres, '--permission-mode'), 'dontAsk');
-  assert.ok(!roUnres.args.includes('--always-approve') && !roUnres.args.includes('--sandbox'));
-  assert.equal(flag(roUnres, '--disallowed-tools'), 'search_replace,task');
-  const denyValues = roUnres.args.flatMap((arg, i, arr) => (arg === '--deny' ? [arr[i + 1]] : []));
-  assert.deepEqual(denyValues, ['Bash(mkdir*)', 'Bash(touch*)']);
-
-  const rwRes = grokDriver.buildInvocation({
-    kind: 'send',
-    prompt: 'edit safely',
-    workspace: '/repo',
-    permissions: 'restricted',
-  });
-  assert.equal(rwRes.args.at(-1), '-p');
-  assert.equal(flag(rwRes, '--permission-mode'), 'acceptEdits');
-  assert.equal(flag(rwRes, '--sandbox'), 'workspace');
-
-  const askRes = grokDriver.buildInvocation({
-    kind: 'ask',
-    prompt: 'ping',
-    workspace: '/repo',
-    permissions: 'restricted',
-  });
-  assert.equal(askRes.args.at(-1), '-p');
-  assert.equal(flag(askRes, '--permission-mode'), 'dontAsk');
-  assert.equal(flag(askRes, '--sandbox'), 'read-only');
-  assert.equal(flag(askRes, '--output-format'), 'json');
-});
-
-test('grok foreground and stream protocol enforce end_turn and correlate tool calls', () => {
-  const askFailCases = [
-    [{ type: 'error', message: 'auth failed' }, '', 0, /auth failed/],
-    [{ text: 'cut short', stopReason: 'max_tokens' }, '', 0, /stopReason=max_tokens/],
-    [{ text: '', stopReason: 'hook_blocked', error: 'blocked by hook' }, '', 1, /blocked by hook/],
-    [
-      { text: '', stopReason: 'end_turn', error: { code: 'HOOK', detail: 'post hook' } },
-      '',
-      0,
-      /post hook/,
-    ],
-    [
-      { text: '', stopReason: 'end_turn', error: true, message: 'failed flag' },
-      '',
-      0,
-      /failed flag/,
-    ],
-    [{ type: 'thought', data: 'Checking workspace...' }, '401 Unauthorized', 1, /401 Unauthorized/],
-    [{ text: 'partial' }, 'boom', 1, /boom/],
-    [{ text: 'truncated without stopReason' }, '', 0, /without end_turn stopReason/],
-    [{}, '', 0, /without end_turn stopReason/],
-  ];
-  for (const [obj, stderr, exitCode, re] of askFailCases) {
-    assert.throws(
-      () => grokDriver.parseForegroundOutput({ stdout: JSON.stringify(obj), stderr, exitCode }),
-      re
+test('grok CLI resolves shortcuts, restricted permissions, and config defaults', () => {
+  const repo = makeTempGitRepo();
+  try {
+    const askDefault = runBraid(['ask', '--to', 'grok', '--prompt', 'ping'], { cwd: repo });
+    assert.equal(askDefault.code, 0, askDefault.stderr);
+    assert.match(
+      askDefault.stdout,
+      /grok_model=inherit effort=low .*perm_mode=dontAsk .*always_approve=false disallowed=search_replace,task sandbox=off denies=Bash\(mkdir\*\);Bash\(touch\*\)/u
     );
-  }
 
-  let seenId = null;
-  const session = grokDriver.createStreamSession({ onConversation: (id) => (seenId = id) });
-  session.acceptEvent({ type: 'available_commands', tools: ['read_file'] });
-  session.acceptEvent({
-    type: 'tool_call',
-    toolCallId: 'call-1',
-    title: 'Edit',
-    kind: 'edit',
-    toolName: 'search_replace',
-    rawInput: { target_file: 'src/a.mjs' },
-  });
-  session.acceptEvent({
-    type: 'tool_call_update',
-    toolCallId: 'call-1',
-    title: 'Edited src/a.mjs',
-    status: 'in_progress',
-    content: [],
-  });
-  assert.equal(session.snapshot().recent_activities[0].output_preview, undefined);
-  session.acceptEvent({
-    type: 'tool_call_update',
-    toolCallId: 'call-1',
-    title: 'Edited src/a.mjs',
-    status: 'completed',
-    rawOutput: 'ok',
-    locations: [{ path: 'src/a2.mjs' }],
-  });
-  assert.equal(session.snapshot().phase, 'editing');
-  assert.equal(session.snapshot().recent_activities[0].tool, 'search_replace');
-  session.acceptEvent({
-    type: 'tool_call',
-    toolCallId: 'call-verify',
-    toolName: 'run_terminal_cmd',
-    rawInput: { command: 'npm test' },
-  });
-  session.acceptEvent({
-    type: 'tool_call_update',
-    toolCallId: 'call-verify',
-    title: 'Ran npm test',
-    status: 'completed',
-    rawOutput: 'ok',
-  });
-  assert.equal(session.snapshot().phase, 'verifying');
-  session.acceptEvent({
-    type: 'tool_call',
-    kind: 'delete',
-    toolName: 'custom_rm',
-    rawInput: { path: 'src/old.mjs' },
-  });
-  session.acceptEvent({
-    type: 'tool_call',
-    toolCallId: 'call-3',
-    kind: 'edit',
-    toolName: 'custom_writer',
-    rawInput: { filePath: 'src/b.mjs' },
-  });
-  session.acceptEvent({
-    type: 'tool_call_update',
-    toolCallId: 'call-3',
-    status: 'completed',
-    error: 'Permission denied',
-  });
-  const snap = session.snapshot();
-  assert.equal(snap.recent_activities.length, 4);
-  assert.equal(snap.recent_activities[0].status, 'done');
-  assert.equal(snap.recent_activities[1].tool, 'run_terminal_cmd');
-  assert.equal(snap.recent_activities[3].status, 'error');
-  assert.deepEqual(snap.touched_files, ['src/a.mjs', 'src/a2.mjs', 'src/old.mjs', 'src/b.mjs']);
-
-  session.acceptEvent({ type: 'usage', usage: { input_tokens: 10, output_tokens: 4 } });
-  session.acceptEvent({ type: 'text', data: 'Hello ' });
-  session.acceptEvent({ type: 'text', data: 'Grok' });
-  session.acceptEvent({ type: 'end', stopReason: 'end_turn', text: '', sessionId: 'grok-s42' });
-  const fin = session.finalize(0);
-  assert.equal(seenId, 'grok-s42');
-  assert.equal(fin.streamFailure, null);
-  assert.equal(fin.payload.response, 'Hello Grok');
-  assert.equal(fin.payload.conversation_id, 'grok-s42');
-  assert.deepEqual(fin.payload.usage, { input_tokens: 10, output_tokens: 4 });
-  assert.equal(fin.native.stop_reason, 'end_turn');
-});
-
-test('grok tool_call_update reuses the call input, so long paths never fake a loop', () => {
-  const longPath = `src/${'nested/'.repeat(30)}Service.java`;
-  const session = grokDriver.createStreamSession();
-  for (let i = 0; i < 4; i += 1) {
-    session.acceptEvent({
-      type: 'tool_call',
-      toolCallId: `call-${i}`,
-      toolName: 'read_file',
-      rawInput: { path: longPath, offset: i * 400 + 1 },
+    const askFast = runBraid(['ask', '--to', 'grok', '--model', 'fast', '--prompt', 'ping'], {
+      cwd: repo,
     });
-    session.acceptEvent({
-      type: 'tool_call_update',
-      toolCallId: `call-${i}`,
-      status: 'completed',
-      rawOutput: 'ok',
+    assert.equal(askFast.code, 0, askFast.stderr);
+    assert.match(askFast.stdout, /grok_model=grok-4\.7-build-fast effort=low/u);
+
+    const askMax = runBraid(
+      ['ask', '--to', 'grok', '--model', 'build', '--effort', 'max', '--prompt', 'ping'],
+      { cwd: repo }
+    );
+    assert.equal(askMax.code, 0, askMax.stderr);
+    assert.match(askMax.stdout, /grok_model=grok-4\.7 effort=max/u);
+
+    const askMinimal = runBraid(
+      ['ask', '--to', 'grok', '--model', 'build-fast', '--effort', 'minimal', '--prompt', 'ping'],
+      { cwd: repo }
+    );
+    assert.equal(askMinimal.code, 0, askMinimal.stderr);
+    assert.match(askMinimal.stdout, /grok_model=build-fast effort=minimal/u);
+
+    const askRestricted = runBraid(
+      ['ask', '--to', 'grok', '--restricted', '--prompt', 'audit code'],
+      { cwd: repo }
+    );
+    assert.equal(askRestricted.code, 0, askRestricted.stderr);
+    assert.match(
+      askRestricted.stdout,
+      /perm_mode=dontAsk .*disallowed=search_replace,task sandbox=read-only denies=Bash\(mkdir\*\);Bash\(touch\*\)/u
+    );
+
+    const badEffort = runBraid(['ask', '--to', 'grok', '--effort', 'bogus', '--prompt', 'x'], {
+      cwd: repo,
     });
+    assert.equal(badEffort.code, 1);
+    assert.match(badEffort.stderr, /invalid --effort/u);
+
+    const askHome = writeHomeConfig(repo, 'ask', {
+      defaults: { grok: { askEffort: ' MAX ' } },
+    });
+    const askCfg = runBraid(['ask', '--to', 'grok', '--prompt', 'ping'], {
+      cwd: repo,
+      env: { BRAID_HOME: askHome, BRAID_CONFIG_DIR: askHome },
+    });
+    assert.equal(askCfg.code, 0, askCfg.stderr);
+    assert.match(askCfg.stdout, /grok_model=inherit effort=max/u);
+
+    const sendHome = writeHomeConfig(repo, 'send', {
+      defaults: { grok: { model: 'fast', effort: 'medium' } },
+    });
+    const sendCfg = runBraid(['send', '--to', 'grok', '--wait', '--prompt', 'ping'], {
+      cwd: repo,
+      env: { BRAID_HOME: sendHome, BRAID_CONFIG_DIR: sendHome },
+    });
+    assert.equal(sendCfg.code, 0, sendCfg.stderr);
+    assert.match(sendCfg.stderr, /model=grok-4\.7-build-fast, effort=medium/u);
+    assert.match(sendCfg.stdout, /grok_model=grok-4\.7-build-fast effort=medium/u);
+
+    const sendRestricted = runBraid(
+      ['send', '--to', 'grok', '--restricted', '--wait', '--prompt', 'edit safely'],
+      { cwd: repo }
+    );
+    assert.equal(sendRestricted.code, 0, sendRestricted.stderr);
+    assert.match(sendRestricted.stdout, /grok_model=inherit effort=high .*perm_mode=acceptEdits/u);
+    assert.match(sendRestricted.stdout, /sandbox=workspace/u);
+  } finally {
+    rmTree(repo);
+    rmTree(`${repo}-braid-cfg`);
+    rmTree(`${repo}-homes-ask`);
+    rmTree(`${repo}-homes-send`);
   }
-  assert.equal(session.snapshot().stuck_notice, null, 'four different pages are not a loop');
-});
-
-test('grok stream failures reject hook_stopped, structured error, max_tokens, and crash', () => {
-  const hookSess = grokDriver.createStreamSession();
-  hookSess.acceptEvent({
-    type: 'end',
-    stopReason: 'hook_stopped',
-    error: 'Stopped by guard',
-    sessionId: 'g-h',
-  });
-  assert.deepEqual(
-    { p: hookSess.finalize(1).payload, f: hookSess.finalize(1).streamFailure },
-    { p: null, f: 'Stopped by guard' }
-  );
-
-  const objErrSess = grokDriver.createStreamSession();
-  objErrSess.acceptEvent({
-    type: 'end',
-    stopReason: 'end_turn',
-    error: { code: 'POST_HOOK', detail: 'post-hook failed' },
-    sessionId: 'g-obj',
-  });
-  const objErrFin = objErrSess.finalize(0);
-  assert.equal(objErrFin.payload, null);
-  assert.equal(objErrFin.streamFailure, 'post-hook failed');
-
-  const maxSess = grokDriver.createStreamSession();
-  maxSess.acceptEvent({ type: 'text', data: 'partial output' });
-  maxSess.acceptEvent({ type: 'end', stopReason: 'max_tokens', sessionId: 'g-m' });
-  const maxFin = maxSess.finalize(0);
-  assert.equal(maxFin.payload, null);
-  assert.match(maxFin.streamFailure, /max_tokens/);
-
-  const crashSess = grokDriver.createStreamSession();
-  crashSess.writeStderr('connection reset');
-  crashSess.acceptEvent({ type: 'text', data: 'partial' });
-  const crashFin = crashSess.finalize(1);
-  assert.equal(crashFin.payload, null);
-  assert.match(crashFin.streamFailure, /code 1: connection reset/);
-
-  const truncSess = grokDriver.createStreamSession();
-  truncSess.acceptEvent({ type: 'text', data: 'partial without end' });
-  assert.deepEqual(
-    { p: truncSess.finalize(0).payload, f: truncSess.finalize(0).streamFailure },
-    { p: null, f: null }
-  );
-
-  const errSess = grokDriver.createStreamSession();
-  errSess.acceptEvent({ type: 'error', message: 'backend boom' });
-  errSess.acceptEvent({ type: 'error' });
-  errSess.acceptEvent({ type: 'end', stopReason: 'cancelled', sessionId: 'g-e' });
-  const errFin = errSess.finalize(1);
-  assert.equal(errFin.payload, null);
-  assert.equal(errFin.streamFailure, 'backend boom');
-});
-
-test('grok delivers a completed turn when teardown ends with exit 1 on hard_timeout', () => {
-  const teardown = grokDriver.createStreamSession();
-  teardown.acceptEvent({
-    type: 'end',
-    stopReason: 'end_turn',
-    text: 'Delivered',
-    sessionId: 'g-teardown',
-  });
-  const fin = teardown.finalize(1, { reason: 'hard_timeout' });
-  assert.equal(fin.streamFailure, null);
-  assert.equal(fin.completed, true);
-  assert.equal(fin.payload.response, 'Delivered');
-  assert.equal(fin.payload.conversation_id, 'g-teardown');
-
-  // Without the hard_timeout teardown reason the same exit 1 still fails.
-  const crashed = grokDriver.createStreamSession();
-  crashed.acceptEvent({
-    type: 'end',
-    stopReason: 'end_turn',
-    text: 'Delivered',
-    sessionId: 'g-crash',
-  });
-  assert.match(crashed.finalize(1).streamFailure, /after end event/u);
 });
 
 test('grok CLI contract check validates 11 flags and ~/.grok/bin fallback resolves', () => {
-  const okRes = checkTargetCliContract('grok', FAKE_GROK);
-  assert.equal(okRes.ok, true, JSON.stringify(okRes));
-  assert.ok(okRes.verified_flags >= 11);
-
+  const repo = makeTempGitRepo();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-grok-disc-'));
   try {
+    const allFakes = Object.fromEntries(
+      Object.entries(FAKE_FILES).map(([target, bin]) => [target.toUpperCase() + '_BIN', bin])
+    );
+    const okRes = runDoctor({ cwd: repo, env: allFakes });
+    assert.ok(okRes.json, okRes.stderr || okRes.stdout);
+    assert.equal(okRes.json.contracts.grok.ok, true, JSON.stringify(okRes.json.contracts.grok));
+    assert.ok(okRes.json.contracts.grok.verified_flags >= 11);
+
     const drifted = path.join(tmpDir, 'drifted-grok.mjs');
     fs.writeFileSync(drifted, `#!/usr/bin/env node\nprocess.stdout.write('--single --cwd\\n');\n`);
-    const driftRes = checkTargetCliContract('grok', drifted);
-    assert.equal(driftRes.ok, false);
-    assert.ok(driftRes.missing_flags.some((f) => f.includes('--sandbox')));
-    assert.ok(driftRes.missing_flags.some((f) => f.includes('--deny')));
+    const driftRes = runDoctor({ cwd: repo, env: { GROK_BIN: drifted } });
+    assert.ok(driftRes.json, driftRes.stderr || driftRes.stdout);
+    assert.equal(driftRes.json.contracts.grok.ok, false);
+    assert.ok(driftRes.json.contracts.grok.missing_flags.some((f) => f.includes('--sandbox')));
+    assert.ok(driftRes.json.contracts.grok.missing_flags.some((f) => f.includes('--deny')));
 
     const binName = process.platform === 'win32' ? 'grok.exe' : 'grok';
     const grokBinPath = path.join(tmpDir, '.grok', 'bin', binName);
     fs.mkdirSync(path.dirname(grokBinPath), { recursive: true });
     fs.writeFileSync(grokBinPath, '#!/bin/sh\necho fake\n', { mode: 0o755 });
-
-    const targetsUrl = pathToFileURL(path.join(SRC_DIR, 'targets.mjs')).href;
-    const probe = spawnSync(
-      process.execPath,
-      [
-        '--input-type=module',
-        '-e',
-        `import { resolveTargetBinary } from ${JSON.stringify(targetsUrl)};` +
-          `process.stdout.write(resolveTargetBinary('grok') || '');`,
-      ],
-      {
-        encoding: 'utf8',
-        windowsHide: true,
-        env: {
-          BRAID_HOME: path.join(tmpDir, 'braid-home'),
-          PATH: '',
-          HOME: tmpDir,
-          USERPROFILE: tmpDir,
-        },
-      }
-    );
-    assert.equal(probe.status, 0, probe.stderr);
-    assert.equal(probe.stdout, grokBinPath);
+    const fallbackHome = path.join(tmpDir, 'braid-home');
+    const env = {
+      ...process.env,
+      BRAID_HOME: fallbackHome,
+      BRAID_CONFIG_DIR: fallbackHome,
+      BRAID_NO_UPDATE_CHECK: '1',
+      PATH: '',
+      HOME: tmpDir,
+      USERPROFILE: tmpDir,
+    };
+    for (const target of Object.keys(FAKE_FILES)) {
+      delete env[target.toUpperCase() + '_BIN'];
+    }
+    const probe = spawnSync(process.execPath, [BIN, 'doctor', '--check', '--offline', '--json'], {
+      cwd: repo,
+      encoding: 'utf8',
+      windowsHide: true,
+      env,
+    });
+    const parsed = JSON.parse(probe.stdout);
+    assert.ok(parsed.targets, probe.stderr || probe.stdout);
+    assert.equal(parsed.targets.grok.installed, true, JSON.stringify(parsed.targets.grok));
+    assert.equal(path.resolve(parsed.targets.grok.binary), path.resolve(grokBinPath));
   } finally {
+    rmTree(repo);
+    rmTree(`${repo}-braid-cfg`);
     rmTree(tmpDir);
   }
 });

@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { flushMicrotasks, withFakeBoardEnv } from '../helpers/fake-dom.mjs';
-import { runEnvironmentDoctor } from '../../src/job-manage.mjs';
+import { executeControlAction } from '../helpers/native.mjs';
+import { FAKE_FILES } from '../helpers/paths.mjs';
 
 const MODELS = {
   dsh: { models: [{ id: 'm1', efforts: ['low'], label: 'M1' }], pending_probe: true },
@@ -158,14 +159,35 @@ test('settings read failure: warning bar explains and retry load recovers', asyn
   });
 });
 
-test('doctor runs against the given workspace', () => {
+test('doctor runs against the given workspace', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-doctor-ws-'));
+  const home = path.join(tmp, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const prev = {
+    BRAID_HOME: process.env.BRAID_HOME,
+    BRAID_CONFIG_DIR: process.env.BRAID_CONFIG_DIR,
+    AGY_BIN: process.env.AGY_BIN,
+    CODEX_BIN: process.env.CODEX_BIN,
+    CLAUDE_BIN: process.env.CLAUDE_BIN,
+    DSH_BIN: process.env.DSH_BIN,
+    GROK_BIN: process.env.GROK_BIN,
+  };
+  process.env.BRAID_HOME = home;
+  process.env.BRAID_CONFIG_DIR = home;
+  for (const [id, file] of Object.entries(FAKE_FILES)) {
+    process.env[id.toUpperCase() + '_BIN'] = file;
+  }
   try {
-    const out = runEnvironmentDoctor({ workspaceRoot: tmp });
+    const out = (await executeControlAction({ action: 'doctor', workspace: tmp })).body;
     assert.equal(out.ok, true);
     assert.ok(out.targets && typeof out.contracts === 'object');
-    assert.equal(runEnvironmentDoctor().ok, true);
+    const fallback = (await executeControlAction({ action: 'doctor' })).body;
+    assert.equal(fallback.ok, true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    for (const [key, value] of Object.entries(prev)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

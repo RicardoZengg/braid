@@ -1,13 +1,11 @@
-import { BUILTIN_CONFIG } from '../config.mjs';
-import { stripAgyEffortSuffix } from '../drivers/agy-protocol.mjs';
-import { cliCommandPrefix, BRAID_BIN_PATH } from '../installer-templates.mjs';
+import { cliCommandPrefix, sdkCatalog } from './sdk-helpers.mjs';
 
-const agyBaseModel = (shortcut) =>
-  stripAgyEffortSuffix(BUILTIN_CONFIG.mappings.agy[shortcut] || shortcut);
-const AGY_NEON_MODEL = agyBaseModel('neon');
-const CODEX_SOL_MODEL = BUILTIN_CONFIG.mappings.codex.sol || BUILTIN_CONFIG.defaults.codex.model;
-const CLAUDE_SONNET_MODEL = agyBaseModel('sonnet');
-const GROK_BUILD_MODEL = BUILTIN_CONFIG.mappings.grok?.build || 'grok-4.7';
+const {
+  neon: AGY_NEON_MODEL,
+  sol: CODEX_SOL_MODEL,
+  sonnet: CLAUDE_SONNET_MODEL,
+  build: GROK_BUILD_MODEL,
+} = sdkCatalog().models;
 
 const FLOW_EXAMPLE_SNIPPET = [
   '```js',
@@ -173,10 +171,7 @@ const FLOW_STORAGE_NOTE =
   '`~/.braid/flows/<name>/flow.mjs` with colocated `.md` prompts) or single-file ' +
   '(`<name>.mjs`) — or pass an explicit `.mjs` file / flow directory path';
 
-export function renderAgyFlowSkill({
-  braidBin = BRAID_BIN_PATH,
-  platform = process.platform,
-} = {}) {
+export function renderAgyFlowSkill({ braidBin, platform = process.platform } = {}) {
   const cmd = cliCommandPrefix(braidBin);
   const useInlineWait = platform === 'win32';
   const desc =
@@ -214,7 +209,7 @@ export function renderAgyFlowSkill({
   );
 }
 
-export function renderCodexFlowSkill({ braidBin = BRAID_BIN_PATH } = {}) {
+export function renderCodexFlowSkill({ braidBin } = {}) {
   const cmd = cliCommandPrefix(braidBin);
   const desc =
     'Programmable cross-harness workflows via braid (`braid_flow` MCP ' +

@@ -1,8 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { die } from '../cli-args.mjs';
-import { braidHomeDir } from '../config.mjs';
-import { repoRoot } from '../job-store.mjs';
+import { braidHomeDir, repoRoot } from '../workspace-paths.mjs';
 import { nativeFlow } from './native.mjs';
 
 const PR_REVIEW_SOURCE = `import { agent, synthesize } from '@ricardozengg/braid/flow';

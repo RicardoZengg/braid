@@ -297,7 +297,7 @@ const SHARED_UI_GLOBALS = Object.fromEntries(
 
 export default [
   {
-    ignores: ['node_modules/**', '.braid/**'],
+    ignores: ['node_modules/**', '.braid/**', 'rust/target/**', 'native/**'],
   },
   js.configs.recommended,
   {

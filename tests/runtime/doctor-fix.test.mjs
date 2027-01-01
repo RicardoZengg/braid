@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
-import { applyDoctorFixes, planDoctorFixes } from '../../src/doctor-hygiene.mjs';
-import { workspaceTrajectoryDir } from '../../src/config.mjs';
-import { pidAlive } from '../../src/job-store.mjs';
-import { createManagedWorktree, listManagedWorktrees } from '../../src/worktree.mjs';
-import { withTempWorkspace } from '../helpers/sidebar.mjs';
-import { FAKE_FILES, SRC_DIR } from '../helpers/paths.mjs';
+import { pidAlive, workspaceTrajectoryDir } from '../helpers/state.mjs';
+import { rpcSync } from '../helpers/mcp.mjs';
+import { FAKE_FILES } from '../helpers/paths.mjs';
+import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
+
+const APP_CAPABILITIES = { extensions: { 'io.modelcontextprotocol/ui': {} } };
+const APP_CLIENT = { name: 'codex-mcp-client', version: '2.0.0' };
 
 function write(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -30,7 +30,8 @@ function makeFixture(repo, home) {
   let deadPid = 2147483647;
   while (pidAlive(deadPid)) deadPid -= 1;
   const active = workspaceTrajectoryDir(repo);
-  const trajectory = (id, state = { jobs: [] }) => {
+  const otherRoot = path.join(home, 'other-root');
+  const trajectory = (id, state = { workspace_root: otherRoot, jobs: [] }) => {
     const dir = path.join(home, 'trajectories', id);
     write(path.join(dir, 'state.json'), state);
     return dir;
@@ -78,38 +79,61 @@ function makeFixture(repo, home) {
   };
 }
 
-function runDoctor(repo, home, opts, environment = false) {
-  const file = pathToFileURL(
-    path.join(SRC_DIR, environment ? 'job-manage.mjs' : 'commands/admin.mjs')
-  ).href;
-  const script = environment
-    ? `import {runEnvironmentDoctor} from ${JSON.stringify(file)};` +
-      'console.log(JSON.stringify(runEnvironmentDoctor()));'
-    : `import {cmdDoctor} from ${JSON.stringify(file)}; await cmdDoctor(${JSON.stringify(opts)});`;
+function doctorEnv(home) {
   const env = {
-    ...process.env,
     BRAID_HOME: home,
     BRAID_CONFIG_DIR: home,
     DSH_HOME: path.join(home, 'dsh'),
     BRAID_NO_UPDATE_CHECK: '1',
   };
   for (const [id, file] of Object.entries(FAKE_FILES)) env[`${id.toUpperCase()}_BIN`] = file;
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
-    cwd: repo,
-    env,
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 30000,
-  });
-  assert.equal(result.status, 0, result.stderr || result.error?.message);
-  return result.stdout;
+  return env;
+}
+
+function doctorArgs(opts = {}) {
+  const args = ['doctor'];
+  if (opts.fix) args.push('--fix');
+  if (opts.dryRun) args.push('--dry-run');
+  if (opts.json) args.push('--json');
+  return args;
+}
+
+// CLI doctor and the settings/board doctor must both expose the same DSH drift
+// without touching disk. Pure JS cmdDoctor / runEnvironmentDoctor internals are gone.
+function runDoctor(repo, home, opts = {}, environment = false) {
+  const env = doctorEnv(home);
+  if (environment) {
+    const result = rpcSync(
+      'tools/call',
+      {
+        name: 'braid_board',
+        arguments: { surface: 'global', action: 'doctor', payload: {} },
+      },
+      {
+        capabilities: APP_CAPABILITIES,
+        clientInfo: APP_CLIENT,
+        env: { ...process.env, ...env },
+        cwd: repo,
+        timeout: 60000,
+      }
+    );
+    assert.equal(result.isError, undefined, result.content?.[0]?.text);
+    return JSON.stringify(result.structuredContent);
+  }
+  const res = runBraidInHome(doctorArgs(opts), { cwd: repo, home, env });
+  assert.equal(res.code, 0, res.stderr || res.stdout);
+  return res.stdout;
+}
+
+function doctorFixes(repo, home, opts = {}) {
+  return JSON.parse(runDoctor(repo, home, { ...opts, json: true })).fixes;
 }
 
 test('doctor --fix --dry-run previews three fixes without changing disk content', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
     makeFixture(repo, home);
     const before = snapshot(home);
-    const report = planDoctorFixes(repo);
+    const report = doctorFixes(repo, home, { fix: true, dryRun: true });
     assert.equal(report.dry_run, true);
     assert.equal(report.total_fixable, 5);
     assert.equal(report.total_applied, 0);
@@ -141,7 +165,7 @@ test('BUG-20 doctor --fix clears a dead lock before deleting its empty trajector
     fs.mkdirSync(lockDir);
     fs.writeFileSync(path.join(lockDir, `owner-999999-${process.pid}`), '');
 
-    const report = JSON.parse(runDoctor(repo, home, { fix: true, json: true })).fixes;
+    const report = doctorFixes(repo, home, { fix: true });
     assert.equal(fs.existsSync(locked), false);
     assert.ok(report.stale_locks.removed.some((entry) => entry.includes('empty-locked')));
   });
@@ -157,7 +181,7 @@ test('doctor --fix preserves live entries and data requiring manual action', asy
       fixture.worktree,
     ].map(snapshot);
     const configBefore = fs.readFileSync(fixture.globalConfig, 'utf8');
-    const report = JSON.parse(runDoctor(repo, home, { fix: true, json: true })).fixes;
+    const report = doctorFixes(repo, home, { fix: true });
     assert.equal(report.dry_run, false);
     assert.equal(report.total_applied, 5);
     assert.equal(report.total_fixable, 5);
@@ -185,7 +209,7 @@ test('doctor --fix preserves live entries and data requiring manual action', asy
     }
     assert.ok(report.manual_guidance.some((line) => line.includes('worktree')));
     assert.ok(report.manual_guidance.some((line) => line.includes('config')));
-    assert.equal(applyDoctorFixes(repo).total_applied, 0);
+    assert.equal(doctorFixes(repo, home, { fix: true }).total_applied, 0);
     assert.match(runDoctor(repo, home, { fix: true }), /Fixed 0 empty trajectories/);
     assert.match(runDoctor(repo, home, { fix: true }), /manual/i);
   });
@@ -194,7 +218,7 @@ test('doctor --fix preserves live entries and data requiring manual action', asy
 test('preview on a fresh workspace creates no trajectory or repo-index', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
     const before = snapshot(home);
-    assert.equal(planDoctorFixes(repo).total_fixable, 0);
+    assert.equal(doctorFixes(repo, home, { fix: true, dryRun: true }).total_fixable, 0);
     runDoctor(repo, home, { fix: true, dryRun: true, json: true });
     assert.deepEqual(snapshot(home), before);
   });
@@ -208,7 +232,7 @@ test('live and unknown current workspace lock owners are protected', async () =>
       const file = path.join(dir, 'state.lock', marker);
       write(file, '');
       const before = snapshot(home);
-      assert.equal(applyDoctorFixes(repo).stale_locks.removed.length, 0);
+      assert.equal(doctorFixes(repo, home, { fix: true }).stale_locks.removed.length, 0);
       assert.deepEqual(snapshot(home), before);
       fs.unlinkSync(file);
     }
@@ -237,6 +261,34 @@ test('CLI and settings doctor both expose DSH drift without changing its files',
   });
 });
 
+function git(cwd, args) {
+  const res = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
+  assert.equal(res.status, 0, res.stderr || `git ${args.join(' ')} failed`);
+  return res.stdout.trim();
+}
+
+function worktreeBucket(repo, home) {
+  const name = path.basename(workspaceTrajectoryDir(repo));
+  const split = name.lastIndexOf('-');
+  const slug = name.slice(0, split);
+  const digest = name.slice(split + 1).slice(0, 10);
+  return path.join(home, 'worktrees', `${slug}-${digest}`);
+}
+
+function createWorktree(repo, home, name) {
+  const bucket = worktreeBucket(repo, home);
+  fs.mkdirSync(bucket, { recursive: true });
+  const wtPath = path.join(bucket, name);
+  git(repo, ['worktree', 'add', '-b', `braid/${name}`, wtPath, 'HEAD']);
+  return { name, path: wtPath, branch: `braid/${name}` };
+}
+
+function listWorktrees(repo, home) {
+  const res = runBraidInHome(['worktree', 'list', '--json'], { cwd: repo, home });
+  assert.equal(res.code, 0, res.stderr || res.stdout);
+  return JSON.parse(res.stdout);
+}
+
 test('doctor preserves a registered dirty managed Git worktree', async () => {
   await withTempWorkspace(async ({ repo, home }) => {
     const commit = spawnSync(
@@ -258,12 +310,12 @@ test('doctor preserves a registered dirty managed Git worktree', async () => {
       }
     );
     assert.equal(commit.status, 0, commit.stderr);
-    const worktree = createManagedWorktree(repo, { name: 'doctor-protected' });
+    const worktree = createWorktree(repo, home, 'doctor-protected');
     write(path.join(worktree.path, 'dirty.txt'), 'uncommitted work');
     const before = snapshot(path.join(home, 'worktrees'));
-    assert.equal(listManagedWorktrees(repo).worktrees[0].dirty, true);
-    applyDoctorFixes(repo);
+    assert.equal(listWorktrees(repo, home).worktrees[0].dirty, true);
+    doctorFixes(repo, home, { fix: true });
     assert.deepEqual(snapshot(path.join(home, 'worktrees')), before);
-    assert.equal(listManagedWorktrees(repo).worktrees[0].dirty, true);
+    assert.equal(listWorktrees(repo, home).worktrees[0].dirty, true);
   });
 });

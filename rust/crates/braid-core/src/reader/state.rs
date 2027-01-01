@@ -108,7 +108,10 @@ fn dates(record: &Value, keys: &[&str]) -> ReadResult<()> {
 }
 
 fn workflow(w: &mut Value) -> ReadResult<()> {
-    require(nonempty(&w["phase"]))?;
+    require(w.is_object())?;
+    if !w["phase"].is_null() {
+        require(nonempty(&w["phase"]))?;
+    }
     dates(w, &["resume_claimed_at"])?;
     let mut pending = Vec::new();
     if let Some(stages) = w.get("stages") {
@@ -172,7 +175,11 @@ fn normalize_job(job: &mut Value) -> ReadResult<()> {
     )?;
     for key in ["pid", "target_pid", "owner_pid"] {
         if !job[key].is_null() {
-            unsigned(&job[key], 1)?;
+            if key == "pid" && terminal(&job["status"]) && job[key].as_u64() == Some(0) {
+                job[key] = Value::Null;
+            } else {
+                unsigned(&job[key], 1)?;
+            }
         }
     }
     for key in ["worker_identity", "target_identity", "owner_identity"] {

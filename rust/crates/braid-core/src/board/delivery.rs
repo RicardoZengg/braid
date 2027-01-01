@@ -144,7 +144,8 @@ fn path_of(entry: &Value, root: &str) -> Option<String> {
     }
 }
 
-fn paths(row: &Value, workspace: Option<&str>) -> Vec<String> {
+/// Normalized delta paths, including only metadata from the current execution.
+pub fn paths(row: &Value, workspace: Option<&str>) -> Vec<String> {
     let j = &row["job"];
     let mut files = Vec::new();
     let mut seen = HashSet::new();

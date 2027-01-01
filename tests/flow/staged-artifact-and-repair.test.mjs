@@ -19,7 +19,7 @@ import {
   validateStagedWorkflowDefinition,
 } from '../../src/flow/staged.mjs';
 import { traceFilePath } from '../../src/flow/trace.mjs';
-import { loadState, updateState, workspaceStateDir } from '../../src/job-store.mjs';
+import { loadState, updateState, workspaceStateDir } from '../helpers/state.mjs';
 import { makeTempGitRepo, rmFlowDir, runFlowBraid } from '../helpers/flow.mjs';
 import { runBraidInHome } from '../helpers/sidebar.mjs';
 

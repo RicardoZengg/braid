@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { apply as applyDshPlugin } from '../../dsh/index.mjs';
-import { workspaceTrajectoryDir } from '../../src/config.mjs';
-import { cancelBoardJob, listWorkspaceBoard } from '../../src/sidebar-state.mjs';
+import { workspaceTrajectoryDir } from '../../src/workspace-paths.mjs';
+import { cancelBoardJob } from '../helpers/native.mjs';
 import { ROOT_DIR } from '../helpers/paths.mjs';
 import {
   cancelTarget,
@@ -129,6 +129,33 @@ function launchHangingJob(cwd, home, sessionId) {
   return JSON.parse(res.stdout).job_id;
 }
 
+test('DSH starts the native bridge on demand and recovers after a failed start', async () => {
+  await withTempWorkspaces(1, async ({ repos: [repo], home }) => {
+    const previous = process.env.BRAID_BIN_NATIVE;
+    process.env.BRAID_BIN_NATIVE = path.join(home, 'missing-braid');
+    const mounted = mountConnectionFetch({
+      sessions: new Map([['chat', { header: { cwd: repo } }]]),
+    });
+    const list = () => postJson(mounted.route, { action: 'list', sessionId: 'chat' });
+    try {
+      const unavailable = await list();
+      assert.equal(unavailable.status, 503);
+      assert.equal((await unavailable.json()).ok, false);
+      if (previous === undefined) delete process.env.BRAID_BIN_NATIVE;
+      else process.env.BRAID_BIN_NATIVE = previous;
+      const [first, second] = await Promise.all([list(), list()]);
+      assert.equal(first.status, 200);
+      assert.equal(second.status, 200);
+      mounted.dispose();
+      assert.equal((await list()).status, 503);
+    } finally {
+      if (previous === undefined) delete process.env.BRAID_BIN_NATIVE;
+      else process.env.BRAID_BIN_NATIVE = previous;
+      mounted.dispose();
+    }
+  });
+});
+
 test('DSH /api/braid/ctl registers via connection.fetch and isolates sessions', async () => {
   await withTempWorkspaces(2, async ({ repos: [repoA, repoB], home }) => {
     const jobA = launchHangingJob(repoA, home, 'sess-a');
@@ -158,6 +185,18 @@ test('DSH /api/braid/ctl registers via connection.fetch and isolates sessions', 
       const listJson = await listRes.json();
       assert.equal(listJson.jobs[0].id, jobA);
       assert.equal(listJson.jobs[0].caller_match, true);
+      const forged = await postJson(mounted.route, {
+        sessionId: 'sess-a',
+        action: 'list',
+        workspace: repoB,
+        conversationId: 'sess-b',
+        host: 'agy',
+        liveTitles: { 'dsh:sess-a': 'forged' },
+      });
+      const trusted = await forged.json();
+      assert.equal(trusted.jobs[0].id, jobA);
+      assert.equal(trusted.jobs[0].caller_match, true);
+      assert.notEqual(trusted.session_titles['sess-a'], 'forged');
       const steer = {
         action: 'steer:receipt',
         id: jobA,
@@ -199,15 +238,19 @@ test('DSH /api/braid/ctl registers via connection.fetch and isolates sessions', 
       assert.equal(unknownRes.status, 404);
 
       // Cross-workspace cancel must fail and leave jobB running
+      const readJobB = async () => {
+        const response = await postJson(mounted.route, { sessionId: 'sess-b', action: 'list' });
+        return (await response.json()).jobs.find((j) => j.id === jobB);
+      };
       const crossRes = await postJson(mounted.route, {
         sessionId: 'sess-a',
         action: 'cancel',
         id: jobB,
-        ...(await cancelTarget(() => listWorkspaceBoard(repoB).jobs[0])),
+        ...(await cancelTarget(readJobB)),
       });
       assert.equal(crossRes.status, 400);
       assert.match((await crossRes.json()).error, /repo family/u);
-      assert.equal(listWorkspaceBoard(repoB).jobs[0].status, 'running');
+      assert.equal((await readJobB()).status, 'running');
 
       // Malformed bodies return 400
       assert.equal((await postJson(mounted.route, 'not-json')).status, 400);
@@ -232,6 +275,7 @@ test('DSH /api/braid/ctl registers via connection.fetch and isolates sessions', 
       mounted.dispose();
       assert.equal(mounted.isDisposed(), true);
     } finally {
+      mounted.dispose();
       await cancelBoardJob(repoA, jobA);
       await cancelBoardJob(repoB, jobB);
     }
@@ -506,6 +550,7 @@ test('DSH /api/braid/ctl handles settings, skill filter, and workspace delete', 
       assert.equal(okTrajDelJson.deleted, true);
       assert.equal(fs.existsSync(ghostDir), false);
     } finally {
+      mounted.dispose();
       await cancelBoardJob(repoA, jobA);
       await cancelBoardJob(repoB, jobB);
       if (savedCfg === undefined) delete process.env.BRAID_CONFIG_DIR;

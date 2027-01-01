@@ -4,416 +4,229 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import {
-  installForAgyHost,
-  installForClaudeHost,
-  installForCodexHost,
-  installForDshHost,
-  installForGrokHost,
-  installManifestPath,
-  readInstallManifest,
-  runInstall,
-  runUninstall,
-} from '../../src/installer.mjs';
-import { PACKAGE_VERSION } from '../../src/update-check.mjs';
-import { guardPackageRootWrite } from '../../src/installer-hosts.mjs';
-import { BRAID_BIN, FAKE_FILES, MCP_SERVER, ROOT_DIR } from '../helpers/paths.mjs';
+import { BRAID_BIN, ROOT_DIR } from '../helpers/paths.mjs';
 
-function makeEnvSandbox(prefix) {
+const HOSTS = ['agy', 'codex', 'dsh', 'claude', 'grok'];
+
+// Every installer path below writes only under these overrides, so a developer's real
+// ~/.braid, ~/.dsh, ~/.gemini and host plugin bundles are never touched by this suite.
+function makeSandbox(prefix, { bins = {} } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  const home = path.join(tmp, 'braid-home');
-  const agyPlugins = path.join(tmp, 'agy-plugins');
-  const codexMarket = path.join(tmp, 'codex-market');
-  return { tmp, home, agyPlugins, codexMarket };
+  const dirs = {
+    home: path.join(tmp, 'braid-home'),
+    agyPlugins: path.join(tmp, 'agy-plugins'),
+    codexMarket: path.join(tmp, 'codex-market'),
+    claude: path.join(tmp, 'claude-plugin'),
+    grok: path.join(tmp, 'grok-plugin'),
+    dshPlugin: path.join(tmp, 'dsh-plugin'),
+    dshHome: path.join(tmp, 'dsh-home'),
+  };
+  const missing = path.join(tmp, 'missing-bin');
+  const env = {
+    ...process.env,
+    BRAID_NO_UPDATE_CHECK: '1',
+    BRAID_HOME: dirs.home,
+    BRAID_CONFIG_DIR: dirs.home,
+    BRAID_AGY_PLUGINS_DIR: dirs.agyPlugins,
+    BRAID_CODEX_MARKETPLACE_DIR: dirs.codexMarket,
+    BRAID_CLAUDE_PLUGIN_DIR: dirs.claude,
+    BRAID_GROK_PLUGIN_DIR: dirs.grok,
+    BRAID_DSH_PLUGIN_DIR: dirs.dshPlugin,
+    DSH_HOME: dirs.dshHome,
+  };
+  for (const id of HOSTS) {
+    env[`${id.toUpperCase()}_BIN`] = bins[id] ?? missing;
+  }
+  return { tmp, dirs, env };
+}
+
+function runInstaller(args, env) {
+  return spawnSync(process.execPath, [BRAID_BIN, ...args], {
+    encoding: 'utf8',
+    env,
+    windowsHide: true,
+    timeout: 60_000,
+  });
 }
 
 test('install --dry-run has zero disk side effects across all 5 hosts', () => {
-  const { tmp, home, agyPlugins, codexMarket } = makeEnvSandbox('braid-dryrun-');
-  const saved = {
-    home: process.env.BRAID_HOME,
-    cfg: process.env.BRAID_CONFIG_DIR,
-    agy: process.env.BRAID_AGY_PLUGINS_DIR,
-    codex: process.env.BRAID_CODEX_MARKETPLACE_DIR,
-  };
-  process.env.BRAID_HOME = home;
-  process.env.BRAID_CONFIG_DIR = home;
-  process.env.BRAID_AGY_PLUGINS_DIR = agyPlugins;
-  process.env.BRAID_CODEX_MARKETPLACE_DIR = codexMarket;
+  const sb = makeSandbox('braid-dryrun-');
   try {
-    const out = runInstall({ host: 'all', dryRun: true, registerWithCodexCli: false });
-    assert.equal(out.dryRun, true);
+    const out = runInstaller(['install', '--host', 'all', '--dry-run', '--json'], sb.env);
+    assert.equal(out.status, 0, out.stderr);
+    const payload = JSON.parse(out.stdout);
+    assert.equal(payload.dryRun, true);
     assert.deepEqual(
-      out.results.map((r) => r.host),
-      ['agy', 'codex', 'dsh', 'claude', 'grok']
+      payload.results.map((r) => r.host),
+      HOSTS
     );
-    assert.equal(fs.existsSync(home), false);
-    assert.equal(fs.existsSync(agyPlugins), false);
-    assert.equal(fs.existsSync(codexMarket), false);
-  } finally {
-    for (const [envKey, val] of [
-      ['BRAID_HOME', saved.home],
-      ['BRAID_CONFIG_DIR', saved.cfg],
-      ['BRAID_AGY_PLUGINS_DIR', saved.agy],
-      ['BRAID_CODEX_MARKETPLACE_DIR', saved.codex],
-    ]) {
-      if (val === undefined) delete process.env[envKey];
-      else process.env[envKey] = val;
+    for (const result of payload.results) {
+      assert.equal(result.registration_status, 'prepared', `${result.host} must be prepared`);
+      assert.equal(result.next_command, undefined, `${result.host} dry-run needs no command`);
     }
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    for (const dir of Object.values(sb.dirs)) {
+      assert.equal(fs.existsSync(dir), false, `${dir} must not exist after dry-run`);
+    }
+  } finally {
+    fs.rmSync(sb.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
-test('dsh, claude, and grok installers sync manifests and respect dryRun', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'braid-hosts-'));
+test('install writes 5 host manifests, skills and native MCP entries', () => {
+  const sb = makeSandbox('braid-manifests-');
   try {
-    const dryClaude = installForClaudeHost({ dryRun: true, packageRoot: tmp });
-    const dryGrok = installForGrokHost({ dryRun: true, packageRoot: tmp });
-    const dryDsh = installForDshHost({ dryRun: true, packageRoot: tmp });
-    assert.equal(dryClaude.dryRun, true);
-    assert.equal(dryGrok.dryRun, true);
-    assert.equal(dryDsh.dryRun, true);
-    assert.equal(fs.existsSync(path.join(tmp, '.claude-plugin')), false);
-    assert.equal(fs.existsSync(path.join(tmp, '.grok-plugin')), false);
+    fs.mkdirSync(sb.dirs.home, { recursive: true });
+    fs.writeFileSync(path.join(sb.dirs.home, 'config.json'), '{"ui":{"palette":"sage"}}\n');
+    const out = runInstaller(['install', '--host', 'all', '--no-codex-cli', '--json'], sb.env);
+    assert.equal(out.status, 0, out.stderr);
+    const payload = JSON.parse(out.stdout);
+    assert.equal(payload.dryRun, false);
+    assert.deepEqual(
+      payload.results.map((r) => r.host),
+      HOSTS
+    );
+    assert.equal(payload.configFile.created, false, 'existing config.json must be preserved');
 
-    installForClaudeHost({ dryRun: false, packageRoot: tmp });
-    installForGrokHost({ dryRun: false, packageRoot: tmp });
-    const claudePlugin = JSON.parse(
-      fs.readFileSync(path.join(tmp, '.claude-plugin', 'plugin.json'), 'utf8')
+    const nativeBin = sb.env.BRAID_BIN_NATIVE;
+    const roots = {
+      agy: path.join(sb.dirs.agyPlugins, 'braid'),
+      codex: path.join(sb.dirs.codexMarket, 'plugins', 'braid'),
+      dsh: sb.dirs.dshPlugin,
+      claude: sb.dirs.claude,
+      grok: sb.dirs.grok,
+    };
+    for (const [host, root] of Object.entries(roots)) {
+      assert.ok(fs.existsSync(root), `${host} root must be installed`);
+      if (host !== 'dsh') {
+        for (const id of HOSTS) {
+          const skillFile = path.join(root, 'skills', `braid-${id}`, 'SKILL.md');
+          assert.ok(fs.existsSync(skillFile), `${host} must ship braid-${id}`);
+        }
+        assert.ok(fs.existsSync(path.join(root, 'skills', 'braid-jobs', 'SKILL.md')));
+        assert.equal(fs.existsSync(path.join(root, 'skills', 'braid-flow')), false);
+        const mcp = JSON.parse(fs.readFileSync(path.join(root, '.mcp.json'), 'utf8'));
+        assert.equal(mcp.mcpServers.braid.command, nativeBin);
+        assert.deepEqual(mcp.mcpServers.braid.args, ['mcp']);
+      }
+    }
+
+    const agyManifest = JSON.parse(fs.readFileSync(path.join(roots.agy, 'plugin.json'), 'utf8'));
+    assert.equal(agyManifest.name, 'braid');
+    assert.equal(agyManifest.repository, 'https://github.com/RicardoZengg/braid');
+    const sidecar = JSON.parse(
+      fs.readFileSync(path.join(roots.agy, 'sidecars', 'braid_board', 'sidecar.json'), 'utf8')
     );
-    const grokMarket = JSON.parse(
-      fs.readFileSync(path.join(tmp, '.grok-plugin', 'marketplace.json'), 'utf8')
+    assert.equal(sidecar.command, nativeBin);
+    assert.deepEqual(sidecar.args, ['sidecar']);
+
+    const codexPlugin = JSON.parse(
+      fs.readFileSync(path.join(roots.codex, '.codex-plugin', 'plugin.json'), 'utf8')
     );
-    assert.equal(claudePlugin.version, PACKAGE_VERSION);
-    assert.equal(claudePlugin.name, 'braid');
-    assert.equal(grokMarket.plugins[0].source.url, 'https://github.com/RicardoZengg/braid.git');
+    assert.equal(codexPlugin.name, 'braid');
+    assert.equal(codexPlugin.skills, './skills/');
+    assert.equal(codexPlugin.mcpServers, './.mcp.json');
+
+    const dshPkg = JSON.parse(fs.readFileSync(path.join(roots.dsh, 'package.json'), 'utf8'));
+    assert.equal(dshPkg.name, '@ricardozengg/braid');
+    assert.equal(dshPkg['x-braid-managed'], true);
+    assert.ok(fs.existsSync(path.join(roots.dsh, 'cordis.patch.yml')));
+    assert.ok(fs.existsSync(path.join(roots.dsh, 'index.mjs')));
+
+    for (const host of ['claude', 'grok']) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(roots[host], 'plugin.json'), 'utf8'));
+      assert.equal(manifest.name, 'braid');
+      assert.equal(manifest.repository, 'https://github.com/RicardoZengg/braid');
+      assert.equal(manifest['x-braid-managed'], true);
+    }
+    assert.equal(fs.existsSync(path.join(ROOT_DIR, 'skills', 'flow', 'SKILL.md')), false);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(sb.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
 test('uninstall removes managed host bundles while preserving user config and trajectories', () => {
-  const { tmp, home, agyPlugins, codexMarket } = makeEnvSandbox('braid-uninstall-');
-  const saved = {
-    home: process.env.BRAID_HOME,
-    cfg: process.env.BRAID_CONFIG_DIR,
-    agy: process.env.BRAID_AGY_PLUGINS_DIR,
-    codex: process.env.BRAID_CODEX_MARKETPLACE_DIR,
-  };
-  process.env.BRAID_HOME = home;
-  process.env.BRAID_CONFIG_DIR = home;
-  process.env.BRAID_AGY_PLUGINS_DIR = agyPlugins;
-  process.env.BRAID_CODEX_MARKETPLACE_DIR = codexMarket;
+  const sb = makeSandbox('braid-uninstall-');
   try {
-    fs.mkdirSync(path.join(home, 'trajectories', 'demo'), { recursive: true });
-    fs.writeFileSync(path.join(home, 'config.json'), '{"ui":{"palette":"sage"}}\n');
-    fs.writeFileSync(path.join(home, 'trajectories', 'demo', 'state.json'), '{"jobs":[]}\n');
+    fs.mkdirSync(sb.dirs.home, { recursive: true });
+    fs.writeFileSync(path.join(sb.dirs.home, 'config.json'), '{"ui":{"palette":"sage"}}\n');
+    const installed = runInstaller(
+      ['install', '--host', 'all', '--no-codex-cli', '--json'],
+      sb.env
+    );
+    assert.equal(installed.status, 0, installed.stderr);
+    const agyRoot = path.join(sb.dirs.agyPlugins, 'braid');
+    const codexRoot = path.join(sb.dirs.codexMarket, 'plugins', 'braid');
+    const claudeRoot = sb.dirs.claude;
+    const grokRoot = sb.dirs.grok;
+    const dshRoot = sb.dirs.dshPlugin;
 
-    const fakePkg = path.join(tmp, 'pkg');
-    fs.mkdirSync(path.join(fakePkg, 'src', 'mcp'), { recursive: true });
-    fs.copyFileSync(MCP_SERVER, path.join(fakePkg, 'src', 'mcp', 'braid-mcp.mjs'));
-    const discovered = {
-      agy: { id: 'agy', installed: true, binary: FAKE_FILES.agy, version: '1.0', phase: 1 },
-      codex: { id: 'codex', installed: true, binary: FAKE_FILES.codex, version: '1.0', phase: 1 },
-    };
-    const agyRes = installForAgyHost({ discovered, pluginsRoot: agyPlugins });
-    const codexRes = installForCodexHost({
-      discovered,
-      registerWithCodexCli: false,
-      packageRoot: fakePkg,
-      marketplaceRoot: codexMarket,
-    });
-    assert.ok(fs.existsSync(agyRes.pluginDir));
-    assert.ok(fs.existsSync(codexRes.marketplaceRoot));
+    fs.mkdirSync(path.join(sb.dirs.home, 'trajectories', 'demo'), { recursive: true });
+    fs.writeFileSync(
+      path.join(sb.dirs.home, 'trajectories', 'demo', 'state.json'),
+      '{"jobs":[]}\n'
+    );
 
-    const dry = runUninstall({
-      host: 'all',
-      dryRun: true,
-      registerWithCli: false,
-      agyPluginsRoot: agyPlugins,
-      codexMarketplaceRoot: codexMarket,
-    });
-    assert.equal(dry.dryRun, true);
-    assert.ok(fs.existsSync(agyRes.pluginDir));
-    assert.ok(fs.existsSync(codexRes.marketplaceRoot));
-
-    const real = runUninstall({
-      host: 'all',
-      dryRun: false,
-      registerWithCli: false,
-      agyPluginsRoot: agyPlugins,
-      codexMarketplaceRoot: codexMarket,
-    });
-    assert.equal(real.ok, true);
-    assert.equal(fs.existsSync(agyRes.pluginDir), false);
-    assert.equal(fs.existsSync(codexRes.marketplaceRoot), false);
-    assert.ok(fs.existsSync(path.join(home, 'config.json')));
-    assert.ok(fs.existsSync(path.join(home, 'trajectories', 'demo', 'state.json')));
-    assert.deepEqual(readInstallManifest(installManifestPath()).hosts, {});
-  } finally {
-    for (const [envKey, val] of [
-      ['BRAID_HOME', saved.home],
-      ['BRAID_CONFIG_DIR', saved.cfg],
-      ['BRAID_AGY_PLUGINS_DIR', saved.agy],
-      ['BRAID_CODEX_MARKETPLACE_DIR', saved.codex],
-    ]) {
-      if (val === undefined) delete process.env[envKey];
-      else process.env[envKey] = val;
+    const dry = runInstaller(['uninstall', '--host', 'all', '--dry-run', '--json'], sb.env);
+    assert.equal(dry.status, 0, dry.stderr);
+    const dryJson = JSON.parse(dry.stdout);
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.results.length, HOSTS.length);
+    for (const root of [agyRoot, codexRoot, claudeRoot, grokRoot, dshRoot]) {
+      assert.ok(fs.existsSync(root), `${root} must survive uninstall --dry-run`);
     }
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    assert.ok(fs.existsSync(path.join(sb.dirs.home, 'config.json')));
+
+    const real = runInstaller(['uninstall', '--host', 'all', '--json'], sb.env);
+    assert.equal(real.status, 0, real.stderr);
+    const realJson = JSON.parse(real.stdout);
+    assert.equal(realJson.ok, true);
+    for (const result of realJson.results) assert.equal(result.removed, true, result.host);
+
+    // Managed marker/skills are gone for every host; native `.mcp.json` drops the braid entry.
+    for (const root of [agyRoot, claudeRoot, grokRoot]) {
+      assert.equal(fs.existsSync(path.join(root, 'plugin.json')), false, root);
+      assert.equal(fs.existsSync(path.join(root, 'skills')), false, root);
+    }
+    const codexMcp = JSON.parse(fs.readFileSync(path.join(codexRoot, '.mcp.json'), 'utf8'));
+    assert.equal(codexMcp.mcpServers.braid, undefined);
+    assert.equal(fs.existsSync(dshRoot), false);
+
+    assert.equal(
+      fs.readFileSync(path.join(sb.dirs.home, 'config.json'), 'utf8'),
+      '{"ui":{"palette":"sage"}}\n'
+    );
+    assert.ok(fs.existsSync(path.join(sb.dirs.home, 'trajectories', 'demo', 'state.json')));
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(sb.dirs.home, 'install-manifest.json'), 'utf8')
+    );
+    assert.deepEqual(manifest.hosts, {});
+  } finally {
+    fs.rmSync(sb.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
 test('CLI install and uninstall accept all 5 hosts and --dry-run --json', () => {
-  const { tmp, home, agyPlugins, codexMarket } = makeEnvSandbox('braid-cli-inst-');
-  const env = {
-    ...process.env,
-    BRAID_HOME: home,
-    BRAID_CONFIG_DIR: home,
-    BRAID_AGY_PLUGINS_DIR: agyPlugins,
-    BRAID_CODEX_MARKETPLACE_DIR: codexMarket,
-  };
+  const sb = makeSandbox('braid-cli-inst-');
   try {
-    const inst = spawnSync(
-      process.execPath,
-      [BRAID_BIN, 'install', '--host', 'dsh', '--dry-run', '--json'],
-      { encoding: 'utf8', env, windowsHide: true }
-    );
+    const inst = runInstaller(['install', '--host', 'dsh', '--dry-run', '--json'], sb.env);
     assert.equal(inst.status, 0, inst.stderr);
     const instJson = JSON.parse(inst.stdout);
     assert.equal(instJson.dryRun, true);
     assert.equal(instJson.results[0].host, 'dsh');
 
-    const uninst = spawnSync(
-      process.execPath,
-      [BRAID_BIN, 'uninstall', '--host', 'all', '--dry-run', '--no-codex-cli', '--json'],
-      { encoding: 'utf8', env, windowsHide: true }
+    const uninst = runInstaller(
+      ['uninstall', '--host', 'all', '--dry-run', '--no-codex-cli', '--json'],
+      sb.env
     );
     assert.equal(uninst.status, 0, uninst.stderr);
     const uninstJson = JSON.parse(uninst.stdout);
     assert.equal(uninstJson.ok, true);
-    assert.equal(uninstJson.results.length, 5);
+    assert.equal(uninstJson.results.length, HOSTS.length);
+
+    const invalid = runInstaller(['install', '--host', 'unknown', '--json'], sb.env);
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, /invalid --host/u);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
-});
-
-test('installForAgyHost updates sidecar and skills in place while pruning stale entries', () => {
-  const { tmp, home, agyPlugins } = makeEnvSandbox('braid-agy-inplace-');
-  const savedCfgDir = process.env.BRAID_CONFIG_DIR;
-  process.env.BRAID_CONFIG_DIR = home;
-  try {
-    const discovered = {
-      agy: { id: 'agy', installed: true, binary: FAKE_FILES.agy, version: '1.0', phase: 1 },
-      codex: { id: 'codex', installed: true, binary: FAKE_FILES.codex, version: '1.0', phase: 1 },
-      grok: { id: 'grok', installed: true, binary: FAKE_FILES.grok, version: '1.0', phase: 1 },
-    };
-    const first = installForAgyHost({ discovered, pluginsRoot: agyPlugins });
-    const sidecarsRoot = path.join(first.pluginDir, 'sidecars');
-    const braidBoardDir = path.join(sidecarsRoot, 'braid_board');
-    const skillsRoot = path.join(first.pluginDir, 'skills');
-
-    fs.writeFileSync(path.join(braidBoardDir, 'sidecar.json'), '{"stale":true}\n');
-    fs.writeFileSync(path.join(braidBoardDir, 'stale.txt'), 'remove-me\n');
-    fs.mkdirSync(path.join(sidecarsRoot, 'old_sidecar'), { recursive: true });
-    fs.writeFileSync(path.join(sidecarsRoot, 'old_sidecar', 'sidecar.json'), '{}');
-
-    fs.mkdirSync(path.join(skillsRoot, 'braid-stale'), { recursive: true });
-    fs.writeFileSync(path.join(skillsRoot, 'braid-stale', 'SKILL.md'), 'stale');
-    fs.writeFileSync(path.join(skillsRoot, 'braid-codex', 'references', 'stale.md'), 'stale');
-    fs.writeFileSync(path.join(skillsRoot, 'braid-grok', 'references', 'stale.md'), 'stale');
-    fs.mkdirSync(path.join(skillsRoot, 'braid-agy', 'references'), { recursive: true });
-    fs.writeFileSync(path.join(skillsRoot, 'braid-agy', 'references', 'stale.md'), 'stale');
-
-    const beforeBoardStat = fs.statSync(braidBoardDir);
-    const beforeSkillsStat = fs.statSync(skillsRoot);
-
-    installForAgyHost({ discovered, pluginsRoot: agyPlugins });
-
-    const afterBoardStat = fs.statSync(braidBoardDir);
-    const afterSkillsStat = fs.statSync(skillsRoot);
-    if (beforeBoardStat.ino) assert.equal(afterBoardStat.ino, beforeBoardStat.ino);
-    if (beforeSkillsStat.ino) assert.equal(afterSkillsStat.ino, beforeSkillsStat.ino);
-
-    const sidecarManifest = JSON.parse(
-      fs.readFileSync(path.join(braidBoardDir, 'sidecar.json'), 'utf8')
-    );
-    assert.equal(sidecarManifest.stale, undefined);
-    assert.ok(sidecarManifest.name || sidecarManifest.command);
-    assert.equal(fs.existsSync(path.join(braidBoardDir, 'stale.txt')), false);
-    assert.equal(fs.existsSync(path.join(sidecarsRoot, 'old_sidecar')), false);
-
-    assert.equal(fs.existsSync(path.join(skillsRoot, 'braid-stale')), false);
-    assert.equal(
-      fs.existsSync(path.join(skillsRoot, 'braid-codex', 'references', 'stale.md')),
-      false
-    );
-    assert.equal(
-      fs.existsSync(path.join(skillsRoot, 'braid-codex', 'references', 'draw.md')),
-      true
-    );
-    assert.equal(
-      fs.existsSync(path.join(skillsRoot, 'braid-grok', 'references', 'stale.md')),
-      false
-    );
-    assert.equal(
-      fs.existsSync(path.join(skillsRoot, 'braid-grok', 'references', 'live-search.md')),
-      true
-    );
-    assert.equal(fs.existsSync(path.join(skillsRoot, 'braid-agy', 'references')), false);
-  } finally {
-    if (savedCfgDir === undefined) delete process.env.BRAID_CONFIG_DIR;
-    else process.env.BRAID_CONFIG_DIR = savedCfgDir;
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
-});
-
-test('skills/flow is not shipped and read-only package roots are skipped', () => {
-  assert.equal(fs.existsSync(path.join(ROOT_DIR, 'skills', 'flow', 'SKILL.md')), false);
-
-  for (const code of ['EACCES', 'EPERM', 'EROFS']) {
-    assert.equal(
-      guardPackageRootWrite(() => {
-        throw Object.assign(new Error(code), { code });
-      }, 'test bundle'),
-      null,
-      `${code} must be skipped`
-    );
-  }
-  assert.throws(
-    () =>
-      guardPackageRootWrite(() => {
-        throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
-      }, 'test bundle'),
-    /disk full/u
-  );
-  assert.equal(
-    guardPackageRootWrite(() => 42, 'test bundle'),
-    42
-  );
-});
-
-function setupFakeDshSandbox(prefix) {
-  const { tmp, home } = makeEnvSandbox(prefix);
-  const dshHome = path.join(tmp, 'dsh-home');
-  const desktopPkgPath = path.join(dshHome, 'profiles', 'desktop', 'package.json');
-  const fakePkg = path.join(tmp, 'pkg');
-  const logFile = path.join(tmp, 'dsh-calls.jsonl');
-  const fakeDsh = path.join(tmp, 'fake-dsh.mjs');
-  fs.mkdirSync(fakePkg, { recursive: true });
-  fs.writeFileSync(
-    path.join(fakePkg, 'package.json'),
-    JSON.stringify({ name: '@ricardozengg/braid' }) + '\n'
-  );
-  const logJson = JSON.stringify(logFile);
-  fs.writeFileSync(
-    fakeDsh,
-    [
-      "import fs from 'node:fs';",
-      `fs.appendFileSync(${logJson}, JSON.stringify(process.argv.slice(2)) + '\\n');`,
-      'process.exit(0);',
-    ].join('\n')
-  );
-  const readCalls = () =>
-    fs.existsSync(logFile)
-      ? fs
-          .readFileSync(logFile, 'utf8')
-          .trim()
-          .split('\n')
-          .filter(Boolean)
-          .map((line) => JSON.parse(line))
-      : [];
-  const writeDeps = (dependencies) => {
-    fs.mkdirSync(path.dirname(desktopPkgPath), { recursive: true });
-    fs.writeFileSync(desktopPkgPath, JSON.stringify({ dependencies }) + '\n');
-  };
-  return { tmp, home, dshHome, desktopPkgPath, fakePkg, logFile, fakeDsh, readCalls, writeDeps };
-}
-
-test('DSH installer migrates legacy braid package and uninstalls @ricardozengg/braid', () => {
-  const sb = setupFakeDshSandbox('braid-dsh-migrate-');
-  const saved = {
-    home: process.env.BRAID_HOME,
-    cfg: process.env.BRAID_CONFIG_DIR,
-    dsh: process.env.DSH_HOME,
-  };
-  process.env.BRAID_HOME = sb.home;
-  process.env.BRAID_CONFIG_DIR = sb.home;
-  process.env.DSH_HOME = sb.dshHome;
-  try {
-    const dryUninst = runUninstall({ host: 'dsh', dryRun: true, registerWithCli: false });
-    assert.equal(
-      dryUninst.results[0].manualCommand,
-      'dsh plugin --profile desktop remove @ricardozengg/braid'
-    );
-
-    sb.writeDeps({ braid: 'file:/legacy/braid' });
-    const migrated = installForDshHost({
-      discovered: { dsh: { binary: sb.fakeDsh } },
-      dryRun: false,
-      registerWithDshCli: true,
-      packageRoot: sb.fakePkg,
-    });
-    assert.equal(migrated.registration.attempted, true);
-    assert.equal(migrated.registration.ok, true);
-    assert.deepEqual(
-      migrated.registration.details.map((d) => d.step),
-      ['dsh_plugin_migrate_remove_legacy', 'dsh_plugin_add']
-    );
-    assert.deepEqual(sb.readCalls(), [
-      ['plugin', '--profile', 'desktop', 'remove', 'braid'],
-      ['plugin', '--profile', 'desktop', 'add', sb.fakePkg],
-    ]);
-
-    fs.rmSync(sb.logFile, { force: true });
-    sb.writeDeps({
-      '@ricardozengg/braid': 'file:/new/braid',
-      braid: 'file:/legacy/braid',
-    });
-    const realUninst = runUninstall({
-      host: 'dsh',
-      dryRun: false,
-      registerWithCli: true,
-      discovered: { dsh: { binary: sb.fakeDsh } },
-    });
-    assert.equal(realUninst.results[0].removed, true);
-    assert.equal(realUninst.results[0].cli.ok, true);
-    assert.deepEqual(sb.readCalls(), [
-      ['plugin', '--profile', 'desktop', 'remove', '@ricardozengg/braid'],
-      ['plugin', '--profile', 'desktop', 'remove', 'braid'],
-    ]);
-
-    fs.rmSync(sb.logFile, { force: true });
-    fs.rmSync(sb.desktopPkgPath, { force: true });
-    const cleanInstall = installForDshHost({
-      discovered: { dsh: { binary: sb.fakeDsh } },
-      dryRun: false,
-      registerWithDshCli: true,
-      packageRoot: sb.fakePkg,
-    });
-    assert.deepEqual(
-      cleanInstall.registration.details.map((d) => d.step),
-      ['dsh_plugin_add']
-    );
-    const fallbackUninst = runUninstall({
-      host: 'dsh',
-      dryRun: false,
-      registerWithCli: true,
-      discovered: { dsh: { binary: sb.fakeDsh } },
-    });
-    assert.equal(fallbackUninst.results[0].removed, true);
-    assert.deepEqual(sb.readCalls(), [
-      ['plugin', '--profile', 'desktop', 'add', sb.fakePkg],
-      ['plugin', '--profile', 'desktop', 'remove', '@ricardozengg/braid'],
-    ]);
-  } finally {
-    for (const [envKey, val] of [
-      ['BRAID_HOME', saved.home],
-      ['BRAID_CONFIG_DIR', saved.cfg],
-      ['DSH_HOME', saved.dsh],
-    ]) {
-      if (val === undefined) delete process.env[envKey];
-      else process.env[envKey] = val;
-    }
     fs.rmSync(sb.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

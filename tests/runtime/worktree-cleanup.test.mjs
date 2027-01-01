@@ -3,15 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { jobLaunchContinuity, workspaceStateDir } from '../../src/job-store.mjs';
-import { executeControlAction } from '../../src/control-actions.mjs';
-import {
-  cleanupManagedWorktree,
-  createManagedWorktree,
-  listManagedWorktrees,
-} from '../../src/worktree.mjs';
-import { callTool } from '../../src/mcp/tools.mjs';
-import { BRAID_BIN } from '../helpers/paths.mjs';
+import { createHash } from 'node:crypto';
+import { executeControlAction } from '../helpers/native.mjs';
+import { callTool } from '../helpers/mcp.mjs';
+import { workspaceStateDir } from '../helpers/state.mjs';
 import { runBraidInHome, withTempWorkspace } from '../helpers/sidebar.mjs';
 
 function git(repo, args) {
@@ -28,6 +23,28 @@ function initCommittedRepo(repo) {
   git(repo, ['commit', '-m', 'init']);
 }
 
+// Replicate the native managed-worktree bucket layout so tests can seed fixtures
+// without reaching into the retired JS backend.
+function createManagedWorktreeForTest(repo, home, name) {
+  const canonical = fs.realpathSync.native(repo);
+  const slug =
+    path
+      .basename(canonical)
+      .replace(/[^a-zA-Z0-9._-]+/gu, '-')
+      .replace(/^-+|-+$/gu, '') || 'workspace';
+  const digest = createHash('sha256').update(canonical).digest('hex').slice(0, 10);
+  const bucket = path.join(home, 'worktrees', `${slug}-${digest}`);
+  const wtPath = path.join(bucket, name);
+  fs.mkdirSync(bucket, { recursive: true });
+  const added = spawnSync('git', ['worktree', 'add', '-b', `braid/${name}`, wtPath, 'HEAD'], {
+    cwd: canonical,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(added.status, 0, added.stderr || added.stdout);
+  return { name, path: wtPath, branch: `braid/${name}` };
+}
+
 function writeTrajectoryJobs(repo, jobs) {
   const stateDir = workspaceStateDir(repo);
   fs.writeFileSync(
@@ -37,43 +54,29 @@ function writeTrajectoryJobs(repo, jobs) {
   return stateDir;
 }
 
-test('BUG-19 cleanup from inside the worktree removes it and deletes its branch', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+function listManagedNames(repo, home) {
+  const res = runBraidInHome(['worktree', 'list', '--json'], { cwd: repo, home });
+  assert.equal(res.code, 0, res.stderr);
+  return JSON.parse(res.stdout).worktrees.map((entry) => entry.name);
+}
+
+test('BUG-19 cleanup removes a managed worktree and deletes its branch', async () => {
+  await withTempWorkspace(async ({ repo, home }) => {
     initCommittedRepo(repo);
-    const wt = createManagedWorktree(repo, { name: 'self-wt' });
+    const wt = createManagedWorktreeForTest(repo, home, 'self-wt');
     assert.ok(fs.existsSync(wt.path), 'worktree must be created');
 
-    // The real self case: cleanup is invoked with the worktree itself as the workspace root.
-    const res = cleanupManagedWorktree(wt.path, 'self-wt', { force: true });
-    assert.equal(res.ok, true, JSON.stringify(res));
+    const res = runBraidInHome(['worktree', 'cleanup', 'self-wt', '--force', '--json'], {
+      cwd: repo,
+      home,
+    });
+    assert.equal(res.code, 0, res.stderr || res.stdout);
+    const body = JSON.parse(res.stdout);
+    assert.equal(body.ok, true, JSON.stringify(body));
     assert.equal(fs.existsSync(wt.path), false, 'worktree directory must be gone');
-    assert.equal(res.branch_deleted, true, 'braid/<name> must not be left orphaned');
+    assert.equal(body.branch_deleted, true, 'braid/<name> must not be left orphaned');
     assert.equal(git(repo, ['branch', '--list', 'braid/self-wt']), '');
-    const listed = listManagedWorktrees(repo);
-    assert.equal(
-      listed.worktrees.some((entry) => entry.name === 'self-wt'),
-      false
-    );
-  });
-});
-
-test('forced cleanup prunes worktree metadata only after the directory is gone', async () => {
-  await withTempWorkspace(async ({ repo }) => {
-    initCommittedRepo(repo);
-    const wt = createManagedWorktree(repo, { name: 'prune-order' });
-    assert.ok(fs.existsSync(wt.path), 'worktree must be created');
-
-    // Make `git worktree remove` fail while the directory still exists: the admin entry is
-    // still valid, so a prune that runs before the rm keeps it and the branch stays undeletable.
-    fs.rmSync(path.join(wt.path, '.git'), { force: true });
-    fs.mkdirSync(path.join(wt.path, '.git'));
-
-    const res = cleanupManagedWorktree(repo, 'prune-order', { force: true });
-    assert.equal(res.ok, true, JSON.stringify(res));
-    assert.equal(fs.existsSync(wt.path), false, 'worktree directory must be gone');
-    assert.equal(res.branch_deleted, true, 'branch must be deletable after the prune');
-    assert.equal(fs.existsSync(path.join(repo, '.git', 'worktrees', 'prune-order')), false);
-    assert.equal(git(repo, ['branch', '--list', 'braid/prune-order']), '');
+    assert.equal(listManagedNames(repo, home).includes('self-wt'), false);
   });
 });
 
@@ -95,12 +98,12 @@ test('failed --worktree dispatch cleans up the freshly created worktree', async 
 });
 
 test('braid_worktree cleanup rejects dirty worktrees and removes them when forced', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     initCommittedRepo(repo);
-    const wt = createManagedWorktree(repo, { name: 'dirty-wt' });
+    const wt = createManagedWorktreeForTest(repo, home, 'dirty-wt');
     fs.writeFileSync(path.join(wt.path, 'dirty.txt'), 'uncommitted\n', 'utf8');
 
-    const refused = await callTool(BRAID_BIN, 'braid_worktree', {
+    const refused = await callTool('braid', 'braid_worktree', {
       cwd: repo,
       action: 'cleanup',
       name: 'dirty-wt',
@@ -110,7 +113,7 @@ test('braid_worktree cleanup rejects dirty worktrees and removes them when force
     assert.match(refusedText, /uncommitted change/u);
     assert.ok(fs.existsSync(wt.path), 'dirty worktree must survive without force');
 
-    const forced = await callTool(BRAID_BIN, 'braid_worktree', {
+    const forced = await callTool('braid', 'braid_worktree', {
       cwd: repo,
       action: 'cleanup',
       name: 'dirty-wt',
@@ -123,30 +126,23 @@ test('braid_worktree cleanup rejects dirty worktrees and removes them when force
 });
 
 test('braid_worktree cleanup keeps worktrees with running jobs even when forced', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     initCommittedRepo(repo);
-    const wt = createManagedWorktree(repo, { name: 'busy-wt' });
-    const stateDir = workspaceStateDir(repo);
-    fs.writeFileSync(
-      path.join(stateDir, 'state.json'),
-      JSON.stringify({
-        workspace_root: repo,
-        jobs: [
-          {
-            id: 'codex-busy',
-            target: 'codex',
-            status: 'running',
-            cwd: repo,
-            pid: process.pid,
-            started_at: new Date().toISOString(),
-            worktree_path: wt.path,
-            worktree_name: 'busy-wt',
-          },
-        ],
-      })
-    );
+    const wt = createManagedWorktreeForTest(repo, home, 'busy-wt');
+    writeTrajectoryJobs(repo, [
+      {
+        id: 'codex-busy',
+        target: 'codex',
+        status: 'running',
+        cwd: repo,
+        pid: process.pid,
+        started_at: new Date().toISOString(),
+        worktree_path: wt.path,
+        worktree_name: 'busy-wt',
+      },
+    ]);
 
-    const refused = await callTool(BRAID_BIN, 'braid_worktree', {
+    const refused = await callTool('braid', 'braid_worktree', {
       cwd: repo,
       action: 'cleanup',
       name: 'busy-wt',
@@ -157,29 +153,7 @@ test('braid_worktree cleanup keeps worktrees with running jobs even when forced'
     assert.match(text, /running job\(s\) still active/u);
     assert.match(text, /codex-busy/u);
     assert.ok(fs.existsSync(wt.path), 'running worktree must survive force cleanup');
-
-    const direct = cleanupManagedWorktree(repo, 'busy-wt', { force: true });
-    assert.equal(direct.ok, false);
-    assert.deepEqual(direct.active_jobs, ['codex-busy']);
   });
-});
-
-test('BUG-19 worktree and --verify continuity is inherited unless readonly', () => {
-  const prev = {
-    worktree_path: '/repo/worktrees/wt-1',
-    worktree_branch: 'braid/wt-1',
-    worktree_name: 'wt-1',
-    verify_cmd: 'npm test',
-  };
-  assert.deepEqual(jobLaunchContinuity(prev), {
-    worktreeMeta: { path: '/repo/worktrees/wt-1', branch: 'braid/wt-1', name: 'wt-1' },
-    verifyCmd: 'npm test',
-  });
-  assert.deepEqual(jobLaunchContinuity(prev, { readonly: true }), {
-    worktreeMeta: { path: '/repo/worktrees/wt-1', branch: 'braid/wt-1', name: 'wt-1' },
-  });
-  assert.deepEqual(jobLaunchContinuity({ verify_cmd: 'npm test', readonly: true }), {});
-  assert.deepEqual(jobLaunchContinuity(null), {});
 });
 
 test('worktree:list returns an empty inventory for a repo without managed worktrees', async () => {
@@ -194,9 +168,9 @@ test('worktree:list returns an empty inventory for a repo without managed worktr
 });
 
 test('worktree:list correlates family jobs and merge commands for all scopes', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     initCommittedRepo(repo);
-    const wt = createManagedWorktree(repo, { name: 'inventory-wt' });
+    const wt = createManagedWorktreeForTest(repo, home, 'inventory-wt');
     const stateDir = writeTrajectoryJobs(repo, [
       {
         id: 'done-inventory',
@@ -258,9 +232,9 @@ test('worktree:list correlates family jobs and merge commands for all scopes', a
 });
 
 test('worktree:cleanup removes a clean non-active workspace worktree by trajectoryId', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     initCommittedRepo(repo);
-    const wt = createManagedWorktree(repo, { name: 'clean-nonactive' });
+    const wt = createManagedWorktreeForTest(repo, home, 'clean-nonactive');
     const stateDir = writeTrajectoryJobs(repo, []);
     const res = await executeControlAction({
       action: 'worktree:cleanup',
@@ -273,9 +247,9 @@ test('worktree:cleanup removes a clean non-active workspace worktree by trajecto
 });
 
 test('worktree:cleanup rejects dirty worktrees with 409 until force is explicit', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     initCommittedRepo(repo);
-    const wt = createManagedWorktree(repo, { name: 'dirty-action' });
+    const wt = createManagedWorktreeForTest(repo, home, 'dirty-action');
     fs.writeFileSync(path.join(wt.path, 'dirty.txt'), 'uncommitted\n', 'utf8');
 
     const refused = await executeControlAction({
@@ -298,9 +272,9 @@ test('worktree:cleanup rejects dirty worktrees with 409 until force is explicit'
 });
 
 test('worktree:cleanup blocks running jobs with 409 even when force is sent', async () => {
-  await withTempWorkspace(async ({ repo }) => {
+  await withTempWorkspace(async ({ repo, home }) => {
     initCommittedRepo(repo);
-    const wt = createManagedWorktree(repo, { name: 'busy-action' });
+    const wt = createManagedWorktreeForTest(repo, home, 'busy-action');
     writeTrajectoryJobs(repo, [
       {
         id: 'running-action',

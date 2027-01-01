@@ -5,6 +5,7 @@ mod launch;
 mod plan;
 mod steer;
 pub use delivery::*;
+pub use envelope::strip as strip_deliverable_footer;
 pub use launch::*;
 pub use plan::*;
 pub use steer::*;
