@@ -501,6 +501,53 @@ test('workbench separates running, needs_you, and completed buckets', async () =
   });
 });
 
+test('lang toggle keeps nav badges unique and blocked selection disables batch', async () => {
+  await withFakeBoardEnv(async ({ BraidBoard, container }) => {
+    const jobs = [
+      makeJob('dsh-blocked-1', {
+        prompt_preview: 'Foreign scope job',
+        finished_at: '2026-12-06T01:05:00Z',
+        caller_host: 'agy',
+        caller_session_id: 'other-sess',
+        recovery: { blocked: 'forbidden', revision: 'rev-1', reasons: [] },
+      }),
+    ];
+    const adapter = createWorkbenchAdapter(jobs, {
+      fetchBoard: async () => ({ workspace: 'D:\\CodeApp\\workSpace\\braid', jobs }),
+      archiveJobs: async () => ({ ok: true, updated: [] }),
+      deleteJobs: async () => ({ ok: true, deleted: [] }),
+    });
+    const wbInst = BraidBoard.mountWorkbench(container, adapter);
+    await flushMicrotasks();
+
+    const completedNav = container.querySelector('[data-wb-nav="completed"]');
+    const langBtn = container.querySelector('.braid-wb-lang-btn');
+    const beforeLabel = collectText(completedNav.querySelector('.braid-wb-nav-left'));
+    langBtn.click();
+    await flushMicrotasks();
+    const afterLabel = collectText(completedNav.querySelector('.braid-wb-nav-left'));
+    assert.notEqual(afterLabel, beforeLabel, 'sidebar nav label translates immediately');
+    assert.equal(completedNav.querySelectorAll('.braid-wb-nav-badge').length, 1);
+
+    // Re-rendering after language toggle must keep a single badge per nav item.
+    container.querySelector('[data-wb-nav="tasks"]').click();
+    await flushMicrotasks();
+    completedNav.click();
+    await flushMicrotasks();
+    assert.equal(completedNav.querySelectorAll('.braid-wb-nav-badge').length, 1);
+
+    // Selecting a scope-blocked job disables both batch archive and batch delete.
+    container.querySelector('[data-action="toggle-batch-select"]').click();
+    await flushMicrotasks();
+    container.querySelector('[data-action="wb-batch-select-all"]').click();
+    await flushMicrotasks();
+    assert.equal(container.querySelector('[data-action="wb-batch-archive"]').disabled, true);
+    assert.equal(container.querySelector('[data-action="wb-batch-delete"]').disabled, true);
+
+    wbInst.destroy();
+  });
+});
+
 test('braid-board.css defines .braid-mini-btn and short file pills work', async () => {
   const css = fs.readFileSync(path.join(process.cwd(), 'src', 'ui', 'braid-board.css'), 'utf8');
   assert.match(css, /\.braid-mini-btn\s*\{/);

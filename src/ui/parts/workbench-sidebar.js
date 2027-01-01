@@ -161,7 +161,7 @@ function createWorkbenchSidebar(ctx) {
       try {
         localStorage.setItem(LANG_STORAGE_KEY, st.lang);
       } catch {}
-      forgetSidebarRefs();
+      threads.reset();
       renderSidebar();
       onLangPicked();
     });
@@ -464,8 +464,11 @@ function createWorkbenchSidebar(ctx) {
     renderSidebar();
   }
 
-  function staleSelection() {
-    return st.jobs.some((job) => job._board_stale && st.selectedThreadIds.has(boardJobKey(job)));
+  function blockedSelection() {
+    return st.jobs.some(
+      (job) =>
+        (job._board_stale || job.recovery?.blocked) && st.selectedThreadIds.has(boardJobKey(job))
+    );
   }
 
   function runBatchAction(id) {
@@ -474,14 +477,13 @@ function createWorkbenchSidebar(ctx) {
       return;
     }
     const selected = selectedVisibleIds();
-    if (selected.length === 0) return;
+    if (selected.length === 0 || blockedSelection()) return;
     if (id === 'archive') {
       st.batchDeleteArmed = false;
       st.batchDeleteArmedFor = '';
       void runBatchArchive(selected, st.nav !== 'ledger');
       return;
     }
-    if (staleSelection()) return;
     if (!st.batchDeleteArmed) {
       st.batchDeleteArmed = true;
       st.batchDeleteArmedFor = selected.join(',');
@@ -496,6 +498,7 @@ function createWorkbenchSidebar(ctx) {
   function paintBatchBtn(node, tr, id) {
     const selected = selectedVisibleIds();
     const count = selected.length;
+    const blocked = blockedSelection();
     node.className = 'braid-wb-batch-btn';
     if (id === 'select-all') {
       const total = visibleHeadIds.length;
@@ -507,14 +510,14 @@ function createWorkbenchSidebar(ctx) {
     if (id === 'archive') {
       node.textContent =
         st.nav === 'ledger' ? tr.wbBatchUnarchiveBtn(count) : tr.wbBatchArchiveBtn(count);
-      node.disabled = count === 0 || Boolean(st.batchArchiving);
+      node.disabled = count === 0 || Boolean(st.batchArchiving) || blocked;
       return;
     }
     node.classList.add('is-danger');
     node.textContent = st.batchDeleteArmed
       ? `${tr.deleteConfirmInline} (${count})`
       : tr.setSessionsBatchDel(count);
-    node.disabled = count === 0 || Boolean(st.batchDeleting) || staleSelection();
+    node.disabled = count === 0 || Boolean(st.batchDeleting) || blocked;
   }
 
   function buildBatchBtn(tr, id) {
@@ -554,7 +557,7 @@ function createWorkbenchSidebar(ctx) {
     }
     // Leaving the checked set (or re-checking a row) disarms an unconfirmed delete.
     const sig = selectedVisibleIds().join(',');
-    if (st.batchDeleteArmed && (st.batchDeleteArmedFor !== sig || staleSelection())) {
+    if (st.batchDeleteArmed && (st.batchDeleteArmedFor !== sig || blockedSelection())) {
       st.batchDeleteArmed = false;
       st.batchDeleteArmedFor = '';
     }

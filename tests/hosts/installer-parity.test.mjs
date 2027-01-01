@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BRAID_BIN, ROOT_DIR } from '../helpers/paths.mjs';
+import { resolveNativeBraidBin } from '../../src/native-bin.mjs';
 
 const HOSTS = ['agy', 'codex', 'dsh', 'claude', 'grok'];
 
@@ -87,7 +88,7 @@ test('install writes 5 host manifests, skills and native MCP entries', () => {
     );
     assert.equal(payload.configFile.created, false, 'existing config.json must be preserved');
 
-    const nativeBin = sb.env.BRAID_BIN_NATIVE;
+    const nativeBin = resolveNativeBraidBin({ env: sb.env });
     const roots = {
       agy: path.join(sb.dirs.agyPlugins, 'braid'),
       codex: path.join(sb.dirs.codexMarket, 'plugins', 'braid'),
