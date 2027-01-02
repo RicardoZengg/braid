@@ -1,6 +1,6 @@
 {
   "name": "braid-dsh",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "description": "DeepSeek Harness Cordis plugin bundle for Braid cross-harness async orchestration.",
   "type": "module",

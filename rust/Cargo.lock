@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "braid-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "braid-core",
  "braid-runtime",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "braid-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "braid-runtime"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "braid-core",
  "rustls",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "braid-server"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "braid-core",

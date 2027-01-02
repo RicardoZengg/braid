@@ -3,7 +3,7 @@ members = ["crates/braid-core", "crates/braid-runtime", "crates/braid-server", "
 resolver = "2"
 
 [workspace.package]
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT"

@@ -87,14 +87,15 @@ fn parse(out: Output) -> Value {
 #[test]
 fn entrypoint_contract() {
     let repo = Repo::new();
+    let version = env!("CARGO_PKG_VERSION");
     for flag in ["-v", "--version"] {
         let out = repo.run(&[flag], 0);
-        assert_eq!(out.stdout, b"braid 2.0.0\n");
+        assert_eq!(out.stdout, format!("braid {version}\n").as_bytes());
         assert!(out.stderr.is_empty());
     }
     let help = repo.run(&["--help"], 0);
     let text = String::from_utf8(help.stdout).unwrap();
-    assert!(text.starts_with("braid v2.0.0 — "));
+    assert!(text.starts_with(&format!("braid v{version} — ")));
     assert!(text.contains("Usage:\n  braid send --to <agy|codex|claude|dsh|grok>"));
     assert!(text.contains("Exit codes for `wait` / `--wait` / `status <id>`:"));
     assert!(text.ends_with("4 = canceled | 5 = attention (resumable)\n"));
